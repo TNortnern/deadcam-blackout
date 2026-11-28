@@ -727,6 +727,19 @@ const GUARD_ROT := Vector3(0.22, 0.22, 0.84)
 const GUARD_KNIFE_POS := Vector3(-0.08, 0.065, -0.085)
 const GUARD_KNIFE_ROT := Vector3(0.30, 0.16, 0.44)
 const MELEE_HEAD_START := {"knife": 0.40, "fire_axe": 0.70, "machete": 0.30, "bat": 0.48, "bat_spiked": 0.48, "crowbar": 0.60}
+# The source meshes carry their striking side (axe bit, machete and knife edge, crowbar claw) on +Z, which the ready
+# stance yaw turns back toward the player. Each one is turned half a revolution about its own grip shaft (a least-squares
+# line through the handle vertices: point at y = 0, direction) so the edge leads on -Z, canted inward by the stance yaw,
+# while the handle stays exactly where it sits in the palm. The third value is the turn: past PI cants the edge further
+# inward, so the axe bit sits ~30 deg in from straight ahead and its beveled cheek catches the light.
+const MELEE_GRIP_FLIP := {
+	"knife": [Vector3(-0.0051, 0.0, -0.0009), Vector3(-0.0586, 1.0, 0.0138), PI],
+	"fire_axe": [Vector3(-0.0003, 0.0, -0.0581), Vector3(0.0225, 1.0, 0.0193), PI + 0.21],
+	"machete": [Vector3(0.0001, 0.0, -0.0067), Vector3(0.0007, 1.0, 0.0202), PI + 0.05],
+	"crowbar": [Vector3(0.0018, 0.0, -0.0462), Vector3(-0.0418, 1.0, 0.0868), PI],
+}
+# Weapons that bite edge-first when thrown: the side of the source mesh the edge is on (before the grip flip)
+const MELEE_BIT_EDGE := {"fire_axe": Vector3.BACK}
 const MELEE_THROW_LEN := {"knife": 0.30, "fire_axe": 0.82, "machete": 0.62, "bat": 0.84, "bat_spiked": 0.86, "crowbar": 0.76}
 
 # Survival state: regenerating health, zombie grabs, external shoves and score-relevant stats
@@ -1909,6 +1922,11 @@ func _build_melee_viewmodel_rig(holder: Node3D) -> void:
 			if pk:
 				var inst := pk.instantiate()
 				_prep_viewmodel_node(inst)
+				if MELEE_GRIP_FLIP.has(mid) and inst is Node3D:
+					var fl: Array = MELEE_GRIP_FLIP[mid]
+					var fb := Basis((fl[1] as Vector3).normalized(), float(fl[2]))
+					var fp: Vector3 = fl[0]
+					(inst as Node3D).transform = Transform3D(fb, fp - fb * fp) * (inst as Node3D).transform
 				if mid == "bat":
 					# Clamp wooden baseball bat metallic <= 0.05 so ash wood isn't metallic!
 					for mn in inst.find_children("*", "MeshInstance3D", true, false):
@@ -7072,6 +7090,32 @@ func _compute_melee_tip_info(mid: String) -> Dictionary:
 	var tmax := maxf(lo, hi) if dir == axis else -minf(lo, hi)
 	var length := tmax - tmin
 	info = {"dir": dir, "center": c, "tip": c + dir * (tmax - c.dot(dir)), "len": length, "tmin": tmin, "tmax": tmax}
+	if MELEE_BIT_EDGE.has(mid):
+		# The middle of the cutting edge: vertices within 6 mm of the furthest point along the edge side
+		var e_dir := Vector3.ZERO
+		var pts: Array[Vector3] = []
+		for mn in root_n.find_children("*", "MeshInstance3D", true, false):
+			var mi := mn as MeshInstance3D
+			if mi.mesh == null:
+				continue
+			var xf := _rel_xf(mi, root_n)
+			if e_dir == Vector3.ZERO:
+				e_dir = (xf.basis * (MELEE_BIT_EDGE[mid] as Vector3)).normalized()
+			for s in mi.mesh.get_surface_count():
+				for v: Vector3 in mi.mesh.surface_get_arrays(s)[Mesh.ARRAY_VERTEX]:
+					pts.append(xf * v)
+		var far := -INF
+		for p in pts:
+			far = maxf(far, p.dot(e_dir))
+		var acc := Vector3.ZERO
+		var cnt := 0
+		for p in pts:
+			if p.dot(e_dir) > far - 0.006:
+				acc += p
+				cnt += 1
+		if cnt > 0:
+			info["bit_dir"] = (e_dir - dir * e_dir.dot(dir)).normalized()
+			info["bit"] = acc / float(cnt)
 	_melee_tip_info[mid] = info
 	return info
 
@@ -7214,6 +7258,9 @@ func _make_world_melee_clone(mid: String) -> Node3D:
 		gi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
 	pivot.set_meta(&"tip_local", ((info["tip"] as Vector3) - (info["center"] as Vector3)) * s)
 	pivot.set_meta(&"tip_dir", info["dir"])
+	if info.has("bit"):
+		pivot.set_meta(&"bit_local", ((info["bit"] as Vector3) - (info["center"] as Vector3)) * s)
+		pivot.set_meta(&"bit_dir", info["bit_dir"])
 	var snd := AudioStreamPlayer3D.new()
 	snd.name = "Snd"
 	snd.unit_size = 6.0
@@ -7237,6 +7284,35 @@ func _thrown_align(tip_dir_world: Vector3) -> Basis:
 	if d0.dot(v) < -0.9999:
 		return Basis(Vector3.RIGHT if absf(d0.x) < 0.9 else Vector3.UP, PI)
 	return Basis(Quaternion(d0.normalized(), v))
+
+
+func _thrown_bite_xf(v: Vector3, back: Vector3, at: Vector3, bury: float) -> Variant:
+	# Edge-first placement for weapons that chop in (the axe bit): the edge drives in along v, the handle hangs down
+	# and swings back out toward the thrower. Returns null for weapons that go in point-first.
+	var tn := _thrown_node()
+	if tn == null or not tn.has_meta(&"bit_local"):
+		return null
+	var e_l: Vector3 = tn.get_meta(&"bit_dir")
+	var h_l: Vector3 = -(tn.get_meta(&"tip_dir", Vector3.UP) as Vector3)
+	e_l = e_l.normalized()
+	h_l = (h_l - e_l * h_l.dot(e_l)).normalized()
+	var e0 := v.normalized()
+	var h0 := Vector3.DOWN - e0 * Vector3.DOWN.dot(e0)
+	if h0.length_squared() < 0.04:
+		# Chopping straight down into a floor: the handle lies back toward the thrower instead
+		h0 = back - e0 * back.dot(e0)
+		if h0.length_squared() < 0.0001:
+			h0 = Vector3.FORWARD - e0 * Vector3.FORWARD.dot(e0)
+	h0 = h0.normalized()
+	# Swing the handle ~35 deg out of the body toward the thrower; the bit tips down into the cut to match
+	var a := 0.61
+	var e_w := (e0 * cos(a) + h0 * sin(a)).normalized()
+	var h_w := (h0 * cos(a) - e0 * sin(a)).normalized()
+	var lb := Basis(e_l, h_l, e_l.cross(h_l))
+	var wb := Basis(e_w, h_w, e_w.cross(h_w))
+	var b := (wb * lb.inverse()).orthonormalized()
+	var bit_local: Vector3 = tn.get_meta(&"bit_local")
+	return Transform3D(b, at + e_w * bury - b * bit_local)
 
 
 func _thrown_play(st: AudioStream, pitch := 1.0, vol := 0.0) -> void:
@@ -7428,6 +7504,10 @@ func _embed_in_zombie(z: ZombieAI, zone: String, hp: Vector3, dir: Vector3) -> v
 	var bury := 0.13 if str(_thrown["id"]) != "knife" else 0.07
 	var origin := hp + v * bury - basis * tip_local
 	var desired := Transform3D(basis, origin)
+	# The hitbox shell sits proud of the skin, so the bit drives a little past it to read as chopped into the flesh
+	var bite = _thrown_bite_xf(dir, -Vector3(dir.x, 0.0, dir.z).normalized(), hp, 0.15)
+	if bite != null:
+		desired = bite
 	var bone_global := z.skeleton.global_transform * z.skeleton.get_bone_global_pose(b)
 	node.get_parent().remove_child(node)
 	ba.add_child(node)
@@ -7481,6 +7561,9 @@ func _thrown_hit_world(wh: Dictionary, dir: Vector3) -> void:
 		var basis := _thrown_align(v)
 		var tip_local: Vector3 = node.get_meta(&"tip_local", Vector3.UP * 0.3)
 		node.global_transform = Transform3D(basis, pos + v * 0.05 - basis * tip_local)
+		var bite = _thrown_bite_xf(v, -Vector3(dir.x, 0.0, dir.z).normalized(), pos, 0.04)
+		if bite != null:
+			node.global_transform = bite
 		_thrown["state"] = "stuck_world"
 		_thrown["age"] = 0.0
 		return
