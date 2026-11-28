@@ -610,6 +610,22 @@ func spawn_muzzle_sparks(pos: Vector3, fwd_dir: Vector3, is_shotgun: bool = fals
 	p.restart()
 	p.emitting = true
 
+func spawn_parry_sparks(pos: Vector3, dir: Vector3) -> void:
+	# Steel deflection: a slow, wide fan of sparks that hangs in front of the camera long enough to read
+	if _muzzle_spark_pool.is_empty():
+		return
+	for k in range(2):
+		var p := _muzzle_spark_pool[_muzzle_spark_idx % _muzzle_spark_pool.size()]
+		_muzzle_spark_idx += 1
+		var d := dir.normalized() if k == 0 else (dir.normalized() + Vector3.UP * 0.7).normalized()
+		p.global_transform = Transform3D(_orient_along_dir(d), pos)
+		var pm := p.process_material as ParticleProcessMaterial
+		pm.spread = 75.0
+		pm.initial_velocity_min = 1.6
+		pm.initial_velocity_max = 5.2
+		p.restart()
+		p.emitting = true
+
 func spawn_surface_impact(pos: Vector3, normal: Vector3, incident_dir: Vector3, collider: Object, weapon_idx: int) -> void:
 	var surface := "plaster"
 	if collider is Node and (collider as Node).has_meta(&"surface"):

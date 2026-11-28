@@ -14,8 +14,11 @@ const MARGIN := 30.0
 
 const TIPS := [
 	"Headshots stagger. Leg shots cripple and turn walkers into crawlers.",
-	"Hold RMB with a melee weapon to charge its heavy attack. Release to swing.",
-	"[V] with a melee weapon in hand shoves the pack back and buys you room.",
+	"Hold LMB with a melee weapon to charge its heavy attack. Release to swing.",
+	"Raise your guard with RMB just as a blow lands to PERFECT PARRY, then hit LMB to counter.",
+	"[V] with a melee weapon kicks; airborne it is a dropkick, over a downed zombie a head stomp.",
+	"[R] throws your melee weapon. Walk over it or press [E] to yank it back out.",
+	"Melee swings cost stamina. Parries, counters and stomps refill it.",
 	"A Screamer rallies every infected in earshot. Drop it before it finishes inhaling.",
 	"Spitters keep their distance. Their acid slows you, so break line of sight or close in.",
 	"The Riot Bruiser's visor stops bullets until it shatters. Sidestep its charge and it stuns itself on the wall.",
@@ -234,6 +237,15 @@ var _sprint: float = 0.0
 var _shotgun: bool = false
 var _melee_focus: bool = false
 var _melee_charge: float = 0.0
+var _melee_zone: String = ""
+var _can_stomp: bool = false
+var _can_counter: bool = false
+var _stamina_frac: float = 1.0
+var _stamina_winded: bool = false
+var _blocking: bool = false
+var _parry_flash: float = 0.0
+var _blood_splash: float = 0.0
+var _splash_seed: int = 0
 var _grab: float = -1.0
 var _scope: float = 0.0
 var _dmg_arcs: Array[Dictionary] = [] # {"pos": Vector3, "t": float}
@@ -561,7 +573,7 @@ func _build_title_overlay() -> void:
 	for line in [
 		"Kills pay points. Spend them on wall weapons, gates, traps and ammo.",
 		"Start the generator to power the armory bench, then upgrade to MK-II.",
-		"Headshots stagger, leg shots cripple, heavy melee knocks them flat.",
+		"Headshots stagger, leg shots cripple, blunt melee breaks knees and arms.",
 		"Health comes back after five seconds without taking a hit.",
 	]:
 		var hl := _label("›  " + line, 12, COL_TEXT)
@@ -579,9 +591,9 @@ func _controls_grid() -> GridContainer:
 	g.add_theme_constant_override("v_separation", 4)
 	var rows := [
 		["WASD", "Move", "SHIFT", "Sprint"],
-		["LMB", "Fire / swing", "RMB", "Aim / charge heavy"],
-		["R", "Reload", "E", "Interact / buy"],
-		["V", "Quick melee / shove", "G", "Throw grenade"],
+		["LMB", "Fire / combo (hold: heavy)", "RMB", "Aim / block · parry"],
+		["R", "Reload / throw melee", "E", "Interact / retrieve"],
+		["V", "Quick melee / kick · stomp", "G", "Throw grenade"],
 		["Q", "Cycle grenade", "F", "Flashlight"],
 		["1-3", "Firearms", "4 · 5", "Special · melee"],
 		["C / CTRL", "Crouch", "SPACE", "Jump"],
@@ -741,7 +753,8 @@ func _build_settings_overlay() -> void:
 	ctl_tab.add_child(_controls_grid())
 	ctl_tab.add_child(_rule())
 	for line in [
-		"MELEE   LMB chains a three-hit combo. Hold RMB to charge the weapon's heavy move. V shoves.",
+		"MELEE   LMB: Combo (Hold: Heavy) · RMB: Block / Perfect Parry · V: Kick / Dropkick / Stomp · R: Throw",
+		"PARRY   Raise the guard as the blow lands, then LMB to COUNTER. Swings cost stamina; parries, counters and stomps refill it.",
 		"QUICK MELEE   V with a firearm out whips the melee weapon across without switching.",
 		"GRABBED   Mash V or LMB to break free.",
 		"F3 telemetry   ·   F8 quality preset   ·   F9 day / night",
@@ -974,7 +987,7 @@ func refresh_inventory(player: PlayerBodycam) -> void:
 	_inv_body.add_child(sp_row)
 	_inv_body.add_child(_rule())
 
-	_inv_body.add_child(_label("MELEE    [5] equip  ·  LMB combo  ·  hold RMB heavy  ·  [V] shove / quick slash", 12, COL_GREEN, true))
+	_inv_body.add_child(_label("MELEE    [5] equip  ·  LMB: Combo (Hold: Heavy) · RMB: Block / Perfect Parry · V: Kick / Dropkick / Stomp · R: Throw", 12, COL_GREEN, true))
 	var m_row := HFlowContainer.new()
 	m_row.add_theme_constant_override("h_separation", 6)
 	m_row.add_theme_constant_override("v_separation", 6)
@@ -1361,9 +1374,24 @@ func update_hud(delta: float, player: PlayerBodycam, wave: int, points: int, zom
 	_focus_tick = (_focus_tick + 1) % 4
 	if _is_melee:
 		if _focus_tick == 0:
-			_melee_focus = player.get_melee_focus()
+			var mi: Dictionary = player.get_melee_target_info()
+			_melee_focus = bool(mi.get("in_range", false))
+			var zn := str(mi.get("zone", ""))
+			_melee_zone = "HEAD" if zn == "HEAD" else ("ARM" if zn.begins_with("ARM") else ("LEG" if zn.begins_with("LEG") else ""))
+			_can_stomp = bool(mi.get("can_stomp", false))
+		_can_counter = player._melee_counter_window > 0.0 and player._melee_counter_target != null and is_instance_valid(player._melee_counter_target) and not player._melee_counter_target.dead
 	else:
 		_melee_focus = false
+		_melee_zone = ""
+		_can_stomp = false
+		_can_counter = false
+	_stamina_frac = clampf(player.stamina / maxf(player.max_stamina, 1.0), 0.0, 1.0)
+	_stamina_winded = player.stamina < 8.0
+	_blocking = player._melee_blocking
+	_parry_flash = player.parry_flash
+	if player.blood_splash > _blood_splash + 0.3:
+		_splash_seed += 1
+	_blood_splash = player.blood_splash
 
 	if player.last_damage_time != _last_dmg_time:
 		_last_dmg_time = player.last_damage_time
@@ -1382,7 +1410,7 @@ func update_hud(delta: float, player: PlayerBodycam, wave: int, points: int, zom
 
 	# Interaction prompt (every frame, never throttled)
 	var obj := player.get_looked_interactable()
-	_prompt = obj.get_prompt(points, player) if obj else ""
+	_prompt = obj.get_prompt(points, player) if obj else player.get_retrieve_prompt()
 	_prompt_detail = obj.get_prompt_detail(player) if (obj and obj.has_method("get_prompt_detail")) else ""
 	prompt_label.text = _prompt
 
@@ -1561,7 +1589,7 @@ func _draw_panels(ci: CanvasItem) -> void:
 	_txt(ci, _font_b, Vector2(ex, ey + 4.0), gtxt, 12, Color(COL_TEXT if _gren_count > 0 else COL_DIM, a))
 	ex += _tw(_font_b, gtxt, 12) + 16.0
 	ex += _keycap(ci, Vector2(ex, ey), "V", 11) + 6.0
-	_txt(ci, _font_b, Vector2(ex, ey + 4.0), "SHOVE" if _is_melee else _melee_label, 12, Color(COL_TEXT, a))
+	_txt(ci, _font_b, Vector2(ex, ey + 4.0), "KICK" if _is_melee else _melee_label, 12, Color(COL_TEXT, a))
 	# active perks
 	var pkx := x0
 	for tag in _perk_tags:
@@ -1615,6 +1643,91 @@ func _draw_panels(ci: CanvasItem) -> void:
 		sx -= cw + 4.0
 
 
+func _draw_melee_cues(ci: CanvasItem, c: Vector2, t_now: float) -> void:
+	# Lens splatter after a close execution: soft-edged droplets and spray mist thrown across the edges of the lens,
+	# each run sliding down as it fades (drawn first so every cue stays readable on top)
+	if _blood_splash > 0.01:
+		var vs := _reticle.size
+		var rng := RandomNumberGenerator.new()
+		rng.seed = 7919 * (_splash_seed + 1)
+		var a_s := clampf(_blood_splash, 0.0, 1.0)
+		var slide := (1.0 - a_s) * 26.0
+		# fine arterial mist: many tiny specks in a spray fan from one corner
+		var side := -1.0 if rng.randf() < 0.5 else 1.0
+		var origin := Vector2(vs.x * (0.5 + side * 0.5), vs.y * rng.randf_range(0.15, 0.45))
+		for i in range(70):
+			var ang := (PI if side > 0.0 else 0.0) + rng.randf_range(-0.75, 0.75)
+			var dist := pow(rng.randf(), 0.6) * vs.x * 0.34
+			var sp := origin + Vector2.from_angle(ang) * dist + Vector2(0.0, slide * rng.randf())
+			ci.draw_circle(sp, rng.randf_range(0.8, 2.6), Color(0.26, 0.01, 0.008, 0.55 * a_s * rng.randf_range(0.4, 1.0)))
+		for i in range(8):
+			var edge := rng.randi() % 3
+			var u := rng.randf()
+			var pt := Vector2(u * vs.x, rng.randf_range(0.0, 0.16) * vs.y)
+			if edge == 1:
+				pt = Vector2(vs.x * (0.5 + side * rng.randf_range(0.32, 0.5)), u * vs.y)
+			elif edge == 2:
+				pt = Vector2(u * vs.x, vs.y * (1.0 - rng.randf_range(0.0, 0.12)))
+			var r := rng.randf_range(5.0, 19.0)
+			var base := Color(0.22, 0.008, 0.006, 0.0)
+			# soft edge: a few stacked discs of rising opacity, darker clotted core
+			for k in range(4):
+				var rk := r * (1.0 - float(k) * 0.22)
+				ci.draw_circle(pt + Vector2(0.0, slide * 0.5), rk, Color(base, (0.16 + 0.10 * float(k)) * a_s))
+			for k in range(rng.randi_range(3, 7)):
+				var off := Vector2.from_angle(rng.randf() * TAU) * r * rng.randf_range(1.0, 2.2)
+				ci.draw_circle(pt + off + Vector2(0.0, slide * 0.5), r * rng.randf_range(0.08, 0.22), Color(base, 0.5 * a_s))
+			var run := r * rng.randf_range(0.8, 3.0) * (0.4 + (1.0 - a_s))
+			ci.draw_line(pt + Vector2(0.0, r * 0.4), pt + Vector2(rng.randf_range(-2.0, 2.0), r * 0.4 + run), Color(base, 0.42 * a_s), maxf(1.5, r * 0.22), true)
+	# Stamina micro-bar under the charge cue: shown with melee out, or whenever stamina is not full
+	if _is_melee or _stamina_frac < 0.98:
+		var bw := 58.0
+		var by := c.y + 31.0
+		var low := _stamina_winded
+		var fill_col := Color(COL_RED, 0.95) if low else (Color(COL_AMBER, 0.95) if _blocking else Color(0.86, 0.90, 0.84, 0.88))
+		var a := 1.0 if (_stamina_frac < 0.98 or _blocking) else 0.5
+		ci.draw_rect(Rect2(c.x - bw * 0.5 - 1.0, by - 1.0, bw + 2.0, 5.0), Color(0, 0, 0, 0.55 * a), true)
+		ci.draw_rect(Rect2(c.x - bw * 0.5, by, bw * _stamina_frac, 3.0), Color(fill_col, fill_col.a * a), true)
+		if low and fmod(t_now, 0.5) < 0.25:
+			_txt(ci, _font_b, Vector2(c.x - 60.0, by + 15.0), "WINDED", 10, Color(COL_RED, 0.9), HORIZONTAL_ALIGNMENT_CENTER, 120.0)
+	if not _is_melee:
+		return
+	# Perfect-parry flash: a crisp ring snapping outward from the crosshair
+	if _parry_flash > 0.01:
+		var pf := _parry_flash
+		ci.draw_arc(c, 18.0 + (1.0 - pf) * 46.0, 0.0, TAU, 48, Color(1.0, 0.95, 0.80, 0.85 * pf), 2.0 + 2.0 * pf, true)
+	# Context cue: counter > stomp > limb readout
+	var cue := ""
+	var key := ""
+	var cue_col := COL_TEXT
+	var pulse := 1.0
+	if _can_counter:
+		cue = "COUNTER"
+		key = "LMB"
+		cue_col = Color(1.0, 0.80, 0.26)
+		pulse = 0.72 + 0.28 * sin(t_now * 18.0)
+	elif _can_stomp:
+		cue = "STOMP"
+		key = "V"
+		cue_col = COL_AMBER
+		pulse = 0.65 + 0.35 * sin(t_now * 10.0)
+	elif _melee_focus and _melee_zone != "":
+		cue = _melee_zone
+		cue_col = Color(0.96, 0.96, 0.92)
+		pulse = 0.9
+	if cue != "":
+		var cy := c.y - 34.0
+		var fs := 14 if key != "" else 11
+		var tw := _tw(_font_b, cue, fs)
+		var kw := (_tw(_font_b, key, 11) + 14.0) if key != "" else 0.0
+		var total := tw + (kw + 6.0 if key != "" else 0.0)
+		var x0 := c.x - total * 0.5
+		_txt(ci, _font_b, Vector2(x0 + 1.0, cy + 1.0), cue, fs, Color(0, 0, 0, 0.6 * pulse))
+		_txt(ci, _font_b, Vector2(x0, cy), cue, fs, Color(cue_col, pulse))
+		if key != "":
+			_keycap(ci, Vector2(x0 + tw + 6.0, cy - 5.0), key, 11, cue_col)
+
+
 func _draw_reticle(ci: CanvasItem) -> void:
 	var sz := _reticle.size
 	var c := sz * 0.5
@@ -1655,6 +1768,7 @@ func _draw_reticle(ci: CanvasItem) -> void:
 		var cc := Color(1.0, 1.0, 0.92, 0.95) if (full and fmod(t_now, 0.16) < 0.08) else Color(COL_AMBER, 0.95)
 		ci.draw_arc(c, 20.0, -PI * 0.5, -PI * 0.5 + TAU, 40, Color(0, 0, 0, 0.35), 4.0, true)
 		ci.draw_arc(c, 20.0, -PI * 0.5, -PI * 0.5 + TAU * _melee_charge, 40, cc, 2.6, true)
+	_draw_melee_cues(ci, c, t_now)
 
 	# ---- Incoming damage direction ----
 	for arc in _dmg_arcs:

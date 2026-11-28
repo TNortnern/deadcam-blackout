@@ -517,6 +517,9 @@ const MELEE_MOVES := {
 	"sweep": {"wp": Vector3(0.10, 0.02, 0.06), "wr": Vector3(0.10, -0.25, -0.95), "tp": Vector3(-0.40, -0.12, -0.16), "tr": Vector3(-0.30, -0.15, 0.62), "arc": "yaw", "sign": 1.0, "span": 78.0},
 	"homerun": {"wp": Vector3(0.10, 0.06, 0.08), "wr": Vector3(0.20, -0.30, -0.85), "tp": Vector3(-0.40, -0.10, -0.18), "tr": Vector3(-0.25, -0.18, 0.66), "arc": "yaw", "sign": 1.0, "span": 70.0},
 	"shove": {"wp": Vector3(-0.04, 0.00, 0.10), "wr": Vector3(0.10, 0.20, 0.40), "tp": Vector3(-0.17, -0.04, -0.30), "tr": Vector3(-0.20, -0.15, 0.55), "arc": "thrust", "sign": 1.0, "span": 50.0},
+	# Boot kick / dropkick / stomp: the weapon hand braces back and low while the leg (off-screen) does the work
+	"kick": {"wp": Vector3(0.04, 0.03, 0.06), "wr": Vector3(0.16, -0.10, -0.22), "tp": Vector3(0.07, -0.07, 0.09), "tr": Vector3(-0.22, -0.12, -0.30), "arc": "thrust", "sign": 1.0, "span": 56.0},
+	"stomp": {"wp": Vector3(0.03, 0.06, 0.04), "wr": Vector3(0.22, -0.08, -0.18), "tp": Vector3(0.05, 0.05, 0.10), "tr": Vector3(0.30, -0.10, -0.26), "arc": "thrust", "sign": 1.0, "span": 20.0},
 	"bash_pistol": {"wp": Vector3(0.08, 0.06, 0.05), "wr": Vector3(0.24, -0.35, -0.40), "tp": Vector3(-0.18, -0.04, -0.16), "tr": Vector3(-0.48, 0.85, 0.78), "arc": "yaw", "sign": 1.0, "span": 30.0},
 	"bash_rifle": {"wp": Vector3(-0.04, -0.03, 0.09), "wr": Vector3(-0.18, 0.45, 0.52), "tp": Vector3(0.03, 0.04, -0.22), "tr": Vector3(0.26, -0.55, 0.32), "arc": "thrust", "sign": 1.0, "span": 24.0},
 }
@@ -673,6 +676,58 @@ var _melee_charge_pose: float = 0.0
 var _melee_lunge_vel: Vector3 = Vector3.ZERO
 var _melee_lunge_timer: float = 0.0
 var _shove_cd: float = 0.0
+
+# Melee depth: stamina rhythm, active guard / perfect parry / counter, kicks and stomps, weapon throw, blood and slow-mo
+var stamina: float = 100.0
+var max_stamina: float = 100.0
+var _stamina_regen_delay: float = 0.0
+var _melee_winded: bool = false
+var _melee_blocking: bool = false
+var _melee_block_from_input: bool = false
+var _melee_block_elapsed: float = 0.0
+var _melee_block_cd: float = 0.0
+var _melee_guard_pose: float = 0.0
+var _melee_counter_window: float = 0.0
+var _melee_counter_target: ZombieAI = null
+var _melee_is_counter: bool = false
+var _melee_is_finisher: bool = false
+var _melee_kick_kind: String = "" # "", "kick", "dropkick", "stomp"
+var _lmb_pending: bool = false
+var _lmb_hold: float = 0.0
+var _melee_tap_buffer: float = 0.0
+var _melee_blood: float = 0.0
+var _melee_blood_mats: Array[ShaderMaterial] = []
+var _blood_by_id: Dictionary = {} # melee_id -> 0..1 blood coat on that weapon
+var _blood_mats_by_id: Dictionary = {} # melee_id -> Array of overlay ShaderMaterials
+var _melee_tip_info: Dictionary = {} # melee_id -> {"dir": Vector3, "tip": Vector3, "center": Vector3, "len": float}
+var _slowmo_end_usec: int = 0
+var _thrown: Dictionary = {} # live thrown melee weapon (see trigger_melee_throw)
+var _thrown_fell_to_gun: bool = false
+var incoming_attacker: Node3D = null # set by a zombie right before its blow lands (guard / parry attribution)
+var parry_flash: float = 0.0 # 1 -> 0 after a perfect parry (HUD / viewmodel deflection)
+var blood_splash: float = 0.0 # 1 -> 0 lens splatter pulse after close executions
+var _kick_tilt: float = 0.0
+var _stomp_drop: float = 0.0
+var _guard_jolt: float = 0.0
+var sfx_melee_aux: AudioStreamPlayer
+static var _sfx_bone_crack: AudioStream = null
+static var _sfx_flesh_tear: AudioStream = null
+static var _sfx_skull_crush: AudioStream = null
+static var _sfx_parry_clang: AudioStream = null
+static var _sfx_counter_boom: AudioStream = null
+static var _sfx_kick_thud: AudioStream = null
+static var _sfx_throw_whoosh: AudioStream = null
+static var _sfx_exert: AudioStream = null
+static var _blood_coat_shader: Shader = null
+const PARRY_WINDOW := 0.28
+const GUARD_CONE_DOT := 0.537 # cos(57.5 deg): a 115-degree guard arc in front
+const GUARD_POS := Vector3(-0.115, 0.05, -0.06)
+const GUARD_ROT := Vector3(0.22, 0.22, 0.84)
+# The short knife guards blade-up across the face instead of laying a long haft across the body
+const GUARD_KNIFE_POS := Vector3(-0.08, 0.065, -0.085)
+const GUARD_KNIFE_ROT := Vector3(0.30, 0.16, 0.44)
+const MELEE_HEAD_START := {"knife": 0.40, "fire_axe": 0.70, "machete": 0.30, "bat": 0.48, "bat_spiked": 0.48, "crowbar": 0.60}
+const MELEE_THROW_LEN := {"knife": 0.30, "fire_axe": 0.82, "machete": 0.62, "bat": 0.84, "bat_spiked": 0.86, "crowbar": 0.76}
 
 # Survival state: regenerating health, zombie grabs, external shoves and score-relevant stats
 var regen_delay: float = 0.0
@@ -895,6 +950,22 @@ func _preload_combat_fx() -> void:
 		_sfx_shove = load("res://assets/audio/shove.wav")
 	if ResourceLoader.exists("res://assets/audio/heartbeat.wav"):
 		_sfx_heartbeat = load("res://assets/audio/heartbeat.wav")
+	if ResourceLoader.exists("res://assets/audio/melee_bone_crack.wav"):
+		_sfx_bone_crack = load("res://assets/audio/melee_bone_crack.wav")
+	if ResourceLoader.exists("res://assets/audio/melee_flesh_tear.wav"):
+		_sfx_flesh_tear = load("res://assets/audio/melee_flesh_tear.wav")
+	if ResourceLoader.exists("res://assets/audio/melee_skull_crush.wav"):
+		_sfx_skull_crush = load("res://assets/audio/melee_skull_crush.wav")
+	if ResourceLoader.exists("res://assets/audio/melee_parry_clang.wav"):
+		_sfx_parry_clang = load("res://assets/audio/melee_parry_clang.wav")
+	if ResourceLoader.exists("res://assets/audio/melee_counter_boom.wav"):
+		_sfx_counter_boom = load("res://assets/audio/melee_counter_boom.wav")
+	if ResourceLoader.exists("res://assets/audio/melee_kick_thud.wav"):
+		_sfx_kick_thud = load("res://assets/audio/melee_kick_thud.wav")
+	if ResourceLoader.exists("res://assets/audio/melee_throw_whoosh.wav"):
+		_sfx_throw_whoosh = load("res://assets/audio/melee_throw_whoosh.wav")
+	if ResourceLoader.exists("res://assets/audio/melee_exert.wav"):
+		_sfx_exert = load("res://assets/audio/melee_exert.wav")
 
 	if _casing_mesh == null:
 		_casing_mesh = CylinderMesh.new()
@@ -1170,6 +1241,11 @@ func _build_rig() -> void:
 	sfx_hit_tick = AudioStreamPlayer.new()
 	sfx_hit_tick.volume_db = -5.5
 	add_child(sfx_hit_tick)
+
+	# Second impact layer: the anatomical reaction (bone, flesh, skull) stacked on the weapon's own impact
+	sfx_melee_aux = AudioStreamPlayer.new()
+	sfx_melee_aux.volume_db = -2.0
+	add_child(sfx_melee_aux)
 
 	sfx_casing = AudioStreamPlayer.new()
 	sfx_casing.volume_db = -9.0
@@ -2219,6 +2295,8 @@ func _build_single_weapon_rig(i: int) -> void:
 	var parts := {}
 	if bool(w.get("is_melee", false)):
 		_build_melee_viewmodel_rig(holder)
+		_melee_tip_info.clear()
+		_build_melee_blood_overlays()
 		_clone_tactical_arms(1, holder, parts, Vector3.ZERO, Vector3.ZERO, Vector3(0.026, 0.040, 0.026), Vector3(0.32, 0.40, -0.04), false, true)
 	elif glb_path != "":
 		if not _glb_cache.has(glb_path):
@@ -2867,8 +2945,13 @@ func select_melee_weapon(m_id: String) -> void:
 		return
 	if not MELEE_CATALOG.has(m_id):
 		return
+	if not _thrown.is_empty() and str(_thrown["id"]) == m_id:
+		return # still buried in something: retrieve it first
 	if not owned_melee.has(m_id):
 		owned_melee.append(m_id)
+	if equipped_melee_id != m_id:
+		_melee_counter_window = 0.0
+		stop_melee_block()
 	equipped_melee_id = m_id
 	for k in _melee_nodes.keys():
 		if is_instance_valid(_melee_nodes[k]):
@@ -3217,6 +3300,22 @@ func _physics_process(delta: float) -> void:
 			_melee_combo_idx = 0
 	if _shove_cd > 0.0:
 		_shove_cd = maxf(0.0, _shove_cd - delta)
+	_tick_slowmo()
+	_update_thrown_melee(delta)
+	if _melee_block_cd > 0.0:
+		_melee_block_cd = maxf(0.0, _melee_block_cd - delta)
+	if _melee_blocking:
+		_melee_block_elapsed += delta
+		if current_weapon != 3 or dead:
+			stop_melee_block()
+	if _melee_counter_window > 0.0:
+		_melee_counter_window = maxf(0.0, _melee_counter_window - delta)
+		if _melee_counter_window <= 0.0 and not _melee_is_counter:
+			_melee_counter_target = null
+	if _melee_tap_buffer > 0.0:
+		_melee_tap_buffer = maxf(0.0, _melee_tap_buffer - delta)
+	if not dead:
+		_tick_stamina(delta)
 	if grab_immunity > 0.0:
 		grab_immunity = maxf(0.0, grab_immunity - delta)
 	if slow_timer > 0.0:
@@ -3255,6 +3354,8 @@ func _physics_process(delta: float) -> void:
 		spd *= 1.10
 	if _melee_charging:
 		spd *= 0.62
+	if _melee_blocking:
+		spd *= 0.70
 	if grabbed_by != null:
 		spd *= 0.16
 	spd *= slow_mult
@@ -3306,7 +3407,10 @@ func _physics_process(delta: float) -> void:
 	if Input.is_action_just_pressed("flashlight"):
 		toggle_flashlight()
 	if Input.is_action_just_pressed("reload"):
-		start_reload()
+		if holding_melee and equipped_melee_id != "":
+			trigger_melee_throw()
+		else:
+			start_reload()
 	if Input.is_action_just_pressed("melee"):
 		if grabbed_by != null:
 			struggle_against_grab()
@@ -3343,23 +3447,44 @@ func _physics_process(delta: float) -> void:
 		_fire_buffer_timer = 0.22
 	var wants_fire := Input.is_action_pressed("fire") if is_auto else (just_fire or _fire_buffer_timer > 0.0)
 	if bool(w.get("is_melee", false)):
-		# LMB (held) chains the light combo; RMB is hold-to-charge, release-to-swing for the heavy move
+		# LMB tap: three-hit combo. Hold LMB >= 0.22 s: charge the heavy, release to unleash.
+		# RMB held: active guard (first 0.28 s is the perfect-parry window). LMB in a counter window: counter-attack.
+		var lmb_down := Input.is_action_pressed("fire")
+		var want_guard := Input.is_action_pressed("aim") and grabbed_by == null and equipped_melee_id != ""
+		if want_guard and not _melee_blocking and _melee_block_cd <= 0.0 and _melee_timer <= 0.10 and not _melee_charging:
+			start_melee_block(true)
+		elif _melee_blocking and _melee_block_from_input and not want_guard:
+			stop_melee_block()
+		if just_fire:
+			_fire_buffer_timer = 0.0
+			if grabbed_by != null:
+				struggle_against_grab()
+			elif _melee_counter_window > 0.0 and trigger_melee_counter():
+				_lmb_pending = false
+			elif not _melee_blocking:
+				_lmb_pending = true
+				_lmb_hold = 0.0
+		if _lmb_pending:
+			if lmb_down and not _melee_blocking:
+				_lmb_hold += delta
+				if _lmb_hold >= 0.22 and _melee_timer <= 0.10:
+					_lmb_pending = false
+					_melee_charging = true
+					_melee_charge = 0.0
+			else:
+				_lmb_pending = false
+				if not _melee_blocking and not trigger_melee(false):
+					_melee_tap_buffer = 0.30
+		elif _melee_tap_buffer > 0.0 and not _melee_blocking and _melee_timer <= 0.08:
+			if trigger_melee(false):
+				_melee_tap_buffer = 0.0
 		if _melee_charging:
 			var m_ch: Dictionary = MELEE_CATALOG.get(equipped_melee_id, MELEE_CATALOG["knife"])
 			_melee_charge = minf(1.0, _melee_charge + delta / maxf(float(m_ch.get("charge", 0.45)), 0.05))
-			if not Input.is_action_pressed("aim"):
+			if not lmb_down or _melee_blocking or grabbed_by != null:
 				_melee_charging = false
-				trigger_melee(true)
-		elif Input.is_action_just_pressed("aim") and _melee_timer <= 0.10 and grabbed_by == null:
-			_melee_charging = true
-			_melee_charge = 0.0
-		elif wants_fire or Input.is_action_pressed("fire"):
-			if grabbed_by != null:
-				if just_fire:
-					struggle_against_grab()
-			else:
-				trigger_melee(false)
-			_fire_buffer_timer = 0.0
+				if not _melee_blocking and grabbed_by == null:
+					trigger_melee(true)
 		wants_fire = false
 	elif _melee_charging:
 		_melee_charging = false
@@ -3392,13 +3517,31 @@ func _physics_process(delta: float) -> void:
 		_sprint_out_timer = maxf(0.0, _sprint_out_timer - delta)
 
 	if Input.is_action_just_pressed("interact"):
-		try_interact()
+		# World interactables first, then yanking a thrown weapon back, then a stomp on whatever is at your feet
+		if get_looked_interactable() != null:
+			try_interact()
+		elif not try_retrieve_thrown(false):
+			if current_weapon == 3 and _find_stomp_target() != null:
+				trigger_shove()
+			else:
+				try_interact()
 
 
 func _process(delta: float) -> void:
+	_tick_slowmo()
 	if deterministic_camera:
+		_update_melee_blood(0.0)
 		_update_flashlight_and_iris(delta)
 		return
+	# Real-time decay for the melee juice (unaffected by the hit slow-mo)
+	var rdt := delta / maxf(Engine.time_scale, 0.05)
+	parry_flash = maxf(0.0, parry_flash - rdt * 2.6)
+	blood_splash = maxf(0.0, blood_splash - rdt * 0.85)
+	_update_melee_blood(delta)
+	_melee_guard_pose = lerpf(_melee_guard_pose, 1.0 if (_melee_blocking and current_weapon == 3) else 0.0, 1.0 - exp(-delta * (22.0 if _melee_blocking else 14.0)))
+	_guard_jolt = lerpf(_guard_jolt, 0.0, 1.0 - exp(-delta * 9.0))
+	_kick_tilt = lerpf(_kick_tilt, 0.0, 1.0 - exp(-delta * 7.5))
+	_stomp_drop = lerpf(_stomp_drop, 0.0, 1.0 - exp(-delta * 6.0))
 
 	# Smooth muzzle exponential decay & 2-frame flash cooling
 	_flash_shadow_boost = maxf(0.0, _flash_shadow_boost - delta * 24.0)
@@ -3492,13 +3635,15 @@ func _process(delta: float) -> void:
 	var breath_y := (cos(t_now * 1.73) * 0.0018 + sin(t_now * 2.91) * 0.0009) * ads_sway_amp * _ads_blend
 
 	var bob_amp := (0.042 if is_sprinting else 0.022) if horiz_spd > 0.35 else 0.005
-	var target_h := (1.05 if is_crouching else 1.56) - _land_dip
+	# Stomp: the view drops and pitches down onto the boot; kicks lean the camera into the blow
+	var stomp_k := sin(clampf(_stomp_drop, 0.0, 1.0) * PI * 0.5)
+	var target_h := (1.05 if is_crouching else 1.56) - _land_dip - 0.13 * stomp_k
 	head.position.y = lerpf(head.position.y, target_h + sin(bob_phase * 2.0) * bob_amp, 1.0 - exp(-delta * 15.0))
-	head.rotation.x = clampf(pitch + recoil_vel.y + hit_pitch_kick + shake_p + breath_y, -1.42, 1.42)
+	head.rotation.x = clampf(pitch + recoil_vel.y + hit_pitch_kick + shake_p + breath_y - 0.30 * stomp_k - 0.045 * _kick_tilt, -1.42, 1.42)
 	head.rotation.y = shake_y + breath_x
 	# Smooth base roll separately so hit_roll_kick NEVER accumulates across render frames!
 	_base_head_roll = lerpf(_base_head_roll, -iv.x * 0.048 + sin(bob_phase) * bob_amp * 0.72 + step_roll_impulse, 1.0 - exp(-delta * 12.0))
-	head.rotation.z = _base_head_roll + hit_roll_kick + shake_r
+	head.rotation.z = _base_head_roll + hit_roll_kick + shake_r + 0.055 * _kick_tilt
 	camera.rotation.z = lerpf(-0.061, -0.042, _ads_blend) + recoil_roll
 
 	# Reloads & Bow re-nock advance in _physics_process; smoothly relax offsets when idle
@@ -3574,13 +3719,22 @@ func _process(delta: float) -> void:
 		var shake_c := (sin(t_now * 61.0) * 0.004 + sin(t_now * 43.0) * 0.003) * smoothstep(0.85, 1.0, cp)
 		melee_p = (mvh["wp"] as Vector3) * cp + Vector3(shake_c, shake_c * 0.6, 0.0)
 		melee_r = (mvh["wr"] as Vector3) * cp
+	if current_weapon == 3 and _melee_guard_pose > 0.005 and not _quick_melee_active:
+		# Active guard: the weapon comes up diagonally across the body; a parry knocks it sharply back, a heavy block jolts it
+		var gp := _melee_guard_pose * (1.0 - smoothstep(0.0, 0.3, 1.0 - _melee_timer / maxf(_melee_dur, 0.01)) if _melee_timer > 0.0 else _melee_guard_pose)
+		var defl := parry_flash * parry_flash
+		var g_pos := GUARD_KNIFE_POS if equipped_melee_id == "knife" else GUARD_POS
+		var g_rot := GUARD_KNIFE_ROT if equipped_melee_id == "knife" else GUARD_ROT
+		melee_p += g_pos * gp + Vector3(0.025, 0.02, 0.05) * defl * gp + Vector3(0.0, -0.012, 0.03) * _guard_jolt * gp
+		melee_r += g_rot * gp + Vector3(0.22, -0.10, -0.18) * defl * gp + Vector3(-0.08, 0.0, 0.05) * _guard_jolt * gp
 	if _quick_melee_active and _melee_timer > 0.0:
 		# Anchor quick-melee knife rig neatly to melee hip pose during slash!
 		var mw: Dictionary = WEAPONS[3]
 		target_pos = (mw["hip_pos"] as Vector3)
 		target_rot = (mw["hip_rot"] as Vector3)
-	weapon_pivot.position = weapon_pivot.position.lerp(target_pos + melee_p, 1.0 - exp(-delta * (28.0 if _melee_timer > 0.0 else 18.0)))
-	weapon_pivot.rotation = weapon_pivot.rotation.lerp(target_rot + melee_r, 1.0 - exp(-delta * (26.0 if _melee_timer > 0.0 else 16.0)))
+	var vm_fast := _melee_timer > 0.0 or parry_flash > 0.05
+	weapon_pivot.position = weapon_pivot.position.lerp(target_pos + melee_p, 1.0 - exp(-delta * (28.0 if vm_fast else 18.0)))
+	weapon_pivot.rotation = weapon_pivot.rotation.lerp(target_rot + melee_r, 1.0 - exp(-delta * (26.0 if vm_fast else 16.0)))
 
 	var ads_fov_val := float(w.get("ads_fov", 60.5))
 	if current_weapon == 7:
@@ -5999,6 +6153,12 @@ func trigger_melee(heavy: bool = false) -> bool:
 	var weight := float(m.get("weight", 1.0))
 	_melee_is_heavy = heavy and current_weapon == 3
 	_melee_power = 1.0
+	_melee_is_counter = false
+	_melee_is_finisher = false
+	_melee_kick_kind = ""
+	_melee_winded = false
+	if current_weapon == 3 and _melee_blocking:
+		stop_melee_block()
 	if current_weapon != 3 and equipped_melee_id != "":
 		# Quick melee while holding a firearm: whip out the equipped melee weapon for one fast slash
 		_quick_melee_active = true
@@ -6035,6 +6195,7 @@ func trigger_melee(heavy: bool = false) -> bool:
 				# Combo finisher: a thrust for the knife, an overhead chop for everything with a head
 				_melee_move = "stab" if equipped_melee_id == "knife" else "overhead"
 				_melee_power = 1.3
+				_melee_is_finisher = true
 			else:
 				_melee_move = "slash_rl" if _melee_combo_idx == 0 else "slash_lr"
 	if _melee_is_gun_bash:
@@ -6043,6 +6204,15 @@ func trigger_melee(heavy: bool = false) -> bool:
 		_melee_dur = float(m["dur"]) * 1.34
 	else:
 		_melee_dur = float(m["dur"]) if current_weapon == 3 else minf(0.38, float(m["dur"]))
+	if current_weapon == 3 and not _quick_melee_active and not _melee_is_gun_bash:
+		# Stamina rhythm: a winded swing still lands, just slower and weaker, so full-stamina blows feel devastating
+		var cost := _melee_stamina_cost("heavy" if _melee_is_heavy else "light")
+		_melee_winded = stamina < 8.0
+		_spend_stamina(cost)
+		if _melee_winded:
+			_melee_dur /= 0.78
+			_melee_power *= 0.68
+			_play_on(sfx_hurt, _sfx_exert, randf_range(0.94, 1.06), -7.0)
 	# Heavier weapons spend longer winding up; the edge is live for ~20% of the swing after that
 	var wu := 0.24 if _melee_is_gun_bash else clampf(0.20 + 0.10 * weight, 0.22, 0.36)
 	if _melee_is_heavy:
@@ -6108,16 +6278,33 @@ func _start_melee_lunge(m: Dictionary, mv: Dictionary) -> void:
 
 
 func trigger_shove() -> bool:
-	# [V] with a melee weapon in hand: a two-handed shove that staggers everything in front and makes space
+	# [V] with a melee weapon in hand. Context decides the move:
+	#   a downed body or crawler at your feet -> HEAD STOMP execution
+	#   airborne -> FLYING DROPKICK that flattens everything in a wide cone
+	#   otherwise -> a fast BOOT KICK that breaks windups and grabs and shoves the pack back
 	if _shove_cd > 0.0 or _melee_timer > 0.08 or dead or camera == null:
 		return false
-	_shove_cd = 0.85
+	if _melee_blocking:
+		stop_melee_block()
 	_melee_charging = false
+	_melee_charge = 0.0
+	_lmb_pending = false
 	_quick_melee_active = false
 	_melee_is_gun_bash = false
 	_melee_is_heavy = false
-	_melee_move = "shove"
+	_melee_is_counter = false
+	_melee_is_finisher = false
+	_melee_winded = false
 	_melee_power = 1.0
+	if current_weapon == 3:
+		var sz := _find_stomp_target()
+		if sz != null:
+			return _do_head_stomp(sz)
+		if not is_on_floor():
+			return _do_dropkick()
+	_melee_kick_kind = "kick" if current_weapon == 3 else ""
+	_shove_cd = 0.62 if current_weapon == 3 else 0.85
+	_melee_move = "kick" if current_weapon == 3 else "shove"
 	_melee_dur = 0.34
 	_melee_win0 = 0.07
 	_melee_win1 = 0.15
@@ -6130,6 +6317,10 @@ func trigger_shove() -> bool:
 	_melee_wall_done = true
 	fire_cd = maxf(fire_cd, _melee_dur)
 	trauma = minf(1.0, trauma + 0.06)
+	if current_weapon == 3:
+		_spend_stamina(_melee_stamina_cost("kick"))
+		_kick_tilt = 1.0
+		_lunge_forward(0.9)
 	if sfx_misc and (_sfx_shove or _sfx_melee_swing):
 		sfx_misc.stream = _sfx_shove if _sfx_shove else _sfx_melee_swing
 		sfx_misc.pitch_scale = randf_range(0.94, 1.06)
@@ -6147,7 +6338,10 @@ func _update_melee_swing(delta: float) -> void:
 		return
 	_melee_timer = maxf(0.0, _melee_timer - delta)
 	var elapsed := _melee_dur - _melee_timer
-	if elapsed >= _melee_win0 and not _melee_hit_done:
+	if _melee_is_counter and not _melee_hit_done and elapsed >= _melee_win0:
+		_melee_hit_done = true
+		_apply_counter_hit()
+	elif elapsed >= _melee_win0 and not _melee_hit_done:
 		var span_t := maxf(_melee_win1 - _melee_win0, 0.01)
 		var u1 := clampf((elapsed - _melee_win0) / span_t, 0.0, 1.0)
 		_sweep_melee(_melee_prev_u, u1)
@@ -6223,7 +6417,7 @@ func _sweep_melee(u0: float, u1: float) -> void:
 	if space == null or camera == null:
 		return
 	var m: Dictionary = _melee_profile()
-	var is_shove := _melee_move == "shove"
+	var is_shove := _melee_move == "shove" or _melee_move == "kick"
 	var reach: float = 1.85 if _melee_is_gun_bash else (1.95 if is_shove else float(m["reach"]) * (1.12 if _melee_is_heavy else 1.0))
 	var origin := camera.global_position
 	var swing_dir := _melee_swing_dir()
@@ -6253,8 +6447,9 @@ func _apply_melee_to_zombie(z: ZombieAI, zh: Dictionary, swing_dir: Vector3, m: 
 	var dmg: float = 34.0 if _melee_is_gun_bash else (9.0 if is_shove else float(m["damage"]) * _melee_power)
 	if perks.has("adrenal") and not is_shove:
 		dmg *= 1.25
-	var poise_add := 45.0 if _melee_is_gun_bash else (140.0 if is_shove else float(m.get("poise", 40.0)) * (1.45 if _melee_is_heavy else 1.0))
-	var kb := 5.2 if _melee_is_gun_bash else (7.5 if is_shove else float(m.get("kb", 4.2)) * (1.35 if _melee_is_heavy else 1.0))
+	var is_kick := is_shove and _melee_kick_kind == "kick"
+	var poise_add := 45.0 if _melee_is_gun_bash else ((160.0 if is_kick else 140.0) if is_shove else float(m.get("poise", 40.0)) * (1.45 if _melee_is_heavy else 1.0))
+	var kb := 5.2 if _melee_is_gun_bash else ((8.8 if is_kick else 7.5) if is_shove else float(m.get("kb", 4.2)) * (1.35 if _melee_is_heavy else 1.0))
 	var horiz := Vector3(swing_dir.x, 0.0, swing_dir.z)
 	if is_shove or horiz.length_squared() < 0.01:
 		var f := -camera.global_transform.basis.z
@@ -6275,16 +6470,21 @@ func _apply_melee_to_zombie(z: ZombieAI, zh: Dictionary, swing_dir: Vector3, m: 
 		"kb": horiz * kb,
 		"sever": float(m.get("sever", 0.0)) * (1.25 if _melee_is_heavy else 1.0) if is_tool else 0.0,
 		"heavy": _melee_is_heavy,
-		"knockdown": (_melee_is_heavy and bool(m.get("knockdown", false)) and _melee_power >= 1.4) or (is_shove and z.variant == ZombieAI.Variant.RUNNER),
+		"knockdown": (_melee_is_heavy and bool(m.get("knockdown", false)) and _melee_power >= 1.4) or (is_shove and z.variant == ZombieAI.Variant.RUNNER)
+			or (is_kick and (z.state == ZombieAI.State.STAGGER or z.state == ZombieAI.State.TRIPPED)),
 		"armor_pierce": float(m.get("armor_pierce", 1.0)) if is_tool else 1.0,
 		"armor_break": is_tool and bool(m.get("armor_break", false)),
 		"bleed_dps": float(m.get("bleed_dps", 0.0)) if is_tool else 0.0,
 		"bleed_dur": float(m.get("bleed_dur", 0.0)),
 		"shove": is_shove,
+		"gun_bash": _melee_is_gun_bash,
+		"finisher": _melee_is_finisher,
 	}
 	var hit := {"zone": zone, "pos": zh["pos"], "dir": swing_dir, "dmg": dmg, "dist": float(zh["dist"])}
 	var res: Dictionary = z.apply_melee(hit, opts)
 	if bool(res.get("corpse_hit", false)):
+		if is_tool:
+			_add_melee_blood(0.18)
 		return
 	var is_hs := bool(res.get("headshot", false))
 	var killed := bool(res.get("killed", false))
@@ -6292,11 +6492,19 @@ func _apply_melee_to_zombie(z: ZombieAI, zh: Dictionary, swing_dir: Vector3, m: 
 	_melee_any_hit = true
 	if not is_shove:
 		emit_signal("hit_confirmed", is_hs, killed)
-	if killed:
-		if backstab:
-			emit_signal("score_event", "BACKSTAB", 50)
-		elif bool(res.get("dismembered", false)) and zone != "HEAD":
-			emit_signal("score_event", "DISMEMBER", 25)
+	if is_tool and not blocked:
+		_add_melee_blood(0.35)
+	if killed and backstab:
+		emit_signal("score_event", "BACKSTAB", 50)
+	for ev in res.get("events", []):
+		emit_signal("score_event", str(ev[0]), int(ev[1]))
+	var reaction := str(res.get("reaction", ""))
+	if reaction == "skull" or (reaction == "flesh" and zone == "HEAD" and killed):
+		_close_execution_pulse(float(zh["dist"]))
+	if is_kick:
+		_play_melee_aux(_sfx_kick_thud, randf_range(0.92, 1.06), -1.0)
+	else:
+		_play_melee_reaction(reaction)
 	# Impact feel: hit-stop scaled by weapon heft, a camera shove along the swing, and class-specific impact audio
 	var weight := float(m.get("weight", 1.0)) if is_tool else 0.7
 	var stop := (0.030 + 0.026 * weight) * (1.55 if (_melee_is_heavy or killed) else 1.0) * (1.25 if is_hs else 1.0)
@@ -6357,6 +6565,1004 @@ func get_melee_focus() -> bool:
 	var m: Dictionary = _melee_profile()
 	var zh := ZombieAI.raycast_all_zombies(camera.global_position, -camera.global_transform.basis.z, float(m.get("reach", 2.2)))
 	return not zh.is_empty() and is_instance_valid(zh["zombie"]) and not (zh["zombie"] as ZombieAI).dead
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Melee depth: stamina, guard / perfect parry / counter, boot kick / dropkick / head stomp, weapon throw, blood, slow-mo
+# ---------------------------------------------------------------------------------------------------------------------
+
+func _melee_weight_t() -> float:
+	return clampf((float(_melee_profile().get("weight", 1.0)) - 0.6) / 0.7, 0.0, 1.0)
+
+
+func _melee_stamina_cost(kind: String) -> float:
+	var c := 0.0
+	match kind:
+		"light": c = lerpf(11.0, 20.0, _melee_weight_t())
+		"heavy": c = lerpf(24.0, 34.0, _melee_weight_t())
+		"kick": c = 4.0
+		"dropkick": c = 16.0
+		"throw": c = 18.0
+		"block": c = 22.0
+	return c * (0.8 if perks.has("adrenal") else 1.0)
+
+
+func _spend_stamina(cost: float) -> void:
+	stamina = maxf(0.0, stamina - cost)
+	_stamina_regen_delay = 0.55
+
+
+func _restore_stamina(amount: float) -> void:
+	stamina = minf(max_stamina, stamina + amount)
+
+
+func _tick_stamina(delta: float) -> void:
+	if _stamina_regen_delay > 0.0:
+		_stamina_regen_delay = maxf(0.0, _stamina_regen_delay - delta)
+	elif stamina < max_stamina:
+		var rate := 28.0 * (1.35 if perks.has("adrenal") else 1.0) * (0.4 if _melee_blocking else 1.0)
+		stamina = minf(max_stamina, stamina + rate * delta)
+
+
+func _play_on(pl: AudioStreamPlayer, st: AudioStream, pitch := 1.0, vol_db := 0.0) -> void:
+	if pl == null or st == null:
+		return
+	pl.stream = st
+	pl.pitch_scale = pitch
+	pl.volume_db = vol_db
+	pl.play()
+
+
+func _play_melee_aux(st: AudioStream, pitch := 1.0, vol_db := -2.0) -> void:
+	_play_on(sfx_melee_aux, st, pitch, vol_db)
+
+
+func _play_melee_reaction(reaction: String) -> void:
+	# The anatomical layer of a hit, stacked on the weapon impact that sfx_hit is already playing
+	match reaction:
+		"bone": _play_melee_aux(_sfx_bone_crack, randf_range(0.92, 1.08), -1.5)
+		"flesh": _play_melee_aux(_sfx_flesh_tear, randf_range(0.92, 1.08), -1.5)
+		"skull": _play_melee_aux(_sfx_skull_crush, randf_range(0.94, 1.04), 0.0)
+
+
+func _add_melee_blood(amount: float, mid: String = "") -> void:
+	var id := mid if mid != "" else equipped_melee_id
+	if id == "":
+		return
+	_blood_by_id[id] = minf(1.0, float(_blood_by_id.get(id, 0.0)) + amount)
+	if id == equipped_melee_id:
+		_melee_blood = float(_blood_by_id[id])
+
+
+func _close_execution_pulse(dist: float) -> void:
+	# Arterial spray across the bodycam lens on a close decapitation, skull crush or stomp
+	if dist < 2.4:
+		blood_splash = maxf(blood_splash, clampf(1.25 - dist * 0.3, 0.45, 1.0))
+
+
+func _slowmo_allowed() -> bool:
+	return not deterministic_camera and DisplayServer.get_name() != "headless" and not dead and is_inside_tree() and not get_tree().paused
+
+
+func _trigger_hit_slowmo(scale: float, real_dur: float) -> void:
+	# Impact micro slow-motion, timed against the wall clock so time_scale always comes back to exactly 1.0
+	if not _slowmo_allowed():
+		return
+	Engine.time_scale = clampf(minf(Engine.time_scale, scale), 0.05, 1.0)
+	_slowmo_end_usec = maxi(_slowmo_end_usec, Time.get_ticks_usec() + int(real_dur * 1000000.0))
+
+
+func _tick_slowmo() -> void:
+	if _slowmo_end_usec != 0 and (Time.get_ticks_usec() >= _slowmo_end_usec or not _slowmo_allowed()):
+		_reset_time_scale()
+
+
+func _reset_time_scale() -> void:
+	_slowmo_end_usec = 0
+	if Engine.time_scale != 1.0:
+		Engine.time_scale = 1.0
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_PAUSED or what == NOTIFICATION_EXIT_TREE or what == NOTIFICATION_PREDELETE:
+		if _slowmo_end_usec != 0 or Engine.time_scale != 1.0:
+			_reset_time_scale()
+
+
+func _exit_tree() -> void:
+	_reset_time_scale()
+
+
+# --- Active guard, perfect parry and counter-attack ---
+
+func start_melee_block(from_input: bool = false) -> bool:
+	if dead or current_weapon != 3 or equipped_melee_id == "" or _melee_block_cd > 0.0 or grabbed_by != null:
+		return false
+	if _melee_blocking:
+		return true
+	_melee_blocking = true
+	_melee_block_from_input = from_input
+	_melee_block_elapsed = 0.0
+	_melee_charging = false
+	_melee_charge = 0.0
+	_lmb_pending = false
+	return true
+
+
+func stop_melee_block() -> void:
+	_melee_blocking = false
+	_melee_block_from_input = false
+
+
+func _guard_faces(src: Vector3) -> bool:
+	var to := src - global_position
+	to.y = 0.0
+	if to.length_squared() < 0.0004:
+		return true
+	var f := -global_transform.basis.z
+	f.y = 0.0
+	return f.normalized().dot(to.normalized()) >= GUARD_CONE_DOT
+
+
+func is_guarding_against(attacker: Node3D) -> bool:
+	return _melee_blocking and current_weapon == 3 and not dead and grabbed_by == null and attacker != null and is_instance_valid(attacker) and _guard_faces(attacker.global_position)
+
+
+func _resolve_attacker(from_pos: Vector3) -> ZombieAI:
+	var tagged := incoming_attacker as ZombieAI
+	incoming_attacker = null
+	if tagged != null and is_instance_valid(tagged) and not tagged.dead:
+		return tagged
+	# Fallback: the nearest zombie that is mid-blow right next to us
+	var best: ZombieAI = null
+	var best_d := 3.0
+	for z_raw in ZombieAI._all_zombies:
+		var z := z_raw as ZombieAI
+		if not is_instance_valid(z) or z.dead:
+			continue
+		if z.state != ZombieAI.State.STRIKE and z.state != ZombieAI.State.CHARGE and z.state != ZombieAI.State.LEAP and z.state != ZombieAI.State.GRAB:
+			continue
+		var ref := from_pos if from_pos != Vector3.ZERO else global_position
+		var d := z.global_position.distance_to(ref)
+		if d < best_d:
+			best_d = d
+			best = z
+	return best
+
+
+func _melee_defend(amount: float, from_pos: Vector3) -> float:
+	# Returns the damage that gets through the guard (0 on a perfect parry); untouched when not guarding this blow
+	var attacker := _resolve_attacker(from_pos)
+	if not _melee_blocking or current_weapon != 3 or grabbed_by != null or attacker == null:
+		return amount
+	var src := attacker.global_position if from_pos == Vector3.ZERO else from_pos
+	if not _guard_faces(src):
+		return amount
+	var to_att := attacker.global_position - global_position
+	to_att.y = 0.0
+	var away := to_att.normalized() if to_att.length_squared() > 0.01 else -global_transform.basis.z
+	if _melee_block_elapsed <= PARRY_WINDOW:
+		# PERFECT PARRY: deflect, stagger it wide open, and open the counter window
+		attacker.apply_parry_stun(1.90)
+		_melee_counter_window = 1.35
+		_melee_counter_target = attacker
+		_restore_stamina(15.0)
+		parry_flash = 1.0
+		damage_invuln = maxf(damage_invuln, 0.25)
+		_play_on(sfx_hit, _sfx_parry_clang, randf_range(0.97, 1.04), 0.0)
+		_play_melee_aux(_sfx_melee_wall if _sfx_melee_wall else _sfx_impact_hard, 1.35, -5.0)
+		if VFXManager.instance and camera:
+			var cb := camera.global_transform.basis
+			var guard_pt := camera.global_position - cb.z * 0.62 + cb.x * 0.05 + cb.y * 0.02
+			# Steel-on-bone deflection: sparks spray off the guard to both sides and away, with a hot flash
+			VFXManager.instance.spawn_muzzle_sparks(guard_pt, (away + Vector3.UP * 0.35).normalized(), true)
+			VFXManager.instance.spawn_parry_sparks(guard_pt, (cb.x * 0.9 + cb.y * 0.35 - cb.z * 0.4).normalized())
+			VFXManager.instance.spawn_parry_sparks(guard_pt, (-cb.x * 0.9 + cb.y * 0.35 - cb.z * 0.4).normalized())
+		muzzle_elapsed = 0.0
+		muzzle_peak_e = 2.2
+		hit_roll_kick += 0.16 * (1.0 if randf() < 0.5 else -1.0)
+		hit_pitch_kick += 0.045
+		trauma = minf(1.0, trauma + 0.28)
+		recoil_fov = maxf(recoil_fov, 1.6)
+		_trigger_hit_slowmo(0.25, 0.085)
+		emit_signal("score_event", "PERFECT PARRY", 35)
+		return 0.0
+	# NORMAL BLOCK: soak 75%, pay stamina, shove the attacker back; an empty tank breaks the guard
+	_spend_stamina(_melee_stamina_cost("block"))
+	attacker.apply_knockback(away * 3.2)
+	_play_on(sfx_hit, _sfx_kick_thud if _sfx_kick_thud else _sfx_melee_blunt, randf_range(0.78, 0.88), -1.0)
+	_play_melee_aux(_sfx_melee_wall, randf_range(0.82, 0.92), -7.0)
+	trauma = minf(1.0, trauma + 0.16)
+	hit_pitch_kick += 0.03
+	_guard_jolt = maxf(_guard_jolt, 0.6)
+	if stamina <= 0.0:
+		stop_melee_block()
+		_melee_block_cd = 0.5
+		_guard_jolt = 1.0
+		trauma = minf(1.0, trauma + 0.25)
+		hit_roll_kick += 0.10
+		emit_signal("status_message", "GUARD BROKEN")
+	return amount * 0.25
+
+
+func trigger_melee_counter() -> bool:
+	# LMB inside the counter window after a perfect parry: lunge in and execute the staggered attacker
+	if dead or current_weapon != 3 or equipped_melee_id == "" or _melee_counter_window <= 0.0 or camera == null:
+		return false
+	var z := _melee_counter_target
+	if z == null or not is_instance_valid(z) or z.dead:
+		_melee_counter_window = 0.0
+		_melee_counter_target = null
+		return false
+	stop_melee_block()
+	_melee_charging = false
+	_melee_charge = 0.0
+	_lmb_pending = false
+	var m: Dictionary = _melee_profile()
+	_quick_melee_active = false
+	_melee_is_gun_bash = false
+	_melee_is_heavy = true
+	_melee_is_counter = true
+	_melee_is_finisher = true
+	_melee_kick_kind = ""
+	_melee_winded = false
+	_melee_move = "lunge" if equipped_melee_id == "knife" else str(m.get("heavy", "overhead"))
+	_melee_power = 2.8
+	_melee_dur = float(m["dur"]) * 1.12
+	_melee_win0 = 0.20 * _melee_dur
+	_melee_win1 = 0.40 * _melee_dur
+	_melee_timer = _melee_dur
+	_melee_hit_done = false
+	_melee_prev_u = 0.0
+	_melee_swing_hits.clear()
+	_melee_hits_left = 0
+	_melee_any_hit = false
+	_melee_wall_done = true
+	_melee_hitstop_timer = 0.0
+	_melee_combo_idx = 0
+	_melee_combo_reset = 0.0
+	_melee_counter_window = 0.0
+	fire_cd = maxf(fire_cd, _melee_dur)
+	# Lunge and turn into the stunned body
+	var to := z.global_position - global_position
+	to.y = 0.0
+	var d := to.length()
+	if d > 0.05:
+		var dir := to / d
+		var step := clampf(d - 1.05, 0.0, 2.4)
+		_melee_lunge_timer = 0.14
+		_melee_lunge_vel = dir * (step / 0.14) * 0.6
+		var want_yaw := atan2(-dir.x, -dir.z)
+		if absf(wrapf(want_yaw - yaw, -PI, PI)) < 1.3:
+			yaw = lerp_angle(yaw, want_yaw, 0.65)
+			rotation.y = yaw
+	trauma = minf(1.0, trauma + 0.18)
+	recoil_roll -= 0.09
+	if sfx_misc and _sfx_melee_swing:
+		_play_on(sfx_misc, _sfx_melee_swing, lerpf(1.1, 0.74, _melee_weight_t()), -2.5)
+	return true
+
+
+func _apply_counter_hit() -> void:
+	var z := _melee_counter_target
+	_melee_counter_target = null
+	if z == null or not is_instance_valid(z) or z.dead or camera == null:
+		return
+	var m: Dictionary = _melee_profile()
+	var cls := str(m.get("class", "blade"))
+	var edged := cls == "blade" or cls == "axe"
+	var dmg := float(m["damage"]) * 2.8 * (1.25 if perks.has("adrenal") else 1.0)
+	var hpos := z.face_focus_position()
+	var dir := (hpos - camera.global_position).normalized()
+	var flat := Vector3(dir.x, 0.0, dir.z).normalized()
+	var opts := {
+		"class": cls, "poise": 400.0, "kb": flat * (4.5 if edged else 9.5), "sever": 8.0 if edged else 0.0, "heavy": true,
+		"finisher": true, "knockdown": not edged, "armor_pierce": 2.0, "armor_break": true,
+		"bleed_dps": float(m.get("bleed_dps", 0.0)), "bleed_dur": float(m.get("bleed_dur", 0.0)), "shove": false,
+	}
+	_melee_swing_hits[z] = true
+	var res: Dictionary = z.apply_melee({"zone": "HEAD", "pos": hpos, "dir": dir, "dmg": dmg, "dist": 1.0}, opts)
+	if not z.dead and z.variant != ZombieAI.Variant.BRUISER:
+		# The counter is an execution: edges take the head clean off, blunt caves the skull in
+		var r2 := z.apply_shot([{"zone": "HEAD", "pos": hpos, "dir": dir, "dmg": z.health * 3.0 + 120.0, "dist": 1.0, "sever": 8.0 if edged else 0.0}], 3)
+		if not z.dismembered.has("HEAD"):
+			z._dismember_zone("HEAD", hpos, dir)
+		res["killed"] = bool(r2.get("killed", false)) or z.dead
+		if not edged:
+			res["events"] = (res.get("events", []) as Array) + [["SKULL CRUSH", 50]]
+	_melee_any_hit = true
+	emit_signal("hit_confirmed", true, z.dead)
+	for ev in res.get("events", []):
+		emit_signal("score_event", str(ev[0]), int(ev[1]))
+	emit_signal("score_event", "COUNTER", 75)
+	_restore_stamina(28.0)
+	_add_melee_blood(0.5)
+	_close_execution_pulse(1.0)
+	_play_on(sfx_hit, _sfx_counter_boom, randf_range(0.96, 1.03), 0.0)
+	_play_melee_reaction("flesh" if edged else "skull")
+	_melee_hitstop_timer = maxf(_melee_hitstop_timer, 0.10)
+	_trigger_hit_slowmo(0.28, 0.09)
+	trauma = minf(1.0, trauma + 0.5)
+	hit_pitch_kick -= 0.05
+	recoil_fov = maxf(recoil_fov, 2.2)
+
+
+# --- Boot kick, flying dropkick and head stomp ---
+
+func _lunge_forward(dist: float) -> void:
+	if camera == null:
+		return
+	var f := -global_transform.basis.z
+	f.y = 0.0
+	if f.length_squared() < 0.01:
+		return
+	_melee_lunge_timer = 0.12
+	_melee_lunge_vel = f.normalized() * (dist / 0.12) * 0.45
+
+
+func _find_stomp_target() -> ZombieAI:
+	var f := -global_transform.basis.z
+	f.y = 0.0
+	f = f.normalized()
+	var best: ZombieAI = null
+	var best_d := 2.15
+	for z_raw in ZombieAI._all_zombies:
+		var z := z_raw as ZombieAI
+		if not is_instance_valid(z) or z.dead or not z.is_inside_tree():
+			continue
+		if z.state != ZombieAI.State.KNOCKDOWN and not z.is_crawler:
+			continue
+		var to := z.global_position - global_position
+		if absf(to.y) > 1.4:
+			continue
+		# Aim at the skull, not the hips: a body lying flat puts its head well away from its origin
+		var hp := z.face_focus_position() - global_position
+		hp.y = 0.0
+		to.y = 0.0
+		var d := minf(to.length(), hp.length())
+		if d > best_d:
+			continue
+		var aim := to if to.length() <= hp.length() else hp
+		if aim.length() > 0.35 and f.dot(aim.normalized()) <= 0.50:
+			continue
+		best_d = d
+		best = z
+	return best
+
+
+func _start_kick_pose(kind: String, dur: float) -> void:
+	_melee_kick_kind = kind
+	_melee_move = "stomp" if kind == "stomp" else "kick"
+	_melee_dur = dur
+	_melee_win0 = 0.07
+	_melee_win1 = 0.15
+	_melee_timer = dur
+	_melee_hit_done = true
+	_melee_prev_u = 1.0
+	_melee_swing_hits.clear()
+	_melee_hits_left = 0
+	_melee_any_hit = false
+	_melee_wall_done = true
+	fire_cd = maxf(fire_cd, dur)
+
+
+func _do_head_stomp(z: ZombieAI) -> bool:
+	_shove_cd = 0.55
+	_start_kick_pose("stomp", 0.42)
+	_melee_swing_hits[z] = true
+	var res: Dictionary = z.apply_head_stomp(self)
+	var killed := bool(res.get("killed", false)) or z.dead
+	_melee_any_hit = true
+	emit_signal("hit_confirmed", true, killed)
+	_stomp_drop = 1.0
+	trauma = minf(1.0, trauma + 0.45)
+	hit_pitch_kick -= 0.07
+	_land_dip = maxf(_land_dip, 0.06)
+	_play_on(sfx_hit, _sfx_kick_thud, randf_range(0.74, 0.82), 1.0)
+	_play_melee_reaction("skull")
+	_melee_hitstop_timer = maxf(_melee_hitstop_timer, 0.105)
+	_trigger_hit_slowmo(0.26, 0.09)
+	_restore_stamina(28.0)
+	_close_execution_pulse(1.0)
+	emit_signal("score_event", "HEAD STOMP", 75)
+	return true
+
+
+func _do_dropkick() -> bool:
+	_shove_cd = 0.9
+	_start_kick_pose("dropkick", 0.48)
+	_spend_stamina(_melee_stamina_cost("dropkick"))
+	var f := -global_transform.basis.z
+	f.y = 0.0
+	f = f.normalized()
+	# Launch straight into the velocity: air control is low, so the burst carries the body through the kick
+	velocity.x += f.x * 8.5
+	velocity.z += f.z * 8.5
+	_kick_tilt = 1.6
+	var hits := 0
+	for z_raw in ZombieAI._all_zombies:
+		var z := z_raw as ZombieAI
+		if not is_instance_valid(z) or z.dead or not z.is_inside_tree():
+			continue
+		var to := z.global_position - global_position
+		if absf(to.y) > 2.2:
+			continue
+		to.y = 0.0
+		var d := to.length()
+		if d > 2.5:
+			continue
+		var dir := to / d if d > 0.05 else f
+		if d > 0.8 and f.dot(dir) < 0.25:
+			continue
+		var push := (dir * 0.55 + f * 0.45).normalized()
+		var opts := {"class": "blunt", "poise": 200.0, "kb": push * 12.5, "sever": 0.0, "heavy": false, "knockdown": true, "shove": true}
+		z.apply_melee({"zone": "CHEST", "pos": z.global_position + Vector3(0.0, 1.1, 0.0), "dir": push, "dmg": 22.0, "dist": d}, opts)
+		_melee_swing_hits[z] = true
+		hits += 1
+	if sfx_misc and (_sfx_shove or _sfx_melee_swing):
+		_play_on(sfx_misc, _sfx_shove if _sfx_shove else _sfx_melee_swing, 0.86, -3.0)
+	if hits > 0:
+		_melee_any_hit = true
+		_play_on(sfx_hit, _sfx_kick_thud, randf_range(0.80, 0.88), 2.0)
+		_play_melee_aux(_sfx_bone_crack, randf_range(0.9, 1.0), -6.0)
+		_melee_hitstop_timer = maxf(_melee_hitstop_timer, 0.085)
+		_trigger_hit_slowmo(0.30, 0.08)
+		trauma = minf(1.0, trauma + 0.38)
+		recoil_fov = maxf(recoil_fov, 2.4)
+		emit_signal("score_event", "DROPKICK", 50)
+	return true
+
+
+# --- Combat readout for the HUD ---
+
+func get_melee_target_info() -> Dictionary:
+	var info := {"in_range": false, "zone": "", "zombie": null, "can_stomp": false, "can_counter": false, "weapon_stuck": not _thrown.is_empty()}
+	if camera == null or dead or current_weapon != 3:
+		return info
+	var m: Dictionary = _melee_profile()
+	var zh := ZombieAI.raycast_all_zombies(camera.global_position, -camera.global_transform.basis.z, float(m.get("reach", 2.2)))
+	if not zh.is_empty() and is_instance_valid(zh["zombie"]) and not (zh["zombie"] as ZombieAI).dead:
+		info["in_range"] = true
+		info["zone"] = str(zh["zone"])
+		info["zombie"] = zh["zombie"]
+	info["can_stomp"] = _find_stomp_target() != null
+	info["can_counter"] = _melee_counter_window > 0.0 and _melee_counter_target != null and is_instance_valid(_melee_counter_target) and not _melee_counter_target.dead
+	return info
+
+
+# --- Blood-coated weapon ---
+
+func _rel_xf(n: Node3D, ancestor: Node3D) -> Transform3D:
+	var xf := Transform3D.IDENTITY
+	var cur: Node = n
+	while cur != null and cur != ancestor:
+		if cur is Node3D:
+			xf = (cur as Node3D).transform * xf
+		cur = cur.get_parent()
+	return xf
+
+
+func _compute_melee_tip_info(mid: String) -> Dictionary:
+	# Weapon length axis in the melee root's space: the grip sits at the origin, the striking end is the far end
+	if _melee_tip_info.has(mid):
+		return _melee_tip_info[mid]
+	var root_n := _melee_nodes.get(mid) as Node3D
+	var info := {"dir": Vector3.UP, "tip": Vector3.UP * 0.3, "center": Vector3.UP * 0.15, "len": 0.3, "tmin": 0.0, "tmax": 0.3}
+	if root_n == null or not is_instance_valid(root_n):
+		return info
+	var have := false
+	var box := AABB()
+	for mn in root_n.find_children("*", "MeshInstance3D", true, false):
+		var mi := mn as MeshInstance3D
+		if mi.mesh == null:
+			continue
+		var xf := _rel_xf(mi, root_n)
+		var bb := xf * mi.mesh.get_aabb()
+		box = bb if not have else box.merge(bb)
+		have = true
+	if not have:
+		return info
+	var sz := box.size
+	var axis := Vector3.RIGHT if (sz.x >= sz.y and sz.x >= sz.z) else (Vector3.UP if sz.y >= sz.z else Vector3.BACK)
+	var lo := box.position.dot(axis)
+	var hi := (box.position + sz).dot(axis)
+	var dir := axis if absf(hi) >= absf(lo) else -axis
+	var c := box.get_center()
+	var tmin := minf(lo, hi) if dir == axis else -maxf(lo, hi)
+	var tmax := maxf(lo, hi) if dir == axis else -minf(lo, hi)
+	var length := tmax - tmin
+	info = {"dir": dir, "center": c, "tip": c + dir * (tmax - c.dot(dir)), "len": length, "tmin": tmin, "tmax": tmax}
+	_melee_tip_info[mid] = info
+	return info
+
+
+func _ensure_blood_shader() -> void:
+	if _blood_coat_shader != null:
+		return
+	_blood_coat_shader = Shader.new()
+	_blood_coat_shader.code = """
+shader_type spatial;
+render_mode blend_mix, depth_draw_never, cull_back, diffuse_burley, specular_schlick_ggx;
+uniform float coverage = 0.0;
+uniform vec3 axis_model = vec3(0.0, 1.0, 0.0);
+uniform float axis_offset = 0.0;
+uniform float t_min = 0.0;
+uniform float t_max = 1.0;
+uniform float head_start = 0.5;
+uniform float noise_freq = 30.0;
+uniform float seed = 0.0;
+varying vec3 mpos;
+float h3(vec3 p) { p = fract(p * 0.3183099 + 0.1); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
+float vnoise(vec3 x) {
+	vec3 i = floor(x); vec3 f = fract(x); f = f * f * (3.0 - 2.0 * f);
+	return mix(mix(mix(h3(i), h3(i + vec3(1,0,0)), f.x), mix(h3(i + vec3(0,1,0)), h3(i + vec3(1,1,0)), f.x), f.y),
+		mix(mix(h3(i + vec3(0,0,1)), h3(i + vec3(1,0,1)), f.x), mix(h3(i + vec3(0,1,1)), h3(i + vec3(1,1,1)), f.x), f.y), f.z);
+}
+void vertex() { mpos = VERTEX; }
+void fragment() {
+	float t = clamp((dot(mpos, axis_model) + axis_offset - t_min) / max(t_max - t_min, 1e-4), 0.0, 1.0);
+	vec3 q = mpos * noise_freq + vec3(seed);
+	float n = vnoise(q) * 0.55 + vnoise(q * 2.7 + 7.1) * 0.30 + vnoise(q * 7.3 + 3.3) * 0.15;
+	float c = clamp(coverage, 0.0, 1.0);
+	// The coat creeps from the striking end toward the grip as it builds up, with a ragged front
+	float front = mix(1.02, head_start, c);
+	float zone = smoothstep(front - 0.05, front + 0.12, t + (n - 0.5) * 0.34);
+	// Splatter and smears that thicken with coverage but always leave bare steel showing through
+	float splat = smoothstep(0.63 - 0.12 * c, 0.71 - 0.12 * c, n);
+	// Runs streaking back along the length of the weapon
+	float along = dot(mpos, axis_model) * noise_freq;
+	float streak = smoothstep(0.62, 0.86, vnoise(vec3(q.x * 3.1, along * 0.35, q.z * 3.1))) * smoothstep(0.2, 0.9, c);
+	float film = 0.20 * c * smoothstep(0.35, 0.65, vnoise(q * 0.6 + 21.0));
+	float wet = vnoise(q * 1.7 + 11.0);
+	float dried = smoothstep(0.55, 0.95, n) * 0.6;
+	// Thin smears stay translucent so the steel reads through them; thick clots go opaque and dark
+	float a = zone * max(max(splat * mix(0.62, 0.90, n), streak * 0.58), film) * smoothstep(0.02, 0.18, c);
+	ALBEDO = mix(mix(vec3(0.055, 0.003, 0.002), vec3(0.11, 0.007, 0.005), wet), vec3(0.032, 0.006, 0.004), dried);
+	ROUGHNESS = mix(0.06, 0.42, dried + (1.0 - wet) * 0.25);
+	METALLIC = 0.0;
+	SPECULAR = 0.62;
+	ALPHA = clamp(a, 0.0, 0.92);
+}
+"""
+
+
+func _build_melee_blood_overlays() -> void:
+	# A wet crimson coat laid over the weapon's own PBR materials (weapon meshes only: arms live outside these roots)
+	_melee_blood_mats.clear()
+	_blood_mats_by_id.clear()
+	if DisplayServer.get_name() == "headless":
+		return # nothing is drawn headless, and the dummy renderer cannot hold shader materials
+	_ensure_blood_shader()
+	var si := 0
+	for mid in _melee_nodes.keys():
+		var root_n := _melee_nodes[mid] as Node3D
+		if root_n == null or not is_instance_valid(root_n):
+			continue
+		var info := _compute_melee_tip_info(str(mid))
+		var d: Vector3 = info["dir"]
+		var length := maxf(float(info["len"]), 0.01)
+		var group: Array = []
+		_blood_mats_by_id[str(mid)] = group
+		for mn in root_n.find_children("*", "MeshInstance3D", true, false):
+			var mi := mn as MeshInstance3D
+			if mi.mesh == null:
+				continue
+			var xf := _rel_xf(mi, root_n)
+			var axis_m := xf.basis.transposed() * d
+			var mat := ShaderMaterial.new()
+			mat.shader = _blood_coat_shader
+			mat.set_shader_parameter("axis_model", axis_m)
+			mat.set_shader_parameter("axis_offset", d.dot(xf.origin))
+			mat.set_shader_parameter("t_min", float(info["tmin"]))
+			mat.set_shader_parameter("t_max", float(info["tmax"]))
+			mat.set_shader_parameter("head_start", float(MELEE_HEAD_START.get(str(mid), 0.5)))
+			mat.set_shader_parameter("noise_freq", 14.0 * maxf(axis_m.length(), 0.001) / length)
+			mat.set_shader_parameter("seed", float(si) * 3.7)
+			mat.set_shader_parameter("coverage", 0.0)
+			mi.material_overlay = mat
+			_melee_blood_mats.append(mat)
+			group.append(mat)
+			si += 1
+
+
+func _update_melee_blood(delta: float) -> void:
+	# Each weapon carries its own coat, drying off over ~22 s
+	for id in _blood_by_id.keys():
+		var b := float(_blood_by_id[id])
+		if b > 0.0 and delta > 0.0:
+			b = maxf(0.0, b - delta / 22.0)
+			_blood_by_id[id] = b
+		var cov := 0.0 if b <= 0.001 else clampf(0.18 + b * 0.82, 0.0, 1.0)
+		for mat in _blood_mats_by_id.get(id, []):
+			(mat as ShaderMaterial).set_shader_parameter("coverage", cov)
+	_melee_blood = float(_blood_by_id.get(equipped_melee_id, 0.0))
+
+
+func set_melee_blood(amount: float, mid: String = "") -> void:
+	if mid == "*":
+		for id in MELEE_CATALOG.keys():
+			_blood_by_id[id] = clampf(amount, 0.0, 1.0)
+	else:
+		var id := mid if mid != "" else equipped_melee_id
+		if id != "":
+			_blood_by_id[id] = clampf(amount, 0.0, 1.0)
+	_update_melee_blood(0.0)
+
+
+# --- Melee weapon throw, impale and retrieval ---
+
+func _make_world_melee_clone(mid: String) -> Node3D:
+	var src := _melee_nodes.get(mid) as Node3D
+	if src == null or not is_instance_valid(src):
+		return null
+	var info := _compute_melee_tip_info(mid)
+	var pivot := Node3D.new()
+	pivot.name = "ThrownMelee_%s" % mid
+	var scaler := Node3D.new()
+	scaler.name = "Scaler"
+	pivot.add_child(scaler)
+	var clone := src.duplicate() as Node3D
+	clone.transform = Transform3D.IDENTITY
+	clone.visible = true
+	scaler.add_child(clone)
+	var s := float(MELEE_THROW_LEN.get(mid, 0.7)) / maxf(float(info["len"]), 0.01)
+	scaler.scale = Vector3.ONE * s
+	scaler.position = -(info["center"] as Vector3) * s
+	for gn in clone.find_children("*", "GeometryInstance3D", true, false):
+		var gi := gn as GeometryInstance3D
+		gi.layers = 1
+		gi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+	pivot.set_meta(&"tip_local", ((info["tip"] as Vector3) - (info["center"] as Vector3)) * s)
+	pivot.set_meta(&"tip_dir", info["dir"])
+	var snd := AudioStreamPlayer3D.new()
+	snd.name = "Snd"
+	snd.unit_size = 6.0
+	snd.max_db = 3.0
+	pivot.add_child(snd)
+	return pivot
+
+
+func _thrown_node() -> Node3D:
+	# The thrown weapon's world node, or null once it is gone (freed along with a body it was buried in)
+	var nv = _thrown.get("node")
+	if nv == null or not is_instance_valid(nv):
+		return null
+	return nv as Node3D
+
+
+func _thrown_align(tip_dir_world: Vector3) -> Basis:
+	var tn := _thrown_node()
+	var d0: Vector3 = tn.get_meta(&"tip_dir", Vector3.UP) if tn else Vector3.UP
+	var v := tip_dir_world.normalized()
+	if d0.dot(v) < -0.9999:
+		return Basis(Vector3.RIGHT if absf(d0.x) < 0.9 else Vector3.UP, PI)
+	return Basis(Quaternion(d0.normalized(), v))
+
+
+func _thrown_play(st: AudioStream, pitch := 1.0, vol := 0.0) -> void:
+	var node := _thrown_node()
+	if node == null or st == null:
+		return
+	var snd := node.get_node_or_null("Snd") as AudioStreamPlayer3D
+	if snd:
+		snd.stream = st
+		snd.pitch_scale = pitch
+		snd.volume_db = vol
+		snd.play()
+
+
+func trigger_melee_throw() -> bool:
+	if dead or current_weapon != 3 or equipped_melee_id == "" or not _thrown.is_empty() or _melee_timer > 0.08 or camera == null or grabbed_by != null:
+		return false
+	var mid := equipped_melee_id
+	var node := _make_world_melee_clone(mid)
+	if node == null:
+		return false
+	stop_melee_block()
+	_melee_charging = false
+	_melee_charge = 0.0
+	_lmb_pending = false
+	_spend_stamina(_melee_stamina_cost("throw"))
+	var cb := camera.global_transform.basis
+	var fwd := -cb.z
+	var start := camera.global_position + fwd * 0.55 + cb.x * 0.14 - cb.y * 0.06
+	var aim_pt := camera.global_position + fwd * 40.0
+	var space := get_world_3d().direct_space_state
+	if space:
+		var q := PhysicsRayQueryParameters3D.create(camera.global_position, aim_pt, 1)
+		q.exclude = [get_rid()]
+		var h := space.intersect_ray(q)
+		if not h.is_empty():
+			aim_pt = h["position"]
+	var dir := (aim_pt - start).normalized()
+	_fx_parent().add_child(node)
+	node.global_position = start
+	_thrown = {"id": mid, "node": node, "state": "flight", "vel": dir * 22.0 + Vector3.UP * 0.9, "dir0": dir, "spin": 0.0,
+		"axis": cb.x.normalized(), "age": 0.0, "zombie": null, "attach": null}
+	node.global_basis = _thrown_align(dir)
+	_thrown_play(_sfx_throw_whoosh, lerpf(1.15, 0.85, _melee_weight_t()), 0.0)
+	_play_on(sfx_misc, _sfx_melee_swing, 0.82, -4.0)
+	trauma = minf(1.0, trauma + 0.10)
+	recoil_roll -= 0.06
+	hit_pitch_kick -= 0.02
+	fire_cd = maxf(fire_cd, 0.25)
+	# Fall back to another owned melee weapon, or to the first firearm (gun bash) until the throw is retrieved
+	var backup := ""
+	for o: String in owned_melee:
+		if o != mid:
+			backup = o
+			break
+	if backup != "":
+		_thrown_fell_to_gun = false
+		select_melee_weapon(backup)
+	else:
+		_thrown_fell_to_gun = true
+		equipped_melee_id = ""
+		_sync_unlocked_from_loadout()
+		if not firearm_slots.is_empty():
+			_equip_weapon(firearm_slots[0], false)
+	return true
+
+
+func _update_thrown_melee(delta: float) -> void:
+	if _thrown.is_empty():
+		return
+	var node := _thrown_node()
+	if node == null or not node.is_inside_tree():
+		# The body it was buried in was cleaned up: the weapon goes straight back to the inventory
+		_return_thrown_weapon(false)
+		return
+	var st := str(_thrown["state"])
+	_thrown["age"] = float(_thrown["age"]) + delta
+	if st == "flight" or st == "drop":
+		var vel: Vector3 = _thrown["vel"]
+		vel.y -= 13.5 * delta
+		var p0 := node.global_position
+		var p1 := p0 + vel * delta
+		var seg := p1 - p0
+		var seg_len := seg.length()
+		var dir := seg / maxf(seg_len, 0.0001)
+		var space := get_world_3d().direct_space_state
+		var wh := {}
+		if space and seg_len > 0.0001:
+			var q := PhysicsRayQueryParameters3D.create(p0, p1 + dir * 0.06, 1)
+			q.exclude = [get_rid()]
+			wh = space.intersect_ray(q)
+		var max_d := p0.distance_to(wh["position"]) if not wh.is_empty() else seg_len + 0.06
+		var zh := {}
+		if st == "flight":
+			zh = ZombieAI.raycast_all_zombies(p0, dir, max_d + 0.12)
+		_thrown["vel"] = vel
+		if not zh.is_empty():
+			_thrown_hit_zombie(zh, dir)
+			return
+		if not wh.is_empty():
+			_thrown_hit_world(wh, dir)
+			return
+		node.global_position = p1
+		var spin := float(_thrown["spin"]) + delta * (15.0 if st == "flight" else 6.0)
+		_thrown["spin"] = spin
+		node.global_basis = Basis(_thrown["axis"] as Vector3, -spin) * _thrown_align(_thrown["dir0"] as Vector3)
+		if float(_thrown["age"]) > 5.0 or node.global_position.y < -30.0:
+			_return_thrown_weapon(false)
+			return
+	elif st == "stuck_zombie":
+		var zv = _thrown.get("zombie")
+		if zv == null or not is_instance_valid(zv):
+			_return_thrown_weapon(false)
+			return
+		# The limb holding it was severed (its bone collapses to zero scale): the weapon falls out
+		var zs := zv as ZombieAI
+		var hb := int(_thrown.get("bone", -1))
+		if zs.skeleton and hb >= 0 and zs.skeleton.get_bone_global_pose(hb).basis.get_scale().x < 0.5:
+			var gxf := node.global_transform
+			node.get_parent().remove_child(node)
+			_fx_parent().add_child(node)
+			node.global_transform = Transform3D(gxf.basis.orthonormalized(), gxf.origin)
+			var bav = _thrown.get("attach")
+			if bav != null and is_instance_valid(bav):
+				(bav as Node).queue_free()
+			_thrown["attach"] = null
+			_thrown["zombie"] = null
+			_thrown["state"] = "drop"
+			_thrown["vel"] = Vector3(0.0, 0.5, 0.0)
+			_thrown["dir0"] = gxf.basis * (node.get_meta(&"tip_dir", Vector3.UP) as Vector3)
+			_thrown["axis"] = Vector3.RIGHT
+			_thrown["spin"] = 0.0
+			return
+	# Walking over it picks it back up
+	if st != "flight" and float(_thrown["age"]) > 0.35:
+		if global_position.distance_to(node.global_position) < 1.55 or (Vector2(global_position.x - node.global_position.x, global_position.z - node.global_position.z).length() < 1.1 and absf(global_position.y - node.global_position.y) < 2.0):
+			try_retrieve_thrown(true)
+
+
+func _thrown_hit_zombie(zh: Dictionary, dir: Vector3) -> void:
+	var z := zh["zombie"] as ZombieAI
+	var zone := str(zh["zone"])
+	var hp: Vector3 = zh["pos"]
+	var mid := str(_thrown["id"])
+	var m: Dictionary = MELEE_CATALOG.get(mid, MELEE_CATALOG["knife"])
+	var cls := str(m.get("class", "blade"))
+	var edged := cls == "blade" or cls == "axe"
+	var was_alive := not z.dead
+	var flat := Vector3(dir.x, 0.0, dir.z).normalized()
+	var opts := {
+		"class": cls, "poise": 140.0, "kb": flat * 5.5, "sever": float(m.get("sever", 0.0)) * 1.6 + (0.4 if edged else 0.0),
+		"heavy": true, "knockdown": not edged, "armor_pierce": float(m.get("armor_pierce", 1.0)), "armor_break": bool(m.get("armor_break", false)),
+		"bleed_dps": float(m.get("bleed_dps", 0.0)), "bleed_dur": float(m.get("bleed_dur", 0.0)), "shove": false,
+	}
+	var dmg := float(m["damage"]) * 2.3 * (1.25 if perks.has("adrenal") else 1.0)
+	var res: Dictionary = z.apply_melee({"zone": zone, "pos": hp, "dir": dir, "dmg": dmg, "dist": global_position.distance_to(hp)}, opts)
+	if was_alive:
+		emit_signal("hit_confirmed", bool(res.get("headshot", false)), z.dead)
+		for ev in res.get("events", []):
+			emit_signal("score_event", str(ev[0]), int(ev[1]))
+		if z.dead:
+			emit_signal("score_event", "IMPALE", 40)
+	_add_melee_blood(0.25, mid)
+	_thrown_play(_sfx_flesh_tear if edged else _sfx_bone_crack, randf_range(0.94, 1.04), 2.0)
+	_play_melee_aux(_sfx_melee_cleave if edged else _sfx_melee_blunt, randf_range(0.9, 1.0), -6.0)
+	var severed := zone == "HEAD" and z.dismembered.has("HEAD")
+	if mid == "bat" or mid == "bat_spiked" or severed or z.skeleton == null:
+		# A bat cannot bury itself in a body, and a severed head leaves nothing to hold the blade: it drops away
+		_thrown["state"] = "drop"
+		_thrown["vel"] = -dir * 2.2 + Vector3.UP * 2.6
+		_thrown["dir0"] = (_thrown["dir0"] as Vector3)
+		return
+	_embed_in_zombie(z, zone, hp, dir)
+
+
+func _embed_in_zombie(z: ZombieAI, zone: String, hp: Vector3, dir: Vector3) -> void:
+	var node := _thrown_node()
+	var b := _embed_bone(z, zone, hp)
+	if node == null or b < 0 or z.skeleton == null:
+		return
+	var ba := BoneAttachment3D.new()
+	ba.name = "ImpaledMelee"
+	ba.bone_name = z.skeleton.get_bone_name(b)
+	z.skeleton.add_child(ba)
+	# Tip first, buried ~13 cm along the flight line, the handle angled slightly up and out of the body
+	var v := (dir + Vector3.UP * 0.12).normalized()
+	var basis := _thrown_align(v)
+	var tip_local: Vector3 = node.get_meta(&"tip_local", Vector3.UP * 0.3)
+	var bury := 0.13 if str(_thrown["id"]) != "knife" else 0.07
+	var origin := hp + v * bury - basis * tip_local
+	var desired := Transform3D(basis, origin)
+	var bone_global := z.skeleton.global_transform * z.skeleton.get_bone_global_pose(b)
+	node.get_parent().remove_child(node)
+	ba.add_child(node)
+	node.transform = bone_global.affine_inverse() * desired
+	_thrown["state"] = "stuck_zombie"
+	_thrown["zombie"] = z
+	_thrown["attach"] = ba
+	_thrown["bone"] = b
+	_thrown["age"] = 0.0
+
+
+func _embed_bone(z: ZombieAI, zone: String, hp: Vector3) -> int:
+	# The bone whose flesh actually surrounds the hit point, so the weapon rides the body instead of drifting off it
+	var cands: Array[int] = []
+	match zone:
+		"HEAD": cands = [z.head_bone, z.neck_bone]
+		"ARM_L": cands = [z.l_arm_bone, z.l_forearm_bone]
+		"ARM_R": cands = [z.r_arm_bone, z.r_forearm_bone]
+		"LEG_L": cands = [z.l_upleg_bone, z.l_leg_bone]
+		"LEG_R": cands = [z.r_upleg_bone, z.r_leg_bone]
+		_: cands = [z.hips_bone, z.spine_bone, z.spine1_bone, z.spine2_bone]
+	var best := -1
+	var best_d := INF
+	for cb in cands:
+		if cb < 0:
+			continue
+		var d := z._bone_world_pos(cb, z.global_position).distance_to(hp)
+		if d < best_d:
+			best_d = d
+			best = cb
+	return best if best >= 0 else z.get_bone_for_zone(zone)
+
+
+func _thrown_hit_world(wh: Dictionary, dir: Vector3) -> void:
+	var node := _thrown_node()
+	if node == null:
+		return
+	var pos: Vector3 = wh["position"]
+	var nrm: Vector3 = wh["normal"]
+	var mid := str(_thrown["id"])
+	var st := str(_thrown["state"])
+	if VFXManager.instance:
+		VFXManager.instance.spawn_surface_impact(pos, nrm, dir, wh.get("collider"), 0)
+	var blunt := mid == "bat" or mid == "bat_spiked"
+	if not blunt:
+		# Edges and the crowbar's claw bite into walls, props and floors and stay there
+		_thrown_play(_sfx_melee_wall, randf_range(1.05, 1.2), 0.0 if st == "flight" else -4.0)
+		var v := (dir - nrm * 0.35).normalized()
+		if v.dot(-nrm) < 0.35:
+			v = (v - nrm * 0.6).normalized()
+		var basis := _thrown_align(v)
+		var tip_local: Vector3 = node.get_meta(&"tip_local", Vector3.UP * 0.3)
+		node.global_transform = Transform3D(basis, pos + v * 0.05 - basis * tip_local)
+		_thrown["state"] = "stuck_world"
+		_thrown["age"] = 0.0
+		return
+	# Bats clatter off walls and come to rest lying on the floor
+	_thrown_play(_sfx_melee_wall, randf_range(0.70, 0.80), -3.0)
+	var vel: Vector3 = _thrown["vel"]
+	if (nrm.y > 0.6 and absf(vel.y) < 3.0) or float(_thrown["age"]) > 2.5:
+		var flat_dir := Vector3(dir.x, 0.0, dir.z)
+		if flat_dir.length_squared() < 0.01:
+			flat_dir = Vector3.FORWARD
+		flat_dir = flat_dir.normalized()
+		var basis := _thrown_align(flat_dir)
+		# Lift by the barrel radius so the bat rests on the floor instead of sinking into it
+		node.global_transform = Transform3D(basis, pos + nrm * 0.045)
+		_thrown["state"] = "stuck_world"
+		_thrown["age"] = 0.0
+		return
+	_thrown["vel"] = vel.bounce(nrm) * 0.32
+	_thrown["state"] = "drop"
+	node.global_position = pos + nrm * 0.05
+
+
+func get_retrieve_prompt() -> String:
+	if _thrown.is_empty() or str(_thrown["state"]) == "flight":
+		return ""
+	var node := _thrown_node()
+	if node == null or global_position.distance_to(node.global_position) > 2.6:
+		return ""
+	return "[E] RETRIEVE %s" % str(MELEE_CATALOG.get(str(_thrown["id"]), {"name": "WEAPON"})["name"])
+
+
+func try_retrieve_thrown(auto: bool = false) -> bool:
+	if _thrown.is_empty() or str(_thrown["state"]) == "flight" or dead:
+		return false
+	var node := _thrown_node()
+	if node == null:
+		_return_thrown_weapon(false)
+		return true
+	if not auto and global_position.distance_to(node.global_position) > 2.6:
+		return false
+	var zv = _thrown.get("zombie")
+	var z: ZombieAI = zv as ZombieAI if (zv != null and is_instance_valid(zv)) else null
+	var yanked_live := false
+	if str(_thrown["state"]) == "stuck_zombie" and z != null:
+		if VFXManager.instance:
+			VFXManager.instance.spawn_blood_impact(node.global_position, (global_position - node.global_position).normalized(), 1.2, false, true)
+		if not z.dead:
+			# Tearing the weapon back out of a living body hurts it
+			yanked_live = true
+			var res := z.apply_shot([{"zone": "CHEST", "pos": node.global_position, "dir": (global_position - node.global_position).normalized(), "dmg": 20.0, "dist": 1.0, "sever": 0.0}], 3)
+			z.apply_bleed(3.0, 18.0)
+			emit_signal("hit_confirmed", false, bool(res.get("killed", false)))
+		_play_melee_aux(_sfx_flesh_tear, randf_range(1.05, 1.15), -3.0)
+	_play_on(sfx_misc, _sfx_melee_wall if _sfx_melee_wall else _sfx_melee_swing, randf_range(1.3, 1.45), -6.0)
+	_return_thrown_weapon(true)
+	if yanked_live:
+		trauma = minf(1.0, trauma + 0.1)
+	return true
+
+
+func _return_thrown_weapon(equip: bool) -> void:
+	if _thrown.is_empty():
+		return
+	var mid := str(_thrown["id"])
+	var node := _thrown_node()
+	var bav = _thrown.get("attach")
+	if node:
+		node.queue_free()
+	if bav != null and is_instance_valid(bav):
+		(bav as Node).queue_free()
+	_thrown.clear()
+	if not owned_melee.has(mid) and not (mid == "bat" and owned_melee.has("bat_spiked")):
+		owned_melee.append(mid)
+	var fell := _thrown_fell_to_gun
+	_thrown_fell_to_gun = false
+	if dead:
+		return
+	if fell or equipped_melee_id == "" or equip:
+		select_melee_weapon(mid)
+		if fell and equip and current_weapon != 3:
+			_equip_weapon(3, false)
+	emit_signal("status_message", "RETRIEVED %s" % str(MELEE_CATALOG.get(mid, {"name": "WEAPON"})["name"]))
 
 
 func has_perk(id: String) -> bool:
@@ -7965,7 +9171,17 @@ func try_interact() -> String:
 
 
 func take_damage(amount: float, from_pos: Vector3 = Vector3.ZERO) -> void:
-	if dead or damage_invuln > 0.0 or god_mode:
+	if dead:
+		incoming_attacker = null
+		return
+	# Melee guard: a blow from the front is parried outright inside the window, otherwise mostly soaked
+	if _melee_blocking and current_weapon == 3:
+		amount = _melee_defend(amount, from_pos)
+		if amount <= 0.0:
+			return
+	else:
+		incoming_attacker = null
+	if damage_invuln > 0.0 or god_mode:
 		return
 	damage_invuln = 0.35
 	if _bow_drawing:
@@ -8006,6 +9222,9 @@ func take_damage(amount: float, from_pos: Vector3 = Vector3.ZERO) -> void:
 
 	if health <= 0.0:
 		dead = true
+		_reset_time_scale()
+		stop_melee_block()
+		_melee_counter_window = 0.0
 		_burst_remaining = 0
 		_burst_timer = 0.0
 		if grabbed_by != null:
@@ -8080,6 +9299,29 @@ func heal_full(reset_unlocks: bool = false) -> void:
 	_melee_charge_pose = 0.0
 	_melee_lunge_timer = 0.0
 	_shove_cd = 0.0
+	_reset_time_scale()
+	stamina = max_stamina
+	_stamina_regen_delay = 0.0
+	_melee_winded = false
+	stop_melee_block()
+	_melee_block_cd = 0.0
+	_melee_guard_pose = 0.0
+	_melee_counter_window = 0.0
+	_melee_counter_target = null
+	_melee_is_counter = false
+	_melee_kick_kind = ""
+	_lmb_pending = false
+	_melee_tap_buffer = 0.0
+	incoming_attacker = null
+	parry_flash = 0.0
+	blood_splash = 0.0
+	_kick_tilt = 0.0
+	_stomp_drop = 0.0
+	_guard_jolt = 0.0
+	if not _thrown.is_empty():
+		_return_thrown_weapon(false)
+	if reset_unlocks:
+		set_melee_blood(0.0, "*")
 	grabbed_by = null
 	grab_struggle = 0.0
 	grab_immunity = 0.0

@@ -211,6 +211,11 @@ var _exploder_sac: Node3D = null
 var _exploder_attach: BoneAttachment3D = null
 var _exploder_detonated: bool = false
 var _knockback_vel: Vector3 = Vector3.ZERO
+var _kb_pre: Vector3 = Vector3.ZERO # knockback velocity at the start of this physics step (wall-slam test)
+var _wall_slam_cd: float = 0.0
+var parry_vulnerable: float = 0.0 # seconds left of the wide-open stagger after a perfect parry
+var _kneecapped: Dictionary = {} # "LEG_L"/"LEG_R" -> true once a blunt blow has shattered that knee
+static var _sfx_wall_slam: AudioStream = null
 
 # Attack variety, reactions and per-variant identity
 var kill_points: int = 100
@@ -409,7 +414,7 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 			return
 
 		var has_springs := not _spring_vel.is_empty() or not _spring_rot.is_empty() or absf(_pelvis_spring_y) > 0.002 or absf(_pelvis_vel_y) > 0.01
-		var is_attack := zombie.state == State.WINDUP or zombie.state == State.STRIKE or zombie.state == State.RECOVER or zombie.state == State.SPECIAL or zombie.state == State.GRAB or zombie.state == State.CHARGE or zombie.state == State.LEAP or zombie.state == State.KNOCKDOWN
+		var is_attack := zombie.state == State.WINDUP or zombie.state == State.STRIKE or zombie.state == State.RECOVER or zombie.state == State.SPECIAL or zombie.state == State.GRAB or zombie.state == State.CHARGE or zombie.state == State.LEAP or zombie.state == State.KNOCKDOWN or (zombie.state == State.STAGGER and zombie.parry_vulnerable > 0.0)
 		var is_burning := zombie.burn_timer > 0.0
 		var has_limp := zombie.crippled_side != 0 or zombie.disabled_arm_timer > 0.0 or zombie.is_crawler
 		var has_dismember := not zombie.dismembered.is_empty()
@@ -461,7 +466,18 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 		var atk_fore_l := Vector3.ZERO
 		var atk_head := Vector3.ZERO
 
-		if zombie.state == State.WINDUP and zombie.attack_kind == "grab":
+		if zombie.state == State.STAGGER and zombie.parry_vulnerable > 0.0:
+			# Parried: the blow is knocked aside, arms flung wide open, chest out and head thrown back, reeling
+			var pv := clampf(zombie.parry_vulnerable / 1.9, 0.0, 1.0)
+			var open := smoothstep(0.0, 0.12, 1.0 - pv) * smoothstep(0.0, 0.25, pv)
+			var reel := sin(zombie.parry_vulnerable * 7.5) * 0.05
+			atk_spine = Vector3(-0.38 * open + reel, 0.0, 0.0)
+			atk_head = Vector3(-0.42 * open, reel * 2.0, 0.0)
+			atk_arm_r = Vector3(0.30 * open, -1.05 * open, 0.30 * open)
+			atk_arm_l = Vector3(0.30 * open, 1.05 * open, -0.30 * open)
+			atk_fore_r = Vector3(-0.25 * open, 0.0, 0.0)
+			atk_fore_l = Vector3(-0.25 * open, 0.0, 0.0)
+		elif zombie.state == State.WINDUP and zombie.attack_kind == "grab":
 			# Two-handed grab telegraph: both arms come up and open wide before the lunge
 			var wg := sin(clampf(1.0 - zombie.state_timer / maxf(zombie._windup_dur * 1.25, 0.01), 0.0, 1.0) * PI * 0.5)
 			atk_spine = Vector3(-0.16 * wg, 0.0, 0.0)
@@ -1562,8 +1578,8 @@ func _attach_stump_cap(parent_bone: int, child_bone: int, radius: float) -> void
 		_stump_flesh_mat.metallic_specular = 0.72
 	if _stump_bone_mat == null:
 		_stump_bone_mat = StandardMaterial3D.new()
-		_stump_bone_mat.albedo_color = Color(0.84, 0.78, 0.66)
-		_stump_bone_mat.roughness = 0.42
+		_stump_bone_mat.albedo_color = Color(0.58, 0.47, 0.38)
+		_stump_bone_mat.roughness = 0.36
 		_stump_bone_mat.metallic_specular = 0.35
 
 	var ba := BoneAttachment3D.new()
@@ -1587,13 +1603,13 @@ func _attach_stump_cap(parent_bone: int, child_bone: int, radius: float) -> void
 
 	var bone_core := MeshInstance3D.new()
 	var bmesh := CylinderMesh.new()
-	bmesh.top_radius = radius * 0.34
-	bmesh.bottom_radius = radius * 0.38
-	bmesh.height = radius * 0.85
+	bmesh.top_radius = radius * 0.24
+	bmesh.bottom_radius = radius * 0.30
+	bmesh.height = radius * 0.55
 	bmesh.radial_segments = 8
 	bmesh.material = _stump_bone_mat
 	bone_core.mesh = bmesh
-	bone_core.position = Vector3(0.0, radius * 0.25, 0.0)
+	bone_core.position = Vector3(0.0, radius * 0.12, 0.0)
 	bone_core.layers = 8
 	bone_core.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	stump.add_child(bone_core)
@@ -2518,6 +2534,12 @@ func _physics_process(delta: float) -> void:
 		disabled_arm_timer -= delta
 		if disabled_arm_timer <= 0.0:
 			disabled_arm_side = 0
+	if _wall_slam_cd > 0.0:
+		_wall_slam_cd -= delta
+	if parry_vulnerable > 0.0:
+		parry_vulnerable = maxf(0.0, parry_vulnerable - delta)
+		if state != State.STAGGER:
+			parry_vulnerable = 0.0
 	_tick_status_effects(delta)
 
 	if dead:
@@ -2599,13 +2621,15 @@ func _physics_process(delta: float) -> void:
 			state = State.CHASE
 		return
 
+	_kb_pre = _knockback_vel
 	if _knockback_vel.length_squared() > 0.002:
-		_knockback_vel = _knockback_vel.lerp(Vector3.ZERO, minf(1.0, delta * 9.5))
+		_knockback_vel = _knockback_vel.lerp(Vector3.ZERO, minf(1.0, delta * 6.2))
 	else:
 		_knockback_vel = Vector3.ZERO
 
 	if state == State.KNOCKDOWN:
 		_tick_knockdown(delta)
+		_check_wall_slam()
 		return
 
 	if state == State.STAGGER or state == State.TRIPPED:
@@ -2620,11 +2644,15 @@ func _physics_process(delta: float) -> void:
 			var lean_x := -0.34
 			if state == State.STAGGER:
 				lean_x = clampf(_react_local.z * 0.32, -0.32, 0.30) if absf(_react_local.z) > 0.25 else -0.20
+				if parry_vulnerable > 0.0:
+					lean_x = -0.26 # parried: reeling back, wide open
 			rig_root.rotation.x = lerp(rig_root.rotation.x, lean_x, delta * 12.0)
 			rig_root.rotation.z = lerp(rig_root.rotation.z, clampf(-_react_local.x * 0.36, -0.36, 0.36), delta * 12.0)
 		move_and_slide()
+		_check_wall_slam()
 		if state_timer <= 0.0:
 			state = State.CHASE
+			parry_vulnerable = 0.0
 		return
 
 	growl_timer -= delta
@@ -2679,6 +2707,8 @@ func _physics_process(delta: float) -> void:
 			if is_crawler:
 				rig_root.position = rig_root.position.lerp(Vector3(0.0, 0.24, -0.92), delta * 10.0)
 			move_and_slide()
+			if _check_wall_slam():
+				return
 			if state_timer <= 0.0:
 				state = State.STRIKE
 				state_timer = _strike_dur
@@ -2714,6 +2744,8 @@ func _physics_process(delta: float) -> void:
 			if is_crawler:
 				rig_root.position = rig_root.position.lerp(Vector3(0.0, 0.24, -0.92), delta * 10.0)
 			move_and_slide()
+			if _check_wall_slam():
+				return
 			if state_timer <= 0.0:
 				# Follow-up swipe with the other arm while the player is still in reach
 				if _combo_left > 0 and not is_crawler and dist <= _trigger_range + 0.35 and absf(dy_player) < 1.35 and has_attack_token:
@@ -2850,6 +2882,7 @@ func _physics_process(delta: float) -> void:
 					rig_root.position = rig_root.position.lerp(Vector3(0.0, cripple_drop + absf(sin(anim_phase * 2.0)) * 0.032, 0.0), delta * 8.0)
 
 	move_and_slide()
+	_check_wall_slam()
 	var base_lean := 0.09
 	if variant == Variant.SPITTER:
 		base_lean = 0.20
@@ -2897,6 +2930,10 @@ func _attempt_melee_hit(raw_to: Vector3, dist_xz: float, dy_player: float) -> vo
 		_register_corpse(self)
 		emit_signal("died", self, false)
 		return
+	# A raised melee guard turns a grab into a blow that can be blocked or parried
+	if attack_kind == "grab" and target.has_method("is_guarding_against") and target.is_guarding_against(self):
+		attack_kind = "swipe"
+	_tag_attacker()
 	if attack_kind == "grab" and target.has_method("begin_grab") and target.begin_grab(self):
 		state = State.GRAB
 		_grab_time = 0.0
@@ -2907,6 +2944,8 @@ func _attempt_melee_hit(raw_to: Vector3, dist_xz: float, dy_player: float) -> vo
 		return
 	if target.has_method("take_damage"):
 		_stamp_killer(); target.take_damage(attack_damage, global_position + Vector3(0, 0.55 if is_crawler else 1.35, 0))
+	if parry_vulnerable > 0.0:
+		return
 	if is_crawler and target.has_method("apply_slow"):
 		target.apply_slow(0.55, 1.3)
 
@@ -3617,10 +3656,20 @@ func apply_melee(hit: Dictionary, opts: Dictionary) -> Dictionary:
 	hit["sever"] = float(opts.get("sever", 1.0))
 	var is_shove := bool(opts.get("shove", false))
 	poise += float(opts.get("poise", 40.0)) * (0.35 if (variant == Variant.BRUISER and is_shove) else 1.0)
+	var hp_before := health
+	var was_full := health >= max_health - 0.5
+	var dism_before := dismembered.duplicate()
 	var res := apply_shot([hit], 3)
-	if dead:
-		return res
 	var kb: Vector3 = opts.get("kb", Vector3.ZERO)
+	var events: Array = []
+	var reaction := ""
+	_melee_limb_consequences(zone, hit, opts, res, hp_before, was_full, dism_before, kb, events)
+	reaction = str(res.get("reaction", ""))
+	res["events"] = events
+	if dead:
+		res["killed"] = true
+		res["reaction"] = reaction
+		return res
 	apply_knockback(kb)
 	var b_dps := float(opts.get("bleed_dps", 0.0))
 	if b_dps > 0.0:
@@ -3634,6 +3683,210 @@ func apply_melee(hit: Dictionary, opts: Dictionary) -> Dictionary:
 		state_timer = maxf(state_timer, 0.62)
 		_react_local = Vector3(0.0, 0.0, -1.0)
 	return res
+
+
+func _melee_limb_consequences(zone: String, hit: Dictionary, opts: Dictionary, res: Dictionary, hp_before: float, was_full: bool,
+		dism_before: Dictionary, kb: Vector3, events: Array) -> void:
+	# Locational consequences of a melee blow: blunt weapons break knees, arms and skulls; edges sever.
+	# Fills res["reaction"] with the anatomical Foley layer to stack on the weapon impact ("bone", "flesh", "skull").
+	if bool(res.get("corpse_hit", false)) or bool(opts.get("shove", false)) or bool(opts.get("gun_bash", false)):
+		return
+	var m_class := str(opts.get("class", "blade"))
+	var blunt := m_class == "blunt" or m_class == "bar"
+	var heavy := bool(opts.get("heavy", false))
+	var finisher := bool(opts.get("finisher", false))
+	var hpos: Vector3 = hit.get("pos", face_focus_position())
+	var hdir: Vector3 = hit.get("dir", -global_transform.basis.z)
+	var reaction := ""
+	if blunt:
+		if zone == "HEAD":
+			var lethal := dead
+			if not dead and (heavy or finisher) and variant != Variant.BRUISER and _helmet_hp <= 0.0 and health <= max_health * 0.5:
+				# A full-weight blow to an already battered head caves the skull in
+				apply_shot([{"zone": "HEAD", "pos": hpos, "dir": hdir, "dmg": health * 2.0 + 60.0, "dist": 1.0, "sever": 0.0}], 3)
+				lethal = dead
+			if lethal and not dism_before.has("HEAD"):
+				if not dismembered.has("HEAD"):
+					_dismember_zone("HEAD", hpos, hdir)
+				reaction = "skull"
+				events.append(["SKULL CRUSH", 50])
+			elif heavy or finisher:
+				reaction = "bone"
+		elif zone == "LEG_L" or zone == "LEG_R":
+			if not dead and variant != Variant.BRUISER and not is_crawler:
+				var second := _kneecapped.has(zone)
+				_kneecapped[zone] = true
+				crippled_side = -1 if zone == "LEG_L" else 1
+				var broke := false
+				if was_full and not heavy and not second and state != State.KNOCKDOWN:
+					# First clean blow to a fresh knee: the leg buckles and the body slams down
+					broke = enter_knockdown(kb if kb.length_squared() > 0.01 else hdir)
+				if not broke:
+					enter_crawler()
+					broke = is_crawler
+				if broke:
+					reaction = "bone"
+					events.append(["KNEECAP BREAK", 25])
+			elif not dead:
+				reaction = "bone"
+		elif zone == "ARM_L" or zone == "ARM_R":
+			if not dead and not dismembered.has(zone):
+				var side := -1 if zone == "ARM_L" else 1
+				var fresh := disabled_arm_timer <= 0.7 or disabled_arm_side != side
+				disabled_arm_side = side
+				disabled_arm_timer = 4.8
+				if state == State.WINDUP or state == State.STRIKE or state == State.GRAB:
+					_drop_grab()
+					_release_token()
+					state = State.STAGGER
+					state_timer = maxf(state_timer, 0.55)
+				reaction = "bone"
+				if fresh:
+					events.append(["ARM BREAK", 25])
+		elif heavy and not dead:
+			reaction = "bone"
+	else:
+		var head_off := dismembered.has("HEAD") and not dism_before.has("HEAD")
+		var limb_off := false
+		for zk in ["ARM_L", "ARM_R", "LEG_L", "LEG_R"]:
+			if dismembered.has(zk) and not dism_before.has(zk):
+				limb_off = true
+		if head_off:
+			reaction = "flesh"
+			events.append(["DECAPITATION", 50])
+		elif limb_off:
+			reaction = "flesh"
+			events.append(["DISMEMBER", 25])
+		elif heavy or finisher or dead or hp_before - health > 60.0:
+			reaction = "flesh"
+	res["reaction"] = reaction
+
+
+func _tag_attacker() -> void:
+	# Lets the player's melee guard know exactly which body threw the blow it is about to absorb
+	if target and is_instance_valid(target) and "incoming_attacker" in target:
+		target.incoming_attacker = self
+
+
+func apply_parry_stun(dur: float = 1.90) -> void:
+	# Perfect parry: the attack is knocked aside and the zombie reels wide open for a counter
+	if dead:
+		return
+	_drop_grab()
+	_release_token()
+	if state == State.LEAP:
+		floor_snap_length = 0.1
+		velocity = Vector3(0.0, minf(velocity.y, 0.0), 0.0)
+	if state == State.KNOCKDOWN:
+		return
+	_special = ""
+	_combo_left = 0
+	state = State.STAGGER
+	state_timer = dur
+	parry_vulnerable = dur
+	attack_cd = maxf(attack_cd, dur + 0.45)
+	poise = 0.0
+	poise_immunity = 0.0
+	strike_hit_done = true
+	_react_local = Vector3(0.0, 0.0, -1.0)
+	if target and is_instance_valid(target):
+		var away := global_position - target.global_position
+		away.y = 0.0
+		if away.length_squared() > 0.01:
+			apply_knockback(away.normalized() * 2.6)
+	if sk_mod and sk_mod is ZombieSkeletonModifier:
+		var sm := sk_mod as ZombieSkeletonModifier
+		sm.add_spring_impulse(head_bone, Vector3(-9.0, 0.0, 0.0))
+		sm.add_spring_impulse(spine2_bone, Vector3(-6.0, 0.0, 0.0))
+		sm.add_spring_impulse(l_arm_bone, Vector3(3.0, 8.0, -4.0))
+		sm.add_spring_impulse(r_arm_bone, Vector3(3.0, -8.0, 4.0))
+	if pain_sfx_cd <= 0.0 and not _pain_streams.is_empty():
+		pain_sfx_cd = 0.4
+		_play_voice(_pain_streams[randi() % _pain_streams.size()], randf_range(0.82, 0.95), -1.0)
+
+
+func apply_head_stomp(attacker: Node3D = null) -> Dictionary:
+	# Boot-to-skull execution on a downed body or crawler: the head is obliterated, arterial spray, instant kill
+	if dead:
+		return {"killed": false, "corpse_hit": true}
+	var hpos := _bone_world_pos(head_bone, face_focus_position())
+	var down := Vector3(0.0, -1.0, 0.0)
+	if attacker and is_instance_valid(attacker):
+		var fl := hpos - attacker.global_position
+		fl.y = 0.0
+		if fl.length_squared() > 0.01:
+			down = (Vector3(0.0, -1.0, 0.0) + fl.normalized() * 0.25).normalized()
+	_helmet_hp = 0.0
+	var res := apply_shot([{"zone": "HEAD", "pos": hpos, "dir": down, "dmg": maxf(health * 3.0 + 80.0, 320.0), "dist": 0.8, "sever": 8.0}], 3)
+	if not dismembered.has("HEAD"):
+		_dismember_zone("HEAD", hpos, down)
+	if not dead:
+		health = 0.0
+		res = apply_shot([{"zone": "CHEST", "pos": hpos, "dir": down, "dmg": 1.0, "dist": 0.8, "sever": 0.0}], 3)
+	if VFXManager.instance:
+		# Arterial fountain from the neck stump plus a wide floor splash
+		VFXManager.instance.spawn_blood_impact(hpos + Vector3(0.0, 0.05, 0.0), Vector3(0.0, 1.0, 0.0), 1.55, true, true)
+		VFXManager.instance.spawn_blood_impact(hpos, down, 1.4, true, true)
+		VFXManager.instance.spawn_blood_pool(Vector3(hpos.x, global_position.y + 0.01, hpos.z), Vector3.UP, 1.25, 0.6)
+	res["killed"] = dead
+	return res
+
+
+func _check_wall_slam() -> bool:
+	# A body thrown hard into solid geometry slams into it: bonus damage, dust and blood, and it drops
+	if dead or _wall_slam_cd > 0.0 or _kb_pre.length() <= 2.6:
+		return false
+	var kb_dir := Vector3(_kb_pre.x, 0.0, _kb_pre.z).normalized()
+	for ci in range(get_slide_collision_count()):
+		var col := get_slide_collision(ci)
+		if not (col.get_collider() is StaticBody3D):
+			continue
+		var nrm := col.get_normal()
+		if absf(nrm.y) > 0.6:
+			continue
+		var flat_n := Vector3(nrm.x, 0.0, nrm.z).normalized()
+		if flat_n.dot(kb_dir) < -0.45:
+			_do_wall_slam(col.get_position(), flat_n, col.get_collider())
+			return true
+	return false
+
+
+func _do_wall_slam(contact: Vector3, nrm: Vector3, collider: Object) -> void:
+	_wall_slam_cd = 0.65
+	var speed := _kb_pre.length()
+	_knockback_vel = nrm * minf(speed * 0.18, 1.6)
+	var impact_pos := Vector3(contact.x, global_position.y + (0.45 if is_crawler else 1.15), contact.z)
+	if VFXManager.instance:
+		VFXManager.instance.spawn_surface_impact(impact_pos, nrm, -nrm, collider, 2)
+		VFXManager.instance.spawn_blood_impact(impact_pos + nrm * 0.08, -nrm, 1.15, false, true)
+	if _sfx_wall_slam == null:
+		for pth in ["res://assets/audio/melee_kick_thud.wav", "res://assets/audio/impact_hard.wav"]:
+			if ResourceLoader.exists(pth):
+				_sfx_wall_slam = load(pth)
+				break
+	if impact_audio and _sfx_wall_slam:
+		impact_audio.stream = _sfx_wall_slam
+		impact_audio.pitch_scale = randf_range(0.70, 0.80)
+		impact_audio.volume_db = 3.0
+		impact_audio.play()
+	var was_alive := not dead
+	apply_shot([{"zone": "CHEST", "pos": impact_pos, "dir": -nrm, "dmg": 35.0, "dist": 1.0, "sever": 0.0}], 3)
+	if not dead:
+		if variant == Variant.BRUISER or is_crawler:
+			if state != State.KNOCKDOWN:
+				_drop_grab()
+				_release_token()
+				state = State.STAGGER
+				state_timer = maxf(state_timer, 1.2)
+				_react_local = Vector3(0.0, 0.0, 1.0)
+		elif state != State.KNOCKDOWN:
+			enter_knockdown(nrm)
+	if was_alive and target and is_instance_valid(target) and target.has_signal("score_event"):
+		target.emit_signal("score_event", "WALL SLAM", 35)
+	if target and is_instance_valid(target) and "trauma" in target:
+		var d := global_position.distance_to(target.global_position)
+		if d < 6.0:
+			target.trauma = minf(1.0, float(target.trauma) + 0.12 * (1.0 - d / 6.0))
 
 
 func _mouth_position() -> Vector3:
@@ -3756,8 +4009,11 @@ func _tick_charge(delta: float, dir_to_player: Vector3, dist: float, dy_player: 
 	move_and_slide()
 	if not strike_hit_done and dist < 1.6 and absf(dy_player) < 1.3 and strike_dir.dot(dir_to_player) > 0.25:
 		strike_hit_done = true
+		_tag_attacker()
 		if target.has_method("take_damage"):
 			_stamp_killer(); target.take_damage(attack_damage * 0.9, global_position + Vector3(0.0, 1.3, 0.0))
+		if state == State.STAGGER and parry_vulnerable > 0.0:
+			return # the charge was parried: no shove, stay staggered
 		if target.has_method("apply_external_impulse"):
 			target.apply_external_impulse(strike_dir * 9.0 + Vector3(0.0, 3.0, 0.0))
 		state = State.RECOVER
@@ -3787,9 +4043,15 @@ func _tick_leap(delta: float, dist: float, dy_player: float) -> void:
 	move_and_slide()
 	if not strike_hit_done and dist < 1.35 and absf(dy_player) < 1.5:
 		strike_hit_done = true
+		_tag_attacker()
 		if target.has_method("take_damage"):
 			_stamp_killer(); target.take_damage(attack_damage, global_position + Vector3(0.0, 1.2, 0.0))
-		if randf() < 0.55 and target.has_method("begin_grab") and target.begin_grab(self):
+		if state == State.STAGGER and parry_vulnerable > 0.0:
+			floor_snap_length = 0.1
+			return # pounce parried out of the air
+		if (target.has_method("is_guarding_against") and target.is_guarding_against(self)):
+			pass # a raised guard never lets a pounce turn into a grab
+		elif randf() < 0.55 and target.has_method("begin_grab") and target.begin_grab(self):
 			floor_snap_length = 0.1
 			state = State.GRAB
 			_grab_time = 0.0
