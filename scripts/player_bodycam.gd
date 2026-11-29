@@ -689,6 +689,9 @@ var _melee_block_from_input: bool = false
 var _melee_block_elapsed: float = 0.0
 var _melee_block_cd: float = 0.0
 var _melee_guard_pose: float = 0.0
+var _melee_parry_hold: float = 0.0 # a quick RMB tap still runs the full parry sweep for at least this long
+var _melee_parry_whip: float = 0.0 # 1 -> 0 outward deflect whip after a perfect parry (viewmodel)
+var _melee_guard_brace: float = 0.0 # eased guard amount driving the camera brace-in (FOV / roll)
 var _melee_counter_window: float = 0.0
 var _melee_counter_target: ZombieAI = null
 var _melee_is_counter: bool = false
@@ -728,6 +731,21 @@ const GUARD_ROT := Vector3(0.22, 0.22, 0.84)
 # The short knife guards blade-up across the face instead of laying a long haft across the body
 const GUARD_KNIFE_POS := Vector3(-0.08, 0.065, -0.085)
 const GUARD_KNIFE_ROT := Vector3(0.30, 0.16, 0.44)
+# Per-weapon guard brace as offsets from the melee hip pose: [guard pos, guard rot, parry-deflect whip pos, whip rot].
+# Long hafts come up across the chest/face diagonally (head high-left, grip low-right); the knife and machete stand
+# blade-up in front of the face while the left forearm braces across the lower left (see _sync_melee_left_grip).
+const MELEE_GUARD := {
+	"knife": [Vector3(-0.105, 0.085, -0.075), Vector3(0.40, 0.20, 0.56), Vector3(0.100, 0.030, -0.050), Vector3(0.22, -0.40, -0.92)],
+	"machete": [Vector3(-0.120, 0.070, -0.085), Vector3(0.34, 0.22, 0.80), Vector3(0.110, 0.035, -0.055), Vector3(0.26, -0.40, -0.98)],
+	"fire_axe": [Vector3(-0.125, 0.052, -0.080), Vector3(0.30, 0.22, 0.80), Vector3(0.110, 0.040, -0.065), Vector3(0.30, -0.38, -1.00)],
+	"bat": [Vector3(-0.125, 0.055, -0.078), Vector3(0.28, 0.24, 0.82), Vector3(0.115, 0.040, -0.065), Vector3(0.30, -0.40, -1.02)],
+	"bat_spiked": [Vector3(-0.125, 0.055, -0.078), Vector3(0.28, 0.24, 0.82), Vector3(0.115, 0.040, -0.065), Vector3(0.30, -0.40, -1.02)],
+	"crowbar": [Vector3(-0.120, 0.052, -0.082), Vector3(0.30, 0.20, 0.78), Vector3(0.105, 0.036, -0.060), Vector3(0.28, -0.38, -0.98)],
+}
+# One-handed weapons whose guard adds the left forearm brace (holder-relative camera-space target, see _melee_brace_xf)
+const MELEE_BRACE_IDS := ["knife", "machete"]
+const MELEE_BRACE_PALM := Vector3(-0.030, -0.165, -0.300)
+const MELEE_BRACE_ROT := Vector3(0.30, -1.30, 0.20)
 const MELEE_HEAD_START := {"knife": 0.40, "fire_axe": 0.70, "machete": 0.30, "bat": 0.48, "bat_spiked": 0.48, "crowbar": 0.60}
 # The source meshes carry their striking side (axe bit, machete and knife edge, crowbar claw) on +Z, which the ready
 # stance yaw turns back toward the player. Each one is turned half a revolution about its own grip shaft (a least-squares
@@ -791,6 +809,54 @@ var equipped_grenade: String = "frag"
 var _grenade_cd: float = 0.0
 var _grenades: Array[Dictionary] = []
 var _hazards: Array[Dictionary] = []
+
+# Authored first-person grenade throw (KEY_G -> start_grenade_throw). Timeline, seconds:
+#   0.00-0.12 weapon stows down-right | 0.12-0.38 grenade hand rises, left hand pulls pin / lights rag / arms collar
+#   0.38-0.52 cock up-right, overhand whip forward-left, release at 0.45 | 0.52-0.76 weapon re-raises
+const GRENADE_THROW_DUR := 0.76
+const GRENADE_RELEASE_T := 0.45
+const GRENADE_ACTION_T := {"frag": 0.24, "molotov": 0.22, "shock": 0.23}
+# Throw-rig rest pose in weapon_clearance space (the prepare beat, centre-right of frame)
+const GRENADE_HOLD_POS := Vector3(0.150, -0.128, -0.285)
+const GRENADE_HOLD_ROT := Vector3(0.05, -0.10, 0.07)
+# Cloned M16A2 gloved ArmRight pivot inside the throw rig, and each grenade seated in that fist (arm-pivot space):
+# [position, rotation, point on the grenade's own axis where the left hand works (pin ring / rag / collar)]
+const GRENADE_ARM_R_POS := Vector3(0.026, 0.040, 0.026)
+const GRENADE_ARM_R_ROT := Vector3(0.32, 0.40, -0.04)
+# The ArmRight glove mesh closes around (0.003, -0.120, -0.020) in pivot space (measured from the mesh: the hand
+# spans y -0.185..-0.071, z -0.075..0.015), so each grenade body fills that fist with the index finger tucked behind it.
+const GRENADE_IN_FIST := {
+	"frag": [Vector3(0.004, -0.100, -0.030), Vector3(-0.30, 0.0, 0.0), Vector3(-0.012, 0.050, 0.0)],
+	"molotov": [Vector3(0.004, -0.088, -0.022), Vector3(-0.30, 0.0, 0.0), Vector3(0.018, 0.112, 0.0)],
+	"shock": [Vector3(0.004, -0.104, -0.026), Vector3(-0.30, 0.0, 0.0), Vector3(-0.004, 0.040, 0.0)],
+}
+# Centre of the ArmLeft glove's closed grip (the M16A2 handguard wrap), measured from the mesh in pivot space
+const LEFT_PALM_GRIP := Vector3(0.006, -0.030, -0.336)
+const GRENADE_RAG_TIP := Vector3(0.022, 0.120, -0.002)
+# Left gloved hand working the grenade: Euler of the cloned ArmLeft pivot (forearm hangs down-left out of the lens)
+# and where its palm sits relative to the work point
+const LEFT_GRENADE_ROT := Vector3(1.00, 0.50, 1.40)
+const LEFT_GRENADE_GRIP_OFF := Vector3(-0.065, -0.060, 0.050)
+const GRENADE_SHOCK_BAND_H := 0.030
+var _grenade_vm_root: Node3D = null
+var _grenade_vm_models: Dictionary = {} # g_type -> Node3D (photoreal GLB seated in the right fist)
+var _grenade_vm_arm_r: Node3D = null
+var _grenade_vm_arm_l: Node3D = null
+var _grenade_vm_flame: MeshInstance3D = null
+var _grenade_vm_flame_mat: ShaderMaterial = null
+var _grenade_vm_light: OmniLight3D = null
+var _grenade_vm_shock_mat: ShaderMaterial = null
+var _grenade_throw_timer: float = -1.0 # seconds into the authored throw; < 0 when no throw is running
+var _grenade_throw_type: String = ""
+var _grenade_throw_flags: int = 0
+var _grenade_flare: float = 0.0
+var _grenade_cam_p: float = 0.0
+var _grenade_cam_r: float = 0.0
+static var _sfx_grenade_pin: AudioStream = null
+static var _sfx_grenade_throw: AudioStream = null
+static var _sfx_molotov_ignite: AudioStream = null
+static var _sfx_shock_arm: AudioStream = null
+static var _sfx_guard_raise: AudioStream = null
 
 # Bow, Revolver & CoD-Style Sniper Scope Transition state
 const BOW_NOCK_DUR := 0.78
@@ -992,6 +1058,17 @@ func _preload_combat_fx() -> void:
 		_sfx_throw_whoosh = load("res://assets/audio/melee_throw_whoosh.wav")
 	if ResourceLoader.exists("res://assets/audio/melee_exert.wav"):
 		_sfx_exert = load("res://assets/audio/melee_exert.wav")
+	# Authored grenade throw & guard Foley (tools/gen_anim_sfx.py); every use falls back to an older sound if missing
+	if ResourceLoader.exists("res://assets/audio/grenade_pin.wav"):
+		_sfx_grenade_pin = load("res://assets/audio/grenade_pin.wav")
+	if ResourceLoader.exists("res://assets/audio/grenade_throw.wav"):
+		_sfx_grenade_throw = load("res://assets/audio/grenade_throw.wav")
+	if ResourceLoader.exists("res://assets/audio/molotov_ignite.wav"):
+		_sfx_molotov_ignite = load("res://assets/audio/molotov_ignite.wav")
+	if ResourceLoader.exists("res://assets/audio/shock_arm.wav"):
+		_sfx_shock_arm = load("res://assets/audio/shock_arm.wav")
+	if ResourceLoader.exists("res://assets/audio/guard_raise.wav"):
+		_sfx_guard_raise = load("res://assets/audio/guard_raise.wav")
 
 	if _casing_mesh == null:
 		_casing_mesh = CylinderMesh.new()
@@ -2113,9 +2190,36 @@ func _sync_melee_left_grip() -> void:
 		_melee_arm_left.rotation = g[1]
 		_w_rest_pos[_melee_arm_left.get_instance_id()] = g[0]
 		_w_rest_rot[_melee_arm_left.get_instance_id()] = g[1]
-	_melee_arm_left_id = held if two_handed else ""
-	if _melee_arm_left.visible != two_handed:
-		_melee_arm_left.visible = two_handed
+	# One-handed knife / machete guard: the free left forearm comes up as a brace across the lower left of frame
+	var brace := not two_handed and current_weapon == 3 and not _quick_melee_active and MELEE_BRACE_IDS.has(held) and _melee_guard_brace > 0.02
+	if brace:
+		_melee_arm_left.transform = _melee_brace_xf(_melee_guard_brace)
+		_melee_arm_left_id = "brace"
+	elif _melee_arm_left_id == "brace":
+		_melee_arm_left_id = ""
+	elif not two_handed:
+		_melee_arm_left_id = ""
+	else:
+		_melee_arm_left_id = held
+	var show_l := two_handed or brace
+	if _melee_arm_left.visible != show_l:
+		_melee_arm_left.visible = show_l
+
+
+## Brace transform of the left forearm in melee-holder space: the target is authored in camera (weapon_clearance)
+## space so it stays put across the screen while the knife hand moves, and rises in from below with the guard.
+func _melee_brace_xf(amount: float) -> Transform3D:
+	var b := Basis.from_euler(MELEE_BRACE_ROT + Vector3(0.35, 0.0, 0.0) * (1.0 - amount))
+	var palm := MELEE_BRACE_PALM + Vector3(-0.02, -0.16, 0.05) * (1.0 - amount)
+	# Parry deflect: the brace forearm shoves outward-left with the blade
+	if _melee_parry_whip > 0.0:
+		palm += Vector3(-0.030, 0.012, -0.010) * _cod_punch(1.0 - _melee_parry_whip, 0.0, 1.0)
+	var cam_xf := Transform3D(b, palm - b * LEFT_PALM_GRIP)
+	var holder := _melee_arm_left.get_parent() as Node3D
+	var to_holder := weapon_pivot.transform
+	if holder != null and holder != weapon_pivot:
+		to_holder = to_holder * _rel_xf(holder, weapon_pivot)
+	return to_holder.affine_inverse() * cam_xf
 
 
 func _make_vm_mat(col: Color, rough: float, metal: float = 0.0, spec: float = 0.45, emit := Color.BLACK, pbr_prefix := "") -> StandardMaterial3D:
@@ -2570,6 +2674,7 @@ func _prebuild_weapon_rigs() -> void:
 	_shotgun_shell_rig = null
 	for i in range(WEAPONS.size()):
 		_build_single_weapon_rig(i)
+	_build_grenade_viewmodel_rig()
 
 
 func prebuild_weapon_rigs_web_async(hud: BodycamHUD = null) -> void:
@@ -2584,6 +2689,7 @@ func prebuild_weapon_rigs_web_async(hud: BodycamHUD = null) -> void:
 			hud.set_loading_status("BODYCAM-04 // PREPARING WEAPON RIGS (%d/%d)..." % [i + 1, WEAPONS.size()])
 		_build_single_weapon_rig(i)
 		await tree.process_frame
+	_build_grenade_viewmodel_rig()
 	_equip_weapon(0)
 
 
@@ -2672,6 +2778,11 @@ func _equip_weapon(idx: int, force_preview: bool = false) -> void:
 		return
 	if current_weapon == 4:
 		cancel_bow_draw(false)
+	if is_grenade_throwing():
+		# Swapping weapons mid-throw aborts it before release (the grenade stays in the pouch)
+		_cancel_grenade_throw()
+	_melee_parry_hold = 0.0
+	_melee_parry_whip = 0.0
 	current_weapon = idx
 	is_reloading = false
 	_burst_remaining = 0
@@ -3333,7 +3444,7 @@ func _unhandled_input(event: InputEvent) -> void:
 			KEY_3: equip_firearm_slot(2)
 			KEY_4: equip_special_slot()
 			KEY_5: equip_melee_slot()
-			KEY_G: throw_grenade()
+			KEY_G: start_grenade_throw()
 			KEY_Q: cycle_grenade()
 	elif event is InputEventMouseButton and event.pressed:
 		if event.button_index == MOUSE_BUTTON_WHEEL_UP:
@@ -3539,6 +3650,9 @@ func _physics_process(delta: float) -> void:
 		_flame_hit_tick_cd = maxf(0.0, _flame_hit_tick_cd - delta)
 	if _grenade_cd > 0.0:
 		_grenade_cd = maxf(0.0, _grenade_cd - delta)
+	_update_grenade_throw(delta)
+	if _melee_parry_hold > 0.0:
+		_melee_parry_hold = maxf(0.0, _melee_parry_hold - delta)
 	if _melee_combo_reset > 0.0:
 		_melee_combo_reset = maxf(0.0, _melee_combo_reset - delta)
 		if _melee_combo_reset <= 0.0:
@@ -3582,10 +3696,12 @@ func _physics_process(delta: float) -> void:
 	if ads_lockout > 0.0:
 		ads_lockout -= delta
 	var holding_melee := bool(WEAPONS[current_weapon].get("is_melee", false))
-	var can_ads := not holding_melee and not _quick_melee_active
+	var throwing := is_grenade_throwing()
+	var can_ads := not holding_melee and not _quick_melee_active and not throwing
 	is_ads = can_ads and Input.is_action_pressed("aim") and not is_reloading and ads_lockout <= 0.0
 	var iv := Input.get_vector("move_left", "move_right", "move_forward", "move_backward")
-	is_sprinting = Input.is_action_pressed("sprint") and not is_crouching and not is_ads and not is_reloading and _burst_remaining <= 0 and iv.length() > 0.1 and iv.y < 0.35 and grabbed_by == null and not _melee_charging
+	# Guard / parry always wins over sprint: Shift+W while blocking must never drop the weapon into low-ready
+	is_sprinting = Input.is_action_pressed("sprint") and not is_crouching and not is_ads and not is_reloading and _burst_remaining <= 0 and iv.length() > 0.1 and iv.y < 0.35 and grabbed_by == null and not _melee_charging and not _melee_blocking and not throwing
 	if is_sprinting and _bow_drawing:
 		cancel_bow_draw(true)
 
@@ -3651,12 +3767,12 @@ func _physics_process(delta: float) -> void:
 
 	if Input.is_action_just_pressed("flashlight"):
 		toggle_flashlight()
-	if Input.is_action_just_pressed("reload"):
+	if Input.is_action_just_pressed("reload") and not throwing:
 		if holding_melee and equipped_melee_id != "":
 			trigger_melee_throw()
 		else:
 			start_reload()
-	if Input.is_action_just_pressed("melee"):
+	if Input.is_action_just_pressed("melee") and (not throwing or grabbed_by != null):
 		if grabbed_by != null:
 			struggle_against_grab()
 		elif holding_melee:
@@ -3691,14 +3807,22 @@ func _physics_process(delta: float) -> void:
 	if just_fire and not is_auto and not bool(w.get("is_bow", false)):
 		_fire_buffer_timer = 0.22
 	var wants_fire := Input.is_action_pressed("fire") if is_auto else (just_fire or _fire_buffer_timer > 0.0)
-	if bool(w.get("is_melee", false)):
+	if throwing:
+		wants_fire = false
+	elif bool(w.get("is_melee", false)):
 		# LMB tap: three-hit combo. Hold LMB >= 0.22 s: charge the heavy, release to unleash.
 		# RMB held: active guard (first 0.28 s is the perfect-parry window). LMB in a counter window: counter-attack.
+		# RMB always wins: it drops a held heavy charge instantly and cuts a swing's follow-through once the edge has
+		# finished its live window, so a reflex parry is never eaten by recovery frames. A quick tap still runs the full
+		# parry sweep (_melee_parry_hold) before the guard drops.
 		var lmb_down := Input.is_action_pressed("fire")
 		var want_guard := Input.is_action_pressed("aim") and grabbed_by == null and equipped_melee_id != ""
-		if want_guard and not _melee_blocking and _melee_block_cd <= 0.0 and _melee_timer <= 0.10 and not _melee_charging:
-			start_melee_block(true)
-		elif _melee_blocking and _melee_block_from_input and not want_guard:
+		if want_guard and not _melee_blocking and _melee_block_cd <= 0.0:
+			if _melee_timer > 0.10 and _melee_swing_cancellable():
+				_cancel_melee_swing_for_guard()
+			if _melee_timer <= 0.10:
+				start_melee_block(true)
+		elif _melee_blocking and _melee_block_from_input and not want_guard and _melee_parry_hold <= 0.0:
 			stop_melee_block()
 		if just_fire:
 			_fire_buffer_timer = 0.0
@@ -3735,7 +3859,8 @@ func _physics_process(delta: float) -> void:
 		_melee_charging = false
 		_melee_charge = 0.0
 	if bool(w.get("is_bow", false)):
-		_update_bow_input(delta)
+		if not throwing:
+			_update_bow_input(delta)
 		wants_fire = false
 	# Interruptible shell/round-by-round reload cancel for M870 (2), Benelli M4 (9), and Springfield (7)!
 	var is_shell_gun := (current_weapon == 2 or current_weapon == 9 or current_weapon == 7)
@@ -3743,7 +3868,7 @@ func _physics_process(delta: float) -> void:
 		reload_cancel_req = true
 		_shotgun_fire_on_cancel = true
 		_fire_buffer_timer = 0.30
-	if wants_fire and fire_cd <= 0.0 and not is_reloading and _melee_timer <= 0.0:
+	if wants_fire and fire_cd <= 0.0 and not is_reloading and _melee_timer <= 0.0 and not throwing:
 		# If weapon had an interrupted empty reload and is still unchambered, finish reload/chambering instead of firing!
 		if not weapon_chambered[current_weapon] and ammo_in_mag[current_weapon] > 0:
 			start_reload()
@@ -3783,7 +3908,11 @@ func _process(delta: float) -> void:
 	parry_flash = maxf(0.0, parry_flash - rdt * 2.6)
 	blood_splash = maxf(0.0, blood_splash - rdt * 0.85)
 	_update_melee_blood(delta)
-	_melee_guard_pose = lerpf(_melee_guard_pose, 1.0 if (_melee_blocking and current_weapon == 3) else 0.0, 1.0 - exp(-delta * (22.0 if _melee_blocking else 14.0)))
+	# Guard raises fast (30/s) and drops slower; the pose itself is eased once (1 - (1 - g)^2), never squared
+	var guard_up := _melee_blocking and current_weapon == 3 and not _quick_melee_active
+	_melee_guard_pose = lerpf(_melee_guard_pose, 1.0 if guard_up else 0.0, 1.0 - exp(-rdt * (30.0 if guard_up else 13.0)))
+	_melee_guard_brace = 1.0 - pow(1.0 - clampf(_melee_guard_pose, 0.0, 1.0), 2.0)
+	_melee_parry_whip = maxf(0.0, _melee_parry_whip - rdt / 0.34)
 	_guard_jolt = lerpf(_guard_jolt, 0.0, 1.0 - exp(-delta * 9.0))
 	_kick_tilt = lerpf(_kick_tilt, 0.0, 1.0 - exp(-delta * 7.5))
 	_stomp_drop = lerpf(_stomp_drop, 0.0, 1.0 - exp(-delta * 6.0))
@@ -3884,12 +4013,14 @@ func _process(delta: float) -> void:
 	var stomp_k := sin(clampf(_stomp_drop, 0.0, 1.0) * PI * 0.5)
 	var target_h := (1.05 if is_crouching else 1.56) - _land_dip - 0.13 * stomp_k
 	head.position.y = lerpf(head.position.y, target_h + sin(bob_phase * 2.0) * bob_amp, 1.0 - exp(-delta * 15.0))
-	head.rotation.x = clampf(pitch + recoil_vel.y + hit_pitch_kick + shake_p + breath_y - 0.30 * stomp_k - 0.045 * _kick_tilt, -1.42, 1.42)
+	_grenade_camera_offsets(_grenade_vis_time())
+	head.rotation.x = clampf(pitch + recoil_vel.y + hit_pitch_kick + shake_p + breath_y - 0.30 * stomp_k - 0.045 * _kick_tilt + _grenade_cam_p, -1.42, 1.42)
 	head.rotation.y = shake_y + breath_x
 	# Smooth base roll separately so hit_roll_kick NEVER accumulates across render frames!
 	_base_head_roll = lerpf(_base_head_roll, -iv.x * 0.048 + sin(bob_phase) * bob_amp * 0.72 + step_roll_impulse, 1.0 - exp(-delta * 12.0))
-	head.rotation.z = _base_head_roll + hit_roll_kick + shake_r + 0.055 * _kick_tilt
-	camera.rotation.z = lerpf(-0.061, -0.042, _ads_blend) + recoil_roll
+	head.rotation.z = _base_head_roll + hit_roll_kick + shake_r + 0.055 * _kick_tilt + _grenade_cam_r
+	# Guard brace: a slight protective roll of the view toward the raised weapon
+	camera.rotation.z = lerpf(-0.061, -0.042, _ads_blend) + recoil_roll + 0.022 * (_melee_guard_brace if current_weapon == 3 else 0.0)
 
 	# Reloads & Bow re-nock advance in _physics_process; smoothly relax offsets when idle
 	if not is_reloading and not (current_weapon == 4 and _bow_nock_timer > 0.0):
@@ -3898,7 +4029,7 @@ func _process(delta: float) -> void:
 
 	_update_weapon_mechanics(delta)
 
-	var want_sprint := is_sprinting and not is_reloading and _burst_remaining <= 0 and _sprint_out_timer <= 0.0
+	var want_sprint := is_sprinting and not is_reloading and _burst_remaining <= 0 and _sprint_out_timer <= 0.0 and not _melee_blocking and _melee_parry_whip <= 0.0 and not is_grenade_throwing()
 	_sprint_blend = lerpf(_sprint_blend, 1.0 if want_sprint else 0.0, 1.0 - exp(-delta * 11.0))
 
 	sway_offset = sway_offset.lerp(Vector2.ZERO, 1.0 - exp(-delta * 9.0))
@@ -3964,22 +4095,41 @@ func _process(delta: float) -> void:
 		var shake_c := (sin(t_now * 61.0) * 0.004 + sin(t_now * 43.0) * 0.003) * smoothstep(0.85, 1.0, cp)
 		melee_p = (mvh["wp"] as Vector3) * cp + Vector3(shake_c, shake_c * 0.6, 0.0)
 		melee_r = (mvh["wr"] as Vector3) * cp
-	if current_weapon == 3 and _melee_guard_pose > 0.005 and not _quick_melee_active:
-		# Active guard: the weapon comes up diagonally across the body; a parry knocks it sharply back, a heavy block jolts it
-		var gp := _melee_guard_pose * (1.0 - smoothstep(0.0, 0.3, 1.0 - _melee_timer / maxf(_melee_dur, 0.01)) if _melee_timer > 0.0 else _melee_guard_pose)
-		var defl := parry_flash * parry_flash
-		var g_pos := GUARD_KNIFE_POS if equipped_melee_id == "knife" else GUARD_POS
-		var g_rot := GUARD_KNIFE_ROT if equipped_melee_id == "knife" else GUARD_ROT
-		melee_p += g_pos * gp + Vector3(0.025, 0.02, 0.05) * defl * gp + Vector3(0.0, -0.012, 0.03) * _guard_jolt * gp
-		melee_r += g_rot * gp + Vector3(0.22, -0.10, -0.18) * defl * gp + Vector3(-0.08, 0.0, 0.05) * _guard_jolt * gp
+	var guard_w := 0.0
+	if current_weapon == 3 and not _quick_melee_active and (_melee_guard_brace > 0.003 or _melee_parry_whip > 0.0):
+		# Active guard: each weapon snaps up into its own bold brace across the body (see MELEE_GUARD). A perfect parry
+		# whips it outward in a hard deflect arc and recovers; a heavy blocked blow jolts it back toward the face.
+		var gp := _melee_guard_brace
+		if _melee_timer > 0.0:
+			gp *= 1.0 - smoothstep(0.0, 0.3, 1.0 - _melee_timer / maxf(_melee_dur, 0.01))
+		guard_w = gp
+		var gspec: Array = MELEE_GUARD.get(equipped_melee_id, MELEE_GUARD["fire_axe"])
+		var g_pos: Vector3 = gspec[0]
+		var g_rot: Vector3 = gspec[1]
+		var dfl_p: Vector3 = gspec[2]
+		var dfl_r: Vector3 = gspec[3]
+		# Deflect whip: explosive outward knock peaking ~50 ms in, one spring rebound, settle (0.34 s)
+		var wk := _cod_punch(1.0 - _melee_parry_whip, 0.0, 1.0) if _melee_parry_whip > 0.0 else 0.0
+		# Brace tremor while the guard is fully up (muscle tension), plus the blocked-hit jolt
+		var trem := (sin(t_now * 37.0) * 0.0012 + sin(t_now * 53.0 + 1.3) * 0.0008) * smoothstep(0.85, 1.0, gp)
+		melee_p += g_pos * gp + dfl_p * wk + Vector3(trem, trem * 0.7, 0.0) + Vector3(0.0, -0.014, 0.034) * _guard_jolt * gp
+		melee_r += g_rot * gp + dfl_r * wk + Vector3(-0.10, 0.0, 0.06) * _guard_jolt * gp
 	if _quick_melee_active and _melee_timer > 0.0:
 		# Anchor quick-melee knife rig neatly to melee hip pose during slash!
 		var mw: Dictionary = WEAPONS[3]
 		target_pos = (mw["hip_pos"] as Vector3)
 		target_rot = (mw["hip_rot"] as Vector3)
-	var vm_fast := _melee_timer > 0.0 or parry_flash > 0.05
-	weapon_pivot.position = weapon_pivot.position.lerp(target_pos + melee_p, 1.0 - exp(-delta * (28.0 if vm_fast else 18.0)))
-	weapon_pivot.rotation = weapon_pivot.rotation.lerp(target_rot + melee_r, 1.0 - exp(-delta * (26.0 if vm_fast else 16.0)))
+	# Grenade throw: the held weapon drops briskly down-right out of frame, then rises back with a spring settle
+	var g_vis_t := _grenade_vis_time()
+	var g_stow := _grenade_stow_amount(g_vis_t)
+	if g_stow != 0.0:
+		melee_p += Vector3(0.090, -0.250, 0.070) * g_stow
+		melee_r += Vector3(-0.62, 0.22, -0.38) * g_stow
+	var vm_fast := _melee_timer > 0.0 or parry_flash > 0.05 or g_vis_t >= 0.0 or _melee_parry_whip > 0.0 or (current_weapon == 3 and _melee_guard_pose > 0.02 and _melee_guard_pose < 0.97)
+	var vm_rate_p := 34.0 if (g_vis_t >= 0.0 or _melee_parry_whip > 0.0) else (28.0 if vm_fast else 18.0)
+	var vm_rate_r := 32.0 if (g_vis_t >= 0.0 or _melee_parry_whip > 0.0) else (26.0 if vm_fast else 16.0)
+	weapon_pivot.position = weapon_pivot.position.lerp(target_pos + melee_p, 1.0 - exp(-delta * vm_rate_p))
+	weapon_pivot.rotation = weapon_pivot.rotation.lerp(target_rot + melee_r, 1.0 - exp(-delta * vm_rate_r))
 	_sync_melee_left_grip()
 
 	var ads_fov_val := float(w.get("ads_fov", 60.5))
@@ -4003,10 +4153,12 @@ func _process(delta: float) -> void:
 		_sniper_ads_raw = 0.0
 		sniper_scope_alpha = 0.0
 		sniper_iris_scale = 1.0
-		var target_fov := lerpf(base_fov, ads_fov_val, _ads_blend) + _sprint_blend * 5.5 + recoil_fov
+		# Guard brace-in: the view tightens ~2.5 deg while the guard is up
+		var target_fov := lerpf(base_fov, ads_fov_val, _ads_blend) + _sprint_blend * 5.5 + recoil_fov - 2.5 * (_melee_guard_brace if current_weapon == 3 else 0.0)
 		camera.fov = lerpf(camera.fov, target_fov, 1.0 - exp(-delta * 14.0))
 		if weapon_rig_holder and not weapon_rig_holder.visible:
 			weapon_rig_holder.visible = true
+	_update_grenade_vm_pose(g_vis_t, delta)
 
 	_update_flashlight_and_iris(delta)
 
@@ -4296,6 +4448,37 @@ func _cod_ease_out(u: float) -> float:
 	return 1.0 - pow(1.0 - x, 3.0)
 
 
+func _cod_spring_over(u: float) -> float:
+	# Explosive start (3x linear speed) that overshoots the target by ~7% at the halfway point, then a damped
+	# spring settle that lands on exactly 1.0 (MW-style snap). Use for body / hinge motion, never for a part seat.
+	var x := clampf(u, 0.0, 1.0)
+	return 1.0 - pow(1.0 - x, 3.0) * cos(x * PI * 1.40)
+
+
+func _cod_index(t: float, t0: float, t_align: float, t_hold: float, t_seat: float) -> float:
+	# Mag / clip / shell insertion as one 0..1 curve: fast travel to the receiver lip (0 -> 0.72 by t_align), a brief
+	# deliberate hesitation while the lip indexes (creeps to 0.78 until t_hold), then an accelerating palm-slap seat
+	# that lands on 1.0 exactly at t_seat
+	if t <= t0:
+		return 0.0
+	if t < t_align:
+		return 0.72 * _cod_ease_out((t - t0) / maxf(t_align - t0, 0.001))
+	if t < t_hold:
+		return lerpf(0.72, 0.78, smoothstep(t_align, t_hold, t))
+	if t < t_seat:
+		var s := (t - t_hold) / maxf(t_seat - t_hold, 0.001)
+		return lerpf(0.78, 1.0, s * s)
+	return 1.0
+
+
+func _cod_torque(t: float, t0: float, dur: float) -> float:
+	# Rotational counter-torque kick: instant reaction against a yank or slap, one overshoot swing back, settle
+	if dur <= 0.0 or t <= t0 or t >= t0 + dur:
+		return 0.0
+	var x := (t - t0) / dur
+	return sin(x * PI * 2.0) * exp(-4.2 * x) * smoothstep(0.0, 0.06, x) * (1.0 - smoothstep(0.85, 1.0, x)) * 1.35
+
+
 func _cod_punch(t: float, t0: float, dur: float) -> float:
 	# Sharp mechanical impact rise (peaks ~12% into the window) followed by a spring-damped rebound
 	if dur <= 0.0 or t <= t0 or t >= t0 + dur:
@@ -4315,14 +4498,16 @@ func _reload_cam_kick(pitch_k: float, roll_k: float, z_k: float, tr: float) -> v
 
 
 func _reload_settle(t: float) -> void:
-	# Weapon lands back on the shoulder at the end of the reload with a small damped bob
-	var pk := _cod_punch(t, reload_dur - 0.28, 0.28)
-	reload_pos_off += Vector3(0.0, -0.008, 0.004) * pk
-	reload_rot_off += Vector3(-0.025, 0.0, 0.012) * pk
+	# Weapon lands back on the shoulder: a weighted dip, then the sight picture rings down on pitch, yaw and roll
+	# (damped counter-swing) so the reload never ends on a dead stop
+	var pk := _cod_punch(t, reload_dur - 0.30, 0.30)
+	var tq := _cod_torque(t, reload_dur - 0.26, 0.26)
+	reload_pos_off += Vector3(0.0, -0.009, 0.005) * pk
+	reload_rot_off += Vector3(-0.028, 0.0, 0.012) * pk + Vector3(0.006, -0.010, 0.016) * tq
 
 
 func start_reload() -> bool:
-	if _melee_timer > 0.0 or _quick_melee_active:
+	if _melee_timer > 0.0 or _quick_melee_active or is_grenade_throwing():
 		return false
 	var w: Dictionary = WEAPONS[current_weapon]
 	if bool(w.get("is_melee", false)) or bool(w.get("is_bow", false)) or bool(w.get("is_flamethrower", false)):
@@ -4467,7 +4652,8 @@ func _update_reload_sawed_off() -> void:
 		_play_reload_sfx(_sfx_bolt, 1.12)
 		_reload_cam_kick(0.018, -0.012, 0.010, 0.14)
 	# Break open is a quick flick (eased-out), the shut is an accelerating whip (eased-in)
-	var open_u := _cod_ease_out((t - 0.16) / 0.13)
+	# Barrels drop hard onto the hinge stop and bounce back a touch
+	var open_u := _cod_ease_out((t - 0.16) / 0.12) - 0.07 * maxf(0.0, _cod_punch(t, 0.27, 0.20))
 	var shut_u := pow(smoothstep(1.48, 1.60, t), 2.0)
 	var hinge := open_u * (1.0 - shut_u)
 	var env_u := _cod_ease_out(t / 0.22) * (1.0 - smoothstep(1.70, reload_dur, t))
@@ -4498,6 +4684,7 @@ func _update_reload_sawed_off() -> void:
 	var pk_shut := _cod_punch(t, 1.58, 0.34)
 	reload_pos_off += Vector3(0.0, -0.020, 0.006) * pk_break + Vector3(0.0, 0.008, -0.004) * (pk_s1 + pk_s2) + Vector3(0.0, 0.022, 0.006) * pk_shut
 	reload_rot_off += Vector3(-0.10, 0.0, 0.03) * pk_break + Vector3(0.03, 0.0, 0.02) * (pk_s1 + pk_s2) + Vector3(0.14, 0.0, -0.05) * pk_shut
+	reload_rot_off += Vector3(0.0, 0.04, -0.06) * _cod_torque(t, 0.22, 0.28) + Vector3(0.02, -0.05, 0.08) * _cod_torque(t, 1.59, 0.32)
 	_reload_settle(t)
 	if t >= reload_dur:
 		is_reloading = false
@@ -4552,16 +4739,18 @@ func _update_reload_famas() -> void:
 		_pose_part("mag", mp, Vector3(0.18 * u, 0.0, 0.0), Vector3.ZERO, t < 0.56)
 		_pose_part("arm_left", hand_mag_p * _cod_ease_out(t / 0.22) + mp, hand_mag_r * _cod_ease_out(t / 0.22), PIVOT_AR_HAND)
 	elif t < 0.90:
-		_pose_part("mag", eject_dir * 0.24, Vector3.ZERO, Vector3.ZERO, false)
 		var fu := sin(smoothstep(0.62, 0.90, t) * PI)
-		_pose_part("arm_left", hand_mag_p + eject_dir * (0.28 + 0.04 * fu), hand_mag_r + Vector3(-0.12, 0.06, 0.08) * fu, PIVOT_AR_HAND)
+		var fam_arm := hand_mag_p + eject_dir * (0.28 + 0.04 * fu)
+		# Fresh mag already in the fingers on the way back up from the pouch
+		_pose_part("mag", fam_arm - hand_mag_p, Vector3(0.18, 0.0, 0.0), Vector3.ZERO, t >= 0.76)
+		_pose_part("arm_left", fam_arm, hand_mag_r + Vector3(-0.12, 0.06, 0.08) * fu, PIVOT_AR_HAND)
 	elif t < 1.30:
 		# Two-stage: align the lip to the rear magwell, then a crisp punch-up seat
-		var u_al := _cod_ease_out((t - 0.90) / 0.16)
-		var u_seat := smoothstep(1.08, 1.19, t)
-		var dist := lerpf(lerpf(0.24, 0.07, u_al), 0.0, u_seat)
+		# Travel up to the rear magwell, index on the lip, accelerating punch-up seat landing at 1.18s
+		var k := _cod_index(t, 0.90, 1.02, 1.11, 1.18)
+		var dist := 0.28 * (1.0 - k)
 		var mp := eject_dir * dist
-		_pose_part("mag", mp, Vector3(lerpf(lerpf(0.18, 0.07, u_al), 0.0, u_seat), 0.0, 0.0), Vector3.ZERO, true)
+		_pose_part("mag", mp, Vector3(0.18 * (1.0 - k), 0.0, 0.0), Vector3.ZERO, true)
 		var hs := maxf(0.0, sin(smoothstep(1.14, 1.28, t) * PI))
 		_pose_part("arm_left", hand_mag_p + mp + Vector3(0.0, 0.016 * hs, 0.0), hand_mag_r, PIVOT_AR_HAND)
 	elif reload_was_empty and t < 2.05:
@@ -4584,13 +4773,15 @@ func _update_reload_famas() -> void:
 		else:
 			var ret := _cod_ease_out((t - 1.30) / maxf(reload_dur - 1.30, 0.05))
 			_pose_part("arm_left", hand_mag_p.lerp(Vector3.ZERO, ret), hand_mag_r.lerp(Vector3.ZERO, ret), PIVOT_AR_HAND)
-	var pk_seat := _cod_punch(t, 1.17, 0.36)
+	var pk_seat := _cod_punch(t, 1.18, 0.36)
+	var tq_seat := _cod_torque(t, 1.18, 0.32)
 	reload_pos_off += Vector3(0.0, 0.026, -0.010) * pk_seat
-	reload_rot_off += Vector3(0.09, 0.0, 0.06) * pk_seat
+	reload_rot_off += Vector3(0.09, 0.0, 0.06) * pk_seat + Vector3(0.0, 0.04, -0.05) * tq_seat
 	if reload_was_empty:
 		var pk_ch := _cod_punch(t, 1.71, 0.34)
+		var tq_ch := _cod_torque(t, 1.60, 0.30)
 		reload_pos_off += Vector3(0.0, -0.010, 0.016) * pk_ch
-		reload_rot_off += Vector3(-0.05, 0.0, -0.06) * pk_ch
+		reload_rot_off += Vector3(-0.05, 0.0, -0.06) * pk_ch + Vector3(0.0, -0.05, 0.07) * tq_ch
 	_reload_settle(t)
 	if t >= reload_dur:
 		is_reloading = false
@@ -4645,7 +4836,8 @@ func _update_reload_garand() -> void:
 	# Thumb lifts for the re-set between presses, then snaps up & right clear of the bolt face
 	var reset_lift := sin(smoothstep(0.78, 0.92, tt) * PI) * 0.018
 	var clear := _cod_ease_out((tt - 1.10) / 0.09) * (1.0 - smoothstep(1.30, 1.50, tt))
-	var rh_p := Vector3(0.025 * rh, (0.145 - 0.085 * press_u) * rh + reset_lift + 0.045 * clear, -0.075 * rh)
+	# Thumb rides the clip 1:1 (clip_drop) so there is never daylight between glove and brass
+	var rh_p := Vector3(0.025 * rh, (0.060 + clip_drop) * rh + reset_lift + 0.045 * clear, -0.075 * rh)
 	rh_p += Vector3(0.030, 0.0, 0.020) * clear
 	if not reload_was_empty and t < o + 0.26:
 		# Tactical: right hand yanks the op-rod handle rearward to pop the clip
@@ -4655,8 +4847,10 @@ func _update_reload_garand() -> void:
 	var pk_p1 := _cod_punch(tt, 0.74, 0.24)
 	var pk_p2 := _cod_punch(tt, 1.04, 0.22)
 	var pk_slam := _cod_punch(tt, 1.19, 0.38)
+	# Op-rod slams the bolt home: violent forward jolt plus a rotational snap through the stock
+	var tq_slam := _cod_torque(tt, 1.19, 0.34)
 	reload_pos_off += Vector3(0.0, -0.010, 0.0) * (pk_p1 + pk_p2) + Vector3(0.0, -0.016, 0.022) * pk_slam
-	reload_rot_off += Vector3(-0.04, 0.0, 0.0) * (pk_p1 + pk_p2) + Vector3(-0.08, 0.02, 0.09) * pk_slam
+	reload_rot_off += Vector3(-0.04, 0.0, 0.0) * (pk_p1 + pk_p2) + Vector3(-0.08, 0.02, 0.09) * pk_slam + Vector3(0.02, 0.06, -0.08) * tq_slam
 	if not reload_was_empty:
 		var pk_pop := _cod_punch(t, 0.18, 0.32)
 		reload_pos_off += Vector3(0.0, 0.012, 0.014) * pk_pop
@@ -4719,11 +4913,15 @@ func _update_reload_kar98k() -> void:
 		pulse += maxf(0.0, sin(clampf((t - (step_t0 + step_len * float(k))) / step_len, 0.0, 1.0) * PI))
 	pulse = clampf(pulse, 0.0, 1.0) if (t >= step_t0 and t < step_t0 + step_len * 5.0) else 0.0
 	var flick := sin(smoothstep(1.30, 1.44, t) * PI)
-	_pose_part("arm_right", Vector3(0.032 * rh + 0.02 * flick, (0.135 - 0.075 * press_u) * rh - 0.010 * pulse + 0.03 * flick, -0.055 * rh), Vector3(0.22 * rh, -0.22 * rh, -0.30 * rh - 0.12 * flick))
+	# Thumb tracks the stripper clip 1:1 through alignment and every stepped strip (no air gap above the rounds)
+	_pose_part("arm_right", Vector3(0.032 * rh + 0.02 * flick, (0.050 + fr_drop) * rh - 0.010 * pulse + 0.03 * flick, -0.055 * rh), Vector3(0.22 * rh, -0.22 * rh, -0.30 * rh - 0.12 * flick))
 	var pk_open := _cod_punch(t, 0.33, 0.26)
 	var pk_slam := _cod_punch(t, 1.60, 0.36)
+	# Two-stage bolt: the lift twists the rifle against the hand, the back-pull rocks it, the lock slams it back
+	var tq_lift := _cod_torque(t, 0.14, 0.22)
+	var tq_lock := _cod_torque(t, 1.62, 0.30)
 	reload_pos_off += Vector3(0.0, 0.0, 0.008) * pk_open + Vector3(0.0, -0.012, -0.016) * pk_slam
-	reload_rot_off += Vector3(0.02, 0.0, 0.03) * pk_open + Vector3(-0.07, 0.0, 0.08) * pk_slam
+	reload_rot_off += Vector3(0.02, 0.0, 0.03) * pk_open + Vector3(-0.07, 0.0, 0.08) * pk_slam + Vector3(0.0, 0.03, -0.06) * tq_lift + Vector3(0.02, -0.04, 0.08) * tq_lock
 	if t >= step_t0 and t < step_t0 + step_len * 5.0:
 		var ph := fmod(t - step_t0, step_len) / step_len
 		var bump := sin(ph * PI) * (1.0 - ph)
@@ -4766,14 +4964,23 @@ func _update_reload_crossbow() -> void:
 	var cant_r := Vector3(0.30, 0.52, -0.40)
 	reload_pos_off = strain_p * strain + cant_p * cant + Vector3(0.0015, 0.0012, 0.0) * tremble
 	reload_rot_off = strain_r * strain + cant_r * cant + Vector3(0.006, 0.0, 0.008) * tremble
-	_pose_part("arm_right", Vector3(0.0, 0.06 * pull, 0.14 * pull) + Vector3(0.0008, 0.0008, 0.0) * tremble, Vector3(-0.22 * pull, 0.0, 0.0))
-	# Bolt: drops onto the rail from above, then slides rearward to seat
+	# Bolt: carried in by the right hand, laid on the rail, indexed against the retention spring, slid home
 	var bolt_vis := t >= 0.70
 	var drop_u := _cod_ease_out((t - 0.70) / 0.16)
-	var slide_u := smoothstep(0.88, 1.05, t)
+	var k_slide := _cod_index(t, 0.86, 0.94, 0.99, 1.04)
 	var by := lerpf(0.055, 0.0, drop_u)
-	var bz := lerpf(-0.12, 0.0, slide_u)
+	var bz := lerpf(-0.12, 0.0, k_slide)
 	_pose_part("bow_arrow", Vector3(0.0, by, bz), Vector3(lerpf(0.12, 0.0, drop_u), 0.0, 0.0), Vector3.ZERO, bolt_vis)
+	# Right hand: hauls the string (0.08..0.52), dips to the quiver, comes up pinching the bolt just behind its nock
+	# and rides it 1:1 down onto the rail and home (0.70..1.05), then returns to the grip. At rest the nock sits
+	# ~15 cm above and ~8 cm ahead of the closed fist; the fingers pinch it from behind-right
+	var nock_off := Vector3(0.017, 0.140, -0.062)
+	var dip := _cod_ease_out((t - 0.54) / 0.10) * (1.0 - smoothstep(0.62, 0.70, t))
+	var carry := smoothstep(0.62, 0.70, t) * (1.0 - smoothstep(1.05, 1.20, t))
+	var rh_p := Vector3(0.0, 0.06 * pull, 0.14 * pull) + Vector3(0.0008, 0.0008, 0.0) * tremble + Vector3(0.025, -0.05, 0.05) * dip
+	rh_p = rh_p.lerp(nock_off + Vector3(0.0, by, bz), carry)
+	var rh_r := Vector3(-0.22 * pull, 0.0, 0.0).lerp(Vector3(-0.18, 0.10, -0.20), carry)
+	_pose_part("arm_right", rh_p, rh_r)
 	var pk_latch := _cod_punch(t, 0.49, 0.30)
 	var pk_drop := _cod_punch(t, 0.85, 0.22)
 	var pk_seat := _cod_punch(t, 1.03, 0.28)
@@ -4808,17 +5015,27 @@ func _update_reload_rpg7() -> void:
 	var ins := smoothstep(0.88, 1.28, t)
 	var shove := _cod_ease_out((t - 1.30) / 0.10)
 	var wh_y := lerpf(-0.10, 0.0, heave)
-	var wh_z := lerpf(-0.24, lerpf(-0.045, 0.0, shove), ins)
+	var wh_z := lerpf(-0.15, lerpf(-0.045, 0.0, shove), ins)
 	var twist := sin(smoothstep(1.26, 1.42, t) * PI) * 0.42
 	_pose_part("warhead", Vector3(0.0, wh_y, wh_z), Vector3(0.10 * (1.0 - heave), 0.0, twist), Vector3.ZERO, wh_vis)
-	var lh := sin(smoothstep(0.45, 1.65, t) * PI)
-	_pose_part("arm_left", Vector3(0.02 * lh, -0.02 * lh + wh_y * 0.55 * lh, (-0.12 + wh_z * 0.45) * lh), Vector3(-0.42 * lh, 0.24 * lh, 0.32 * lh + twist * 0.6), PIVOT_AR_HAND)
+	# Support hand dips to the pack, then grips the warhead body behind the exposed motor and carries it 1:1 through
+	# the heave, the nose-first insertion and the palm twist (seated grip point measured ~30 cm ahead of the rest palm)
+	var grip_seat := Vector3(-0.036, 0.046, -0.300)
+	var lh_fetch := _cod_ease_out((t - 0.40) / 0.18) * (1.0 - smoothstep(0.58, 0.66, t))
+	var lh_carry := smoothstep(0.58, 0.66, t) * (1.0 - smoothstep(1.48, 1.72, t))
+	var lh_p := Vector3(0.03, -0.10, 0.06) * lh_fetch + (grip_seat + Vector3(0.0, wh_y, wh_z)) * lh_carry
+	# The further the warhead is held ahead of the muzzle, the steeper the forearm drops so the sleeve always runs
+	# down out of frame (never a floating cuff)
+	var reach_fwd := clampf(-wh_z / 0.15, 0.0, 1.0)
+	var lh_r := Vector3(-0.30, 0.20, 0.25) * lh_fetch + Vector3(-0.42 + 0.60 * reach_fwd, 0.24, 0.32 + twist * 0.6) * lh_carry
+	_pose_part("arm_left", lh_p, lh_r, PIVOT_AR_HAND)
 	# Weight: the launcher dips as the warhead's mass comes onto it, then jolts with the lock-in shove
 	var weight := sin(smoothstep(0.62, 1.10, t) * PI)
 	var pk_settle := _cod_punch(t, 0.36, 0.40)
 	var pk_lock := _cod_punch(t, 1.39, 0.40)
 	reload_pos_off += Vector3(0.0, -0.014, 0.0) * weight + Vector3(0.0, -0.010, 0.0) * pk_settle + Vector3(0.0, 0.006, 0.024) * pk_lock
 	reload_rot_off += Vector3(-0.05, 0.0, 0.0) * weight + Vector3(-0.03, 0.0, 0.02) * pk_settle + Vector3(0.04, 0.0, -0.06) * pk_lock
+	reload_rot_off += Vector3(0.0, 0.03, -0.05) * _cod_torque(t, 1.39, 0.40)
 	_reload_settle(t)
 	if t >= reload_dur:
 		is_reloading = false
@@ -4890,18 +5107,19 @@ func _update_reload_mp5() -> void:
 		var dip := sin(u * PI)
 		reload_pos_off = cant_p + Vector3(-0.010 * dip, -0.026 * dip, 0.010 * dip)
 		reload_rot_off = cant_r + Vector3(-0.04 * dip, 0.03 * dip, 0.06 * dip)
-		_pose_part("mag", eject_dir * 0.24, Vector3.ZERO, Vector3.ZERO, false)
 		var arm_p := hand_extract_end.lerp(hand_pouch_p, smoothstep(0.0, 0.45, u)) if u < 0.5 else hand_pouch_p.lerp(hand_mag_p + eject_dir * 0.22, smoothstep(0.5, 1.0, u))
+		# Fresh curved mag comes up from the pouch already in the fingers
+		_pose_part("mag", arm_p - hand_mag_p, Vector3(0.22, 0.0, 0.0), Vector3.ZERO, u >= 0.5)
 		_pose_part("arm_left", arm_p, hand_drop_r.lerp(hand_mag_r, smoothstep(0.5, 1.0, u)), PIVOT_AR_HAND)
 	elif t < 1.30:
 		# Two-stage: angle the mag into the well, then a hard punch-up seat
-		var u_al := _cod_ease_out((t - 0.94) / 0.14)
-		var u_seat := smoothstep(1.06, 1.16, t)
-		var dist := lerpf(lerpf(0.22, 0.06, u_al), 0.0, u_seat)
+		# Quick travel to the well, indexing hesitation on the lip, accelerating punch-up seat landing at 1.15s
+		var k := _cod_index(t, 0.94, 1.04, 1.10, 1.15)
+		var dist := 0.22 * (1.0 - k)
 		reload_pos_off = cant_p
 		reload_rot_off = cant_r
 		var mp := eject_dir * dist
-		_pose_part("mag", mp, Vector3(lerpf(lerpf(0.22, 0.08, u_al), 0.0, u_seat), 0.0, 0.0), Vector3.ZERO, true)
+		_pose_part("mag", mp, Vector3(0.22 * (1.0 - k), 0.0, 0.0), Vector3.ZERO, true)
 		var hs := maxf(0.0, sin(smoothstep(1.12, 1.26, t) * PI))
 		_pose_part("arm_left", hand_mag_p + mp + Vector3(0.0, 0.018 * hs, 0.0), hand_mag_r, PIVOT_AR_HAND)
 	elif reload_was_empty and t < 1.80:
@@ -4925,13 +5143,20 @@ func _update_reload_mp5() -> void:
 		var prev_arm := hand_slap_hit if reload_was_empty else hand_mag_p
 		var prev_ar := hand_slap_r if reload_was_empty else hand_mag_r
 		_pose_part("arm_left", prev_arm.lerp(Vector3.ZERO, u), prev_ar.lerp(Vector3.ZERO, u), PIVOT_AR_HAND)
-	var pk_seat := _cod_punch(t, 1.14, 0.36)
+	var pk_seat := _cod_punch(t, 1.15, 0.36)
+	var tq_seat := _cod_torque(t, 1.15, 0.32)
 	reload_pos_off += Vector3(0.0, 0.028, -0.012) * pk_seat
-	reload_rot_off += Vector3(0.09, 0.0, 0.06) * pk_seat
+	reload_rot_off += Vector3(0.09, 0.0, 0.06) * pk_seat + Vector3(0.0, 0.04, -0.05) * tq_seat
 	if reload_was_empty:
+		# HK slap: the strike drives the whole gun down and rolls it, then the receiver shudders as the bolt slams
 		var pk_slap := _cod_punch(t, 1.555, 0.36)
+		var tq_slap := _cod_torque(t, 1.555, 0.36)
 		reload_pos_off += Vector3(0.018, -0.028, 0.006) * pk_slap
-		reload_rot_off += Vector3(0.02, 0.0, -0.17) * pk_slap
+		reload_rot_off += Vector3(0.02, 0.0, -0.17) * pk_slap + Vector3(0.0, 0.07, -0.10) * tq_slap
+		if t > 1.56 and t < 1.86:
+			var sh := sin((t - 1.56) * 74.0) * exp(-(t - 1.56) * 15.0)
+			reload_pos_off += Vector3(0.0020, 0.0030, 0.0010) * sh
+			reload_rot_off += Vector3(0.014, 0.004, 0.020) * sh
 	_reload_settle(t)
 	if t >= reload_dur:
 		is_reloading = false
@@ -4986,7 +5211,8 @@ func _update_reload_ak74() -> void:
 		_pose_part("arm_left", hand_mag_p * u, hand_mag_r * u, PIVOT_AR_HAND)
 	elif t < 0.72:
 		# Thumb on the paddle, mag rocked FORWARD off the rear latch, then stripped down & out
-		var u_rock := _cod_ease_out((t - 0.24) / 0.14)
+		# Forceful forward rock-out: snaps past the release angle and springs back before the strip
+		var u_rock := _cod_spring_over((t - 0.24) / 0.15)
 		var u_pull := _cod_ease_out((t - 0.36) / 0.28)
 		var sw := sin(smoothstep(0.24, 0.66, t) * PI)
 		reload_pos_off = cant_p + Vector3(0.0, -0.022 * sw, 0.010 * sw)
@@ -5002,14 +5228,16 @@ func _update_reload_ak74() -> void:
 		var dip := sin(u * PI)
 		reload_pos_off = cant_p + Vector3(-0.010 * dip, -0.026 * dip, 0.010 * dip)
 		reload_rot_off = cant_r + Vector3(-0.05 * dip, 0.03 * dip, 0.06 * dip)
-		_pose_part("mag", extract_end_mp, Vector3(0.52, 0.0, 0.0), Vector3.ZERO, false)
 		_pose_part("bolt", Vector3.ZERO)
 		var arm_p := hand_extract_end.lerp(hand_pouch_p, smoothstep(0.0, 0.45, u)) if u < 0.5 else hand_pouch_p.lerp(hand_mag_p + extract_end_mp, smoothstep(0.5, 1.0, u))
+		# Fresh plum mag comes up out of the pouch in the fingers, already nose-tilted for the front-lug hook
+		_pose_part("mag", arm_p - hand_mag_p, Vector3(0.52, 0.0, 0.0), Vector3.ZERO, u >= 0.5)
 		_pose_part("arm_left", arm_p, hand_drop_r.lerp(hand_mag_r, smoothstep(0.5, 1.0, u)), PIVOT_AR_HAND)
 	elif t < 1.52:
 		# ROCK-AND-LOCK: mag comes up nose-tilted, front lug HOOKS (beat), then rocks back into the latch CLICK
 		var u_up := _cod_ease_out((t - 1.04) / 0.20)
-		var u_rock := _cod_ease_out((t - 1.32) / 0.10)
+		# Violent rear rock-in: accelerates through the arc and lands on the latch click at 1.42s
+		var u_rock := pow(clampf((t - 1.32) / 0.10, 0.0, 1.0), 2.2)
 		var hook_hold := smoothstep(1.22, 1.26, t) * (1.0 - smoothstep(1.32, 1.36, t))
 		reload_pos_off = cant_p + Vector3(0.0, 0.004 * hook_hold, 0.0)
 		reload_rot_off = cant_r + Vector3(0.012 * hook_hold, 0.0, 0.0)
@@ -5046,12 +5274,16 @@ func _update_reload_ak74() -> void:
 		_pose_part("bolt", Vector3.ZERO)
 		_pose_part("arm_left", prev_ap.lerp(Vector3.ZERO, u), prev_ar.lerp(Vector3.ZERO, u), PIVOT_AR_HAND)
 	var pk_lock := _cod_punch(t, 1.42, 0.38)
+	var tq_lock := _cod_torque(t, 1.42, 0.34)
 	reload_pos_off += Vector3(0.0, 0.026, -0.012) * pk_lock
-	reload_rot_off += Vector3(0.10, 0.0, 0.07) * pk_lock
+	reload_rot_off += Vector3(0.10, 0.0, 0.07) * pk_lock + Vector3(0.03, 0.0, -0.06) * tq_lock
 	if reload_was_empty:
+		# Aggressive rack: counter-torque as the handle is ripped back, then the carrier slams the gun the other way
+		var tq_yank := _cod_torque(t, 1.69, 0.26)
 		var pk_bolt := _cod_punch(t, 1.81, 0.36)
+		var tq_bolt := _cod_torque(t, 1.81, 0.32)
 		reload_pos_off += Vector3(0.012, -0.012, 0.008) * pk_bolt
-		reload_rot_off += Vector3(-0.04, 0.0, 0.09) * pk_bolt
+		reload_rot_off += Vector3(-0.04, 0.0, 0.09) * pk_bolt + Vector3(0.0, -0.06, 0.08) * tq_yank + Vector3(0.02, 0.07, -0.10) * tq_bolt
 	_reload_settle(t)
 	if t >= reload_dur:
 		is_reloading = false
@@ -5105,8 +5337,9 @@ func _update_reload_benelli(delta: float) -> void:
 		# Upward receiver bump on every thumb shove (spring-damped), plus a light rhythmic shoulder bob
 		var bump := _cod_punch(st, 0.25, 0.14) if st < 0.39 else 0.0
 		var bob := sin(clampf(st / 0.38, 0.0, 1.0) * PI)
+		var tq_sh := _cod_torque(st, 0.27, 0.16) if st < 0.43 else 0.0
 		reload_pos_off = cant_p + Vector3(0.0, 0.020 * bump - 0.004 * bob, -0.010 * bump)
-		reload_rot_off = cant_r + Vector3(-0.06 * bump, 0.0, 0.08 * bump + 0.02 * bob)
+		reload_rot_off = cant_r + Vector3(-0.06 * bump, 0.025 * tq_sh, 0.08 * bump + 0.02 * bob - 0.03 * tq_sh)
 		var lift_u := sin(smoothstep(0.13, 0.31, st) * PI) if (st >= 0.13 and st < 0.31) else 0.0
 		_pose_part("lifter", Vector3(0.0, 0.012 * lift_u, 0.0), Vector3(0.24 * lift_u, 0.0, 0.0))
 
@@ -5185,8 +5418,9 @@ func _update_reload_benelli(delta: float) -> void:
 			else:
 				rack = 1.0 - smoothstep(0.23, 0.26, et)
 			var pk_r := _cod_punch(et, 0.245, 0.26)
+			var tq_r := _cod_torque(et, 0.245, 0.26)
 			reload_pos_off = cant_p.lerp(rack_p, roll_in).lerp(Vector3.ZERO, roll_out) + Vector3(0.010, -0.010, 0.008) * pk_r
-			reload_rot_off = cant_r.lerp(rack_r, roll_in).lerp(Vector3.ZERO, roll_out) + Vector3(-0.03, 0.0, 0.08) * pk_r
+			reload_rot_off = cant_r.lerp(rack_r, roll_in).lerp(Vector3.ZERO, roll_out) + Vector3(-0.03, 0.0, 0.08) * pk_r + Vector3(0.02, 0.06, -0.08) * tq_r
 			_pose_part("bolt", Vector3(0.0, 0.0, 0.068 * rack))
 			var arm_p := _shotgun_exit_arm_p.lerp(hand_bolt_p, roll_in).lerp(Vector3.ZERO, roll_out) + Vector3(0.0, 0.0, 0.064 * rack)
 			var arm_r := _shotgun_exit_arm_r.lerp(hand_bolt_r, roll_in).lerp(Vector3.ZERO, roll_out)
@@ -5250,7 +5484,8 @@ func _update_reload_m249() -> void:
 	if t < 0.48:
 		# Heavy gun: slower ease into the cant; TopCover springs UP off its latch at 0.24s
 		var u := smoothstep(0.0, 0.48, t)
-		var lid_u := _cod_ease_out((t - 0.20) / 0.14)
+		# Spring-loaded TopCover pops past its stop and bounces back (the optic hood rides the same hinge)
+		var lid_u := _cod_spring_over((t - 0.20) / 0.18)
 		reload_pos_off = cant_p * u
 		reload_rot_off = cant_r * u
 		var lid_rot := Vector3(-1.15 * lid_u, 0.0, 0.0)
@@ -5341,6 +5576,9 @@ func _update_reload_m249() -> void:
 	reload_pos_off += Vector3(0.0, -0.034, 0.006) * pk_slam + Vector3(0.012, -0.012, 0.010) * pk_bolt
 	reload_rot_off += Vector3(-0.03, 0.0, 0.0) * pk_pop + Vector3(0.04, 0.0, 0.0) * pk_drop + Vector3(0.07, 0.0, 0.05) * pk_lock
 	reload_rot_off += Vector3(-0.10, 0.0, 0.03) * pk_slam + Vector3(-0.04, 0.0, 0.08) * pk_bolt
+	# Heavy-gun counter-torque: the box heave twists it, the cover slam and the charging pull rock it
+	reload_rot_off += Vector3(0.0, 0.03, -0.05) * _cod_torque(t, 1.94, 0.40) + Vector3(0.02, -0.04, 0.07) * _cod_torque(t, 2.59, 0.40)
+	reload_rot_off += Vector3(0.0, -0.05, 0.07) * _cod_torque(t, 2.92, 0.26) + Vector3(0.02, 0.05, -0.08) * _cod_torque(t, 3.07, 0.32)
 	_reload_settle(t)
 	if t >= reload_dur:
 		is_reloading = false
@@ -5391,15 +5629,17 @@ func _update_reload_magnum() -> void:
 		var u := _cod_ease_out(t / 0.24)
 		reload_pos_off = cant_p * u
 		reload_rot_off = cant_r * u
-		_pose_part("crane", Vector3.ZERO, Vector3(0.0, 0.0, 1.32 * _cod_ease_out((t - 0.10) / 0.12)))
+		# Thumb latch, then the cylinder flicks out hard against its stop and rebounds a few degrees
+		_pose_part("crane", Vector3.ZERO, Vector3(0.0, 0.0, 1.32 * (_cod_ease_out((t - 0.10) / 0.10) - 0.06 * maxf(0.0, _cod_punch(t, 0.20, 0.16)))))
 		_pose_part("speed_loader", Vector3.ZERO, Vector3.ZERO, Vector3.ZERO, false)
 		_pose_part("arm_left", hand_clear_p * u, hand_clear_r * u)
 	elif t < 0.74:
 		# Sharp whip UP (fast attack, held), two ejector taps punch the brass out, then a cushioned drop
 		var whip := _cod_ease_out((t - 0.28) / 0.10) * (1.0 - smoothstep(0.62, 0.74, t))
 		var tap := maxf(0.0, _cod_punch(t, 0.42, 0.12)) + maxf(0.0, _cod_punch(t, 0.54, 0.12))
-		reload_pos_off = cant_p + Vector3(0.0, 0.028 * whip, 0.018 * whip)
-		reload_rot_off = cant_r + Vector3(0.66 * whip, 0.0, -0.12 * whip)
+		# Muzzle-up dump kept compact: steep enough for the brass to fall, low enough that the forearm stays out of the lens
+		reload_pos_off = cant_p + Vector3(0.0, 0.010 * whip, 0.024 * whip)
+		reload_rot_off = cant_r + Vector3(0.50 * whip, 0.0, -0.10 * whip)
 		_pose_part("crane", Vector3.ZERO, Vector3(0.0, 0.0, 1.32))
 		_pose_part("speed_loader", Vector3.ZERO, Vector3.ZERO, Vector3.ZERO, false)
 		_pose_part("arm_left", hand_clear_p + Vector3(-0.02 * whip, -0.02 * whip, 0.02 * whip + 0.016 * tap), hand_clear_r)
@@ -5430,8 +5670,11 @@ func _update_reload_magnum() -> void:
 		_pose_part("arm_left", (hand_load_p + Vector3(0.0, -0.04, 0.14)).lerp(Vector3.ZERO, hb), hand_load_r.lerp(Vector3.ZERO, hb))
 	var pk_seat := _cod_punch(t, 1.19, 0.28)
 	var pk_shut := _cod_punch(t, 1.62, 0.36)
+	# SpeedLoader twist torques the frame; the one-handed snap-shut flicks it back the other way
+	var tq_twist := _cod_torque(t, 1.24, 0.22)
+	var tq_shut := _cod_torque(t, 1.62, 0.34)
 	reload_pos_off += Vector3(0.0, 0.016, -0.006) * pk_seat + Vector3(-0.010, 0.006, 0.0) * pk_shut
-	reload_rot_off += Vector3(0.05, 0.0, 0.0) * pk_seat + Vector3(0.02, 0.0, 0.12) * pk_shut
+	reload_rot_off += Vector3(0.05, 0.0, 0.0) * pk_seat + Vector3(0.02, 0.0, 0.12) * pk_shut + Vector3(0.0, 0.0, -0.05) * tq_twist + Vector3(0.02, -0.05, 0.10) * tq_shut
 	if t >= 0.28 and t < 0.74:
 		var tapk := _cod_punch(t, 0.43, 0.14) + _cod_punch(t, 0.55, 0.14)
 		reload_pos_off += Vector3(0.0, 0.008, 0.0) * tapk
@@ -5460,8 +5703,9 @@ func _update_reload_hunting(delta: float) -> void:
 		var lift := _cod_ease_out((st - 0.04) / 0.10)
 		var pull := _cod_ease_out((st - 0.15) / 0.14)
 		var pk_open := _cod_punch(st, 0.28, 0.20)
+		var tq_lift := _cod_torque(st, 0.04, 0.22)
 		reload_pos_off = cant_p * u + Vector3(0.0, 0.0, 0.010) * pk_open
-		reload_rot_off = cant_r * u + Vector3(0.03, 0.0, -0.04) * pk_open
+		reload_rot_off = cant_r * u + Vector3(0.03, 0.0, -0.04) * pk_open + Vector3(0.0, 0.03, -0.06) * tq_lift
 		_pose_part("bolt", Vector3(0.0, 0.0, 0.085 * pull), Vector3(0.0, 0.0, 1.05 * lift))
 		_pose_part("feed_round", Vector3.ZERO, Vector3.ZERO, Vector3.ZERO, false)
 		_pose_part("arm_right", hand_bolt_p * lift + Vector3(0.0, 0.0, 0.085 * pull), hand_bolt_r * lift)
@@ -5513,8 +5757,10 @@ func _update_reload_hunting(delta: float) -> void:
 		var lock_u := smoothstep(0.18, 0.26, st)
 		var back := smoothstep(0.24, exit_dur, st)
 		var pk_slam := _cod_punch(st, 0.21, 0.30)
-		reload_pos_off = cant_p.lerp(Vector3.ZERO, back) + Vector3(0.0, -0.010, -0.014) * pk_slam
-		reload_rot_off = cant_r.lerp(Vector3.ZERO, back) + Vector3(-0.06, 0.0, -0.07) * pk_slam
+		var tq_lock := _cod_torque(st, 0.22, 0.30)
+		var stl := _cod_punch(st, exit_dur - 0.24, 0.24)
+		reload_pos_off = cant_p.lerp(Vector3.ZERO, back) + Vector3(0.0, -0.010, -0.014) * pk_slam + Vector3(0.0, -0.006, 0.004) * stl
+		reload_rot_off = cant_r.lerp(Vector3.ZERO, back) + Vector3(-0.06, 0.0, -0.07) * pk_slam + Vector3(0.02, -0.04, 0.08) * tq_lock + Vector3(-0.02, 0.0, 0.0) * stl
 		_pose_part("bolt", Vector3(0.0, 0.0, 0.085 * (1.0 - close_u)), Vector3(0.0, 0.0, 1.05 * (1.0 - lock_u)))
 		_pose_part("feed_round", Vector3.ZERO, Vector3.ZERO, Vector3.ZERO, false)
 		var ret := smoothstep(0.30, exit_dur, st)
@@ -5583,8 +5829,10 @@ func _update_reload_rifle() -> void:
 		# Mag-release pop (a few mm drop), then the hand strips it out with an energetic pull
 		var u := 0.12 * smoothstep(0.24, 0.29, t) + 0.88 * _cod_ease_out((t - 0.29) / 0.29)
 		var sw := sin(smoothstep(0.22, 0.62, t) * PI)
-		reload_pos_off = base_cant_p + Vector3(0.0, -0.022 * sw, 0.012 * smoothstep(0.22, 0.34, t))
-		reload_rot_off = base_cant_r + Vector3(0.06 * sw, 0.0, -0.08 * sw)
+		# Tight mag ripped free: the whole rifle tugs down and twists toward the pulling hand, then springs back
+		var tug := _cod_punch(t, 0.28, 0.30)
+		reload_pos_off = base_cant_p + Vector3(0.0, -0.022 * sw, 0.012 * smoothstep(0.22, 0.34, t)) + Vector3(0.0, -0.012, 0.004) * tug
+		reload_rot_off = base_cant_r + Vector3(0.06 * sw, 0.0, -0.08 * sw) + Vector3(-0.045, 0.02, -0.03) * tug
 		var mp := EJECT_AR * (0.25 * u)
 		_pose_part("mag", mp, Vector3(-0.22 * u, 0.0, 0.0), PIVOT_AR_MAG, t < 0.58)
 		_pose_part("arm_left", hand_mag_p + mp, hand_mag_r.lerp(hand_drop_r, u), PIVOT_AR_HAND)
@@ -5594,25 +5842,20 @@ func _update_reload_rifle() -> void:
 		var dip := sin(u * PI)
 		reload_pos_off = base_cant_p + Vector3(-0.010 * dip, -0.026 * dip, 0.012)
 		reload_rot_off = base_cant_r + Vector3(-0.05 * dip, 0.035 * dip, 0.06 * dip)
-		_pose_part("mag", EJECT_AR * 0.25, Vector3.ZERO, PIVOT_AR_MAG, false)
 		var fetch_p := hand_extract_end.lerp(hand_pouch_p, smoothstep(0.0, 0.45, u)) if u < 0.5 else hand_pouch_p.lerp(hand_mag_p + EJECT_AR * 0.24, smoothstep(0.5, 1.0, u))
+		# The fresh mag rides up out of the pouch already in the fingers (never an empty hand returning)
+		_pose_part("mag", fetch_p - hand_mag_p, Vector3(-0.22, 0.0, 0.0), PIVOT_AR_MAG, u >= 0.5)
 		_pose_part("arm_left", fetch_p, hand_drop_r, PIVOT_AR_HAND)
 	elif t < 1.40:
 		var mp := Vector3.ZERO
 		var mrot := Vector3.ZERO
-		if t < 1.12:
-			# Stage 1: tilt the feed lips up into the well
-			var u_align := _cod_ease_out((t - 0.92) / 0.18)
-			mp = EJECT_AR * lerpf(0.24, 0.085, u_align)
-			mrot = Vector3(lerpf(-0.22, -0.07, u_align), 0.0, 0.0)
-			_pose_part("arm_left", hand_mag_p + mp, hand_drop_r.lerp(hand_mag_r, u_align), PIVOT_AR_HAND)
-		else:
-			# Stage 2: hard punch-up seat
-			var u_seat := pow(smoothstep(1.12, 1.24, t), 1.4)
-			var hs := maxf(0.0, sin(smoothstep(1.20, 1.36, t) * PI))
-			mp = EJECT_AR * lerpf(0.085, 0.0, u_seat)
-			mrot = Vector3(lerpf(-0.07, 0.0, u_seat), 0.0, 0.0)
-			_pose_part("arm_left", hand_mag_p + mp + Vector3(0.0, 0.018 * hs, 0.0), hand_mag_r, PIVOT_AR_HAND)
+		# Fast travel to the magwell lip, a deliberate indexing hesitation, then an accelerating palm-slap seat at 1.19s
+		var k := _cod_index(t, 0.92, 1.05, 1.13, 1.19)
+		mp = EJECT_AR * (0.24 * (1.0 - k))
+		mrot = Vector3(-0.22 * (1.0 - k), 0.0, 0.0)
+		var hs := maxf(0.0, sin(smoothstep(1.18, 1.34, t) * PI))
+		var u_align := clampf(k / 0.72, 0.0, 1.0)
+		_pose_part("arm_left", hand_mag_p + mp + Vector3(0.0, 0.018 * hs, 0.0), hand_drop_r.lerp(hand_mag_r, u_align), PIVOT_AR_HAND)
 		reload_pos_off = base_cant_p + Vector3(0.0, 0.0, 0.012 * (1.0 - smoothstep(0.92, 1.12, t)))
 		reload_rot_off = base_cant_r
 		_pose_part("mag", mp, mrot, PIVOT_AR_MAG, true)
@@ -5620,7 +5863,8 @@ func _update_reload_rifle() -> void:
 		# Clean single bolt-catch paddle slap
 		var u := smoothstep(1.40, 1.88, t)
 		var reach := _cod_ease_out((t - 1.40) / 0.20)
-		var slap := sin(smoothstep(1.60, 1.72, t) * PI)
+		# Palm cocks back off the paddle, then a crisp ping-pong slap: explosive strike landing at 1.66s, quick rebound
+		var slap := -0.35 * smoothstep(1.52, 1.60, t) * (1.0 - smoothstep(1.60, 1.63, t)) + _cod_ease_out((t - 1.60) / 0.06) * (1.0 - smoothstep(1.68, 1.78, t))
 		reload_pos_off = base_cant_p.lerp(Vector3(-0.02, 0.03, -0.02), u)
 		reload_rot_off = base_cant_r.lerp(Vector3(0.10, 0.16, -0.22), u)
 		_pose_part("mag", Vector3.ZERO)
@@ -5640,13 +5884,17 @@ func _update_reload_rifle() -> void:
 			_pose_part("arm_left", hand_catch_p.lerp(Vector3.ZERO, u), hand_catch_r.lerp(Vector3.ZERO, u))
 		else:
 			_pose_part("arm_left", hand_mag_p.lerp(Vector3.ZERO, u), hand_mag_r.lerp(Vector3.ZERO, u), PIVOT_AR_HAND)
-	var pk_seat := _cod_punch(t, 1.22, 0.38)
+	# Seat slap: punchy upward kick plus a twist of counter-torque away from the slapping palm
+	var pk_seat := _cod_punch(t, 1.19, 0.38)
+	var tq_seat := _cod_torque(t, 1.19, 0.34)
 	reload_pos_off += Vector3(0.0, 0.030, -0.012) * pk_seat
-	reload_rot_off += Vector3(0.10, 0.0, 0.07) * pk_seat
+	reload_rot_off += Vector3(0.10, 0.0, 0.07) * pk_seat + Vector3(0.0, 0.045, -0.055) * tq_seat
 	if reload_was_empty:
+		# Bolt carrier slams home: sharp jolt and a rotational snap through the receiver
 		var pk_b := _cod_punch(t, 1.66, 0.32)
+		var tq_b := _cod_torque(t, 1.66, 0.30)
 		reload_pos_off += Vector3(0.012, -0.012, 0.004) * pk_b
-		reload_rot_off += Vector3(-0.03, 0.0, -0.08) * pk_b
+		reload_rot_off += Vector3(-0.03, 0.0, -0.08) * pk_b + Vector3(0.02, -0.05, 0.09) * tq_b
 	_reload_settle(t)
 	if t >= reload_dur:
 		is_reloading = false
@@ -6382,7 +6630,7 @@ func _melee_profile() -> Dictionary:
 
 
 func trigger_melee(heavy: bool = false) -> bool:
-	if _melee_timer > 0.08 or dead:
+	if _melee_timer > 0.08 or dead or is_grenade_throwing():
 		return false
 	_burst_remaining = 0
 	_burst_timer = 0.0
@@ -6528,7 +6776,7 @@ func trigger_shove() -> bool:
 	#   a downed body or crawler at your feet -> HEAD STOMP execution
 	#   airborne -> FLYING DROPKICK that flattens everything in a wide cone
 	#   otherwise -> a fast BOOT KICK that breaks windups and grabs and shoves the pack back
-	if _shove_cd > 0.0 or _melee_timer > 0.08 or dead or camera == null:
+	if _shove_cd > 0.0 or _melee_timer > 0.08 or dead or camera == null or is_grenade_throwing():
 		return false
 	if _melee_blocking:
 		stop_melee_block()
@@ -6925,7 +7173,7 @@ func _exit_tree() -> void:
 # --- Active guard, perfect parry and counter-attack ---
 
 func start_melee_block(from_input: bool = false) -> bool:
-	if dead or current_weapon != 3 or equipped_melee_id == "" or _melee_block_cd > 0.0 or grabbed_by != null:
+	if dead or current_weapon != 3 or equipped_melee_id == "" or _melee_block_cd > 0.0 or grabbed_by != null or is_grenade_throwing():
 		return false
 	if _melee_blocking:
 		return true
@@ -6935,12 +7183,46 @@ func start_melee_block(from_input: bool = false) -> bool:
 	_melee_charging = false
 	_melee_charge = 0.0
 	_lmb_pending = false
+	_melee_tap_buffer = 0.0
+	# A tapped RMB still sweeps through the whole perfect-parry arc before the guard may drop
+	_melee_parry_hold = PARRY_WINDOW if from_input else 0.0
+	# Weighted brace whoosh, pitched by the weapon's heft; a short view brace-in comes from _melee_guard_brace
+	var wt := _melee_weight_t()
+	_play_on(sfx_melee_aux, _sfx_guard_raise if _sfx_guard_raise else _sfx_melee_swing, lerpf(1.10, 0.86, wt) * randf_range(0.97, 1.03), -4.0 if _sfx_guard_raise else -9.0)
+	trauma = minf(1.0, trauma + 0.03 + 0.03 * wt)
 	return true
 
 
 func stop_melee_block() -> void:
 	_melee_blocking = false
 	_melee_block_from_input = false
+	_melee_parry_hold = 0.0
+
+
+## True once a running swing has nothing left to commit: the edge finished its live window (or already hit),
+## a counter has landed, or a plain boot kick connected. Wind-ups and live strikes stay committed.
+func _melee_swing_cancellable() -> bool:
+	if _melee_timer <= 0.0:
+		return true
+	if _quick_melee_active or _melee_is_gun_bash or _melee_kick_kind == "dropkick" or _melee_kick_kind == "stomp":
+		return false
+	var elapsed := _melee_dur - _melee_timer
+	return _melee_hit_done or elapsed >= _melee_win1
+
+
+## Cuts the swing's follow-through so RMB snaps straight into the guard (the strike itself already resolved).
+func _cancel_melee_swing_for_guard() -> void:
+	_melee_timer = 0.0
+	_melee_hitstop_timer = 0.0
+	_melee_hit_done = true
+	_melee_lunge_timer = 0.0
+	_melee_is_counter = false
+	_melee_is_finisher = false
+	_melee_kick_kind = ""
+	_melee_charging = false
+	_melee_charge = 0.0
+	_lmb_pending = false
+	_melee_tap_buffer = 0.0
 
 
 func _guard_faces(src: Vector3) -> bool:
@@ -6997,6 +7279,7 @@ func _melee_defend(amount: float, from_pos: Vector3) -> float:
 		_melee_counter_target = attacker
 		_restore_stamina(15.0)
 		parry_flash = 1.0
+		_melee_parry_whip = 1.0
 		damage_invuln = maxf(damage_invuln, 0.25)
 		_play_on(sfx_hit, _sfx_parry_clang, randf_range(0.97, 1.04), 0.0)
 		_play_melee_aux(_sfx_melee_wall if _sfx_melee_wall else _sfx_impact_hard, 1.35, -5.0)
@@ -7994,28 +8277,74 @@ func _instantiate_grenade_visual(g_type: String) -> Node3D:
 		glow.light_cull_mask = 0xFFFFD
 		glow.light_volumetric_fog_energy = 0.0
 		holder.add_child(glow)
+	if g_type == "molotov":
+		# The rag lit in the hand keeps burning in flight: a camera-facing flipbook flame on the rag tip
+		_ensure_fire_fx_assets()
+		if _fire_shader != null:
+			var fm := ShaderMaterial.new()
+			fm.shader = _fire_shader
+			if _fire_plume_tex:
+				fm.set_shader_parameter("fire_tex", _fire_plume_tex)
+				fm.set_shader_parameter("has_fire_tex", 1.0)
+			fm.set_shader_parameter("atlas_fps", 22.0)
+			fm.set_shader_parameter("blue_core", 0.10)
+			fm.set_shader_parameter("flame_speed", 4.4)
+			fm.set_shader_parameter("phase_seed", randf_range(0.0, 40.0))
+			fm.set_shader_parameter("intensity", 1.5)
+			fm.set_shader_parameter("smoke_mix", 0.15)
+			fm.set_shader_parameter("fade_alpha", 1.0)
+			fm.set_shader_parameter("billboard_y", 1.0)
+			fm.set_shader_parameter("jet_mode", 1.0)
+			var fq := QuadMesh.new()
+			fq.size = Vector2(0.10, 0.16)
+			fq.center_offset = Vector3(0.0, 0.05, 0.0)
+			var fl := MeshInstance3D.new()
+			fl.name = "RagFlame"
+			fl.mesh = fq
+			fl.material_override = fm
+			fl.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			fl.position = GRENADE_RAG_TIP
+			holder.add_child(fl)
 	return holder
 
 
-func throw_grenade() -> bool:
-	if dead or _grenade_cd > 0.0 or _melee_timer > 0.0 or is_reloading:
+## Instant throw: the projectile is in `_grenades` when this returns (scripted tests and AI-free callers rely on it).
+## Pass `animated = true` (or call start_grenade_throw()) for the authored first-person throw used by KEY_G.
+func throw_grenade(animated: bool = false) -> bool:
+	if animated:
+		return start_grenade_throw()
+	if dead or _grenade_cd > 0.0 or _melee_timer > 0.0 or is_reloading or is_grenade_throwing():
+		return false
+	var g_type := _pick_grenade_type()
+	if g_type == "":
+		emit_signal("status_message", "NO GRENADES LEFT")
 		return false
 	_burst_remaining = 0
 	_burst_timer = 0.0
 	if _bow_drawing:
 		cancel_bow_draw(true)
-	var g_type := equipped_grenade
+	return _release_grenade_projectile(g_type, false)
+
+
+func is_grenade_throwing() -> bool:
+	return _grenade_throw_timer >= 0.0
+
+
+## Equipped type, or the first type with stock left (switches the selection); "" when every pouch is empty.
+func _pick_grenade_type() -> String:
+	if int(grenade_counts.get(equipped_grenade, 0)) > 0:
+		return equipped_grenade
+	for cand: String in GRENADE_ORDER:
+		if int(grenade_counts.get(cand, 0)) > 0:
+			equipped_grenade = cand
+			return cand
+	return ""
+
+
+## Spawns the live world grenade. `from_hand` launches it from the viewmodel grenade in the releasing fist.
+func _release_grenade_projectile(g_type: String, from_hand: bool = true) -> bool:
 	var cnt: int = int(grenade_counts.get(g_type, 0))
-	if cnt <= 0:
-		# Auto-switch to any remaining grenade type if current is empty
-		for cand: String in GRENADE_ORDER:
-			if int(grenade_counts.get(cand, 0)) > 0:
-				equipped_grenade = cand
-				g_type = cand
-				cnt = int(grenade_counts[cand])
-				break
-	if cnt <= 0:
-		emit_signal("status_message", "NO GRENADES LEFT")
+	if cnt <= 0 or camera == null:
 		return false
 	grenade_counts[g_type] = cnt - 1
 	_grenade_cd = 0.65
@@ -8025,6 +8354,10 @@ func throw_grenade() -> bool:
 	var right := camera.global_transform.basis.x
 	var up := camera.global_transform.basis.y
 	var desired_spawn := camera.global_position + fwd * 0.45 + right * 0.14 - up * 0.08
+	var vm_model := _grenade_vm_models.get(g_type) as Node3D
+	if from_hand and vm_model != null and is_instance_valid(vm_model) and vm_model.is_inside_tree():
+		# Leaves the fist exactly where the viewmodel grenade is, nudged a hand-width forward so it clears the glove
+		desired_spawn = vm_model.global_position + fwd * 0.06
 	var space := get_world_3d().direct_space_state
 	if space:
 		var sq := PhysicsRayQueryParameters3D.create(camera.global_position, desired_spawn, 1)
@@ -8033,6 +8366,8 @@ func throw_grenade() -> bool:
 		if not shit.is_empty():
 			desired_spawn = (shit["position"] as Vector3) + (shit["normal"] as Vector3) * 0.08
 	node.global_position = desired_spawn
+	if from_hand and vm_model != null and is_instance_valid(vm_model) and vm_model.is_inside_tree():
+		node.global_basis = vm_model.global_basis.orthonormalized()
 	var vel := fwd * 13.8 + up * 3.4 + velocity * 0.35
 	_grenades.append({
 		"node": node,
@@ -8043,11 +8378,487 @@ func throw_grenade() -> bool:
 	})
 	recoil_vel.y += 0.06
 	trauma = minf(1.0, trauma + 0.08)
-	if sfx_misc and _sfx_melee_swing:
+	if not from_hand and sfx_misc and _sfx_melee_swing:
 		sfx_misc.stream = _sfx_melee_swing
 		sfx_misc.pitch_scale = 1.18
 		sfx_misc.play()
 	return true
+
+
+## KEY_G: the authored first-person throw. The grenade is spent only when it leaves the hand at 0.45 s,
+## so a throw cut short by a weapon swap, death or restart never costs a grenade.
+func start_grenade_throw() -> bool:
+	if dead or camera == null or is_grenade_throwing() or _grenade_cd > 0.0 or _melee_timer > 0.0 or grabbed_by != null:
+		return false
+	var g_type := _pick_grenade_type()
+	if g_type == "":
+		emit_signal("status_message", "NO GRENADES LEFT")
+		return false
+	_build_grenade_viewmodel_rig()
+	if not is_instance_valid(_grenade_vm_root):
+		# No viewmodel available (rigs not built yet): fall back to the instant throw
+		return throw_grenade(false)
+	_burst_remaining = 0
+	_burst_timer = 0.0
+	if _bow_drawing:
+		cancel_bow_draw(true)
+	if is_reloading:
+		# Throwing interrupts the reload exactly like a melee strike does (nothing is committed)
+		is_reloading = false
+		reload_cancel_req = false
+		_shotgun_fire_on_cancel = false
+		_reset_weapon_parts()
+	if _melee_blocking:
+		stop_melee_block()
+	_melee_charging = false
+	_melee_charge = 0.0
+	_lmb_pending = false
+	_melee_tap_buffer = 0.0
+	_melee_parry_hold = 0.0
+	_fire_buffer_timer = 0.0
+	is_ads = false
+	_grenade_throw_type = g_type
+	_grenade_throw_timer = 0.0
+	_grenade_throw_flags = 0
+	_grenade_flare = 0.0
+	fire_cd = maxf(fire_cd, GRENADE_THROW_DUR - 0.06)
+	for k in _grenade_vm_models.keys():
+		var mn := _grenade_vm_models[k] as Node3D
+		if is_instance_valid(mn):
+			mn.visible = (str(k) == g_type)
+	if is_instance_valid(_grenade_vm_flame):
+		_grenade_vm_flame.visible = false
+	if is_instance_valid(_grenade_vm_light):
+		_grenade_vm_light.visible = false
+		_grenade_vm_light.light_energy = 0.0
+	if _grenade_vm_shock_mat:
+		_grenade_vm_shock_mat.set_shader_parameter("glow", 0.0)
+	if is_instance_valid(_grenade_vm_arm_l):
+		_grenade_vm_arm_l.visible = false
+	return true
+
+
+func _cancel_grenade_throw() -> void:
+	_grenade_throw_timer = -1.0
+	_grenade_throw_type = ""
+	_grenade_throw_flags = 0
+	_grenade_flare = 0.0
+	_grenade_cam_p = 0.0
+	_grenade_cam_r = 0.0
+	if is_instance_valid(_grenade_vm_root):
+		_grenade_vm_root.visible = false
+	if is_instance_valid(_grenade_vm_light):
+		_grenade_vm_light.visible = false
+	if weapon_rig_holder and not weapon_rig_holder.visible and not (current_weapon == 7 and sniper_scope_alpha >= 0.92):
+		weapon_rig_holder.visible = true
+
+
+## Simulation clock of the throw (physics tick): fires the left-hand action, the release and the end of the throw.
+func _update_grenade_throw(delta: float) -> void:
+	if _grenade_throw_timer < 0.0:
+		return
+	if dead or not is_instance_valid(_grenade_vm_root):
+		_cancel_grenade_throw()
+		return
+	_grenade_throw_timer += delta
+	var t := _grenade_throw_timer
+	var g_type := _grenade_throw_type
+	var act_t := float(GRENADE_ACTION_T.get(g_type, 0.24))
+	# Foley lead-ins: the pin scrape / lighter lid start a beat before the action peak
+	var lead := 0.02 if g_type == "frag" else (0.06 if g_type == "molotov" else 0.0)
+	if (_grenade_throw_flags & 1) == 0 and t >= act_t - lead:
+		_grenade_throw_flags |= 1
+		if g_type == "frag":
+			_play_on(sfx_misc, _sfx_grenade_pin if _sfx_grenade_pin else _sfx_shell_in, randf_range(0.97, 1.04), -1.0)
+		elif g_type == "molotov":
+			_play_on(sfx_misc, _sfx_molotov_ignite if _sfx_molotov_ignite else _sfx_flashlight_click, randf_range(0.97, 1.03), -1.5)
+		else:
+			_play_on(sfx_misc, _sfx_shock_arm if _sfx_shock_arm else _sfx_bolt, randf_range(0.98, 1.03), -3.0)
+	if (_grenade_throw_flags & 2) == 0 and t >= act_t:
+		_grenade_throw_flags |= 2
+		# Small reactive jolt through the grenade hand as the pin rips out / the rag catches / the collar clicks
+		_reload_cam_kick(0.004, -0.006 if g_type == "frag" else 0.004, 0.002, 0.02)
+	if (_grenade_throw_flags & 4) == 0 and t >= 0.38:
+		_grenade_throw_flags |= 4
+		_play_on(sfx_melee_aux, _sfx_grenade_throw if _sfx_grenade_throw else _sfx_melee_swing, randf_range(0.95, 1.05), -2.0)
+	if (_grenade_throw_flags & 8) == 0 and t >= GRENADE_RELEASE_T:
+		_grenade_throw_flags |= 8
+		if not _release_grenade_projectile(g_type, true):
+			emit_signal("status_message", "NO GRENADES LEFT")
+		var vm_model := _grenade_vm_models.get(g_type) as Node3D
+		if is_instance_valid(vm_model):
+			vm_model.visible = false
+		if is_instance_valid(_grenade_vm_flame):
+			_grenade_vm_flame.visible = false
+		if is_instance_valid(_grenade_vm_light):
+			_grenade_vm_light.visible = false
+		# Follow-through: the whole view pitches down and rolls with the arm
+		hit_pitch_kick -= 0.035
+		hit_roll_kick += 0.045
+		recoil_z += 0.012
+		trauma = minf(1.0, trauma + 0.06)
+	if t >= GRENADE_THROW_DUR:
+		_cancel_grenade_throw()
+
+
+## Interpolated render-time position on the throw timeline (smooth above the 60 Hz physics rate); -1 when idle.
+func _grenade_vis_time() -> float:
+	if _grenade_throw_timer < 0.0:
+		return -1.0
+	var tick := 1.0 / maxf(float(Engine.physics_ticks_per_second), 1.0)
+	return minf(_grenade_throw_timer + Engine.get_physics_interpolation_fraction() * tick, GRENADE_THROW_DUR)
+
+
+## 0 -> 1: how far the held weapon is stowed out of frame (with a cushioned overshoot on the way back up).
+func _grenade_stow_amount(t: float) -> float:
+	if t < 0.0:
+		return 0.0
+	if t < 0.12:
+		return _cod_ease_out(t / 0.12)
+	if t < 0.52:
+		return 1.0
+	return 1.0 - _cod_spring_over((t - 0.52) / 0.24)
+
+
+func _grenade_hides_weapon(t: float) -> bool:
+	return t >= 0.115 and t < 0.525
+
+
+## Camera beats of the throw: lean into the wind-up, then pitch & roll through the whip.
+func _grenade_camera_offsets(t: float) -> void:
+	_grenade_cam_p = 0.0
+	_grenade_cam_r = 0.0
+	if t < 0.0:
+		return
+	var cock := _cod_ease_out((t - 0.36) / 0.07) * (1.0 - smoothstep(0.43, 0.48, t))
+	var whip := sin(clampf((t - 0.43) / 0.16, 0.0, 1.0) * PI) * (1.0 - smoothstep(0.62, 0.74, t))
+	var settle := _cod_punch(t, 0.52, 0.24)
+	_grenade_cam_p = 0.020 * cock - 0.030 * whip + 0.006 * settle
+	_grenade_cam_r = -0.030 * cock + 0.038 * whip
+
+
+func _build_grenade_viewmodel_rig() -> void:
+	if is_instance_valid(_grenade_vm_root) or weapon_pivot == null or _w_parts_by_idx.size() <= 1:
+		return
+	_grenade_vm_root = Node3D.new()
+	_grenade_vm_root.name = "GrenadeThrowRig"
+	_grenade_vm_root.visible = false
+	weapon_pivot.add_child(_grenade_vm_root)
+	# Gloved hands: the same field-glove M16A2 arm meshes every firearm uses (layer 2, no shadows, island-stripped cuff)
+	var arms := {}
+	_clone_tactical_arms(1, _grenade_vm_root, arms, Vector3.ZERO, Vector3.ZERO, GRENADE_ARM_R_POS, GRENADE_ARM_R_ROT, true, true)
+	if arms.has("arm_right") and not (arms["arm_right"] as Array).is_empty():
+		_grenade_vm_arm_r = arms["arm_right"][0] as Node3D
+		_grenade_vm_arm_r.name = "GrenadeArmRight"
+	if arms.has("arm_left") and not (arms["arm_left"] as Array).is_empty():
+		_grenade_vm_arm_l = arms["arm_left"][0] as Node3D
+		_grenade_vm_arm_l.name = "GrenadeArmLeft"
+		_grenade_vm_arm_l.visible = false
+	var hand: Node3D = _grenade_vm_arm_r if is_instance_valid(_grenade_vm_arm_r) else _grenade_vm_root
+	var glb_map := {
+		"frag": "res://assets/models/weapon_grenade_frag.glb",
+		"molotov": "res://assets/models/weapon_grenade_molotov.glb",
+		"shock": "res://assets/models/weapon_grenade_shock.glb",
+	}
+	for g_type: String in GRENADE_ORDER:
+		var path := str(glb_map[g_type])
+		if not ResourceLoader.exists(path):
+			continue
+		if not _grenade_scene_cache.has(path):
+			_grenade_scene_cache[path] = load(path)
+		var pk := _grenade_scene_cache[path] as PackedScene
+		if pk == null:
+			continue
+		var seat := Node3D.new()
+		seat.name = "Grenade_%s" % g_type
+		var spec: Array = GRENADE_IN_FIST[g_type]
+		seat.position = spec[0]
+		seat.rotation = spec[1]
+		seat.visible = false
+		var inst := pk.instantiate()
+		_prep_viewmodel_node(inst)
+		seat.add_child(inst)
+		hand.add_child(seat)
+		_grenade_vm_models[g_type] = seat
+		if g_type == "molotov":
+			_build_grenade_rag_flame(seat)
+		elif g_type == "shock":
+			_build_grenade_shock_band(inst)
+	_grenade_vm_light = OmniLight3D.new()
+	_grenade_vm_light.name = "GrenadeHandGlow"
+	_grenade_vm_light.light_energy = 0.0
+	_grenade_vm_light.omni_range = 1.3
+	_grenade_vm_light.omni_attenuation = 1.4
+	_grenade_vm_light.shadow_enabled = false
+	_grenade_vm_light.light_volumetric_fog_energy = 0.0
+	_grenade_vm_light.light_bake_mode = Light3D.BAKE_DISABLED
+	_grenade_vm_light.visible = false
+	hand.add_child(_grenade_vm_light)
+
+
+func _build_grenade_rag_flame(seat: Node3D) -> void:
+	_ensure_fire_fx_assets()
+	if _fire_shader == null:
+		return
+	_grenade_vm_flame_mat = ShaderMaterial.new()
+	_grenade_vm_flame_mat.shader = _fire_shader
+	if _fire_plume_tex:
+		_grenade_vm_flame_mat.set_shader_parameter("fire_tex", _fire_plume_tex)
+		_grenade_vm_flame_mat.set_shader_parameter("has_fire_tex", 1.0)
+	_grenade_vm_flame_mat.set_shader_parameter("atlas_fps", 22.0)
+	_grenade_vm_flame_mat.set_shader_parameter("blue_core", 0.10)
+	_grenade_vm_flame_mat.set_shader_parameter("flame_speed", 4.4)
+	_grenade_vm_flame_mat.set_shader_parameter("phase_seed", randf_range(0.0, 40.0))
+	_grenade_vm_flame_mat.set_shader_parameter("intensity", 1.4)
+	_grenade_vm_flame_mat.set_shader_parameter("smoke_mix", 0.12)
+	_grenade_vm_flame_mat.set_shader_parameter("fade_alpha", 1.0)
+	# Cylindrical Y billboard: the flame always licks straight up, however hard the bottle is tipped or whipped
+	_grenade_vm_flame_mat.set_shader_parameter("billboard_y", 1.0)
+	_grenade_vm_flame_mat.set_shader_parameter("jet_mode", 0.0)
+	# Viewmodel quad (layer 2) rooted on the rag tip: a fist-sized burning rag, never camera-clipped
+	var qm := QuadMesh.new()
+	qm.size = Vector2(0.070, 0.110)
+	qm.center_offset = Vector3(0.0, 0.042, 0.0)
+	_grenade_vm_flame = MeshInstance3D.new()
+	_grenade_vm_flame.name = "RagFlame"
+	_grenade_vm_flame.mesh = qm
+	_grenade_vm_flame.material_override = _grenade_vm_flame_mat
+	_grenade_vm_flame.layers = 2
+	_grenade_vm_flame.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_grenade_vm_flame.position = GRENADE_RAG_TIP
+	_grenade_vm_flame.visible = false
+	seat.add_child(_grenade_vm_flame)
+
+
+const _SHOCK_BAND_SHADER_CODE := """
+shader_type spatial;
+render_mode blend_add, depth_draw_never, unshaded, cull_back, shadows_disabled, fog_disabled;
+// Cyan capacitor arc ring painted onto the real shock-grenade mesh: a height band along the grenade axis
+uniform vec3 axis_origin = vec3(0.0);
+uniform vec3 axis_dir = vec3(0.0, 1.0, 0.0);
+uniform float band_h = 0.038;
+uniform float band_w = 0.0032;
+uniform float glow = 0.0;
+uniform float t_anim = 0.0;
+uniform vec4 glow_color : source_color = vec4(0.30, 0.86, 1.0, 1.0);
+varying vec3 v_world;
+void vertex() {
+	v_world = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+}
+void fragment() {
+	vec3 rel = v_world - axis_origin;
+	float h = dot(rel, axis_dir);
+	vec3 radial = rel - axis_dir * h;
+	float ang = atan(radial.z, radial.x);
+	float d = abs(h - band_h);
+	float core = 1.0 - smoothstep(band_w * 0.30, band_w, d);
+	float halo = (1.0 - smoothstep(band_w, band_w * 2.6, d)) * 0.18;
+	// Arc crawl: brighter segments race around the collar
+	float crawl = 0.70 + 0.30 * sin(ang * 6.0 + t_anim * 21.0) * sin(ang * 3.0 - t_anim * 13.0);
+	ALBEDO = glow_color.rgb * (core * crawl + halo) * glow;
+}
+"""
+
+
+func _build_grenade_shock_band(inst: Node) -> void:
+	var sh := Shader.new()
+	sh.code = _SHOCK_BAND_SHADER_CODE
+	_grenade_vm_shock_mat = ShaderMaterial.new()
+	_grenade_vm_shock_mat.shader = sh
+	_grenade_vm_shock_mat.set_shader_parameter("band_h", GRENADE_SHOCK_BAND_H)
+	_grenade_vm_shock_mat.set_shader_parameter("glow", 0.0)
+	for mn in inst.find_children("*", "MeshInstance3D", true, false):
+		(mn as MeshInstance3D).material_overlay = _grenade_vm_shock_mat
+
+
+## Places the left gloved hand so the centre of its closed grip (LEFT_PALM_GRIP) lands on `palm_at`.
+func _pose_grenade_left_hand(palm_at: Vector3, rot: Vector3) -> void:
+	if not is_instance_valid(_grenade_vm_arm_l):
+		return
+	var b := Basis.from_euler(rot)
+	_grenade_vm_arm_l.transform = Transform3D(b, palm_at - b * LEFT_PALM_GRIP)
+
+
+## Render-time pose of the whole throw: weapon visibility, the rising grenade hand, the left-hand action,
+## the wind-up and whip, plus the live rag flame / arc ring. Runs after weapon_pivot is final for the frame.
+func _update_grenade_vm_pose(t: float, delta: float) -> void:
+	if not is_instance_valid(_grenade_vm_root):
+		return
+	if t < 0.0:
+		if _grenade_vm_root.visible:
+			_grenade_vm_root.visible = false
+		return
+	var hide_w := _grenade_hides_weapon(t)
+	if weapon_rig_holder:
+		weapon_rig_holder.visible = not hide_w and not (current_weapon == 7 and sniper_scope_alpha >= 0.92)
+	if hide_w:
+		if is_instance_valid(holo_quad):
+			holo_quad.visible = false
+		if is_instance_valid(optic_hood):
+			optic_hood.visible = false
+		if is_instance_valid(_flamer_pilot_node):
+			_flamer_pilot_node.visible = false
+	var rig_vis := t >= 0.115 and t < 0.525
+	_grenade_vm_root.visible = rig_vis
+	if not rig_vis:
+		return
+	var g_type := _grenade_throw_type
+	var t_now := Time.get_ticks_msec() * 0.001
+	# --- Whole-rig motion, in weapon_clearance space ---
+	var rise := _cod_spring_over((t - 0.12) / 0.17)
+	var p := Vector3(0.060, -0.250, 0.070) * (1.0 - rise)
+	var r := Vector3(-0.60, 0.10, -0.30) * (1.0 - rise)
+	# Living hand: subtle breathing drift while the left hand works
+	var breathe := smoothstep(0.20, 0.30, t) * (1.0 - smoothstep(0.34, 0.40, t))
+	p += Vector3(sin(t_now * 5.1) * 0.0018, sin(t_now * 3.7 + 0.6) * 0.0022, 0.0) * breathe
+	var act_t := float(GRENADE_ACTION_T.get(g_type, 0.24))
+	var pk_act := _cod_punch(t, act_t, 0.20)
+	if g_type == "frag":
+		# Pin rips out to the left: the grenade fist recoils right & rolls against the pull
+		p += Vector3(0.010, -0.004, 0.004) * pk_act
+		r += Vector3(0.02, 0.05, -0.08) * pk_act
+	elif g_type == "molotov":
+		# Neck tips in toward the lighter, then the bottle rocks back as the rag catches
+		var lean := smoothstep(0.15, 0.21, t) * (1.0 - smoothstep(0.27, 0.36, t))
+		r += Vector3(0.0, 0.0, 0.16) * lean + Vector3(0.05, 0.0, -0.04) * pk_act
+		p += Vector3(-0.010, 0.006, 0.0) * lean
+	else:
+		# Collar twist: the fist counter-rotates against the left-hand twist, then the tap knocks it back
+		var twist := smoothstep(0.17, 0.23, t) * (1.0 - smoothstep(0.26, 0.34, t))
+		r += Vector3(0.0, -0.14, 0.05) * twist + Vector3(0.03, 0.0, 0.0) * pk_act
+	# Wind-up (cock up-right & back), whip (forward-left & down), follow-through out of frame
+	var cock := _cod_ease_out((t - 0.38) / 0.05)
+	var whip := 0.0
+	if t >= 0.43:
+		var wu := clampf((t - 0.43) / 0.032, 0.0, 1.0)
+		whip = wu * wu * (3.0 - 2.0 * wu)
+	var follow := pow(clampf((t - 0.462) / 0.055, 0.0, 1.0), 1.3)
+	# The forearm trails the fist toward the lower right, so the whip stays on the right half and drives forward/down:
+	# swinging the fist across to the left would lay the whole sleeve across the lens
+	var cock_p := Vector3(0.050, 0.080, 0.070)
+	var cock_r := Vector3(0.55, -0.22, -0.40)
+	var whip_p := Vector3(-0.050, -0.020, -0.100)
+	var whip_r := Vector3(-0.22, 0.10, 0.16)
+	var out_p := Vector3(-0.070, -0.300, -0.040)
+	var out_r := Vector3(-0.95, 0.15, 0.28)
+	var wp := Vector3.ZERO
+	var wr := Vector3.ZERO
+	if t >= 0.38:
+		wp = cock_p * cock
+		wr = cock_r * cock
+		if t >= 0.43:
+			wp = cock_p.lerp(whip_p, whip)
+			wr = cock_r.lerp(whip_r, whip)
+		if t >= 0.462:
+			wp = whip_p.lerp(out_p, follow)
+			wr = whip_r.lerp(out_r, follow)
+	p += wp
+	r += wr
+	var desired := Transform3D(Basis.from_euler(GRENADE_HOLD_ROT + r), GRENADE_HOLD_POS + p)
+	# Child of weapon_pivot (per the rig contract) but held in camera space: cancel the stowing pivot
+	_grenade_vm_root.transform = weapon_pivot.transform.affine_inverse() * desired
+	# --- Left hand: per-grenade authored action ---
+	_pose_grenade_left_action(t, g_type, act_t)
+	# --- Live effects on the grenade itself ---
+	var model := _grenade_vm_models.get(g_type) as Node3D
+	var released := t >= GRENADE_RELEASE_T
+	if is_instance_valid(model):
+		model.visible = not released
+	var lit := false
+	if g_type == "molotov":
+		lit = t >= act_t and not released
+		var flare_goal := 1.0 if lit else 0.0
+		# Ignition flares hot, then settles into a steady flickering burn
+		if lit and t < act_t + 0.10:
+			flare_goal = 1.75
+		_grenade_flare = move_toward(_grenade_flare, flare_goal, delta * (16.0 if lit else 8.0))
+		if is_instance_valid(_grenade_vm_flame):
+			_grenade_vm_flame.visible = lit
+			if lit:
+				var flick := 1.0 + 0.10 * sin(t_now * 24.0) + 0.07 * sin(t_now * 39.0 + 1.1) + randf_range(-0.04, 0.04)
+				var sc := clampf(_grenade_flare, 0.0, 2.0) * flick
+				_grenade_vm_flame.scale = Vector3(lerpf(0.6, 1.0, minf(sc, 1.0)) * (0.9 + 0.1 * sc), sc, lerpf(0.6, 1.0, minf(sc, 1.0)))
+				if _grenade_vm_flame_mat:
+					_grenade_vm_flame_mat.set_shader_parameter("intensity", lerpf(1.2, 2.2, clampf(_grenade_flare - 0.5, 0.0, 1.0)) * flick)
+		if is_instance_valid(_grenade_vm_light):
+			_grenade_vm_light.visible = lit
+			_grenade_vm_light.light_color = Color(1.0, 0.52, 0.16)
+			_grenade_vm_light.omni_range = 1.3
+			_grenade_vm_light.light_energy = 0.24 * _grenade_flare * (1.0 + 0.12 * sin(t_now * 27.0))
+			if is_instance_valid(_grenade_vm_flame):
+				_grenade_vm_light.position = _grenade_vm_flame.position + model.position + Vector3(0.0, 0.05, 0.0) if is_instance_valid(model) else Vector3.ZERO
+	elif g_type == "shock":
+		lit = t >= act_t and not released
+		var goal := 0.0
+		if lit:
+			goal = 1.5 if t < act_t + 0.08 else 0.75 + 0.22 * sin(t_now * 18.0)
+		elif t >= act_t - 0.05 and not released:
+			goal = 0.20
+		_grenade_flare = move_toward(_grenade_flare, goal, delta * 22.0)
+		if _grenade_vm_shock_mat and is_instance_valid(model):
+			var gb := model.global_basis.orthonormalized()
+			_grenade_vm_shock_mat.set_shader_parameter("axis_origin", model.global_position)
+			_grenade_vm_shock_mat.set_shader_parameter("axis_dir", gb.y)
+			_grenade_vm_shock_mat.set_shader_parameter("glow", _grenade_flare)
+			_grenade_vm_shock_mat.set_shader_parameter("t_anim", t_now)
+		if is_instance_valid(_grenade_vm_light):
+			_grenade_vm_light.visible = _grenade_flare > 0.05 and not released
+			_grenade_vm_light.light_color = Color(0.30, 0.82, 1.0)
+			# Tight, faint spill: the arc lights its own collar and a hint of the fingertips, never tints the whole glove
+			_grenade_vm_light.omni_range = 0.42
+			_grenade_vm_light.light_energy = 0.018 * _grenade_flare
+			if is_instance_valid(model):
+				_grenade_vm_light.position = model.position + model.basis * Vector3(0.0, GRENADE_SHOCK_BAND_H, 0.0)
+	elif is_instance_valid(_grenade_vm_light):
+		_grenade_vm_light.visible = false
+
+
+func _pose_grenade_left_action(t: float, g_type: String, act_t: float) -> void:
+	if not is_instance_valid(_grenade_vm_arm_l) or not is_instance_valid(_grenade_vm_arm_r):
+		return
+	var model := _grenade_vm_models.get(g_type) as Node3D
+	if model == null or not is_instance_valid(model):
+		_grenade_vm_arm_l.visible = false
+		return
+	var spec: Array = GRENADE_IN_FIST.get(g_type, GRENADE_IN_FIST["frag"])
+	# Work point on the grenade (pin ring / rag / collar) in throw-rig space: the left palm tracks it exactly
+	var work: Vector3 = _grenade_vm_arm_r.transform * (model.transform * (spec[2] as Vector3))
+	var reach_t0 := act_t - 0.085
+	var vis := t >= reach_t0 - 0.03 and t < 0.40
+	_grenade_vm_arm_l.visible = vis
+	if not vis:
+		return
+	# Off-screen low-left start, palm on the work point, then the authored pull / flick / twist and drop away
+	var rest_rot := LEFT_GRENADE_ROT
+	var hidden_p := work + Vector3(-0.080, -0.220, 0.080)
+	var reach := _cod_spring_over((t - (reach_t0 - 0.03)) / 0.10)
+	var at_p := work + LEFT_GRENADE_GRIP_OFF
+	var palm := hidden_p.lerp(at_p, reach)
+	var rot := rest_rot + Vector3(0.30, 0.0, 0.20) * (1.0 - reach)
+	var away := 0.0
+	if g_type == "frag":
+		# Hold on the ring a beat, then rip it outward-left; the hand carries the pin away and drops out of frame
+		var yank := _cod_ease_out((t - act_t) / 0.055)
+		palm += Vector3(-0.085, -0.010, 0.030) * yank
+		rot += Vector3(0.10, 0.25, 0.30) * yank
+		away = smoothstep(act_t + 0.07, 0.38, t)
+		palm += Vector3(-0.040, -0.200, 0.070) * away
+	elif g_type == "molotov":
+		# Lighter thumb-flick at the rag: a quick upward snap, then the hand pulls back down-left
+		var flick := maxf(0.0, _cod_punch(t, act_t - 0.02, 0.12))
+		palm += Vector3(0.004, 0.018, -0.004) * flick
+		rot += Vector3(0.0, 0.0, -0.18) * flick
+		away = smoothstep(act_t + 0.06, 0.37, t)
+		palm += Vector3(-0.070, -0.200, 0.070) * away
+	else:
+		# Twist the charge collar a quarter turn, then a sharp arming tap
+		var twist := _cod_ease_out((t - (act_t - 0.04)) / 0.05)
+		rot += Vector3(0.0, 0.0, -0.45) * twist
+		var tap := maxf(0.0, _cod_punch(t, act_t, 0.10))
+		palm += Vector3(0.006, -0.006, 0.0) * tap
+		away = smoothstep(act_t + 0.06, 0.37, t)
+		palm += Vector3(-0.070, -0.200, 0.070) * away
+	_pose_grenade_left_hand(palm, rot)
 
 
 func _project_to_floor(pos: Vector3) -> Vector3:
@@ -8325,7 +9136,7 @@ func _update_flamethrower_audio_and_pilot(delta: float) -> void:
 			if sfx_flame_loop.volume_db <= -33.9:
 				sfx_flame_loop.stop()
 	if is_instance_valid(_flamer_pilot_node):
-		var show_p := current_weapon == 16 and not is_reloading and not _quick_melee_active and ammo_in_mag[16] > 0 and not dead
+		var show_p := current_weapon == 16 and not is_reloading and not _quick_melee_active and ammo_in_mag[16] > 0 and not dead and not _grenade_hides_weapon(_grenade_throw_timer)
 		_flamer_pilot_node.visible = show_p
 		_flamer_flare = move_toward(_flamer_flare, 1.0 if (firing and show_p) else 0.0, delta * (14.0 if firing else 5.0))
 		if show_p:
@@ -9605,6 +10416,11 @@ func heal_full(reset_unlocks: bool = false) -> void:
 		if is_instance_valid(g.get("node")):
 			(g["node"] as Node).queue_free()
 	_grenades.clear()
+	_cancel_grenade_throw()
+	_grenade_cd = 0.0
+	_melee_parry_hold = 0.0
+	_melee_parry_whip = 0.0
+	_melee_guard_brace = 0.0
 	for h: Dictionary in _hazards:
 		if is_instance_valid(h.get("node")):
 			(h["node"] as Node).queue_free()

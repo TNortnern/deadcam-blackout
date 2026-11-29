@@ -353,10 +353,12 @@ func _settle_later(body: RigidBody3D, after: float) -> void:
 	tw.tween_callback(_freeze_body.bind(body))
 
 
-func _freeze_body(body: RigidBody3D) -> void:
-	if is_instance_valid(body):
-		body.freeze_mode = RigidBody3D.FREEZE_MODE_STATIC
-		body.freeze = true
+## Untyped on purpose: the piece may already be freed (prop reset / cleanup) when the tween fires, and a freed
+## object cannot be converted to a typed RigidBody3D argument.
+func _freeze_body(body) -> void:
+	if is_instance_valid(body) and body is RigidBody3D:
+		(body as RigidBody3D).freeze_mode = RigidBody3D.FREEZE_MODE_STATIC
+		(body as RigidBody3D).freeze = true
 
 
 func _spawn_glass_burst(c: Vector3, dir: Vector3, scale_mult: float) -> void:

@@ -7,6 +7,7 @@ const QUALITY_NAMES := ["PERFORMANCE", "HIGH", "ULTRA"]
 const UPSCALER_NAMES := ["AUTO", "METALFX TEMPORAL", "METALFX SPATIAL", "NATIVE 100%"]
 const RES_SCALE_VALS := [-1.0, 0.70, 0.78, 0.85, 0.92, 1.00]
 const RES_SCALE_NAMES := ["AUTO", "70%", "78%", "85%", "92%", "100%"]
+const FeedbackManagerScript := preload("res://scripts/feedback_manager.gd")
 
 var render_vp: SubViewport
 var world: WorldBuilder
@@ -38,6 +39,9 @@ var power_restored: bool = false
 
 var _active_attackers: Array[ZombieAI] = []
 var _recent_spawns: Array[int] = []
+var feedback: FeedbackManagerScript = null
+var _fb_open_on_finish: bool = true
+var _wave_intro_done: Dictionary = {}
 static var _spawn_cue_streams: Array[AudioStream] = []
 
 
@@ -222,7 +226,7 @@ func _on_hud_graphics_action(key: String) -> void:
 func _is_any_overlay_open() -> bool:
 	if hud == null:
 		return false
-	return (hud.settings_panel != null and hud.settings_panel.visible) or (hud.inventory_panel != null and hud.inventory_panel.visible) or (hud.dev_panel != null and hud.dev_panel.visible)
+	return (hud.settings_panel != null and hud.settings_panel.visible) or (hud.inventory_panel != null and hud.inventory_panel.visible) or (hud.dev_panel != null and hud.dev_panel.visible) or (hud.feedback_panel != null and hud.feedback_panel.visible)
 
 
 func _open_overlay(which: String) -> void:
@@ -234,6 +238,10 @@ func _open_overlay(which: String) -> void:
 		hud.inventory_panel.visible = (which == "inventory")
 	if hud.dev_panel:
 		hud.dev_panel.visible = (which == "dev")
+	if hud.feedback_panel:
+		hud.feedback_panel.visible = (which == "feedback")
+	if which == "feedback":
+		_refresh_feedback_ui()
 	if which == "settings":
 		_sync_hud_graphics_state()
 		_apply_options()
@@ -265,6 +273,8 @@ func _close_all_overlays() -> void:
 			hud.inventory_panel.visible = false
 		if hud.dev_panel:
 			hud.dev_panel.visible = false
+		if hud.feedback_panel:
+			hud.feedback_panel.visible = false
 	get_tree().paused = false
 	if game_active and player and not player.dead and (hud == null or not hud.title_panel.visible):
 		player.input_enabled = true
@@ -376,7 +386,7 @@ func _on_dev_action(action: String, arg: Variant) -> void:
 			_start_wave(wave + 1)
 			if hud:
 				hud.show_toast("DEV: SKIPPED TO WAVE %02d" % wave)
-		"spawn_zombie", "spawn_bruiser", "spawn_exploder", "spawn_crawler", "spawn_spitter", "spawn_screamer", "spawn_runner":
+		"spawn_zombie", "spawn_bruiser", "spawn_exploder", "spawn_crawler", "spawn_spitter", "spawn_screamer", "spawn_runner", "spawn_butcher", "spawn_siege_brute":
 			var fwd_s := -player.global_transform.basis.z
 			var req_d := 6.5 if action == "spawn_crawler" else 8.0
 			var spos_s := player.global_position + fwd_s * req_d
@@ -396,13 +406,15 @@ func _on_dev_action(action: String, arg: Variant) -> void:
 			elif action == "spawn_spitter": sv = ZombieAI.Variant.SPITTER
 			elif action == "spawn_screamer": sv = ZombieAI.Variant.SCREAMER
 			elif action == "spawn_runner": sv = ZombieAI.Variant.RUNNER
+			elif action == "spawn_butcher": sv = ZombieAI.Variant.BUTCHER
+			elif action == "spawn_siege_brute": sv = ZombieAI.Variant.SIEGE_BRUTE
 			var zs := spawn_zombie_at(spos_s, sv, player.yaw + PI, action != "spawn_crawler")
 			if action == "spawn_crawler":
 				zs.crippled_side = -1
 				zs._dismember_zone("LEG_L", spos_s + Vector3(0, 0.4, 0), -fwd_s)
 				zs.enter_crawler()
 			if hud:
-				var lbl_map := {"spawn_zombie": "ZOMBIE", "spawn_bruiser": "RIOT BRUISER", "spawn_exploder": "BLOATER (HEADSHOT DEFUSES)", "spawn_crawler": "CRAWLER", "spawn_spitter": "SPITTER", "spawn_screamer": "SCREAMER", "spawn_runner": "RUNNER"}
+				var lbl_map := {"spawn_zombie": "ZOMBIE", "spawn_bruiser": "RIOT BRUISER", "spawn_exploder": "BLOATER (HEADSHOT DEFUSES)", "spawn_crawler": "CRAWLER", "spawn_spitter": "SPITTER", "spawn_screamer": "SCREAMER", "spawn_runner": "RUNNER", "spawn_butcher": "BUTCHER", "spawn_siege_brute": "SIEGE BRUTE"}
 				hud.show_toast("DEV: SPAWNED %s AHEAD" % lbl_map[action])
 		"toggle_daylight":
 			if world:
@@ -556,6 +568,7 @@ func start_game() -> void:
 	if hud.settings_panel: hud.settings_panel.visible = false
 	if hud.inventory_panel: hud.inventory_panel.visible = false
 	if hud.dev_panel: hud.dev_panel.visible = false
+	if hud.feedback_panel: hud.feedback_panel.visible = false
 	player.input_enabled = true
 	Input.set_mouse_mode(Input.MOUSE_MODE_CAPTURED)
 	run_time = 0.0
@@ -591,6 +604,7 @@ func start_game_daylight() -> void:
 	if hud.settings_panel: hud.settings_panel.visible = false
 	if hud.inventory_panel: hud.inventory_panel.visible = false
 	if hud.dev_panel: hud.dev_panel.visible = false
+	if hud.feedback_panel: hud.feedback_panel.visible = false
 	player.input_enabled = true
 	Input.set_mouse_mode(Input.MOUSE_MODE_CAPTURED)
 	run_time = 0.0
@@ -624,6 +638,11 @@ func _unhandled_input(event: InputEvent) -> void:
 	var inv_open := (hud != null and hud.inventory_panel != null and hud.inventory_panel.visible)
 	var dev_open := (hud != null and hud.dev_panel != null and hud.dev_panel.visible)
 	if event is InputEventKey and event.pressed and not event.echo:
+		if feedback and feedback.is_recording() and (event.physical_keycode == KEY_F9 or event.physical_keycode == KEY_ESCAPE):
+			# F9 / ESC end a live feedback recording and reopen the report with the clip attached
+			_fb_open_on_finish = true
+			feedback.stop_live_recording(false)
+			return
 		if event.physical_keycode == KEY_F3 and hud and hud.perf_label and render_vp:
 			hud.perf_label.visible = not hud.perf_label.visible
 			RenderingServer.viewport_set_measure_render_time(render_vp.get_viewport_rid(), hud.perf_label.visible)
@@ -656,6 +675,9 @@ func _unhandled_input(event: InputEvent) -> void:
 				_close_all_overlays()
 				return
 			elif hud and hud.settings_panel:
+				# Grab the clean gameplay frame before the pause overlay is drawn (Report Feedback screenshot)
+				if feedback and game_active:
+					feedback.capture_pre_pause()
 				_open_overlay("settings")
 				return
 	elif event is InputEventMouseButton and event.pressed and game_active and not player.dead:
@@ -680,12 +702,15 @@ func _start_wave(w: int) -> void:
 		spawn_timer = 1.1
 	wave_total = zombies_to_spawn
 	_wave_kills = 0
+	_wave_intro_done.clear()
+	if feedback:
+		feedback.log_event("WAVE %02d STARTED (%d HOSTILES)" % [w, zombies_to_spawn])
 	if hud and game_active and not deterministic_mode:
 		var sub := "CLEAR THE ASYLUM"
 		if w == 2:
-			sub = "SPITTERS AND BLOATERS INBOUND"
+			sub = "SPITTERS, BLOATERS - AND A BUTCHER"
 		elif w == 3:
-			sub = "RUNNERS. LISTEN FOR THE SCREAMER."
+			sub = "RUNNERS, A SCREAMER - SIEGE BRUTE INBOUND"
 		elif w == 4:
 			sub = "RIOT BRUISER ON THE FLOOR"
 		elif w > 4:
@@ -703,10 +728,16 @@ func _pick_fair_spawn_point() -> Dictionary:
 		return {"ok": false}
 	var ppos := player.global_position
 	var cam := player.camera
-	var space := render_vp.world_3d.direct_space_state if render_vp else get_world_3d().direct_space_state
+	# The world SubViewport uses its own copy of World3D, so physics must be queried through a node inside it
+	var space := world.get_world_3d().direct_space_state if world.is_inside_tree() else null
 	var in_morgue := ppos.x < -18.4 and ppos.z > -56.6 and ppos.z < -40.4
-	var min_d := 10.5 if (ppos.z > -27.0 or in_morgue) else 14.0
-	var max_d := 46.0
+	# Deep north forest (behind the Sawmill gate): open ground, so spawns come from further out in the tree line
+	var deep_forest := ppos.z < -112.0 or (ppos.z < -66.0 and absf(ppos.x) > 30.0)
+	var in_building := world.has_method("is_inside_building") and world.is_inside_building(ppos)
+	var min_d := 10.5 if (ppos.z > -27.0 or in_morgue) else (12.0 if in_building else (16.0 if deep_forest else 14.0))
+	var max_d := 58.0 if deep_forest else 46.0
+	var sweet_lo := 18.0 if deep_forest else 13.0
+	var sweet_hi := 34.0 if deep_forest else 25.0
 	var cands: Array[Dictionary] = []
 
 	for idx in range(pts.size()):
@@ -735,10 +766,10 @@ func _pick_fair_spawn_point() -> Dictionary:
 		var score := 100.0
 		if visible_in_los:
 			score -= 90.0
-		if d >= 13.0 and d <= 25.0:
+		if d >= sweet_lo and d <= sweet_hi:
 			score += 25.0
 		else:
-			score -= absf(d - 19.0) * 1.4
+			score -= absf(d - (sweet_lo + sweet_hi) * 0.5) * 1.4
 		if idx in _recent_spawns:
 			score -= 35.0
 		score += randf_range(-6.0, 6.0)
@@ -823,6 +854,8 @@ func on_generator_activated() -> void:
 		hud.show_banner("AUXILIARY POWER RESTORED", "BOILER & MORGUE ONLINE  ·  EXTRACTION RADIO ARMED", Color(0.56, 0.90, 0.62), 3.6)
 		hud.push_points(200, "GENERATOR")
 	power_restored = true
+	if feedback and first_restore:
+		feedback.log_event("POWER RESTORED")
 	world.set_asylum_power(true)
 	if first_restore and game_active and not deterministic_mode:
 		_play_power_surge()
@@ -841,6 +874,8 @@ func on_sawmill_gate_opened() -> void:
 func on_breach_gate_opened(gate_id: String) -> void:
 	if world == null:
 		return
+	if feedback:
+		feedback.log_event("GATE OPENED: %s" % gate_id.to_upper())
 	if gate_id == "boiler":
 		if world.boiler_gate_open:
 			return
@@ -879,6 +914,8 @@ func _on_zombie_died(z: ZombieAI, was_headshot: bool) -> void:
 	# Kill pay-out by enemy type, a precision bonus, and a short chain bonus for kills in quick succession
 	var pts := z.kill_points + (50 if was_headshot else 0)
 	add_points(pts)
+	if feedback:
+		feedback.log_event("KILLED %s%s" % [z.variant_label(), " (HEADSHOT)" if was_headshot else ""])
 	_kill_chain = (_kill_chain + 1) if _kill_chain_timer > 0.0 else 1
 	_kill_chain_timer = 2.6
 	if hud and game_active:
@@ -896,6 +933,12 @@ func _on_zombie_died(z: ZombieAI, was_headshot: bool) -> void:
 
 func _on_player_died() -> void:
 	game_active = false
+	if feedback:
+		feedback.log_event("PLAYER DOWN - %s" % (player.last_hit_by if player.last_hit_by != "" else "THE INFECTED"))
+		if feedback.is_recording():
+			# Keep the death on tape but do not throw the report modal over the defeat screen
+			_fb_open_on_finish = false
+			feedback.stop_live_recording(false)
 	if extraction_active:
 		extraction_active = false
 		_stop_evac_fx()
@@ -945,6 +988,8 @@ func _process(delta: float) -> void:
 			elif _warden_spawned and not w_alive:
 				hud_ctx["evac_msg"] = "WARDEN DOWN — HOLD THE LZ FOR EVAC"
 	hud.update_hud(delta, player, wave, points, living_z + zombies_to_spawn, living_z, hud_ctx)
+	if feedback:
+		hud.set_feedback_recording(feedback.is_recording(), feedback.live_elapsed())
 	if hud.perf_label and hud.perf_label.visible and render_vp:
 		_perf_accum += delta
 		if _perf_accum >= 0.25:
@@ -1015,6 +1060,13 @@ func _process(delta: float) -> void:
 				var v := _pick_wave_variant()
 				if wave == 4 and zombies_to_spawn == wave_total - 3 and _alive_of(ZombieAI.Variant.BRUISER) == 0:
 					v = ZombieAI.Variant.BRUISER
+				# Scripted introductions: the Butcher mid-way through wave 2, the Siege Brute mid-way through wave 3
+				elif wave == 2 and zombies_to_spawn <= wave_total - 5 and not _wave_intro_done.has("butcher") and _alive_of(ZombieAI.Variant.BUTCHER) == 0:
+					v = ZombieAI.Variant.BUTCHER
+					_wave_intro_done["butcher"] = true
+				elif wave == 3 and zombies_to_spawn <= wave_total - 6 and not _wave_intro_done.has("siege") and _alive_of(ZombieAI.Variant.SIEGE_BRUTE) == 0:
+					v = ZombieAI.Variant.SIEGE_BRUTE
+					_wave_intro_done["siege"] = true
 				spawn_zombie_at(pick["pos"], v, float(pick.get("yaw", 0.0)), true)
 			else:
 				spawn_timer = 0.45
@@ -1392,6 +1444,8 @@ const THREAT_HINTS := {
 	ZombieAI.Variant.SCREAMER: "SCREAMER — ITS SHRIEK ENRAGES THE HORDE. KILL IT WHILE IT INHALES.",
 	ZombieAI.Variant.BRUISER: "RIOT BRUISER — VISOR BLOCKS HEADSHOTS UNTIL IT BREAKS. DODGE THE CHARGE.",
 	ZombieAI.Variant.TACTICAL_SOLDIER: "SOLDIER — BODY ARMOUR SOAKS CHEST HITS. AIM FOR THE HEAD OR LEGS.",
+	ZombieAI.Variant.BUTCHER: "BUTCHER - HEAVY CLEAVER SWINGS. BAIT THE WIND-UP, THEN PUNISH THE RECOVERY.",
+	ZombieAI.Variant.SIEGE_BRUTE: "SIEGE BRUTE - ARMOURED BULK THAT SHRUGS OFF BODY SHOTS. KEEP MOVING AND GO FOR THE HEAD.",
 }
 
 
@@ -1411,12 +1465,18 @@ func _connect_hud() -> void:
 	hud.dev_closed.connect(_close_all_overlays)
 	hud.continue_endless_requested.connect(continue_endless)
 	hud.new_run_requested.connect(restart_game)
+	hud.open_feedback_requested.connect(func(): _open_overlay("feedback"))
+	hud.feedback_action.connect(_on_feedback_action)
+	hud.feedback_closed.connect(_close_all_overlays)
 
 
 func _post_player_setup() -> void:
 	player.player_died.connect(_on_player_died)
 	player.hit_confirmed.connect(_on_hit_confirmed)
-	player.status_message.connect(func(msg): hud.show_toast(msg))
+	player.status_message.connect(func(msg):
+		hud.show_toast(msg)
+		if feedback:
+			feedback.log_event(str(msg)))
 	player.score_event.connect(_on_score_event)
 	player.feed_message.connect(func(msg): hud.show_toast(msg))
 	combat = CombatDirector.new()
@@ -1424,6 +1484,13 @@ func _post_player_setup() -> void:
 	render_vp.add_child(combat)
 	combat.player = player
 	DestructibleProp.game_manager = self
+	if feedback == null:
+		feedback = FeedbackManagerScript.new()
+		feedback.name = "FeedbackManager"
+		feedback.game_manager = self
+		add_child(feedback)
+		feedback.setup(render_vp.get_texture(), hud.post_mat if hud else null)
+		feedback.live_recording_finished.connect(_on_live_recording_finished)
 	_setup_world_audio()
 	ZombieAI.preload_kits()
 	_load_settings()
@@ -1520,6 +1587,7 @@ func quit_to_title() -> void:
 	if hud.settings_panel: hud.settings_panel.visible = false
 	if hud.inventory_panel: hud.inventory_panel.visible = false
 	if hud.dev_panel: hud.dev_panel.visible = false
+	if hud.feedback_panel: hud.feedback_panel.visible = false
 	hud.title_panel.visible = true
 	hud.set_best_record(best_wave, best_kills)
 	player.input_enabled = false
@@ -1528,6 +1596,11 @@ func quit_to_title() -> void:
 
 func _reset_run_state() -> void:
 	_hint_shown.clear()
+	if feedback:
+		if feedback.is_recording():
+			_fb_open_on_finish = false
+			feedback.stop_live_recording(false)
+		feedback.clear_buffer()
 	for c in zombies_root.get_children():
 		c.queue_free()
 	_active_attackers.clear()
@@ -1592,22 +1665,29 @@ func _pick_wave_variant() -> ZombieAI.Variant:
 	if w <= 1:
 		table = [[ZombieAI.Variant.ASYLUM_PATIENT, 100]]
 	elif w == 2:
-		table = [[ZombieAI.Variant.ASYLUM_PATIENT, 55], [ZombieAI.Variant.TACTICAL_SOLDIER, 25], [ZombieAI.Variant.EXPLODER, 10], [ZombieAI.Variant.SPITTER, 10]]
+		table = [[ZombieAI.Variant.ASYLUM_PATIENT, 52], [ZombieAI.Variant.TACTICAL_SOLDIER, 24], [ZombieAI.Variant.EXPLODER, 9], [ZombieAI.Variant.SPITTER, 9], [ZombieAI.Variant.BUTCHER, 6]]
 	elif w == 3:
-		table = [[ZombieAI.Variant.ASYLUM_PATIENT, 32], [ZombieAI.Variant.TACTICAL_SOLDIER, 22], [ZombieAI.Variant.RUNNER, 18], [ZombieAI.Variant.EXPLODER, 10], [ZombieAI.Variant.SPITTER, 10], [ZombieAI.Variant.SCREAMER, 8]]
+		table = [[ZombieAI.Variant.ASYLUM_PATIENT, 30], [ZombieAI.Variant.TACTICAL_SOLDIER, 20], [ZombieAI.Variant.RUNNER, 17], [ZombieAI.Variant.EXPLODER, 9], [ZombieAI.Variant.SPITTER, 9], [ZombieAI.Variant.SCREAMER, 7], [ZombieAI.Variant.BUTCHER, 5], [ZombieAI.Variant.SIEGE_BRUTE, 3]]
 	else:
-		table = [[ZombieAI.Variant.ASYLUM_PATIENT, 24], [ZombieAI.Variant.TACTICAL_SOLDIER, 20], [ZombieAI.Variant.RUNNER, 20], [ZombieAI.Variant.EXPLODER, 10], [ZombieAI.Variant.SPITTER, 11], [ZombieAI.Variant.SCREAMER, 6], [ZombieAI.Variant.BRUISER, 9]]
+		table = [[ZombieAI.Variant.ASYLUM_PATIENT, 22], [ZombieAI.Variant.TACTICAL_SOLDIER, 18], [ZombieAI.Variant.RUNNER, 19], [ZombieAI.Variant.EXPLODER, 9], [ZombieAI.Variant.SPITTER, 10], [ZombieAI.Variant.SCREAMER, 6], [ZombieAI.Variant.BRUISER, 7], [ZombieAI.Variant.BUTCHER, 6], [ZombieAI.Variant.SIEGE_BRUTE, 4]]
 	var caps := {
 		ZombieAI.Variant.BRUISER: 1 + (1 if w >= 7 else 0),
 		ZombieAI.Variant.SCREAMER: 1,
 		ZombieAI.Variant.SPITTER: 2 + (1 if w >= 6 else 0),
 		ZombieAI.Variant.EXPLODER: 2,
+		ZombieAI.Variant.BUTCHER: 1 + (1 if w >= 6 else 0),
+		ZombieAI.Variant.SIEGE_BRUTE: 1 + (1 if w >= 9 else 0),
 	}
+	# The three heavies share one budget so a wave never stacks a Bruiser, a Butcher and a Siege Brute on the player
+	var heavy_alive := _alive_of(ZombieAI.Variant.BRUISER) + _alive_of(ZombieAI.Variant.BUTCHER) + _alive_of(ZombieAI.Variant.SIEGE_BRUTE)
+	var heavy_cap := (1 if w <= 3 else 2) + (1 if w >= 8 else 0)
 	var total := 0
 	var usable: Array = []
 	for row in table:
 		var v: ZombieAI.Variant = row[0]
 		if caps.has(v) and _alive_of(v) >= int(caps[v]):
+			continue
+		if heavy_alive >= heavy_cap and (v == ZombieAI.Variant.BRUISER or v == ZombieAI.Variant.BUTCHER or v == ZombieAI.Variant.SIEGE_BRUTE):
 			continue
 		usable.append(row)
 		total += int(row[1])
@@ -1619,6 +1699,11 @@ func _pick_wave_variant() -> ZombieAI.Variant:
 		if roll < 0:
 			return row[0]
 	return ZombieAI.Variant.ASYLUM_PATIENT
+
+
+## Name used by the design brief for the roster roll
+func _pick_variant_for_wave() -> ZombieAI.Variant:
+	return _pick_wave_variant()
 
 
 func _wave_hp_scale() -> float:
@@ -1711,7 +1796,7 @@ func _maybe_spawn_drop(z: ZombieAI) -> void:
 		ammo_need = 1.0 - clampf(float(player.ammo_reserve[cw]) / maxf(float(PlayerBodycam.WEAPONS[cw]["reserve_max"]), 1.0), 0.0, 1.0)
 	var p_med := 0.03 + 0.07 * hp_need
 	var p_ammo := 0.05 + 0.09 * ammo_need
-	if z.variant == ZombieAI.Variant.BRUISER:
+	if z.variant == ZombieAI.Variant.BRUISER or z.variant == ZombieAI.Variant.BUTCHER or z.variant == ZombieAI.Variant.SIEGE_BRUTE:
 		p_ammo = 1.0
 	if roll < p_med:
 		kind = "medkit"
@@ -1729,7 +1814,7 @@ func _spawn_drop_at(kind: String, at_pos: Vector3) -> bool:
 	if not world.glbs.has(glb_key) or world.glbs[glb_key] == null:
 		return false
 	var pos := at_pos
-	var space := render_vp.world_3d.direct_space_state
+	var space := world.get_world_3d().direct_space_state if world.is_inside_tree() else null
 	if space:
 		var q := PhysicsRayQueryParameters3D.create(pos + Vector3(0, 1.2, 0), pos + Vector3(0, -4.0, 0), 1)
 		var res := space.intersect_ray(q)
@@ -1934,6 +2019,8 @@ func start_extraction() -> bool:
 		return false
 	extraction_active = true
 	extraction_t = EXTRACTION_DURATION
+	if feedback:
+		feedback.log_event("EXTRACTION CALLED - WARDEN INBOUND")
 	_chopper_close = false
 	_warden_paid = false
 	if _sfx_sting and _stream_horn:
@@ -2005,6 +2092,8 @@ func _update_extraction(delta: float) -> void:
 func _complete_extraction() -> void:
 	extraction_active = false
 	extraction_done = true
+	if feedback:
+		feedback.log_event("EXTRACTION COMPLETE")
 	add_points(EXTRACTION_BONUS)
 	if hud:
 		hud.push_points(EXTRACTION_BONUS, "EXTRACTION")
@@ -2060,3 +2149,107 @@ func _reset_extraction() -> void:
 	_stop_evac_fx()
 	if hud and hud.victory_panel:
 		hud.victory_panel.visible = false
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Report Feedback (ESC menu): screenshots, replay clips, live recording and the ticket database
+# ---------------------------------------------------------------------------------------------------------------------
+
+func _refresh_feedback_ui() -> void:
+	if hud == null or feedback == null:
+		return
+	var md := feedback.collect_metadata(self, player)
+	hud.feedback_set_metadata(feedback.metadata_strip(md))
+	hud.feedback_set_tickets(feedback.list_tickets(), feedback.get_db_path())
+	var pm := feedback.pending_media
+	if pm.is_empty():
+		hud.feedback_set_media({}, "NO MEDIA ATTACHED", null)
+	else:
+		hud.feedback_set_media(pm, feedback.media_badge(pm), feedback.load_thumbnail(str(pm.get("thumbnail_path", ""))))
+	if feedback.buffered_seconds() < 1.0 and pm.is_empty():
+		hud.feedback_set_status("REPLAY BUFFER: %.0fs OF GAMEPLAY READY" % feedback.buffered_seconds(), true)
+
+
+func _fb_apply_media(res: Dictionary) -> void:
+	if not bool(res.get("ok", false)):
+		hud.feedback_set_status(str(res.get("error", "CAPTURE FAILED")), false)
+		hud.play_ui("ui_deny")
+		return
+	feedback.pending_media = res
+	hud.feedback_set_media(res, feedback.media_badge(res), feedback.load_thumbnail(str(res.get("thumbnail_path", ""))))
+	var extra := ""
+	if res.has("encode_ms"):
+		extra = "  (ENCODED IN %.0f MS)" % float(res["encode_ms"])
+	hud.feedback_set_status("ATTACHED %s%s" % [str(res.get("media_path", "")).get_file(), extra], true)
+
+
+func _on_feedback_action(action: String, arg: Variant) -> void:
+	if feedback == null or hud == null:
+		return
+	match action:
+		"screenshot":
+			_fb_apply_media(feedback.capture_screenshot())
+		"clip":
+			_fb_apply_media(feedback.clip_last_seconds(int(arg)))
+		"live_record":
+			if not game_active or player == null or player.dead:
+				hud.feedback_set_status("START OR RESUME A RUN TO RECORD LIVE GAMEPLAY", false)
+				return
+			_close_all_overlays()
+			if feedback.start_live_recording():
+				hud.show_toast("RECORDING - PRESS F9 OR ESC TO STOP", 3.5)
+			else:
+				hud.show_toast("LIVE RECORDING IS UNAVAILABLE ON THIS DISPLAY")
+		"remove_media":
+			feedback.pending_media = {}
+			hud.feedback_set_media({}, "NO MEDIA ATTACHED", null)
+			hud.feedback_set_status("MEDIA REMOVED", true)
+		"submit":
+			var form: Dictionary = arg if arg is Dictionary else {}
+			var desc := str(form.get("description", "")).strip_edges()
+			if desc == "" and feedback.pending_media.is_empty():
+				hud.feedback_set_status("ADD A DESCRIPTION OR ATTACH MEDIA BEFORE SUBMITTING", false)
+				hud.play_ui("ui_deny")
+				return
+			var md := feedback.collect_metadata(self, player)
+			var t := feedback.submit_ticket(str(form.get("category", "BUG")), desc, feedback.pending_media, md)
+			var ok := bool(t.get("saved", false))
+			var msg := "SAVED TICKET %s (%s) -> %s" % [str(t["id"]), str(t["status"]), feedback.get_db_path()]
+			if not ok:
+				msg = "COULD NOT WRITE %s" % feedback.get_db_path()
+			feedback.pending_media = {}
+			hud.feedback_reset_form()
+			hud.feedback_set_status(msg, ok)
+			hud.show_toast(msg, 4.5)
+			hud.play_ui("ui_buy" if ok else "ui_deny")
+			hud.feedback_set_tickets(feedback.list_tickets(), feedback.get_db_path())
+		"cycle_status":
+			var ns := feedback.cycle_ticket_status(str(arg))
+			if ns != "":
+				hud.feedback_set_status("%s -> %s" % [str(arg), ns.replace("_", " ").to_upper()], true)
+			hud.feedback_set_tickets(feedback.list_tickets(), feedback.get_db_path())
+		"open_media":
+			if not feedback.open_media(str(arg)):
+				hud.feedback_set_status("MEDIA FILE NOT FOUND: %s" % str(arg), false)
+		"refresh":
+			_refresh_feedback_ui()
+		"back":
+			_open_overlay("settings")
+
+
+func _on_live_recording_finished(res: Dictionary) -> void:
+	if hud == null:
+		return
+	var reopen := _fb_open_on_finish
+	_fb_open_on_finish = true
+	if not bool(res.get("ok", false)):
+		hud.show_toast(str(res.get("error", "RECORDING FAILED")))
+		return
+	if not reopen:
+		hud.show_toast("RECORDING SAVED - ATTACH IT FROM ESC > REPORT FEEDBACK", 4.0)
+		return
+	if bool(res.get("hit_cap", false)):
+		hud.show_toast("RECORDING STOPPED AT THE 60s LIMIT", 3.0)
+	_open_overlay("feedback")
+	hud.show_feedback_tab("NEW REPORT")
+	_fb_apply_media(res)

@@ -277,6 +277,9 @@ signal dev_action(action: String, arg: Variant)
 signal dev_closed
 signal continue_endless_requested
 signal new_run_requested
+signal open_feedback_requested
+signal feedback_action(action: String, arg: Variant)
+signal feedback_closed
 
 # Victory / extraction finale
 var victory_panel: Control
@@ -292,6 +295,27 @@ const BOOT_DUR := 2.2
 const BOOT_LINE := "DEADCAM MK-IV // UNIT-04 // SIGNAL LOCKED // BLACKWOOD ASYLUM"
 var _boot_t: float = -1.0
 var _surge_t: float = -1.0
+
+# Report Feedback modal
+var feedback_panel: Control
+var _settings_fb_btn: Button
+var _fb_tabs: Dictionary = {}
+var _fb_tab_btns: Dictionary = {}
+var _fb_cat_btns: Dictionary = {}
+var _fb_category: String = "BUG"
+var _fb_desc: TextEdit
+var _fb_thumb: TextureRect
+var _fb_badge: Label
+var _fb_remove_btn: Button
+var _fb_meta: Label
+var _fb_status: Label
+var _fb_db_lbl: Label
+var _fb_list: VBoxContainer
+var _fb_live_btn: Button
+var _fb_rec_badge: PanelContainer
+var _fb_rec_lbl: Label
+var _fb_rec_sec: int = -1
+var _fb_rec_blink: bool = false
 var _surge_dur: float = 1.2
 var _fx_was_active: bool = false
 
@@ -726,6 +750,15 @@ func _build_settings_overlay() -> void:
 		tb.pressed.connect(func(): _show_settings_tab(cap_t))
 		tab_row.add_child(tb)
 		_settings_tab_btns[tname] = tb
+	var tab_sp := Control.new()
+	tab_sp.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	tab_row.add_child(tab_sp)
+	_settings_fb_btn = Button.new()
+	_settings_fb_btn.text = "REPORT FEEDBACK"
+	_settings_fb_btn.custom_minimum_size = Vector2(176, 32)
+	_style_button(_settings_fb_btn, true, 13)
+	_settings_fb_btn.pressed.connect(func(): emit_signal("open_feedback_requested"))
+	tab_row.add_child(_settings_fb_btn)
 	vb.add_child(tab_row)
 	vb.add_child(_rule())
 
@@ -822,6 +855,8 @@ func _build_settings_overlay() -> void:
 	_show_settings_tab("GAME")
 	_build_inventory_overlay()
 	_build_dev_overlay()
+	_build_feedback_overlay()
+	_build_feedback_rec_badge()
 
 
 func _option_row(key: String, title: String) -> HBoxContainer:
@@ -1115,6 +1150,8 @@ func _build_dev_overlay() -> void:
 		["SPAWN SPITTER", "spawn_spitter"],
 		["SPAWN SCREAMER", "spawn_screamer"],
 		["SPAWN RUNNER", "spawn_runner"],
+		["SPAWN BUTCHER", "spawn_butcher"],
+		["SPAWN SIEGE BRUTE", "spawn_siege_brute"],
 		["TOGGLE DAYLIGHT [F9]", "toggle_daylight"],
 		["POWER ON + OPEN GATES", "unlock_world"],
 	]
@@ -1342,6 +1379,10 @@ func set_capture_mode(clean: bool) -> void:
 		inventory_panel.visible = false
 	if dev_panel:
 		dev_panel.visible = false
+	if feedback_panel:
+		feedback_panel.visible = false
+	if _fb_rec_badge:
+		_fb_rec_badge.visible = false
 	if loading_overlay:
 		loading_overlay.visible = false
 	if perf_label:
@@ -1405,7 +1446,7 @@ func push_points(amount: int, label: String = "") -> void:
 
 
 func is_any_menu_open() -> bool:
-	return title_panel.visible or defeat_panel.visible or settings_panel.visible or inventory_panel.visible or dev_panel.visible or (victory_panel != null and victory_panel.visible)
+	return title_panel.visible or defeat_panel.visible or settings_panel.visible or inventory_panel.visible or dev_panel.visible or (victory_panel != null and victory_panel.visible) or (feedback_panel != null and feedback_panel.visible)
 
 
 func update_hud(delta: float, player: PlayerBodycam, wave: int, points: int, zombies_left: int, active_zombies: int = -1, ctx: Dictionary = {}) -> void:
@@ -2130,3 +2171,333 @@ func _draw_boot(ci: CanvasItem, sz: Vector2) -> void:
 	if fmod(t, 0.6) < 0.36:
 		ci.draw_circle(Vector2(w - MARGIN - 70.0, MARGIN + 46.0), 6.0, Color(1.0, 0.18, 0.12, text_a))
 		_txt(ci, _font_b, Vector2(w - MARGIN - 58.0, MARGIN + 51.0), "REC", 14, Color(1.0, 0.86, 0.84, text_a))
+
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Report Feedback modal (ESC menu) + live-recording badge
+# ---------------------------------------------------------------------------------------------------------------------
+
+func _fb_input_style() -> StyleBoxFlat:
+	return _box(Color(0.02, 0.025, 0.03, 0.96), Color(0.30, 0.35, 0.37, 0.9), 1, 10.0, 2)
+
+
+func _build_feedback_overlay() -> void:
+	feedback_panel = ColorRect.new()
+	feedback_panel.set_anchors_preset(Control.PRESET_FULL_RECT)
+	(feedback_panel as ColorRect).color = Color(0.010, 0.012, 0.016, 0.84)
+	feedback_panel.visible = false
+
+	var card := PanelContainer.new()
+	card.set_anchors_preset(Control.PRESET_CENTER)
+	card.offset_left = -460
+	card.offset_top = -318
+	card.offset_right = 460
+	card.offset_bottom = 318
+	card.add_theme_stylebox_override("panel", _make_card_style(Color(0.95, 0.27, 0.21, 0.92)))
+	var vb := VBoxContainer.new()
+	vb.add_theme_constant_override("separation", 8)
+
+	var head := HBoxContainer.new()
+	head.add_theme_constant_override("separation", 8)
+	head.add_child(_label("REPORT FEEDBACK", 22, Color(0.95, 0.90, 0.72), true))
+	var hsp := Control.new()
+	hsp.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	head.add_child(hsp)
+	for tname in ["NEW REPORT", "TICKETS"]:
+		var tb := Button.new()
+		tb.text = tname
+		tb.toggle_mode = true
+		tb.custom_minimum_size = Vector2(150, 32)
+		_style_button(tb, false, 13)
+		var cap_t: String = tname
+		tb.pressed.connect(func():
+			show_feedback_tab(cap_t)
+			if cap_t == "TICKETS":
+				emit_signal("feedback_action", "refresh", null))
+		head.add_child(tb)
+		_fb_tab_btns[tname] = tb
+	vb.add_child(head)
+	vb.add_child(_rule())
+
+	var body := Control.new()
+	body.custom_minimum_size = Vector2(880, 440)
+	body.size_flags_vertical = Control.SIZE_EXPAND_FILL
+
+	# ---- NEW REPORT ----
+	var nr := VBoxContainer.new()
+	nr.set_anchors_preset(Control.PRESET_FULL_RECT)
+	nr.add_theme_constant_override("separation", 7)
+	nr.add_child(_label("CATEGORY", 11, COL_DIM, true))
+	var cats := HBoxContainer.new()
+	cats.add_theme_constant_override("separation", 6)
+	for cname in ["BUG", "BALANCE", "ANIMATION", "MAP", "OTHER"]:
+		var cb := Button.new()
+		cb.text = cname
+		cb.toggle_mode = true
+		cb.custom_minimum_size = Vector2(120, 30)
+		_style_button(cb, false, 12)
+		var cap_c: String = cname
+		cb.pressed.connect(func(): _fb_select_category(cap_c))
+		cats.add_child(cb)
+		_fb_cat_btns[cname] = cb
+	nr.add_child(cats)
+	nr.add_child(_label("DESCRIPTION", 11, COL_DIM, true))
+	_fb_desc = TextEdit.new()
+	_fb_desc.placeholder_text = "Describe what happened, what felt off, or steps to reproduce..."
+	_fb_desc.custom_minimum_size = Vector2(860, 96)
+	_fb_desc.wrap_mode = TextEdit.LINE_WRAPPING_BOUNDARY
+	_fb_desc.add_theme_stylebox_override("normal", _fb_input_style())
+	var foc := _fb_input_style()
+	foc.border_color = COL_AMBER
+	_fb_desc.add_theme_stylebox_override("focus", foc)
+	_fb_desc.add_theme_color_override("font_color", COL_TEXT)
+	_fb_desc.add_theme_color_override("font_placeholder_color", Color(COL_DIM, 0.7))
+	_fb_desc.add_theme_color_override("caret_color", COL_AMBER)
+	_fb_desc.add_theme_font_size_override("font_size", 14)
+	nr.add_child(_fb_desc)
+
+	nr.add_child(_label("ATTACH MEDIA", 11, COL_DIM, true))
+	var media_row := HBoxContainer.new()
+	media_row.add_theme_constant_override("separation", 6)
+	for spec in [["SCREENSHOT", "screenshot", 0], ["CLIP 10s", "clip", 10], ["CLIP 20s", "clip", 20], ["CLIP 30s", "clip", 30], ["● LIVE RECORD", "live_record", 0]]:
+		var mb := Button.new()
+		mb.text = str(spec[0])
+		mb.custom_minimum_size = Vector2(150 if spec[1] != "live_record" else 190, 32)
+		_style_button(mb, spec[1] == "live_record", 12)
+		var cap_a: String = spec[1]
+		var cap_v: int = spec[2]
+		mb.pressed.connect(func(): emit_signal("feedback_action", cap_a, cap_v))
+		media_row.add_child(mb)
+		if cap_a == "live_record":
+			_fb_live_btn = mb
+			mb.add_theme_color_override("font_color", Color(1.0, 0.45, 0.38))
+	nr.add_child(media_row)
+
+	var prev := HBoxContainer.new()
+	prev.add_theme_constant_override("separation", 12)
+	var thumb_frame := PanelContainer.new()
+	thumb_frame.add_theme_stylebox_override("panel", _box(Color(0.0, 0.0, 0.0, 0.9), Color(0.30, 0.35, 0.37, 0.9), 1, 2.0, 2))
+	_fb_thumb = TextureRect.new()
+	_fb_thumb.custom_minimum_size = Vector2(224, 126)
+	_fb_thumb.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	_fb_thumb.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+	thumb_frame.add_child(_fb_thumb)
+	prev.add_child(thumb_frame)
+	var pinfo := VBoxContainer.new()
+	pinfo.add_theme_constant_override("separation", 8)
+	pinfo.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_fb_badge = _label("NO MEDIA ATTACHED", 13, COL_TEXT, true)
+	_fb_badge.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	pinfo.add_child(_fb_badge)
+	_fb_remove_btn = Button.new()
+	_fb_remove_btn.text = "×  REMOVE"
+	_fb_remove_btn.custom_minimum_size = Vector2(120, 28)
+	_fb_remove_btn.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+	_style_button(_fb_remove_btn, false, 12)
+	_fb_remove_btn.disabled = true
+	_fb_remove_btn.pressed.connect(func(): emit_signal("feedback_action", "remove_media", null))
+	pinfo.add_child(_fb_remove_btn)
+	pinfo.add_child(_label("DEBUG METADATA  (AUTO-CAPTURED WITH EVERY TICKET)", 11, COL_DIM, true))
+	_fb_meta = _label("", 12, COL_GREEN)
+	_fb_meta.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	pinfo.add_child(_fb_meta)
+	prev.add_child(pinfo)
+	nr.add_child(prev)
+	body.add_child(nr)
+	_fb_tabs["NEW REPORT"] = nr
+
+	# ---- TICKETS ----
+	var tk := VBoxContainer.new()
+	tk.set_anchors_preset(Control.PRESET_FULL_RECT)
+	tk.add_theme_constant_override("separation", 6)
+	_fb_db_lbl = _label("", 11, COL_DIM)
+	tk.add_child(_fb_db_lbl)
+	var scroll := ScrollContainer.new()
+	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	scroll.custom_minimum_size = Vector2(880, 410)
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	_fb_list = VBoxContainer.new()
+	_fb_list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_fb_list.add_theme_constant_override("separation", 6)
+	scroll.add_child(_fb_list)
+	tk.add_child(scroll)
+	body.add_child(tk)
+	_fb_tabs["TICKETS"] = tk
+	vb.add_child(body)
+	vb.add_child(_rule())
+
+	var foot := HBoxContainer.new()
+	foot.add_theme_constant_override("separation", 8)
+	var submit := Button.new()
+	submit.text = "SUBMIT TICKET"
+	submit.custom_minimum_size = Vector2(180, 40)
+	_style_button(submit, true)
+	submit.pressed.connect(func():
+		emit_signal("feedback_action", "submit", {"category": _fb_category, "description": _fb_desc.text}))
+	foot.add_child(submit)
+	var back := Button.new()
+	back.text = "BACK"
+	back.custom_minimum_size = Vector2(100, 40)
+	_style_button(back)
+	back.pressed.connect(func(): emit_signal("feedback_action", "back", null))
+	foot.add_child(back)
+	var resume := Button.new()
+	resume.text = "RESUME  [ESC]"
+	resume.custom_minimum_size = Vector2(150, 40)
+	_style_button(resume)
+	resume.pressed.connect(func(): emit_signal("feedback_closed"))
+	foot.add_child(resume)
+	_fb_status = _label("", 12, COL_GREEN)
+	_fb_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_fb_status.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_fb_status.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	foot.add_child(_fb_status)
+	vb.add_child(foot)
+
+	card.add_child(vb)
+	feedback_panel.add_child(card)
+	add_child(feedback_panel)
+	_fb_select_category("BUG")
+	show_feedback_tab("NEW REPORT")
+
+
+func _build_feedback_rec_badge() -> void:
+	_fb_rec_badge = PanelContainer.new()
+	_fb_rec_badge.set_anchors_preset(Control.PRESET_TOP_LEFT)
+	_fb_rec_badge.offset_left = MARGIN
+	_fb_rec_badge.offset_top = 112
+	_fb_rec_badge.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_fb_rec_badge.add_theme_stylebox_override("panel", _box(Color(0.10, 0.015, 0.012, 0.82), Color(0.95, 0.27, 0.21, 0.95), 1, 7.0, 2))
+	_fb_rec_lbl = _label("", 14, Color(1.0, 0.36, 0.30), true)
+	_fb_rec_lbl.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_fb_rec_badge.add_child(_fb_rec_lbl)
+	_fb_rec_badge.visible = false
+	add_child(_fb_rec_badge)
+
+
+func show_feedback_tab(tname: String) -> void:
+	for k in _fb_tabs.keys():
+		(_fb_tabs[k] as Control).visible = (str(k) == tname)
+	for k in _fb_tab_btns.keys():
+		(_fb_tab_btns[k] as Button).button_pressed = (str(k) == tname)
+
+
+func _fb_select_category(cname: String) -> void:
+	_fb_category = cname
+	for k in _fb_cat_btns.keys():
+		(_fb_cat_btns[k] as Button).button_pressed = (str(k) == cname)
+
+
+func feedback_reset_form() -> void:
+	if _fb_desc:
+		_fb_desc.text = ""
+	_fb_select_category("BUG")
+	feedback_set_media({}, "NO MEDIA ATTACHED", null)
+
+
+func feedback_set_media(media: Dictionary, badge: String, thumb: Texture2D) -> void:
+	if _fb_badge:
+		_fb_badge.text = badge
+	if _fb_thumb:
+		_fb_thumb.texture = thumb
+	if _fb_remove_btn:
+		_fb_remove_btn.disabled = media.is_empty() or str(media.get("media_type", "none")) == "none"
+
+
+func feedback_set_metadata(strip: String) -> void:
+	if _fb_meta:
+		_fb_meta.text = strip
+
+
+func feedback_set_status(msg: String, ok := true) -> void:
+	if _fb_status:
+		_fb_status.text = msg
+		_fb_status.add_theme_color_override("font_color", COL_GREEN if ok else COL_RED)
+
+
+func feedback_set_tickets(tickets: Array, db_path: String) -> void:
+	if _fb_list == null:
+		return
+	if _fb_db_lbl:
+		_fb_db_lbl.text = "%d TICKET%s  ·  %s  ·  CLICK A STATUS PILL TO CYCLE OPEN -> IN PROGRESS -> RESOLVED" % [tickets.size(), "" if tickets.size() == 1 else "S", db_path]
+	for c in _fb_list.get_children():
+		c.queue_free()
+	if tickets.is_empty():
+		var e := _label("NO TICKETS YET - FILE ONE FROM THE NEW REPORT TAB.", 13, COL_DIM)
+		_fb_list.add_child(e)
+		return
+	var ordered := tickets.duplicate()
+	ordered.reverse()
+	for t in ordered:
+		if not (t is Dictionary):
+			continue
+		_fb_list.add_child(_fb_ticket_row(t))
+
+
+func _fb_ticket_row(t: Dictionary) -> Control:
+	var row := PanelContainer.new()
+	row.add_theme_stylebox_override("panel", _box(Color(0.05, 0.058, 0.066, 0.92), Color(0.24, 0.28, 0.30, 0.9), 1, 8.0, 2))
+	var hb := HBoxContainer.new()
+	hb.add_theme_constant_override("separation", 10)
+	var st := str(t.get("status", "open"))
+	var pill := Button.new()
+	pill.text = st.replace("_", " ").to_upper()
+	pill.custom_minimum_size = Vector2(118, 30)
+	_style_button(pill, false, 11)
+	var pc := COL_RED if st == "open" else (COL_AMBER if st == "in_progress" else COL_GREEN)
+	pill.add_theme_stylebox_override("normal", _box(Color(pc, 0.16), pc, 1, 6.0, 12))
+	pill.add_theme_stylebox_override("hover", _box(Color(pc, 0.28), pc, 1, 6.0, 12))
+	pill.add_theme_color_override("font_color", pc)
+	var tid := str(t.get("id", ""))
+	pill.pressed.connect(func(): emit_signal("feedback_action", "cycle_status", tid))
+	hb.add_child(pill)
+	var info := VBoxContainer.new()
+	info.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	info.add_theme_constant_override("separation", 2)
+	var mt := str(t.get("media_type", "none"))
+	var media_s := "NO MEDIA"
+	if mt == "screenshot":
+		media_s = "SCREENSHOT"
+	elif mt == "live_recording":
+		media_s = "LIVE REC %.0fs" % float(t.get("clip_duration_s", 0.0))
+	elif mt.begins_with("clip_"):
+		media_s = "CLIP %s" % mt.trim_prefix("clip_")
+	var when := str(t.get("created_at_utc", "")).replace("T", " ").trim_suffix("Z")
+	info.add_child(_label("%s  ·  %s  ·  %s UTC  ·  %s" % [tid, str(t.get("category", "OTHER")), when, media_s], 13, COL_TEXT, true))
+	var desc := str(t.get("description", "")).replace("\n", " ")
+	if desc.length() > 110:
+		desc = desc.substr(0, 107) + "..."
+	var dl := _label(desc if desc != "" else "(no description)", 12, COL_TEXT if desc != "" else COL_DIM)
+	dl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	info.add_child(dl)
+	var md: Dictionary = t.get("metadata", {}) if t.get("metadata", {}) is Dictionary else {}
+	info.add_child(_label("%s  ·  WAVE %d  ·  %s  ·  %s" % [str(md.get("zone", "?")).to_upper(), int(md.get("wave", 0)), str(md.get("weapon_name", "?")), str(md.get("renderer", "?")).to_upper()], 11, COL_DIM))
+	hb.add_child(info)
+	var mp := str(t.get("media_path", ""))
+	if mp != "":
+		var ob := Button.new()
+		ob.text = "OPEN" if not OS.has_feature("web") else "DOWNLOAD"
+		ob.custom_minimum_size = Vector2(104, 30)
+		_style_button(ob, false, 11)
+		ob.pressed.connect(func(): emit_signal("feedback_action", "open_media", mp))
+		hb.add_child(ob)
+	row.add_child(hb)
+	return row
+
+
+func set_feedback_recording(active: bool, elapsed: float) -> void:
+	if _fb_rec_badge == null:
+		return
+	var want := active and not _clean_capture
+	if _fb_rec_badge.visible != want:
+		_fb_rec_badge.visible = want
+		_fb_rec_sec = -1
+	if not want:
+		return
+	var sec := int(elapsed)
+	var blink := fmod(elapsed, 1.0) < 0.6
+	if sec != _fb_rec_sec or blink != _fb_rec_blink:
+		_fb_rec_sec = sec
+		_fb_rec_blink = blink
+		_fb_rec_lbl.text = "%s REC %02d:%02d   [F9 / ESC TO STOP]" % ["●" if blink else "○", int(sec / 60.0), sec % 60]

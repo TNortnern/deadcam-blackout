@@ -7,6 +7,8 @@ extends SceneTree
 ##   - the starting staircase can be walked up and down without getting stuck or going airborne
 ##   - shootable lamps kill their light, crates shatter, swinging fixtures react, corpses crumple onto the floor, and the
 ##     Warden Juggernaut + 60 s extraction finale only ends in victory once the countdown is out and the Warden is dead
+##   - authored grenade throw, RMB guard rules, Spitter telegraph, Butcher, Siege Brute, forest building reachability,
+##     reflection-probe atlas budget and the Report Feedback backend (clips, screenshot, metadata, ticket flow)
 ## Run on both renderers:  godot --path . --rendering-method <forward_plus|gl_compatibility> --script tools/verify_phase5.gd
 
 var gm: GameManager
@@ -238,6 +240,28 @@ func _run() -> void:
 			"courtyard": Vector3(0.0, 0.2, -40.0), "boiler wing": Vector3(18.0, 0.05, 3.0), "morgue": Vector3(-30.0, 1.3, -48.0),
 			"sawmill yard": Vector3(0.0, 0.6, -85.0), "sawmill shed": Vector3(17.0, 0.6, -82.0),
 		}
+		# The 13 deep-forest spawns must be in the spawn set, and every forest building interior must be reachable
+		if w.forest_spawn_points.size() != 13:
+			fails.append("nav: expected 13 forest spawns, found %d" % w.forest_spawn_points.size())
+		for fsp: Vector3 in w.forest_spawn_points:
+			if not spawns.has(fsp):
+				fails.append("nav: forest spawn %s missing from the spawn set" % str(fsp))
+		for bname in ["Caretaker Farmhouse", "Ranger Outpost", "Logging Barn"]:
+			var found := false
+			for bzone: Dictionary in w.building_zones:
+				if str(bzone["name"]) != bname:
+					continue
+				found = true
+				var ins: AABB = bzone["inside"]
+				var ctr := ins.get_center()
+				var want := Vector3(ctr.x, ins.position.y + 0.3, ctr.z)
+				var snap := NavigationServer3D.map_get_closest_point(map, want)
+				print("NAV building ", bname, " interior=", want.snapped(Vector3.ONE * 0.01), " navmesh_point=", snap.snapped(Vector3.ONE * 0.01))
+				if Vector2(snap.x - want.x, snap.z - want.z).length() > 1.2 or absf(snap.y - want.y) > 0.8:
+					fails.append("nav: no navmesh on the %s floor" % bname)
+				targets[bname.to_lower()] = snap
+			if not found:
+				fails.append("nav: building zone %s not registered" % bname)
 		for tn in targets.keys():
 			var tp: Vector3 = targets[tn]
 			var unreachable := 0
@@ -278,6 +302,14 @@ func _run() -> void:
 
 	# --- 8. world life: shootable lamps / crates, swinging fixtures, ragdoll collapse, Warden boss + extraction ---
 	await _world_life(fails)
+
+	# --- 9. authored grenade throw, RMB guard / parry input, Spitter telegraph, Butcher, Siege Brute, renderer limits ---
+	await _throw_and_guard(fails)
+	await _heavy_variants(fails)
+	_renderer_limits(fails)
+
+	# --- 10. Report Feedback backend: screenshot, 10/20/30 s clips, metadata, ticket database ---
+	await _feedback_backend(fails)
 
 	for f in fails:
 		print("PHASE5_FAIL: ", f)
@@ -732,6 +764,384 @@ func _world_life(fails: Array[String]) -> void:
 	await _phys(4)
 	if p.input_enabled == false:
 		p.input_enabled = true
+
+
+func _release_inputs() -> void:
+	for a in ["aim", "sprint", "move_forward", "fire"]:
+		Input.action_release(a)
+
+
+## Authored KEY_G throw (grenade only spent at release, swap aborts for free) and the RMB guard rules.
+func _throw_and_guard(fails: Array[String]) -> void:
+	gm.clear_zombies()
+	await _phys(3)
+	_place_player(Vector3(0.0, 0.05, 4.0), 0.0)
+	p.god_mode = true
+	p.input_enabled = true
+	p.acquire_weapon(1, true)
+	await _phys(30)
+	p.grenade_counts = {"frag": 2, "molotov": 1, "shock": 1}
+	p.equipped_grenade = "frag"
+	p._grenade_cd = 0.0
+	var g0 := p._grenades.size()
+	var started := p.start_grenade_throw()
+	var throwing := p.is_grenade_throwing()
+	await _phys(18) # 0.30 s: pin pulled, not yet released
+	var pre_count := int(p.grenade_counts["frag"])
+	var pre_live := p._grenades.size() - g0
+	await _phys(14) # 0.53 s: released
+	var post_count := int(p.grenade_counts["frag"])
+	var post_live := p._grenades.size() - g0
+	await _phys(20) # 0.87 s: throw over, weapon back up
+	var done := not p.is_grenade_throwing() and p.weapon_rig_holder.visible
+	print("THROW frag started=", started, " throwing=", throwing, " count@0.30s=", pre_count, " live@0.30s=", pre_live, " count@0.53s=", post_count, " live@0.53s=", post_live, " finished=", done)
+	if not started or not throwing:
+		fails.append("throw: start_grenade_throw did not begin the authored throw")
+	if pre_count != 2 or pre_live != 0:
+		fails.append("throw: grenade spent before the 0.45 s release")
+	if post_count != 1 or post_live != 1:
+		fails.append("throw: release did not launch exactly one grenade (count %d, live %d)" % [post_count, post_live])
+	if not done:
+		fails.append("throw: the throw did not finish and re-raise the weapon by 0.87 s")
+	# A weapon swap mid-throw aborts it before release and keeps the grenade
+	for _k in range(60):
+		await _phys(1)
+		if p._grenade_cd <= 0.0:
+			break
+	p.equipped_grenade = "molotov"
+	var m0 := int(p.grenade_counts["molotov"])
+	var started2 := p.start_grenade_throw()
+	await _phys(12)
+	p._equip_weapon(0)
+	await _phys(30)
+	print("THROW abort started=", started2, " throwing_after_swap=", p.is_grenade_throwing(), " molotov ", m0, "->", p.grenade_counts["molotov"])
+	if not started2 or p.is_grenade_throwing() or int(p.grenade_counts["molotov"]) != m0:
+		fails.append("throw: swapping weapons mid-throw did not abort for free")
+	for gd in p._grenades:
+		if is_instance_valid(gd["node"]):
+			(gd["node"] as Node).queue_free()
+	p._grenades.clear()
+
+	# RMB guard: overrides sprint, cuts a finished swing's follow-through, a tap still holds the full parry arc
+	p.acquire_melee_weapon("fire_axe")
+	p.equip_melee_slot()
+	await _phys(30)
+	p.stamina = 100.0
+	p._melee_block_cd = 0.0
+	Input.action_press("move_forward")
+	Input.action_press("sprint")
+	await _phys(20)
+	var sprinting_before := p.is_sprinting
+	Input.action_press("aim")
+	await _phys(8)
+	var guard_over_sprint := p._melee_blocking and not p.is_sprinting
+	_release_inputs()
+	await _phys(30)
+	_place_player(Vector3(0.0, 0.05, 4.0), 0.0)
+	print("GUARD sprint_before=", sprinting_before, " blocking_while_sprint_held=", p._melee_blocking, " guard_over_sprint=", guard_over_sprint)
+	if not sprinting_before:
+		fails.append("guard: test could not establish a sprint before raising the guard")
+	if not guard_over_sprint:
+		fails.append("guard: RMB did not override sprint")
+	p.stop_melee_block()
+	p._melee_block_cd = 0.0
+	await _phys(20)
+	p.stamina = 100.0
+	p._melee_combo_reset = 0.0
+	p.trigger_melee(false)
+	var cut_wait := 0
+	while p._melee_timer > 0.0 and not (p._melee_swing_cancellable() and p._melee_timer > 0.12) and cut_wait < 90:
+		await _phys(1)
+		cut_wait += 1
+	var timer_before := p._melee_timer
+	Input.action_press("aim")
+	await _phys(2)
+	var cut := p._melee_blocking and p._melee_timer <= 0.0 and timer_before > 0.12
+	Input.action_release("aim")
+	print("GUARD swing_cancel timer_before=", snappedf(timer_before, 0.01), " blocking=", p._melee_blocking, " timer_after=", snappedf(p._melee_timer, 0.01), " ok=", cut)
+	if not cut:
+		fails.append("guard: RMB did not cut the swing follow-through into the guard")
+	await _phys(40)
+	p.stop_melee_block()
+	p._melee_block_cd = 0.0
+	await _phys(20)
+	# Quick tap: one physics frame of RMB still holds the guard for >= PARRY_WINDOW (0.28 s)
+	Input.action_press("aim")
+	await _phys(1)
+	Input.action_release("aim")
+	var held_frames := 0
+	for _f in range(60):
+		await _phys(1)
+		if not p._melee_blocking:
+			break
+		held_frames += 1
+	var held_s := float(held_frames) / 60.0
+	print("GUARD tap_hold_s=", snappedf(held_s, 0.01), " parry_window=", PlayerBodycam.PARRY_WINDOW)
+	if held_s < PlayerBodycam.PARRY_WINDOW - 0.02 or held_s > 0.6:
+		fails.append("guard: a quick RMB tap held the parry arc for %.2f s (want >= %.2f)" % [held_s, PlayerBodycam.PARRY_WINDOW])
+	_release_inputs()
+	p.stop_melee_block()
+
+
+func _active_globs() -> int:
+	var n := 0
+	for g in CombatDirector.instance._globs:
+		if bool(g["active"]):
+			n += 1
+	return n
+
+
+func _heavy_dummy(v: int, pos: Vector3) -> ZombieAI:
+	var z := gm.spawn_zombie_at(pos, v, 0.0, false)
+	z.move_speed = 0.0
+	z.attack_cd = 999.0
+	z._special_cd = 999.0
+	z._slam_cd = 999.0
+	z.max_health = 5000.0
+	z.health = 5000.0
+	return z
+
+
+## Spitter 1.15 s telegraph + interrupt, Butcher cleaver + knee drop, Siege Brute back tank + rupture blast.
+func _heavy_variants(fails: Array[String]) -> void:
+	p.god_mode = false
+	p.grab_immunity = 99.0
+	# Spitter: full charge releases a glob; a headshot mid-charge chokes it
+	gm.clear_zombies()
+	await _phys(4)
+	_place_player(Vector3(0.0, 0.05, 4.0), 0.0)
+	var sp := _heavy_dummy(ZombieAI.Variant.SPITTER, Vector3(0.0, 0.05, -3.0))
+	sp.target = p
+	await _phys(20)
+	var gl0 := _active_globs()
+	sp._start_special("spit", ZombieAI.SPIT_WINDUP)
+	var dur_ok := sp.state == ZombieAI.State.SPECIAL and sp._special == "spit" and absf(sp._special_dur - 1.15) < 0.001
+	await _phys(36)
+	var mid_charge := sp._special == "spit" and sp._tele_charge > 0.3 and _active_globs() == gl0
+	await _phys(40)
+	var released := _active_globs() > gl0 and sp._special == ""
+	print("SPITTER windup=", snappedf(sp._special_dur, 0.01), " charging@0.6s=", mid_charge, " glob_released@1.27s=", released)
+	if not dur_ok or not mid_charge or not released:
+		fails.append("spitter: 1.15 s spit telegraph did not charge then release a glob")
+	for _k in range(90):
+		await _phys(1)
+		if _active_globs() == 0:
+			break
+	p.health = p.max_health
+	sp.state = ZombieAI.State.CHASE
+	sp._special = ""
+	await _phys(10)
+	var gl1 := _active_globs()
+	sp._start_special("spit", ZombieAI.SPIT_WINDUP)
+	await _phys(36)
+	sp.apply_shot([{"zone": "HEAD", "pos": sp.face_focus_position(), "dir": Vector3(0.0, 0.0, -1.0), "dmg": 30.0, "dist": 7.0}], 0)
+	var interrupted := sp.state == ZombieAI.State.STAGGER and sp._special == ""
+	await _phys(60)
+	var no_glob := _active_globs() <= gl1
+	print("SPITTER headshot_interrupt=", interrupted, " no_glob_after=", no_glob, " state=", ZombieAI.State.keys()[sp.state])
+	if not interrupted or not no_glob:
+		fails.append("spitter: a headshot mid-charge did not interrupt the spit")
+
+	# Butcher: the telegraphed overhead cleave connects; 75+ leg damage drops it onto one knee
+	gm.clear_zombies()
+	await _phys(4)
+	_place_player(Vector3(0.0, 0.05, 4.0), PI)
+	p.yaw = 0.0
+	p.rotation.y = 0.0
+	var bu := _heavy_dummy(ZombieAI.Variant.BUTCHER, Vector3(0.0, 0.05, 2.1))
+	bu.target = p
+	await _phys(30)
+	p.health = p.max_health
+	p.damage_invuln = 0.0
+	var hp_c := p.health
+	bu._start_special("cleave_chop", 0.98)
+	var cleave_hit := false
+	for _k in range(90):
+		await _phys(1)
+		if p.health < hp_c - 20.0:
+			cleave_hit = true
+			break
+	print("BUTCHER cleave_chop player_dmg=", snappedf(hp_c - p.health, 0.1), " kit=", bu._kit_parts.has("RightHand__BoneCleaver"))
+	if not cleave_hit:
+		fails.append("butcher: telegraphed overhead cleave never hit the player")
+	if not bu._kit_parts.has("RightHand__BoneCleaver") or not bu._kit_parts.has("LeftShoulder__HookPauldron"):
+		fails.append("butcher: cleaver / hook pauldron kit parts missing")
+	p.health = p.max_health
+	await _phys(60)
+	bu.state = ZombieAI.State.CHASE
+	bu._special = ""
+	for _s in range(3):
+		bu.apply_shot([{"zone": "LEG_L", "pos": bu.global_position + Vector3(0.12, 0.5, 0.0), "dir": Vector3(0.0, 0.0, -1.0), "dmg": 30.0, "dist": 4.0}], 0)
+	var kneel_started := bu._kneel_stun_timer > 0.0 and bu.state == ZombieAI.State.STAGGER
+	await _phys(20)
+	var kneel_amt := bu._kneel_amt
+	var hp_k := bu.health
+	bu.apply_shot([{"zone": "HEAD", "pos": bu.face_focus_position(), "dir": Vector3(0.0, 0.0, -1.0), "dmg": 20.0, "dist": 4.0}], 0)
+	var knelt_head := hp_k - bu.health
+	await _phys(90)
+	var recovered := bu._kneel_stun_timer <= 0.0
+	print("BUTCHER kneel started=", kneel_started, " kneel_amt@0.33s=", snappedf(kneel_amt, 0.01), " knelt_headshot_dmg=", snappedf(knelt_head, 0.1), " recovered=", recovered)
+	if not kneel_started or kneel_amt < 0.6:
+		fails.append("butcher: leg damage did not drop it into the kneel stun (amt %.2f)" % kneel_amt)
+	if knelt_head < 20.0 * 2.65 * 1.3:
+		fails.append("butcher: knelt headshot bonus missing (%.1f dmg)" % knelt_head)
+	if not recovered:
+		fails.append("butcher: never stood back up from the kneel")
+
+	# Siege Brute: shots on the back tank deal 2.2x through the armour; bursting it vents, then blows
+	gm.clear_zombies()
+	await _phys(4)
+	_place_player(Vector3(0.0, 0.05, 8.0), 0.0)
+	var sg := _heavy_dummy(ZombieAI.Variant.SIEGE_BRUTE, Vector3(0.0, 0.05, 0.0))
+	sg.target = null
+	sg.rotation.y = 0.0
+	await _phys(20)
+	sg.rotation.y = 0.0
+	var fwd := Vector3(sin(sg.rotation.y), 0.0, cos(sg.rotation.y))
+	var hp0 := sg.health
+	sg.apply_shot([{"zone": "CHEST", "pos": sg.global_position + Vector3(0.0, 1.45, 0.0) + fwd * 0.3, "dir": -fwd, "dmg": 30.0, "dist": 2.0}], 0)
+	var front_loss := hp0 - sg.health
+	var hp1 := sg.health
+	var tank_hp0 := sg._back_tank_hp
+	sg.apply_shot([{"zone": "CHEST", "pos": sg._tank_world_pos(), "dir": fwd, "dmg": 30.0, "dist": 2.0}], 0)
+	var tank_loss := hp1 - sg.health
+	print("SIEGE front_chest_loss=", snappedf(front_loss, 0.1), " back_tank_loss=", snappedf(tank_loss, 0.1), " ratio_vs_raw=", snappedf(tank_loss / 30.0, 0.01), " tank_hp ", tank_hp0, "->", sg._back_tank_hp)
+	if tank_loss < 30.0 * 2.2 - 0.5 or sg._back_tank_hp >= tank_hp0:
+		fails.append("siege: back tank weak spot did not take 2.2x (%.1f from 30)" % tank_loss)
+	if front_loss >= tank_loss * 0.5:
+		fails.append("siege: front boiler armour did not soak compared with the tank")
+	var guard := 0
+	while sg._back_tank_hp > 0.0 and guard < 20:
+		sg.apply_shot([{"zone": "CHEST", "pos": sg._tank_world_pos(), "dir": fwd, "dmg": 30.0, "dist": 2.0}], 0)
+		guard += 1
+	var venting := sg._vent_timer > 0.0 and not sg._tank_blown and sg.state == ZombieAI.State.STAGGER
+	var hp_v := sg.health
+	await _phys(125)
+	var blown := sg._tank_blown and (sg.dead or sg.health < hp_v - 200.0)
+	var tank_hidden: bool = not (sg._kit_parts["Spine2__BackTank"] as Node3D).visible if sg._kit_parts.has("Spine2__BackTank") else false
+	print("SIEGE rupture venting=", venting, " blown=", blown, " tank_hidden=", tank_hidden, " dead=", sg.dead)
+	if not venting:
+		fails.append("siege: bursting the tank did not start the steam-vent panic")
+	if not blown or not tank_hidden:
+		fails.append("siege: the vented tank never blew")
+	gm.clear_zombies()
+	await _phys(4)
+	p.health = p.max_health
+	p.grab_immunity = 0.0
+	p.god_mode = true
+
+
+## Desktop reflection probes must fit the atlas (overflowing it crashes Forward+ in Godot 4.7.2).
+func _renderer_limits(fails: Array[String]) -> void:
+	var probes: int = gm.world.reflection_probes.size()
+	var atlas := int(ProjectSettings.get_setting("rendering/reflections/reflection_atlas/reflection_count", 64))
+	print("RENDER reflection_probes=", probes, " atlas_slots=", atlas)
+	if probes > atlas:
+		fails.append("render: %d reflection probes exceed the %d-slot atlas" % [probes, atlas])
+
+
+func _file_head(path: String, n: int) -> PackedByteArray:
+	var f := FileAccess.open(path, FileAccess.READ)
+	if f == null:
+		return PackedByteArray()
+	var b := f.get_buffer(n)
+	f.close()
+	return b
+
+
+## Screenshot, rolling 10/20/30 s Motion-JPEG clips, metadata and ticket status flow. Leaves the real DB untouched.
+func _feedback_backend(fails: Array[String]) -> void:
+	var fb := gm.feedback
+	if fb == null:
+		fails.append("feedback: FeedbackManager missing")
+		return
+	var had_db := FileAccess.file_exists(fb.DB_PATH)
+	var backup := FileAccess.get_file_as_string(fb.DB_PATH) if had_db else ""
+	var made: Array[String] = []
+	_place_player(Vector3(0.0, 0.05, 4.0), 0.0)
+	p.input_enabled = true
+	p.deterministic_camera = false
+	# The extraction victory above ended the run; the replay ring only records a live run
+	var was_active := gm.game_active
+	gm.game_active = true
+	fb.clear_buffer()
+	var headless := DisplayServer.get_name() == "headless"
+	var waited := 0
+	while fb.buffered_seconds() < 1.0 and waited < 360 and not headless:
+		await process_frame
+		waited += 1
+	var real_frames := fb._ring.size()
+	print("FEEDBACK ring real_frames=", real_frames, " after_frames=", waited)
+	if real_frames < 2 and not headless:
+		fails.append("feedback: replay ring captured no gameplay frames")
+	if real_frames > 0:
+		# Pad the ring to the full 30 s with the captured frames so every clip length is exercised
+		var src: Array[PackedByteArray] = fb._ring.duplicate()
+		while fb._ring.size() < FeedbackManager.RING_FRAMES:
+			fb._ring.append(src[fb._ring.size() % src.size()])
+		for sec in [10, 20, 30]:
+			var res: Dictionary = fb.clip_last_seconds(sec)
+			var mp := str(res.get("media_path", ""))
+			var tp := str(res.get("thumbnail_path", ""))
+			made.append(mp)
+			made.append(tp)
+			var size := FileAccess.get_file_as_bytes(mp).size() if mp != "" else 0
+			var head := _file_head(mp, 12)
+			var header_ok := false
+			if mp.ends_with(".avi") and head.size() == 12:
+				header_ok = head.slice(0, 4).get_string_from_ascii() == "RIFF" and head.slice(8, 12).get_string_from_ascii() == "AVI " and head.decode_u32(4) == size - 8
+			elif mp.ends_with(".mov") and head.size() == 12:
+				header_ok = head.slice(4, 8).get_string_from_ascii() in ["ftyp", "moov", "mdat", "wide"]
+			var want := int(sec * FeedbackManager.RING_FPS)
+			print("FEEDBACK clip ", sec, "s ok=", res.get("ok"), " frames=", res.get("clip_frames"), " bytes=", size, " header_ok=", header_ok, " thumb=", FileAccess.file_exists(tp), " encode_ms=", res.get("encode_ms"))
+			if not bool(res.get("ok", false)) or int(res.get("clip_frames", 0)) != want or size < want * 2000 or not header_ok or not FileAccess.file_exists(tp):
+				fails.append("feedback: %d s clip invalid (frames %s, %d bytes, header %s)" % [sec, str(res.get("clip_frames")), size, str(header_ok)])
+	if not headless:
+		var shot: Dictionary = fb.capture_screenshot()
+		var sp := str(shot.get("media_path", ""))
+		made.append(sp)
+		made.append(str(shot.get("thumbnail_path", "")))
+		var png := _file_head(sp, 8)
+		var png_ok := png.size() == 8 and png[0] == 0x89 and png.slice(1, 4).get_string_from_ascii() == "PNG"
+		print("FEEDBACK screenshot ok=", shot.get("ok"), " ", shot.get("width"), "x", shot.get("height"), " png=", png_ok)
+		if not bool(shot.get("ok", false)) or not png_ok:
+			fails.append("feedback: screenshot capture failed")
+	var md: Dictionary = fb.collect_metadata(gm, p)
+	var missing: Array[String] = []
+	for k in ["timestamp_utc", "build_version", "platform", "renderer", "viewport", "fps", "player_pos", "health", "weapon_name", "ammo_mag", "zone", "wave", "points", "active_zombies", "zombie_variants", "recent_events"]:
+		if not md.has(k):
+			missing.append(k)
+	print("FEEDBACK metadata keys=", md.size(), " zone=", md.get("zone"), " renderer=", md.get("renderer"), " missing=", missing)
+	if not missing.is_empty():
+		fails.append("feedback: metadata missing %s" % str(missing))
+	var t: Dictionary = fb.submit_ticket("BUG", "verify_phase5 temporary ticket", {}, md)
+	var tid := str(t.get("id", ""))
+	var s1 := fb.cycle_ticket_status(tid)
+	var s2 := fb.cycle_ticket_status(tid)
+	var stored := ""
+	for row in fb.list_tickets():
+		if row is Dictionary and str(row.get("id", "")) == tid:
+			stored = str(row.get("status", ""))
+	print("FEEDBACK ticket ", tid, " saved=", t.get("saved"), " status open->", s1, "->", s2, " stored=", stored)
+	if not bool(t.get("saved", false)) or str(t.get("status", "")) != "open" or s1 != "in_progress" or s2 != "resolved" or stored != "resolved":
+		fails.append("feedback: ticket submit / status flow broken")
+	# Clean up: restore the real database exactly and delete every file this test wrote
+	if had_db:
+		var f := FileAccess.open(fb.DB_PATH, FileAccess.WRITE)
+		f.store_string(backup)
+		f.close()
+	else:
+		DirAccess.remove_absolute(fb.DB_PATH)
+	for mpath in made:
+		if mpath != "" and FileAccess.file_exists(mpath):
+			DirAccess.remove_absolute(mpath)
+	var restored := (FileAccess.get_file_as_string(fb.DB_PATH) == backup) if had_db else not FileAccess.file_exists(fb.DB_PATH)
+	print("FEEDBACK cleanup db_restored=", restored, " files_removed=", made.size())
+	if not restored:
+		fails.append("feedback: test did not restore tickets.json")
+	fb.clear_buffer()
+	fb.pending_media = {}
+	gm.game_active = was_active
 
 
 func _walk_line(start: Vector3, yaw: float, secs: float) -> Dictionary:

@@ -11,6 +11,8 @@ uniform bool is_head = false;
 
 uniform vec4 skin_tint : source_color = vec4(1.06, 1.02, 0.98, 1.0);
 uniform float albedo_gamma = 0.86;
+// Per-variant desaturation toward luminance (0 = source skin colour): lets the Runner read ash-grey, not tan
+uniform float skin_desat : hint_range(0.0, 1.0) = 0.0;
 uniform float detail_uv_scale = 11.0;
 uniform float detail_strength = 0.72;
 uniform float blood_wetness = 0.90;
@@ -59,7 +61,8 @@ void vertex() {
 void fragment() {
 	vec3 src_col = has_albedo_tex ? texture(albedo_tex, UV).rgb : vec3(0.45, 0.42, 0.40);
 	float lum_raw = dot(src_col, vec3(0.299, 0.587, 0.114));
-	vec3 lifted = pow(max(src_col, vec3(0.002)), vec3(albedo_gamma)) * skin_tint.rgb;
+	vec3 lifted = pow(max(src_col, vec3(0.002)), vec3(albedo_gamma));
+	lifted = mix(lifted, vec3(dot(lifted, vec3(0.299, 0.587, 0.114))), skin_desat) * skin_tint.rgb;
 
 	// Detect crimson open wounds & mouth/socket wetness only on dark saturated reds
 	float red_excess = smoothstep(0.18, 0.36, src_col.r - max(src_col.g, src_col.b)) * (1.0 - smoothstep(0.18, 0.42, lum_raw));

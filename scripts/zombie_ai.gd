@@ -1,7 +1,7 @@
 extends CharacterBody3D
 class_name ZombieAI
 
-enum Variant { TACTICAL_SOLDIER, ASYLUM_PATIENT, RUNNER, BRUISER, EXPLODER, SPITTER, SCREAMER }
+enum Variant { TACTICAL_SOLDIER, ASYLUM_PATIENT, RUNNER, BRUISER, EXPLODER, SPITTER, SCREAMER, BUTCHER, SIEGE_BRUTE }
 enum State { SPAWNING, CHASE, WINDUP, STRIKE, RECOVER, STAGGER, TRIPPED, DEAD, KNOCKDOWN, GRAB, SPECIAL, CHARGE, LEAP }
 
 @export var variant: Variant = Variant.TACTICAL_SOLDIER
@@ -236,6 +236,22 @@ var _enrage_timer: float = 0.0
 var _helmet_hp: float = 0.0
 var _armor_broken: bool = false
 var _kit_attachments: Array[BoneAttachment3D] = []
+# --- Telegraph / heavy-variant state (spit charge, Butcher knee drop, Siege back tank) ---
+var _tele_audio: AudioStreamPlayer3D = null # loud wide-range player for attack telegraphs (heard from behind / flanks)
+var _tele_charge: float = 0.0 # 0..1 visual charge of the current telegraph (drives glow, sac swell, light)
+var _tele_mist_t: float = 0.0
+var _glow_mats: Array[BaseMaterial3D] = [] # per-instance emissive materials pulsed by the telegraph (spitter sacs, siege tank)
+var _goitre_base_xf: Dictionary = {} # kit part name -> [rest Transform3D, local AABB centre]
+var _tele_light: OmniLight3D = null # desktop only
+var _tele_drips: CPUParticles3D = null
+var _kneel_stun_timer: float = 0.0 # Butcher: buckled onto one knee, head low and exposed
+var _kneel_amt: float = 0.0
+var _kneel_leg_accum: float = 0.0
+var _back_tank_hp: float = 0.0 # Siege Brute weak spot
+var _vent_timer: float = 0.0 # Siege Brute: tank ruptured, venting before the internal blast
+var _tank_blown: bool = false
+var _vent_puff_t: float = 0.0
+var _armor_flinch: float = 0.0
 var _kit_parts: Dictionary = {} # "<BoneKey>__<Part>" -> MeshInstance3D
 var _strafe_sign: float = 1.0
 var _strafe_flip: float = 2.0
@@ -365,6 +381,8 @@ const BAKED_PATHS := {
 	Variant.EXPLODER: "res://assets/baked/zombie_patient.scn",
 	Variant.SPITTER: "res://assets/baked/zombie_patient.scn",
 	Variant.SCREAMER: "res://assets/baked/zombie_patient.scn",
+	Variant.BUTCHER: "res://assets/baked/zombie_tactical.scn",
+	Variant.SIEGE_BRUTE: "res://assets/baked/zombie_tactical.scn",
 }
 
 var _shadow_meshes: Array[GeometryInstance3D] = []
@@ -445,7 +463,8 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 		var is_burning := zombie.burn_timer > 0.0
 		var has_limp := zombie.crippled_side != 0 or zombie.disabled_arm_timer > 0.0 or zombie.is_crawler
 		var has_dismember := not zombie.dismembered.is_empty()
-		if not has_springs and not is_attack and not is_burning and not has_limp and not has_dismember:
+		var has_heavy_pose := zombie._kneel_amt > 0.001 or zombie._vent_timer > 0.0 or zombie._armor_flinch > 0.001
+		if not has_springs and not is_attack and not is_burning and not has_limp and not has_dismember and not has_heavy_pose:
 			return
 
 		var d := clampf(delta, 0.0001, 0.05)
@@ -479,11 +498,14 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 			_pelvis_vel_y += p_acc * d
 			_pelvis_spring_y = clampf(_pelvis_spring_y + _pelvis_vel_y * d, -0.28, 0.12)
 
-		if zombie.hips_bone >= 0 and (absf(_pelvis_spring_y) > 0.002 or zombie.crippled_side != 0):
+		if zombie.hips_bone >= 0 and (absf(_pelvis_spring_y) > 0.002 or zombie.crippled_side != 0 or zombie._kneel_amt > 0.001):
 			var hp := sk.get_bone_pose_position(zombie.hips_bone)
 			var m_drop := _pelvis_spring_y
-			if zombie.crippled_side != 0:
+			if zombie.crippled_side != 0 and zombie._kneel_amt < 0.5:
 				m_drop -= (0.065 + 0.055 * maxf(0.0, sin(zombie.anim_phase)))
+			if zombie._kneel_amt > 0.001:
+				# Knee drop: lower the pelvis by ~45% of the leg length (measured in skeleton units, so rig scale never matters)
+				m_drop -= zombie._leg_length_sk() * 0.45 * zombie._kneel_amt
 			sk.set_bone_pose_position(zombie.hips_bone, Vector3(0.0, hp.y + m_drop, 0.0))
 
 		var atk_spine := Vector3.ZERO
@@ -546,12 +568,55 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 					atk_arm_r = Vector3(0.70 * se, -0.25 * se, 0.0)
 					atk_arm_l = Vector3(0.70 * se, 0.25 * se, 0.0)
 				"spit":
-					# Rear back and swell, then whip the head forward at release
-					var snap := smoothstep(0.86, 1.0, su)
-					atk_spine = Vector3(lerpf(-0.48 * se, 0.34, snap), 0.0, 0.0)
-					atk_head = Vector3(lerpf(-0.52 * se, 0.40, snap), 0.0, 0.0)
-					atk_arm_r = Vector3(0.25 * se, -0.25 * se, 0.0)
-					atk_arm_l = Vector3(0.25 * se, 0.25 * se, 0.0)
+					# 0.00-0.88 charge: rear the torso and head far back, arms thrown wide, convulsing as the sac swells;
+					# 0.88-1.00: whip the whole upper body forward and release
+					var ch := sin(clampf(su / 0.88, 0.0, 1.0) * PI * 0.5)
+					var snap := smoothstep(0.88, 1.0, su)
+					var conv := sin(su * 74.0) * 0.035 * ch * (1.0 - snap)
+					atk_spine = Vector3(lerpf(-0.64 * ch, 0.42, snap) + conv, 0.0, 0.0)
+					atk_head = Vector3(lerpf(-0.72 * ch, 0.58, snap) + conv * 2.0, sin(su * 31.0) * 0.05 * ch * (1.0 - snap), 0.0)
+					atk_arm_r = Vector3(lerpf(0.28 * ch, -0.40, snap), lerpf(-1.12 * ch, -0.25, snap), lerpf(0.38 * ch, 0.05, snap))
+					atk_arm_l = Vector3(lerpf(0.28 * ch, -0.40, snap), lerpf(1.12 * ch, 0.25, snap), lerpf(-0.38 * ch, -0.05, snap))
+					atk_fore_r = Vector3(-0.35 * ch * (1.0 - snap), 0.0, 0.0)
+					atk_fore_l = Vector3(-0.35 * ch * (1.0 - snap), 0.0, 0.0)
+				"cleave_chop":
+					# Cleaver hauled high overhead, torso coiled back and twisted, trembling at the top
+					var tr := sin(su * 58.0) * 0.03 * smoothstep(0.65, 1.0, su)
+					atk_arm_r = Vector3(-2.70 * se + tr, -0.20 * se, 0.30 * se)
+					atk_fore_r = Vector3(-0.85 * se, 0.0, 0.0)
+					atk_arm_l = Vector3(-0.70 * se, 0.35 * se, -0.25 * se)
+					atk_spine = Vector3(-0.38 * se + tr, -0.30 * se, 0.0)
+					atk_head = Vector3(-0.22 * se, 0.0, 0.0)
+				"cleave_chop_hit":
+					var dn := smoothstep(0.0, 0.55, su)
+					atk_arm_r = Vector3(lerpf(-2.70, 0.45, dn), lerpf(-0.20, 0.10, dn), lerpf(0.30, 0.0, dn))
+					atk_fore_r = Vector3(lerpf(-0.85, -0.05, dn), 0.0, 0.0)
+					atk_arm_l = Vector3(lerpf(-0.70, 0.30, dn), 0.35 * (1.0 - dn), -0.25 * (1.0 - dn))
+					atk_spine = Vector3(lerpf(-0.38, 0.62, dn), lerpf(-0.30, 0.10, dn), 0.0)
+					atk_head = Vector3(lerpf(-0.22, 0.30, dn), 0.0, 0.0)
+				"cleave_sweep":
+					# Right shoulder coiled far back, cleaver held out at shoulder height
+					atk_spine = Vector3(-0.10 * se, -0.80 * se, 0.0)
+					atk_arm_r = Vector3(-1.20 * se, -1.05 * se, 0.35 * se)
+					atk_fore_r = Vector3(-0.45 * se, 0.0, 0.0)
+					atk_arm_l = Vector3(-0.50 * se, 0.60 * se, -0.20 * se)
+					atk_head = Vector3(0.0, 0.25 * se, 0.0)
+				"cleave_sweep_hit":
+					var sw := smoothstep(0.0, 0.60, su)
+					atk_spine = Vector3(lerpf(-0.10, 0.25, sw), lerpf(-0.80, 0.75, sw), 0.0)
+					atk_arm_r = Vector3(-1.20, lerpf(-1.05, 1.35, sw), lerpf(0.35, -0.10, sw))
+					atk_fore_r = Vector3(-0.25, 0.0, 0.0)
+					atk_arm_l = Vector3(-0.50, lerpf(0.60, -0.20, sw), -0.20)
+				"siege_pound":
+					# Boots planted, both armoured fists hauled overhead, then hammered into the floor in the last 12%
+					var se2 := sin(clampf(su / 0.85, 0.0, 1.0) * PI * 0.5)
+					var drop2 := smoothstep(0.88, 1.0, su)
+					atk_spine = Vector3(lerpf(-0.46 * se2, 0.66, drop2), 0.0, 0.0)
+					atk_arm_r = Vector3(lerpf(-2.80 * se2, -0.45, drop2), -0.12, 0.14)
+					atk_arm_l = Vector3(lerpf(-2.80 * se2, -0.45, drop2), 0.12, -0.14)
+					atk_fore_r = Vector3(-0.50 * se2 * (1.0 - drop2), 0.0, 0.0)
+					atk_fore_l = Vector3(-0.50 * se2 * (1.0 - drop2), 0.0, 0.0)
+					atk_head = Vector3(lerpf(-0.30 * se2, 0.20, drop2), 0.0, 0.0)
 				"scream_wind":
 					atk_spine = Vector3(0.34 * se, 0.0, 0.0)
 					atk_arm_r = Vector3(0.20 * se, -0.30 * se, 0.0)
@@ -564,7 +629,7 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 					atk_arm_r = Vector3(0.35, -0.95 + shake, 0.25)
 					atk_arm_l = Vector3(0.35, 0.95 - shake, -0.25)
 		elif zombie.state == State.CHARGE:
-			atk_spine = Vector3(0.42, 0.0, 0.0)
+			atk_spine = Vector3(0.42, 0.40 if zombie.variant == Variant.SIEGE_BRUTE else 0.0, 0.0) # the siege brute leads with its left boiler pauldron
 			atk_arm_r = Vector3(-0.55, -0.35, 0.0)
 			atk_arm_l = Vector3(0.75, 0.25, 0.0)
 			atk_head = Vector3(-0.35, 0.0, 0.0)
@@ -611,6 +676,31 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 				atk_arm_r = Vector3(0.75 * rc, 0.25 * rc, -0.25 * rc)
 			else:
 				atk_arm_l = Vector3(0.75 * rc, -0.25 * rc, 0.25 * rc)
+		if zombie._vent_timer > 0.0:
+			# Tank ruptured: reeling, clawing back over the shoulders at the venting tank, head thrashing
+			var vt := float(Time.get_ticks_msec()) * 0.012
+			atk_spine = Vector3(-0.34 + sin(vt * 2.1) * 0.10, sin(vt * 1.3) * 0.25, 0.0)
+			atk_head = Vector3(-0.30 + sin(vt * 3.3) * 0.18, cos(vt * 2.6) * 0.35, 0.0)
+			atk_arm_r = Vector3(-1.55 + sin(vt * 2.4) * 0.45, -0.95, 0.55)
+			atk_arm_l = Vector3(-1.55 + cos(vt * 2.2) * 0.45, 0.95, -0.55)
+			atk_fore_r = Vector3(-1.10, 0.0, 0.0)
+			atk_fore_l = Vector3(-1.10, 0.0, 0.0)
+		if zombie._armor_flinch > 0.001:
+			# Braced armour flinch: shoulders hunch, chin tucks, arms snap in to guard the plate (no fleshy reel)
+			var af := zombie._armor_flinch
+			atk_spine += Vector3(-0.10 * af, 0.0, 0.0)
+			atk_head += Vector3(0.22 * af, 0.0, 0.0)
+			atk_arm_r += Vector3(-0.30 * af, 0.35 * af, 0.20 * af)
+			atk_arm_l += Vector3(-0.30 * af, -0.35 * af, -0.20 * af)
+			atk_fore_r += Vector3(-0.60 * af, 0.0, 0.0)
+			atk_fore_l += Vector3(-0.60 * af, 0.0, 0.0)
+		var kn := zombie._kneel_amt
+		if kn > 0.001:
+			# Buckled onto the right knee, left boot planted forward, torso bowed and head hanging low (exposed)
+			atk_spine += Vector3(0.38 * kn, 0.0, 0.0)
+			atk_head += Vector3(0.45 * kn, 0.0, 0.0)
+			atk_arm_r += Vector3(-0.25 * kn, 0.0, -0.25 * kn)
+			atk_arm_l += Vector3(-0.55 * kn, 0.20 * kn, 0.0)
 		if is_burning and zombie.state != State.KNOCKDOWN and zombie.state != State.GRAB:
 			# Frantic burning flail & writhing upper body when engulfed in fire!
 			var bt := float(Time.get_ticks_msec()) * 0.011 + zombie.anim_phase * 1.4
@@ -635,6 +725,9 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 			var drag := maxf(0.0, sin(zombie.anim_phase))
 			leg_r_mod = Vector3(0.28 + 0.35 * drag, 0.0, 0.14)
 
+		if kn > 0.001:
+			leg_r_mod = leg_r_mod.lerp(Vector3.ZERO, kn)
+			leg_l_mod = leg_l_mod.lerp(Vector3.ZERO, kn)
 		var arm_droop_l := Vector3(0.65, 0.0, 0.45) if (zombie.dismembered.has("ARM_L") or (zombie.disabled_arm_timer > 0.0 and zombie.disabled_arm_side < 0)) else Vector3.ZERO
 		var arm_droop_r := Vector3(0.65, 0.0, -0.45) if (zombie.dismembered.has("ARM_R") or (zombie.disabled_arm_timer > 0.0 and zombie.disabled_arm_side > 0)) else Vector3.ZERO
 		if zombie.is_crawler:
@@ -660,10 +753,15 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.r_arm_bone, _spring_rot.get(zombie.r_arm_bone, Vector3.ZERO) + atk_arm_r + arm_droop_r)
 		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.r_forearm_bone, _spring_rot.get(zombie.r_forearm_bone, Vector3.ZERO) * 0.5 + atk_fore_r)
 
-		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.l_upleg_bone, _spring_rot.get(zombie.l_upleg_bone, Vector3.ZERO) + leg_l_mod * 0.4)
-		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.l_leg_bone, _spring_rot.get(zombie.l_leg_bone, Vector3.ZERO) * 1.15 + leg_l_mod)
-		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.r_upleg_bone, _spring_rot.get(zombie.r_upleg_bone, Vector3.ZERO) + leg_r_mod * 0.4)
-		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.r_leg_bone, _spring_rot.get(zombie.r_leg_bone, Vector3.ZERO) * 1.15 + leg_r_mod)
+		# Knee-drop leg pose (thigh: +x swings back; shin: +x folds the knee)
+		var kneel_ul := Vector3(-1.35, 0.0, -0.10) * kn
+		var kneel_ll := Vector3(1.30, 0.0, 0.0) * kn
+		var kneel_ur := Vector3(0.10, 0.0, 0.06) * kn
+		var kneel_lr := Vector3(1.45, 0.0, 0.0) * kn
+		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.l_upleg_bone, _spring_rot.get(zombie.l_upleg_bone, Vector3.ZERO) + leg_l_mod * 0.4 + kneel_ul)
+		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.l_leg_bone, _spring_rot.get(zombie.l_leg_bone, Vector3.ZERO) * 1.15 + leg_l_mod + kneel_ll)
+		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.r_upleg_bone, _spring_rot.get(zombie.r_upleg_bone, Vector3.ZERO) + leg_r_mod * 0.4 + kneel_ur)
+		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.r_leg_bone, _spring_rot.get(zombie.r_leg_bone, Vector3.ZERO) * 1.15 + leg_r_mod + kneel_lr)
 
 		if not zombie.dismembered.is_empty():
 			zombie._apply_dismembered_local_scales()
@@ -812,12 +910,46 @@ func _ready() -> void:
 			_model_scale_val = 1.02
 			kill_points = 150
 			_special_cd = randf_range(0.4, 1.2)
+		Variant.BUTCHER:
+			_is_tactical = true
+			max_health = 340.0
+			move_speed = 2.05
+			attack_damage = 30.0
+			poise_max = 185.0
+			_windup_dur = 0.62
+			_strike_dur = 0.20
+			_recover_dur = 0.80
+			_trigger_range = 2.35
+			_lunge_speed = 3.6
+			_chest_armor_mult = 0.85
+			_impulse_scale = 0.30
+			_model_scale_val = 1.14 * 1.24
+			kill_points = 240
+			_special_cd = randf_range(0.5, 1.4)
+		Variant.SIEGE_BRUTE:
+			_is_tactical = true
+			max_health = 480.0
+			move_speed = 1.72
+			attack_damage = 34.0
+			poise_max = 240.0
+			_windup_dur = 0.72
+			_strike_dur = 0.22
+			_recover_dur = 0.90
+			_trigger_range = 2.40
+			_lunge_speed = 3.4
+			_chest_armor_mult = 0.42
+			_impulse_scale = 0.22
+			_model_scale_val = 1.14 * 1.32
+			kill_points = 320
+			_back_tank_hp = 140.0
+			_special_cd = randf_range(0.8, 2.0)
 	if variant == Variant.BRUISER:
 		kill_points = 250
 		_special_cd = randf_range(0.8, 2.0)
 	elif variant == Variant.RUNNER:
 		kill_points = 110
 		_special_cd = randf_range(1.0, 3.0)
+		_model_scale_val = 0.99 * 0.94
 	_strafe_sign = 1.0 if (int(get_instance_id()) % 2 == 0) else -1.0
 	health = max_health
 	anim_phase = randf() * TAU
@@ -1081,8 +1213,8 @@ static func _bake_unit_mesh(src: Mesh, scl: float, zv: int, to_sk: Transform3D) 
 func _build_body() -> void:
 	var col := CollisionShape3D.new()
 	var cap := CapsuleShape3D.new()
-	cap.radius = 0.48 if variant == Variant.BRUISER else (0.40 if _is_tactical else 0.38)
-	cap.height = 2.08 if variant == Variant.BRUISER else (1.88 if _is_tactical else 1.78)
+	cap.radius = 0.48 if _is_heavy() else (0.40 if _is_tactical else 0.38)
+	cap.height = 2.08 if variant == Variant.BRUISER else (2.16 if variant == Variant.BUTCHER else (2.28 if variant == Variant.SIEGE_BRUTE else (1.88 if _is_tactical else 1.78)))
 	col.shape = cap
 	col.position = Vector3(0, cap.height * 0.5, 0)
 	add_child(col)
@@ -1110,6 +1242,12 @@ func _build_body() -> void:
 		rig_root.scale = Vector3.ONE * 0.95 # slighter frame (kept uniform: ragdoll bodies cannot take a non-uniform scale)
 	elif variant == Variant.SPITTER and used_baked:
 		rig_root.scale = Vector3.ONE * 1.03
+	elif variant == Variant.BUTCHER and used_baked:
+		rig_root.scale = Vector3.ONE * 1.24
+	elif variant == Variant.SIEGE_BRUTE and used_baked:
+		rig_root.scale = Vector3.ONE * 1.32
+	elif variant == Variant.RUNNER and used_baked:
+		rig_root.scale = Vector3.ONE * 0.94 # gaunt, wiry sprinter frame (uniform: ragdoll bodies need it)
 	if packed == null:
 		var glb_path := "res://assets/models/zombie_tactical.glb" if _is_tactical else "res://assets/models/zombie_runner.glb"
 		packed = _get_scene(glb_path)
@@ -1121,6 +1259,7 @@ func _build_body() -> void:
 			# The patient scene is shared by Exploder/Spitter/Screamer and was baked as ASYLUM_PATIENT
 			var baked_zv: int = Variant.ASYLUM_PATIENT if "patient" in str(BAKED_PATHS[variant]) else variant
 			_retune_baked_pale_cloth(model_inst, baked_zv)
+			_apply_variant_palette(model_inst)
 		rig_root.add_child(model_inst)
 
 		anim_player = _find_node_of_type(model_inst, "AnimationPlayer") as AnimationPlayer
@@ -1137,6 +1276,55 @@ func _build_body() -> void:
 			sk_mod = mod
 		_play_horror_anim("walk", randf() * 1.4)
 		_setup_variant_identity()
+
+
+## Heavy variants share the bruiser's rules: never knocked flat, never crawl, never grab, shrug off shoves.
+func _is_heavy() -> bool:
+	return variant == Variant.BRUISER or variant == Variant.BUTCHER or variant == Variant.SIEGE_BRUTE
+
+
+## Per-variant palettes so silhouettes read at 15-20 m: the Runner's ash-grey skin and charcoal/rust rags,
+## the Spitter's jaundiced olive skin and hazmat-ochre cloth. The baked scenes share their materials with the
+## Asylum Patient, so each variant gets its own cached duplicates (made once per source material).
+const VARIANT_PALETTES := {
+	Variant.RUNNER: {"skin": Color(0.70, 0.72, 0.76), "skin_gamma": 0.92, "skin_desat": 0.78, "cloth": Color(0.22, 0.14, 0.11), "cloth_blood": 0.95},
+	Variant.SPITTER: {"skin": Color(0.84, 0.92, 0.50), "skin_gamma": 0.88, "cloth": Color(0.46, 0.37, 0.15), "cloth_blood": 0.60},
+}
+static var _palette_cache: Dictionary = {} # "variant:material id" -> ShaderMaterial
+
+
+func _apply_variant_palette(root: Node) -> void:
+	if not VARIANT_PALETTES.has(variant) or root == null:
+		return
+	var pal: Dictionary = VARIANT_PALETTES[variant]
+	for n in root.find_children("*", "MeshInstance3D", true, false):
+		var mi := n as MeshInstance3D
+		if mi.mesh == null:
+			continue
+		for si in mi.mesh.get_surface_count():
+			var src := mi.get_surface_override_material(si) as ShaderMaterial
+			if src == null:
+				src = mi.mesh.surface_get_material(si) as ShaderMaterial
+			if src == null or src.shader == null:
+				continue
+			var sp := src.shader.resource_path
+			var is_skin := sp.ends_with("zombie_necrotic_skin.gdshader")
+			var is_cloth := sp == GEAR_SHADER_PATH
+			if not is_skin and not is_cloth:
+				continue
+			var key := "%d:%d" % [variant, src.get_instance_id()]
+			var dup: ShaderMaterial = _palette_cache.get(key)
+			if dup == null:
+				dup = src.duplicate() as ShaderMaterial
+				if is_skin:
+					dup.set_shader_parameter("skin_tint", pal["skin"])
+					dup.set_shader_parameter("albedo_gamma", float(pal["skin_gamma"]))
+					dup.set_shader_parameter("skin_desat", float(pal.get("skin_desat", 0.0)))
+				else:
+					dup.set_shader_parameter("fabric_tint", pal["cloth"])
+					dup.set_shader_parameter("blood_stain_strength", float(pal["cloth_blood"]))
+				_palette_cache[key] = dup
+			mi.set_surface_override_material(si, dup)
 
 
 func _attach_exploder_visuals() -> void:
@@ -1802,6 +1990,15 @@ func _setup_audio() -> void:
 	impact_audio.volume_db = -1.5
 	add_child(impact_audio)
 
+	if variant == Variant.SPITTER or variant == Variant.BUTCHER or variant == Variant.SIEGE_BRUTE:
+		# Attack telegraphs carry: loud, wide attenuation, highs kept so a hiss behind you still reads
+		_tele_audio = AudioStreamPlayer3D.new()
+		_tele_audio.unit_size = 7.5
+		_tele_audio.max_distance = 30.0
+		_tele_audio.volume_db = 4.0
+		_tele_audio.attenuation_filter_cutoff_hz = 12000.0
+		add_child(_tele_audio)
+
 
 func set_cinematic_pose(phase: float, hunch: float = 0.22, head_yaw: float = 0.14) -> void:
 	deterministic_pose = true
@@ -1923,10 +2120,10 @@ func apply_burn(dur: float, dps: float = 26.0, from_stream: bool = false) -> voi
 		_burn_panic_cd = 0.95
 		if growl_player and _death_stream and not growl_player.playing:
 			growl_player.stream = _death_stream
-			growl_player.pitch_scale = 0.78 if variant == Variant.BRUISER else randf_range(1.16, 1.38)
+			growl_player.pitch_scale = 0.78 if _is_heavy() else randf_range(1.16, 1.38)
 			growl_player.volume_db = -3.0
 			growl_player.play()
-		if variant != Variant.BRUISER and (state == State.CHASE or state == State.WINDUP or state == State.SPECIAL or state == State.GRAB):
+		if not _is_heavy() and (state == State.CHASE or state == State.WINDUP or state == State.SPECIAL or state == State.GRAB):
 			_drop_grab()
 			_release_token()
 			state = State.STAGGER
@@ -1955,7 +2152,7 @@ func apply_bleed(dur: float, dps: float = 22.0) -> void:
 
 
 func enter_crawler() -> void:
-	if dead or is_crawler or variant == Variant.BRUISER:
+	if dead or is_crawler or _is_heavy():
 		return
 	is_crawler = true
 	move_speed = minf(move_speed, 1.18)
@@ -2098,7 +2295,7 @@ func apply_status_damage(dmg: float) -> void:
 		_death_extras()
 		if growl_player and _death_stream:
 			growl_player.stream = _death_stream
-			growl_player.pitch_scale = 0.72 if variant == Variant.BRUISER else randf_range(0.90, 1.08)
+			growl_player.pitch_scale = 0.72 if _is_heavy() else randf_range(0.90, 1.08)
 			growl_player.volume_db = -1.5
 			growl_player.play()
 		if target and is_instance_valid(target) and target.has_signal("hit_confirmed"):
@@ -2726,6 +2923,7 @@ func _physics_process(delta: float) -> void:
 	_tick_status_effects(delta)
 	if is_boss:
 		_tick_boss_beacon(delta)
+	_tick_heavy_variant(delta)
 
 	if dead:
 		dead_age += delta
@@ -2837,6 +3035,12 @@ func _physics_process(delta: float) -> void:
 				lean_x = clampf(_react_local.z * 0.32, -0.32, 0.30) if absf(_react_local.z) > 0.25 else -0.20
 				if parry_vulnerable > 0.0:
 					lean_x = -0.26 # parried: reeling back, wide open
+				if _kneel_stun_timer > 0.0:
+					lean_x = 0.08 # down on one knee: the hips drop, the body stays over the planted boot
+				elif _vent_timer > 0.0:
+					lean_x = -0.18
+			if (_kneel_stun_timer > 0.0 or _vent_timer > 0.0) and anim_player and is_instance_valid(anim_player):
+				anim_player.speed_scale = lerpf(anim_player.speed_scale, 0.05, minf(1.0, delta * 12.0))
 			rig_root.rotation.x = lerp(rig_root.rotation.x, lean_x, delta * 12.0)
 			rig_root.rotation.z = lerp(rig_root.rotation.z, clampf(-_react_local.x * 0.36, -0.36, 0.36), delta * 12.0)
 		move_and_slide()
@@ -2851,8 +3055,8 @@ func _physics_process(delta: float) -> void:
 		growl_timer = randf_range(4.2, 8.5)
 		if growl_player and not _growl_streams.is_empty():
 			growl_player.stream = _growl_streams[randi() % _growl_streams.size()]
-			growl_player.pitch_scale = randf_range(0.66, 0.78) if variant == Variant.BRUISER else (randf_range(1.18, 1.34) if variant == Variant.SCREAMER else randf_range(0.84, 1.16))
-			growl_player.volume_db = -2.0 if variant == Variant.BRUISER else -4.0
+			growl_player.pitch_scale = randf_range(0.66, 0.78) if _is_heavy() else (randf_range(1.18, 1.34) if variant == Variant.SCREAMER else randf_range(0.84, 1.16))
+			growl_player.volume_db = -2.0 if _is_heavy() else -4.0
 			growl_player.play()
 
 	if target and is_instance_valid(target):
@@ -2877,13 +3081,31 @@ func _physics_process(delta: float) -> void:
 
 		if state == State.SPECIAL:
 			state_timer -= delta
-			if _special != "scream":
-				rotation.y = lerp_angle(rotation.y, desired_yaw, delta * (2.2 if _special == "slam" else 5.0))
+			var planted := _special == "spit" or _special.begins_with("cleave") or _special.begins_with("siege_pound") or _special == "slam"
+			if _special != "scream" and not _special.ends_with("_hit"):
+				var turn := 2.2 if (_special == "slam" or _special == "siege_pound") else (1.6 if _special.begins_with("cleave") else 5.0)
+				# the spit locks its aim for the last 0.25 s so a sidestep during the hiss is a real dodge
+				if _special == "spit" and state_timer < 0.25:
+					turn = 0.0
+				rotation.y = lerp_angle(rotation.y, desired_yaw, delta * turn)
 			velocity.x = lerp(velocity.x, 0.0, delta * 10.0) + _knockback_vel.x
 			velocity.z = lerp(velocity.z, 0.0, delta * 10.0) + _knockback_vel.z
-			var sp_lean := -0.26 if (_special == "spit" or _special == "scream" or _special == "scream_wind" or _special == "slam") else 0.30
+			if planted and anim_player and is_instance_valid(anim_player):
+				anim_player.speed_scale = lerpf(anim_player.speed_scale, 0.06, minf(1.0, delta * 12.0)) # feet planted: no walk cycle
+			var sp_lean := 0.30
+			if _special == "spit":
+				sp_lean = -0.10
+			elif _special == "scream" or _special == "scream_wind" or _special == "slam" or _special == "siege_pound":
+				sp_lean = -0.26
+			elif _special.begins_with("cleave"):
+				sp_lean = 0.22 if _special.ends_with("_hit") else -0.12
 			rig_root.rotation.x = lerp(rig_root.rotation.x, sp_lean, delta * 9.0)
 			move_and_slide()
+			if _special.ends_with("_hit") and not strike_hit_done and state_timer <= _special_dur * 0.55:
+				strike_hit_done = true
+				_resolve_cleaver_hit(_special, raw_to, dist, dy_player)
+				if dead or state != State.SPECIAL:
+					return
 			if state_timer <= 0.0:
 				_finish_special(dir_to_player, dist)
 			return
@@ -3021,14 +3243,14 @@ func _physics_process(delta: float) -> void:
 			var level := absf(dy_player) < 0.9
 			if not is_crawler and _special_cd <= 0.0 and has_los and shock_timer <= 0.0:
 				if variant == Variant.SPITTER and dist > 3.4 and dist < 15.0:
-					_start_special("spit", 0.72)
+					_start_special("spit", SPIT_WINDUP)
 					return
 				if variant == Variant.SCREAMER and dist < 15.0 and dist > 2.5:
 					_start_special("scream_wind", 0.45)
 					_play_voice(_snarl_streams[0] if not _snarl_streams.is_empty() else null, 1.35, 1.0)
 					return
-				if variant == Variant.BRUISER and level and dist > 4.6 and dist < 13.0 and _request_token():
-					_start_special("charge", 0.78)
+				if (variant == Variant.BRUISER or variant == Variant.SIEGE_BRUTE) and level and dist > 4.6 and dist < 13.0 and _request_token():
+					_start_special("charge", 0.78 if variant == Variant.BRUISER else 0.92)
 					return
 				if variant == Variant.RUNNER and level and dist > 3.4 and dist < 6.4 and is_on_floor() and crippled_side == 0 and _request_token():
 					_start_special("leap", 0.36)
@@ -3039,16 +3261,26 @@ func _physics_process(delta: float) -> void:
 				if variant == Variant.BRUISER and not is_crawler and _slam_cd <= 0.0 and randf() < 0.6:
 					_start_special("slam", 0.85)
 					return
+				if variant == Variant.BUTCHER and not is_crawler:
+					# Telegraphed cleaver: overhead chop (parryable) or a wide horizontal sweep
+					if randf() < 0.6:
+						_start_special("cleave_chop", 0.98)
+					else:
+						_start_special("cleave_sweep", 0.78)
+					return
+				if variant == Variant.SIEGE_BRUTE and not is_crawler and _slam_cd <= 0.0 and randf() < 0.7:
+					_start_special("siege_pound", 1.18)
+					return
 				state = State.WINDUP
 				state_timer = _windup_dur
 				var l_bad := dismembered.has("ARM_L") or (disabled_arm_timer > 0.0 and disabled_arm_side == -1)
 				var r_bad := dismembered.has("ARM_R") or (disabled_arm_timer > 0.0 and disabled_arm_side == 1)
 				attack_side = 1 if (l_bad and not r_bad) else (-1 if (r_bad and not l_bad) else (1 if randf() < 0.5 else -1))
 				# Two-handed grab instead of a swipe when both arms work and the player is not already held
-				var can_grab: bool = not is_crawler and not l_bad and not r_bad and variant != Variant.BRUISER and variant != Variant.EXPLODER and variant != Variant.SPITTER
+				var can_grab: bool = not is_crawler and not l_bad and not r_bad and not _is_heavy() and variant != Variant.EXPLODER and variant != Variant.SPITTER
 				can_grab = can_grab and target.get("grabbed_by") == null and float(target.get("grab_immunity")) <= 0.0
 				attack_kind = "grab" if (can_grab and randf() < 0.26) else "swipe"
-				_combo_left = 1 if (attack_kind == "swipe" and variant != Variant.BRUISER and variant != Variant.EXPLODER and randf() < 0.45) else 0
+				_combo_left = 1 if (attack_kind == "swipe" and not _is_heavy() and variant != Variant.EXPLODER and randf() < 0.45) else 0
 				if attack_kind == "grab":
 					state_timer = _windup_dur * 1.25
 				if growl_player and not _snarl_streams.is_empty():
@@ -3238,6 +3470,11 @@ func apply_shot(hits: Array, weapon_idx: int) -> Dictionary:
 	var zone_pos: Dictionary = {}
 	var armor_block := false
 	var sever := float((hits[0] as Dictionary).get("sever", 1.0))
+	var tank_hits := 0
+	var tank_pos := Vector3.ZERO
+	var siege_brace := false
+	var butcher_deflect := false
+	var deflect_pos := Vector3.ZERO
 
 	for h_raw in hits:
 		var h: Dictionary = h_raw
@@ -3292,6 +3529,29 @@ func apply_shot(hits: Array, weapon_idx: int) -> Dictionary:
 			"LEG_L", "LEG_R":
 				zone_mult = 0.68
 				poise_mult = 1.25
+		# Locational armour / weak points of the heavy variants
+		if variant == Variant.SIEGE_BRUTE and _back_tank_hp > 0.0 and (hz == "CHEST" or hz == "ARM_L" or hz == "ARM_R") and _is_back_tank_hit(hpos, hdir):
+			# Pressurised back tank: 2.2x, straight through the boiler armour
+			zone_mult = 2.2
+			poise_mult = 1.4
+			_back_tank_hp -= amt
+			tank_hits += 1
+			tank_pos = hpos
+		elif variant == Variant.SIEGE_BRUTE and (hz == "CHEST" or hz == "HEAD"):
+			siege_brace = true
+			armor_block = true
+		elif variant == Variant.BUTCHER:
+			if (hz == "ARM_L" or hz == "ARM_R" or hz == "CHEST") and _pauldron_hit(hpos):
+				# Bolted hook pauldron: the round skips off steel
+				zone_mult *= 0.35
+				poise_mult *= 0.5
+				armor_block = true
+				butcher_deflect = true
+				deflect_pos = hpos
+			elif hz == "HEAD" and _kneel_stun_timer > 0.0:
+				zone_mult *= 1.35 # knelt, head hanging low: a brutal opening
+			elif hz == "LEG_L" or hz == "LEG_R":
+				_kneel_leg_accum += amt
 
 		var fd := amt * zone_mult
 		total_dmg += fd
@@ -3321,7 +3581,7 @@ func apply_shot(hits: Array, weapon_idx: int) -> Dictionary:
 	_react_local = hd_char
 	if armor_block and impact_audio and _sfx_armor and not impact_audio.playing:
 		impact_audio.stream = _sfx_armor
-		impact_audio.pitch_scale = randf_range(0.9, 1.15)
+		impact_audio.pitch_scale = randf_range(0.66, 0.80) if variant == Variant.SIEGE_BRUTE else randf_range(0.9, 1.15)
 		impact_audio.volume_db = -1.0
 		impact_audio.play()
 	var bend_axis := Vector3.UP.cross(hd_char)
@@ -3369,6 +3629,11 @@ func apply_shot(hits: Array, weapon_idx: int) -> Dictionary:
 	var imp_allow := clampf(1.35 - _pellet_impulse_accum, 0.25, 1.0)
 	_pellet_impulse_accum += 0.45
 	var k := _impulse_scale * imp_allow * clampf(1.0 + 0.14 * float(hits.size() - 1), 1.0, 1.65)
+	if siege_brace and tank_hits == 0:
+		k *= 0.45 # braced in the boiler plate: a stiff upright flinch instead of a fleshy reel
+		_armor_flinch = 1.0
+	if butcher_deflect:
+		k *= 0.6
 
 	if sk_mod and sk_mod is ZombieSkeletonModifier:
 		var sm := sk_mod as ZombieSkeletonModifier
@@ -3404,6 +3669,30 @@ func apply_shot(hits: Array, weapon_idx: int) -> Dictionary:
 				sm.add_spring_impulse(head_bone, -bend_axis * (5.5 * k))
 				sm.add_pelvis_drop(-0.8 * k)
 
+	if sk_mod and sk_mod is ZombieSkeletonModifier:
+		var smh := sk_mod as ZombieSkeletonModifier
+		if butcher_deflect:
+			# Stiff armoured recoil: the shoulder snaps back, the torso barely gives
+			var side_f := 1.0 if (inv_rig * (deflect_pos - global_position)).x > 0.0 else -1.0
+			smh.add_spring_impulse(l_shoulder_bone if side_f > 0.0 else r_shoulder_bone, Vector3(-6.0, 0.0, 4.0 * side_f))
+			smh.add_spring_impulse(spine2_bone, Vector3(-2.5, -3.0 * side_f, 0.0))
+		elif variant == Variant.BUTCHER and primary_zone == "CHEST" and total_dmg >= 40.0:
+			smh.add_spring_impulse(spine2_bone, bend_axis * 9.0)
+			smh.add_spring_impulse(spine1_bone, bend_axis * 5.0)
+			smh.add_pelvis_drop(-1.4)
+	if butcher_deflect and VFXManager.instance:
+		VFXManager.instance.spawn_parry_sparks(deflect_pos, (-hd_world + Vector3.UP * 0.4).normalized())
+	if tank_hits > 0:
+		if VFXManager.instance:
+			VFXManager.instance.spawn_parry_sparks(tank_pos, (-hd_world + Vector3.UP * 0.5).normalized())
+			VFXManager.instance.spawn_tinted_mist(tank_pos, (-hd_world + Vector3.UP).normalized(), Color(0.92, 0.92, 0.90, 0.6), 0.9)
+		if impact_audio and _sfx_siege_vent:
+			impact_audio.stream = _sfx_siege_vent
+			impact_audio.pitch_scale = randf_range(1.6, 1.9)
+			impact_audio.volume_db = -4.0
+			impact_audio.play()
+		if target and is_instance_valid(target) and target.has_signal("score_event") and _back_tank_hp > 0.0:
+			target.emit_signal("score_event", "WEAK SPOT", 10)
 	# ONE aggregated pooled blood spray burst per hit zombie per blast (skip duplicate if dismember burst already fired)
 	if not did_dismember and VFXManager.instance:
 		var b_int := clampf(0.85 + 0.16 * float(hits.size()), 0.85, 1.55)
@@ -3436,6 +3725,14 @@ func apply_shot(hits: Array, weapon_idx: int) -> Dictionary:
 		emit_signal("died", self, any_hs)
 		return {"headshot": any_hs, "killed": true, "corpse_hit": false, "dismembered": did_dismember, "zone": primary_zone, "armor_block": false}
 
+	if variant == Variant.SPITTER and state == State.SPECIAL and _special == "spit" and (any_hs or total_dmg >= 22.0):
+		_interrupt_spit(hd_world)
+	if variant == Variant.SIEGE_BRUTE and tank_hits > 0 and _back_tank_hp <= 0.0 and _vent_timer <= 0.0 and not _tank_blown:
+		_rupture_tank()
+	if variant == Variant.BUTCHER and _kneel_leg_accum >= 75.0:
+		_kneel_leg_accum = 0.0
+		if _start_kneel() and target and is_instance_valid(target) and target.has_signal("score_event"):
+			target.emit_signal("score_event", "KNEE DROP", 30)
 	var runner_tripped: bool = ((variant == Variant.RUNNER or variant == Variant.SCREAMER) and primary_zone.begins_with("LEG") and state == State.CHASE and poise > 18.0)
 	# A leap shot out of the air is a knockdown; a charging bruiser shrugs off anything but a poise break
 	if state == State.LEAP and (any_hs or poise >= poise_max * 0.5):
@@ -3486,18 +3783,29 @@ static func _register_corpse(z: ZombieAI) -> void:
 # Variant kits, armour, special attacks, knockdowns and navigation
 # ---------------------------------------------------------------------------------------------------------------------
 
+## Each variant lists one or more Blender kits (all authored on the same rest-pose body).
 const KIT_PATHS := {
-	Variant.SPITTER: "res://assets/models/zombie_kit_spitter.glb",
-	Variant.SCREAMER: "res://assets/models/zombie_kit_screamer.glb",
-	Variant.BRUISER: "res://assets/models/zombie_kit_riot.glb",
-	Variant.EXPLODER: "res://assets/models/zombie_kit_bloater.glb",
+	Variant.SPITTER: ["res://assets/models/zombie_kit_spitter.glb", "res://assets/models/zombie_kit_spitter_hazmat.glb"],
+	Variant.SCREAMER: ["res://assets/models/zombie_kit_screamer.glb"],
+	Variant.BRUISER: ["res://assets/models/zombie_kit_riot.glb"],
+	Variant.EXPLODER: ["res://assets/models/zombie_kit_bloater.glb"],
+	Variant.RUNNER: ["res://assets/models/zombie_kit_runner.glb"],
+	Variant.BUTCHER: ["res://assets/models/zombie_kit_butcher.glb"],
+	Variant.SIEGE_BRUTE: ["res://assets/models/zombie_kit_siege.glb"],
 }
 const VARIANT_LABELS := {
 	Variant.TACTICAL_SOLDIER: "SOLDIER", Variant.ASYLUM_PATIENT: "PATIENT", Variant.RUNNER: "RUNNER",
 	Variant.BRUISER: "RIOT BRUISER", Variant.EXPLODER: "BLOATER", Variant.SPITTER: "SPITTER", Variant.SCREAMER: "SCREAMER",
+	Variant.BUTCHER: "THE BUTCHER", Variant.SIEGE_BRUTE: "SIEGE BRUTE",
 }
+const SPIT_WINDUP := 1.15 # 0.00-0.88 charge, 0.88-1.00 whip-forward release
 
-static var _kit_cache: Dictionary = {}
+static var _kit_cache: Dictionary = {} # kit path -> PackedScene
+static var _sfx_spit_charge: AudioStream = null
+static var _sfx_butcher_roar: AudioStream = null
+static var _sfx_butcher_cleave: AudioStream = null
+static var _sfx_siege_stomp: AudioStream = null
+static var _sfx_siege_vent: AudioStream = null
 static var _sfx_spit: AudioStream = null
 static var _sfx_scream: AudioStream = null
 static var _sfx_grab: AudioStream = null
@@ -3511,6 +3819,15 @@ static func _ensure_extra_audio() -> void:
 	if _extra_audio_loaded:
 		return
 	_extra_audio_loaded = true
+	for pair in [["spitter_charge", "c"], ["butcher_roar", "r"], ["butcher_cleave", "k"], ["siege_stomp", "s"], ["siege_vent", "v"]]:
+		var pth := "res://assets/audio/%s.wav" % pair[0]
+		if ResourceLoader.exists(pth):
+			match str(pair[1]):
+				"c": _sfx_spit_charge = load(pth)
+				"r": _sfx_butcher_roar = load(pth)
+				"k": _sfx_butcher_cleave = load(pth)
+				"s": _sfx_siege_stomp = load(pth)
+				"v": _sfx_siege_vent = load(pth)
 	var spec := {"zombie_spit": "_sfx_spit", "zombie_scream": "_sfx_scream", "zombie_grab": "_sfx_grab", "zombie_pounce": "_sfx_pounce", "armor_clank": "_sfx_armor", "visor_break": "_sfx_visor"}
 	for k: String in spec.keys():
 		var p := "res://assets/audio/%s.wav" % k
@@ -3527,9 +3844,10 @@ static func _ensure_extra_audio() -> void:
 static func preload_kits() -> void:
 	_ensure_extra_audio()
 	for v in KIT_PATHS.keys():
-		var kp: String = KIT_PATHS[v]
-		if not _kit_cache.has(v) and ResourceLoader.exists(kp):
-			_kit_cache[v] = load(kp)
+		for kp_raw in KIT_PATHS[v]:
+			var kp := str(kp_raw)
+			if not _kit_cache.has(kp) and ResourceLoader.exists(kp):
+				_kit_cache[kp] = load(kp)
 
 
 func variant_label() -> String:
@@ -3734,12 +4052,20 @@ func _attach_variant_kit() -> bool:
 	# Kit meshes are authored in rest-pose character space and named "<BoneKey>__<Part>"; each is parented rigidly to its bone.
 	if skeleton == null or not KIT_PATHS.has(variant):
 		return false
-	if not _kit_cache.has(variant):
-		var kp: String = KIT_PATHS[variant]
+	var any := false
+	var attach_by_bone := {}
+	for kp_raw in KIT_PATHS[variant]:
+		if _attach_kit_scene(str(kp_raw), attach_by_bone):
+			any = true
+	return any
+
+
+func _attach_kit_scene(kp: String, attach_by_bone: Dictionary) -> bool:
+	if not _kit_cache.has(kp):
 		if not ResourceLoader.exists(kp):
 			return false
-		_kit_cache[variant] = load(kp)
-	var packed := _kit_cache[variant] as PackedScene
+		_kit_cache[kp] = load(kp)
+	var packed := _kit_cache[kp] as PackedScene
 	if packed == null:
 		return false
 	var kit := packed.instantiate() as Node3D
@@ -3747,7 +4073,6 @@ func _attach_variant_kit() -> bool:
 		return false
 	var sk_rel := _accum_local_to(skeleton, rig_root)
 	var sk_rel_inv := sk_rel.affine_inverse()
-	var attach_by_bone := {}
 	var any := false
 	for mn in kit.find_children("*", "MeshInstance3D", true, false):
 		var mi := mn as MeshInstance3D
@@ -3824,6 +4149,32 @@ static func _tune_kit_material(mat: Material) -> Material:
 		v.roughness = minf(v.roughness, 0.16)
 		v.cull_mode = BaseMaterial3D.CULL_DISABLED
 		out = v
+	elif "spitterblister" in nm:
+		# Dorsal acid blisters: wet, translucent, glowing toxic green from inside
+		var bl := src.duplicate() as BaseMaterial3D
+		bl.roughness = minf(bl.roughness, 0.26)
+		bl.clearcoat_enabled = true
+		bl.clearcoat = 0.8
+		bl.clearcoat_roughness = 0.10
+		bl.rim_enabled = true
+		bl.rim = 0.45
+		bl.rim_tint = 0.8
+		bl.emission_enabled = true
+		bl.emission = Color(0.45, 1.0, 0.12)
+		bl.emission_energy_multiplier = 0.30
+		if bl.albedo_texture:
+			bl.emission_texture = bl.albedo_texture
+		out = bl
+	elif "siegevisor" in nm:
+		# Cracked furnace-glass slit: hot amber glow behind the iron face plate
+		var sv := src.duplicate() as BaseMaterial3D
+		sv.roughness = minf(sv.roughness, 0.18)
+		sv.emission_enabled = true
+		sv.emission = Color(1.0, 0.52, 0.10)
+		sv.emission_energy_multiplier = 2.4
+		if sv.albedo_texture:
+			sv.emission_texture = sv.albedo_texture
+		out = sv
 	elif "riotarmor" in nm or "riotfabric" in nm:
 		var ra := src.duplicate() as BaseMaterial3D
 		ra.albedo_color = Color(0.62, 0.63, 0.66)
@@ -3837,15 +4188,26 @@ func _setup_variant_identity() -> void:
 	_ensure_extra_audio()
 	var has_kit := _attach_variant_kit()
 	match variant:
-		Variant.BRUISER:
+		Variant.BRUISER, Variant.BUTCHER, Variant.SIEGE_BRUTE:
 			if has_kit:
-				# The riot helmet replaces the tactical body's own headgear
+				# The riot helmet / iron cage / welder mask replaces the tactical body's own headgear
 				for bmi in _body_meshes:
 					if is_instance_valid(bmi):
 						var ln := str(bmi.name).to_lower()
 						if ln.begins_with("skigoggle") or "winterhelmet" in ln or "helmet" in ln:
 							bmi.visible = false
-				_helmet_hp = 150.0
+				if variant == Variant.BRUISER:
+					_helmet_hp = 150.0
+				elif variant == Variant.SIEGE_BRUTE:
+					_helmet_hp = 180.0
+					_setup_glow_parts(["Spine2__BackTank"], Color(1.0, 0.32, 0.06), 0.25)
+		Variant.SPITTER:
+			if has_kit:
+				_setup_glow_parts(["Neck__GoitreSac", "Neck__GoitreSmall", "Spine2__DorsalSacs"], Color(0.45, 1.0, 0.12), 0.15)
+				for pn in ["Neck__GoitreSac", "Neck__GoitreSmall", "Spine2__DorsalSacs"]:
+					if _kit_parts.has(pn):
+						var mi := _kit_parts[pn] as MeshInstance3D
+						_goitre_base_xf[pn] = [mi.transform, mi.mesh.get_aabb().get_center()]
 		Variant.EXPLODER:
 			if has_kit:
 				for pn in _kit_parts.keys():
@@ -3884,6 +4246,14 @@ func _death_extras() -> void:
 		# The goitre and pustules burst with the body; armour and restraints stay on the corpse
 		if is_instance_valid(ka) and (variant == Variant.SPITTER and str(ka.bone_name).to_lower().contains("neck")):
 			ka.visible = false
+	if variant == Variant.SPITTER and _kit_parts.has("Spine2__DorsalSacs") and is_instance_valid(_kit_parts["Spine2__DorsalSacs"]):
+		(_kit_parts["Spine2__DorsalSacs"] as Node3D).visible = false
+	if _tele_light and is_instance_valid(_tele_light):
+		_tele_light.visible = false
+	if _tele_drips and is_instance_valid(_tele_drips):
+		_tele_drips.emitting = false
+	if variant == Variant.SIEGE_BRUTE and _vent_timer > 0.0 and not _tank_blown:
+		_tank_blast(false) # killed while venting: the tank goes up with the body
 
 
 func _stamp_killer() -> void:
@@ -3916,7 +4286,7 @@ func enrage(dur: float) -> void:
 
 
 func _can_be_knocked_down() -> bool:
-	return not dead and not is_crawler and variant != Variant.BRUISER and state != State.KNOCKDOWN and state != State.SPAWNING
+	return not dead and not is_crawler and not _is_heavy() and state != State.KNOCKDOWN and state != State.SPAWNING
 
 
 func enter_knockdown(world_dir: Vector3) -> bool:
@@ -3975,8 +4345,9 @@ func is_downed() -> bool:
 
 func _break_visor(hit_pos: Vector3, hit_dir: Vector3) -> void:
 	_helmet_hp = 0.0
-	if _kit_parts.has("Head__Visor") and is_instance_valid(_kit_parts["Head__Visor"]):
-		(_kit_parts["Head__Visor"] as Node3D).visible = false
+	for vn in ["Head__Visor", "Head__WelderVisor"]:
+		if _kit_parts.has(vn) and is_instance_valid(_kit_parts[vn]):
+			(_kit_parts[vn] as Node3D).visible = false
 	if impact_audio and _sfx_visor:
 		impact_audio.stream = _sfx_visor
 		impact_audio.pitch_scale = randf_range(0.94, 1.06)
@@ -3997,7 +4368,7 @@ func _break_chest_armor() -> void:
 		return
 	_chest_armor_mult = 1.0
 	_armor_broken = true
-	for pn in ["Spine2__ChestPlate"]:
+	for pn in ["Spine2__ChestPlate", "Spine2__BoilerArmor", "Spine1__BellyGuard"]:
 		if _kit_parts.has(pn) and is_instance_valid(_kit_parts[pn]):
 			(_kit_parts[pn] as Node3D).visible = false
 	if impact_audio and _sfx_armor:
@@ -4030,7 +4401,7 @@ func apply_melee(hit: Dictionary, opts: Dictionary) -> Dictionary:
 		hit["dmg"] = float(hit["dmg"]) * 2.5 # ground execution
 	hit["sever"] = float(opts.get("sever", 1.0))
 	var is_shove := bool(opts.get("shove", false))
-	poise += float(opts.get("poise", 40.0)) * (0.35 if (variant == Variant.BRUISER and is_shove) else 1.0)
+	poise += float(opts.get("poise", 40.0)) * (0.35 if (_is_heavy() and is_shove) else 1.0)
 	var hp_before := health
 	var was_full := health >= max_health - 0.5
 	var dism_before := dismembered.duplicate()
@@ -4063,7 +4434,7 @@ func apply_melee(hit: Dictionary, opts: Dictionary) -> Dictionary:
 		apply_bleed(float(opts.get("bleed_dur", 3.0)), b_dps)
 	if bool(opts.get("knockdown", false)) and enter_knockdown(kb if kb.length_squared() > 0.01 else Vector3.FORWARD):
 		res["knockdown"] = true
-	elif is_shove and state != State.KNOCKDOWN and variant != Variant.BRUISER:
+	elif is_shove and state != State.KNOCKDOWN and not _is_heavy():
 		_drop_grab()
 		_release_token()
 		state = State.STAGGER
@@ -4088,7 +4459,7 @@ func _melee_limb_consequences(zone: String, hit: Dictionary, opts: Dictionary, r
 	if blunt:
 		if zone == "HEAD":
 			var lethal := dead
-			if not dead and (heavy or finisher) and variant != Variant.BRUISER and _helmet_hp <= 0.0 and health <= max_health * 0.5:
+			if not dead and (heavy or finisher) and not _is_heavy() and _helmet_hp <= 0.0 and health <= max_health * 0.5:
 				# A full-weight blow to an already battered head caves the skull in
 				apply_shot([{"zone": "HEAD", "pos": hpos, "dir": hdir, "dmg": health * 2.0 + 60.0, "dist": 1.0, "sever": 0.0}], 3)
 				lethal = dead
@@ -4100,7 +4471,12 @@ func _melee_limb_consequences(zone: String, hit: Dictionary, opts: Dictionary, r
 			elif heavy or finisher:
 				reaction = "bone"
 		elif zone == "LEG_L" or zone == "LEG_R":
-			if not dead and variant != Variant.BRUISER and not is_crawler:
+			if not dead and variant == Variant.BUTCHER and (heavy or finisher or hp_before - health > 30.0):
+				# Full-weight blow to the Butcher's knee: it buckles down onto one knee, head low and open
+				if _start_kneel():
+					reaction = "bone"
+					events.append(["KNEE DROP", 30])
+			elif not dead and not _is_heavy() and not is_crawler:
 				var second := _kneecapped.has(zone)
 				_kneecapped[zone] = true
 				crippled_side = -1 if zone == "LEG_L" else 1
@@ -4259,7 +4635,7 @@ func _do_wall_slam(contact: Vector3, nrm: Vector3, collider: Object) -> void:
 	var was_alive := not dead
 	apply_shot([{"zone": "CHEST", "pos": impact_pos, "dir": -nrm, "dmg": 35.0, "dist": 1.0, "sever": 0.0}], 3)
 	if not dead:
-		if variant == Variant.BRUISER or is_crawler:
+		if _is_heavy() or is_crawler:
 			if state != State.KNOCKDOWN:
 				_drop_grab()
 				_release_token()
@@ -4301,7 +4677,23 @@ func _start_special(kind: String, dur: float) -> void:
 		"leap":
 			_play_voice(_sfx_pounce, randf_range(0.95, 1.1), 1.0)
 		"spit":
-			_play_voice(_sfx_spit, randf_range(0.92, 1.08), 2.0)
+			# The wet gurgle -> pressurised hiss starts the instant the charge begins (heard from behind too)
+			_play_tele(_sfx_spit_charge, randf_range(0.97, 1.03), 4.0)
+		"cleave_chop":
+			_play_tele(_sfx_butcher_roar, randf_range(0.95, 1.03), 5.0)
+		"cleave_sweep":
+			_play_tele(_sfx_butcher_roar, randf_range(1.12, 1.20), 2.0)
+		"cleave_chop_hit", "cleave_sweep_hit":
+			if impact_audio and _sfx_butcher_cleave:
+				impact_audio.stream = _sfx_butcher_cleave
+				impact_audio.pitch_scale = randf_range(0.94, 1.04) * (1.08 if kind == "cleave_sweep_hit" else 1.0)
+				impact_audio.volume_db = 3.0
+				impact_audio.play()
+		"siege_pound":
+			_play_tele(_sfx_siege_vent, 1.30, -1.0)
+			_play_voice(_growl_streams[0] if not _growl_streams.is_empty() else null, 0.50, 4.0)
+			if CombatDirector.instance:
+				CombatDirector.instance.show_slam_telegraph(_pound_point(), 3.4, dur)
 		"scream":
 			_play_voice(_sfx_scream, randf_range(0.94, 1.04), 6.0)
 
@@ -4336,14 +4728,39 @@ func _finish_special(dir_to_player: Vector3, dist: float) -> void:
 			move_and_slide()
 		"spit":
 			if CombatDirector.instance and target and is_instance_valid(target):
+				# Light lead only (0.40x of the glob's flight time): strafing or ducking behind cover dodges it
 				var lead := Vector3.ZERO
 				if target is CharacterBody3D:
 					var tv := (target as CharacterBody3D).velocity
-					lead = Vector3(tv.x, 0.0, tv.z) * clampf(dist / 12.5, 0.4, 1.05) * 0.8
+					lead = Vector3(tv.x, 0.0, tv.z) * clampf(dist / 10.5, 0.55, 1.25) * 0.40
 				CombatDirector.instance.spawn_acid_glob(_mouth_position(), target.global_position + lead + Vector3(0.0, 0.35, 0.0))
+			_play_voice(_sfx_spit, randf_range(0.92, 1.08), 3.0)
 			state = State.RECOVER
-			state_timer = 0.55
-			_special_cd = randf_range(3.0, 4.4)
+			state_timer = 0.60
+			_special_cd = randf_range(5.2, 7.0)
+		"cleave_chop":
+			strike_hit_done = false
+			_start_special("cleave_chop_hit", 0.24)
+		"cleave_sweep":
+			strike_hit_done = false
+			_start_special("cleave_sweep_hit", 0.26)
+		"cleave_chop_hit", "cleave_sweep_hit":
+			attack_side = 1
+			state = State.RECOVER
+			state_timer = 0.85 if kind == "cleave_chop_hit" else 0.70
+			attack_cd = randf_range(1.2, 1.6)
+		"siege_pound":
+			if CombatDirector.instance:
+				CombatDirector.instance.ground_slam(_pound_point(), 3.4, 38.0, self)
+			if impact_audio and _sfx_siege_stomp:
+				impact_audio.stream = _sfx_siege_stomp
+				impact_audio.pitch_scale = randf_range(0.95, 1.03)
+				impact_audio.volume_db = 5.0
+				impact_audio.play()
+			state = State.RECOVER
+			state_timer = 1.10
+			attack_cd = 1.6
+			_slam_cd = 4.5
 		"scream_wind":
 			_start_special("scream", 1.25)
 			if CombatDirector.instance:
@@ -4386,8 +4803,9 @@ func _tick_grab(delta: float, dir_to_player: Vector3, dist: float, dy_player: fl
 
 func _tick_charge(delta: float, dir_to_player: Vector3, dist: float, dy_player: float) -> void:
 	state_timer -= delta
-	velocity.x = strike_dir.x * 8.0
-	velocity.z = strike_dir.z * 8.0
+	var ram_speed := 7.0 if variant == Variant.SIEGE_BRUTE else 8.0
+	velocity.x = strike_dir.x * ram_speed
+	velocity.z = strike_dir.z * ram_speed
 	rotation.y = lerp_angle(rotation.y, atan2(strike_dir.x, strike_dir.z), delta * 14.0)
 	rig_root.rotation.x = lerpf(rig_root.rotation.x, 0.36, delta * 9.0)
 	if anim_player and is_instance_valid(anim_player):
@@ -4413,10 +4831,14 @@ func _tick_charge(delta: float, dir_to_player: Vector3, dist: float, dy_player: 
 		if col.get_collider() is StaticBody3D and col.get_normal().dot(strike_dir) < -0.6 and state_timer < 1.35:
 			_release_token()
 			state = State.STAGGER
-			state_timer = 1.6
+			state_timer = 1.8 if variant == Variant.SIEGE_BRUTE else 1.6 # dazed facing the wall: the back tank is wide open
 			_react_local = Vector3(0.0, 0.0, -1.0)
 			if CombatDirector.instance:
-				CombatDirector.instance._play_at(CombatDirector.instance._sfx_slam, global_position, 1.25, -2.0)
+				CombatDirector.instance._play_at(CombatDirector.instance._sfx_slam, global_position, 1.25 if variant != Variant.SIEGE_BRUTE else 0.85, -2.0 if variant != Variant.SIEGE_BRUTE else 2.0)
+			if variant == Variant.SIEGE_BRUTE:
+				_armor_flinch = 1.0
+				if target and is_instance_valid(target) and "trauma" in target:
+					target.trauma = minf(1.0, float(target.trauma) + 0.15)
 			return
 	if state_timer <= 0.0:
 		state = State.RECOVER
@@ -4476,3 +4898,354 @@ func _nav_waypoint(tp: Vector3) -> Variant:
 		else:
 			break
 	return _nav_path[_nav_idx]
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Telegraphs and heavy-variant reactions: Spitter charge, Butcher cleaver / knee drop, Siege Brute pound / back tank
+# ---------------------------------------------------------------------------------------------------------------------
+
+func _play_tele(stream: AudioStream, pitch := 1.0, vol_db := 4.0) -> void:
+	var ap := _tele_audio if _tele_audio else growl_player
+	if ap == null or stream == null:
+		return
+	ap.stream = stream
+	ap.pitch_scale = pitch
+	ap.volume_db = vol_db
+	ap.play()
+
+
+## Hip-to-ankle length in skeleton units (cached): lets poses drop the pelvis independent of rig scale / import units.
+func _leg_length_sk() -> float:
+	if has_meta("leg_len_sk"):
+		return float(get_meta("leg_len_sk"))
+	var ln := 0.9
+	if skeleton and l_upleg_bone >= 0 and l_foot_bone >= 0:
+		ln = (skeleton.get_bone_global_rest(l_upleg_bone).origin - skeleton.get_bone_global_rest(l_foot_bone).origin).length()
+	set_meta("leg_len_sk", ln)
+	return ln
+
+
+func _pound_point() -> Vector3:
+	return global_position + Vector3(sin(rotation.y), 0.0, cos(rotation.y)) * 1.35
+
+
+## Per-instance emissive copies of kit materials, so each spitter / siege brute glows on its own schedule.
+func _setup_glow_parts(names: Array, col: Color, energy: float) -> void:
+	for pn in names:
+		if not _kit_parts.has(pn):
+			continue
+		var mi := _kit_parts[pn] as MeshInstance3D
+		if mi == null or mi.mesh == null:
+			continue
+		for si in mi.mesh.get_surface_count():
+			var src := mi.get_active_material(si) as BaseMaterial3D
+			if src == null:
+				continue
+			var m := src.duplicate() as BaseMaterial3D
+			m.emission_enabled = true
+			m.emission = col
+			m.emission_energy_multiplier = energy
+			if m.albedo_texture and m.emission_texture == null:
+				m.emission_texture = m.albedo_texture
+			mi.set_surface_override_material(si, m)
+			_glow_mats.append(m)
+
+
+func _tick_heavy_variant(delta: float) -> void:
+	if _armor_flinch > 0.0:
+		_armor_flinch = maxf(0.0, _armor_flinch - delta * 3.2)
+	if _kneel_stun_timer > 0.0:
+		_kneel_stun_timer = maxf(0.0, _kneel_stun_timer - delta)
+	var kneel_want := 1.0 if (_kneel_stun_timer > 0.0 and not dead) else 0.0
+	_kneel_amt = move_toward(_kneel_amt, kneel_want, delta * (7.0 if kneel_want > _kneel_amt else 2.6))
+	if _kneel_leg_accum > 0.0:
+		_kneel_leg_accum = maxf(0.0, _kneel_leg_accum - delta * 6.0)
+	if variant == Variant.SPITTER:
+		_tick_spitter_fx(delta)
+	elif variant == Variant.SIEGE_BRUTE:
+		_tick_siege_fx(delta)
+
+
+func _tick_spitter_fx(delta: float) -> void:
+	var spit_on := not dead and state == State.SPECIAL and _special == "spit"
+	var want := 0.0
+	if spit_on:
+		var su := clampf(1.0 - state_timer / maxf(_special_dur, 0.01), 0.0, 1.0)
+		want = clampf(su / 0.88, 0.0, 1.0)
+	_tele_charge = want if want > _tele_charge else move_toward(_tele_charge, want, delta * 3.0)
+	var t := float(Time.get_ticks_msec()) * 0.001 + anim_phase
+	var c := _tele_charge
+	var ce := c * c * (3.0 - 2.0 * c)
+	# Goitre: idle it breathes slightly swollen (1.10x); the charge inflates it to 1.55x with a fast throb
+	for pn in _goitre_base_xf.keys():
+		var mi := _kit_parts.get(pn) as MeshInstance3D
+		if mi == null or not is_instance_valid(mi):
+			continue
+		var base: Array = _goitre_base_xf[pn]
+		var bxf: Transform3D = base[0]
+		var ctr: Vector3 = base[1]
+		var sc := 1.10 + 0.025 * sin(t * 2.6) + 0.45 * ce * (1.0 + 0.10 * sin(t * 26.0))
+		if str(pn) == "Spine2__DorsalSacs":
+			sc = 1.0 + 0.012 * sin(t * 2.2) + 0.035 * ce
+		mi.transform = Transform3D(bxf.basis * Basis.from_scale(Vector3.ONE * sc), bxf.origin + bxf.basis * (ctr * (1.0 - sc)))
+	# Toxic neon-green glow ramps 0.15 -> 2.4 and pulses faster as the release nears (kept below the bloom clip so
+	# the swollen sac stays green and textured instead of burning out to a white bulb)
+	var pulse := 0.5 + 0.5 * sin(t * (3.0 + 20.0 * ce))
+	var e := lerpf(0.15 + 0.10 * pulse, 2.4 * (0.75 + 0.25 * pulse), ce)
+	for m in _glow_mats:
+		if m:
+			m.emission_energy_multiplier = e
+	var mouth := _mouth_position()
+	if c > 0.02 and not dead and not OS.has_feature("web"):
+		if _tele_light == null:
+			_tele_light = OmniLight3D.new()
+			_tele_light.name = "SpitTelegraphLight"
+			_tele_light.omni_range = 4.0
+			_tele_light.omni_attenuation = 1.4
+			_tele_light.shadow_enabled = false
+			_tele_light.light_cull_mask = 0xFFFFD
+			_tele_light.light_volumetric_fog_energy = 0.6
+			add_child(_tele_light)
+		_tele_light.light_color = Color(0.45, 1.0, 0.15)
+		_tele_light.visible = true
+		_tele_light.global_position = mouth + Vector3(0.0, -0.12, 0.0)
+		_tele_light.light_energy = 1.7 * ce * (0.7 + 0.3 * pulse)
+	elif _tele_light and is_instance_valid(_tele_light):
+		_tele_light.visible = false
+	if spit_on and c > 0.05:
+		if _tele_drips == null:
+			_tele_drips = _make_acid_drips()
+			add_child(_tele_drips)
+		_tele_drips.global_position = mouth + Vector3(0.0, -0.05, 0.0)
+		_tele_drips.emitting = true
+		_tele_mist_t -= delta
+		if _tele_mist_t <= 0.0 and VFXManager.instance:
+			_tele_mist_t = 0.12
+			var fwd := Vector3(sin(rotation.y), 0.0, cos(rotation.y))
+			VFXManager.instance.spawn_tinted_mist(mouth, (fwd * 0.35 + Vector3.DOWN).normalized(), Color(0.45, 1.0, 0.15, 0.55), 0.30 + 0.45 * ce)
+	elif _tele_drips and is_instance_valid(_tele_drips):
+		_tele_drips.emitting = false
+
+
+static func _make_acid_drips() -> CPUParticles3D:
+	# Neon acid dripping from the mouth while the spit charges (CPU particles: identical on desktop and WebGL2)
+	var p := CPUParticles3D.new()
+	p.name = "AcidDrips"
+	p.amount = 28
+	p.lifetime = 0.75
+	p.local_coords = false
+	p.emitting = false
+	p.emission_shape = CPUParticles3D.EMISSION_SHAPE_SPHERE
+	p.emission_sphere_radius = 0.06
+	p.direction = Vector3(0.0, -1.0, 0.0)
+	p.spread = 35.0
+	p.initial_velocity_min = 0.2
+	p.initial_velocity_max = 0.9
+	p.gravity = Vector3(0.0, -7.5, 0.0)
+	p.scale_amount_min = 0.6
+	p.scale_amount_max = 1.4
+	var sm := SphereMesh.new()
+	sm.radius = 0.011
+	sm.height = 0.026
+	sm.radial_segments = 6
+	sm.rings = 3
+	var mat := StandardMaterial3D.new()
+	mat.albedo_color = Color(0.30, 0.62, 0.05)
+	mat.roughness = 0.08
+	mat.emission_enabled = true
+	mat.emission = Color(0.45, 1.0, 0.12)
+	mat.emission_energy_multiplier = 3.0
+	sm.material = mat
+	p.mesh = sm
+	p.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	return p
+
+
+func _interrupt_spit(_hit_dir: Vector3) -> void:
+	# Shooting the glowing throat / head mid-charge chokes the spit: it staggers and the acid never leaves
+	_special = ""
+	_release_token()
+	state = State.STAGGER
+	state_timer = 0.95
+	poise = 0.0
+	poise_immunity = 0.7
+	_special_cd = maxf(_special_cd, 2.6)
+	if _tele_audio and _tele_audio.playing:
+		_tele_audio.stop()
+	if VFXManager.instance:
+		VFXManager.instance.spawn_tinted_mist(_mouth_position(), Vector3.UP, Color(0.45, 1.0, 0.15, 0.75), 1.3)
+	if not _pain_streams.is_empty():
+		_play_voice(_pain_streams[randi() % _pain_streams.size()], randf_range(1.15, 1.3), 1.0)
+	if target and is_instance_valid(target) and target.has_signal("score_event"):
+		target.emit_signal("score_event", "SPIT INTERRUPTED", 40)
+
+
+func _start_kneel() -> bool:
+	if dead or variant != Variant.BUTCHER or _kneel_stun_timer > 0.0 or state == State.KNOCKDOWN:
+		return false
+	_drop_grab()
+	_release_token()
+	_special = ""
+	_combo_left = 0
+	_kneel_stun_timer = 1.15
+	state = State.STAGGER
+	state_timer = 1.15
+	poise = 0.0
+	poise_immunity = 1.2
+	attack_cd = maxf(attack_cd, 0.6)
+	_react_local = Vector3(0.0, 0.0, 1.0)
+	if impact_audio and _body_fall_stream:
+		impact_audio.stream = _body_fall_stream
+		impact_audio.pitch_scale = 0.72
+		impact_audio.volume_db = 3.0
+		impact_audio.play()
+	if sk_mod and sk_mod is ZombieSkeletonModifier:
+		var sm := sk_mod as ZombieSkeletonModifier
+		sm.add_spring_impulse(head_bone, Vector3(7.0, 0.0, 0.0))
+		sm.add_spring_impulse(spine2_bone, Vector3(5.0, 0.0, 0.0))
+	if target and is_instance_valid(target) and "trauma" in target and global_position.distance_to(target.global_position) < 6.0:
+		target.trauma = minf(1.0, float(target.trauma) + 0.12)
+	return true
+
+
+func _pauldron_hit(hpos: Vector3) -> bool:
+	for pn in ["LeftShoulder__HookPauldron", "RightShoulder__HookPauldron"]:
+		if _kit_parts.has(pn) and is_instance_valid(_kit_parts[pn]):
+			if hpos.distance_to(_part_world_center(_kit_parts[pn])) < 0.26:
+				return true
+	return false
+
+
+func _tank_world_pos() -> Vector3:
+	if _kit_parts.has("Spine2__BackTank") and is_instance_valid(_kit_parts["Spine2__BackTank"]):
+		return _part_world_center(_kit_parts["Spine2__BackTank"])
+	return global_position + Vector3(0.0, 1.9, 0.0) - Vector3(sin(rotation.y), 0.0, cos(rotation.y)) * 0.45
+
+
+func _is_back_tank_hit(hpos: Vector3, hdir: Vector3) -> bool:
+	if _tank_blown or not _kit_parts.has("Spine2__BackTank"):
+		return false
+	var tank := _kit_parts["Spine2__BackTank"] as Node3D
+	if tank == null or not is_instance_valid(tank) or not tank.visible:
+		return false
+	var tc := _part_world_center(tank)
+	if hpos.distance_to(tc) < 0.34:
+		return true
+	# Anything striking the upper back from behind finds the tank or its valves
+	var fwd := Vector3(sin(rotation.y), 0.0, cos(rotation.y))
+	var from_behind := hdir.normalized().dot(fwd) > 0.25
+	var upper := hpos.y > global_position.y + (tc.y - global_position.y) * 0.62
+	return from_behind and upper
+
+
+func _rupture_tank() -> void:
+	_back_tank_hp = 0.0
+	_vent_timer = 1.8
+	_drop_grab()
+	_release_token()
+	_special = ""
+	state = State.STAGGER
+	state_timer = 1.8
+	poise = 0.0
+	poise_immunity = 1.9
+	_react_local = Vector3(0.0, 0.0, 1.0)
+	_play_tele(_sfx_siege_vent, 1.0, 6.0)
+	if target and is_instance_valid(target):
+		if target.has_signal("score_event"):
+			target.emit_signal("score_event", "TANK RUPTURED", 60)
+		if "trauma" in target and global_position.distance_to(target.global_position) < 9.0:
+			target.trauma = minf(1.0, float(target.trauma) + 0.18)
+
+
+func _tick_siege_fx(delta: float) -> void:
+	var t := float(Time.get_ticks_msec()) * 0.001 + anim_phase
+	var dmg_k := 1.0 - clampf(_back_tank_hp / 140.0, 0.0, 1.0)
+	var e := 0.0
+	if _vent_timer > 0.0:
+		e = 2.2 + 1.6 * absf(sin(t * 23.0))
+	elif not _tank_blown:
+		# Weak-spot breathing glow, hotter and faster as the tank takes damage
+		e = 0.22 + 0.12 * (0.5 + 0.5 * sin(t * (2.4 + 6.0 * dmg_k))) + 1.1 * dmg_k
+	for m in _glow_mats:
+		if m:
+			m.emission_energy_multiplier = e
+	if _vent_timer > 0.0 and not dead:
+		_vent_timer -= delta
+		var tp := _tank_world_pos()
+		var back := -Vector3(sin(rotation.y), 0.0, cos(rotation.y))
+		_vent_puff_t -= delta
+		if _vent_puff_t <= 0.0 and VFXManager.instance:
+			# White steam and orange flame jets roaring out of the ruptured tank
+			_vent_puff_t = 0.07
+			VFXManager.instance.spawn_tinted_mist(tp + Vector3(0.0, 0.25, 0.0), (Vector3.UP + back * 0.5).normalized(), Color(0.95, 0.95, 0.93, 0.7), 1.5)
+			VFXManager.instance.spawn_tinted_mist(tp, (back + Vector3.UP * 0.3).normalized(), Color(1.0, 0.45, 0.10, 0.8), 1.2)
+			if randf() < 0.35:
+				VFXManager.instance.spawn_parry_sparks(tp, (back + Vector3.UP).normalized())
+		if not OS.has_feature("web"):
+			if _tele_light == null:
+				_tele_light = OmniLight3D.new()
+				_tele_light.name = "TankVentLight"
+				_tele_light.omni_range = 5.0
+				_tele_light.omni_attenuation = 1.3
+				_tele_light.shadow_enabled = false
+				_tele_light.light_cull_mask = 0xFFFFD
+				_tele_light.light_volumetric_fog_energy = 0.8
+				add_child(_tele_light)
+			_tele_light.light_color = Color(1.0, 0.50, 0.15)
+			_tele_light.visible = true
+			_tele_light.global_position = tp + back * 0.35
+			_tele_light.light_energy = 2.0 + 1.8 * absf(sin(t * 31.0))
+		if _vent_timer <= 0.0:
+			_tank_blast(true)
+	elif _tele_light and is_instance_valid(_tele_light) and _tele_light.visible:
+		_tele_light.visible = false
+
+
+func _tank_blast(self_damage: bool) -> void:
+	# The ruptured tank lets go: radial blast that ignites the crowd, strips the brute's boiler armour and guts it
+	if _tank_blown:
+		return
+	_tank_blown = true
+	_vent_timer = 0.0
+	var tp := _tank_world_pos()
+	if _kit_parts.has("Spine2__BackTank") and is_instance_valid(_kit_parts["Spine2__BackTank"]):
+		(_kit_parts["Spine2__BackTank"] as Node3D).visible = false
+	if _kit_parts.has("Spine2__TankHarness") and is_instance_valid(_kit_parts["Spine2__TankHarness"]):
+		(_kit_parts["Spine2__TankHarness"] as Node3D).visible = false
+	if _tele_light and is_instance_valid(_tele_light):
+		_tele_light.visible = false
+	if CombatDirector.instance:
+		CombatDirector.instance.tank_blast(tp, 4.5, 260.0, self)
+	if self_damage and not dead:
+		_break_chest_armor()
+		apply_burn(4.0, 30.0)
+		apply_shot([{"zone": "CHEST", "pos": tp, "dir": Vector3(sin(rotation.y), 0.0, cos(rotation.y)), "dmg": 260.0, "dist": 2.0, "sever": 0.0}], 2)
+
+
+func _resolve_cleaver_hit(kind: String, raw_to: Vector3, dist: float, dy_player: float) -> void:
+	if target == null or not is_instance_valid(target) or absf(dy_player) > 1.45:
+		return
+	var chop := kind == "cleave_chop_hit"
+	if dist > (2.75 if chop else 2.95):
+		return
+	var fwd := Vector3(sin(rotation.y), 0.0, cos(rotation.y))
+	var to := Vector3(raw_to.x, 0.0, raw_to.z)
+	var dotv := fwd.dot(to.normalized()) if to.length_squared() > 0.01 else 1.0
+	if dotv < (0.45 if chop else -0.15):
+		return
+	if not _has_clear_los_to_player():
+		return
+	var guarding: bool = target.has_method("is_guarding_against") and target.is_guarding_against(self)
+	_tag_attacker()
+	if target.has_method("take_damage"):
+		_stamp_killer(); target.take_damage(36.0 if chop else 28.0, global_position + Vector3(0.0, 1.7, 0.0))
+	if state == State.STAGGER and parry_vulnerable > 0.0:
+		return # perfect parry: the cleaver is knocked aside and the Butcher reels open
+	var left := Vector3(cos(rotation.y), 0.0, -sin(rotation.y))
+	var imp: Vector3 = (fwd * 6.5 + Vector3(0.0, 2.6, 0.0)) if chop else (left * 6.0 + fwd * 2.5 + Vector3(0.0, 1.8, 0.0))
+	if guarding:
+		imp *= 0.4
+	if target.has_method("apply_external_impulse"):
+		target.apply_external_impulse(imp)
+	if "trauma" in target:
+		target.trauma = minf(1.0, float(target.trauma) + (0.45 if chop else 0.32))

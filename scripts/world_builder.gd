@@ -133,6 +133,8 @@ func build_world() -> void:
 	_build_cabin()
 	_build_sawmill_perimeter()
 	_build_extended_logging_yard()
+	_build_expanded_forest()
+	_build_forest_buildings()
 	_build_occluders()
 	_build_interactables()
 	_build_polish_dressing()
@@ -172,6 +174,11 @@ func build_world_web_async(hud: BodycamHUD = null) -> void:
 	_build_cabin()
 	_build_sawmill_perimeter()
 	_build_extended_logging_yard()
+	await tree.process_frame
+	if hud: hud.set_loading_status("BODYCAM-04 // BUILDING NORTH FOREST, FARMHOUSE, RANGER OUTPOST & BARN...")
+	_build_expanded_forest()
+	await tree.process_frame
+	_build_forest_buildings()
 	await tree.process_frame
 	_build_occluders()
 	_build_interactables()
@@ -452,6 +459,7 @@ func update_zone_culling(cam_or_pos) -> void:
 		if sawmill_group: sawmill_group.visible = b_out
 		if snow_particles: snow_particles.visible = b_out
 		if bg_horde_group: bg_horde_group.visible = b_out and z > -61.0
+	_update_forest_culling(cam_pos, show_outdoor == 1)
 	if show_outdoor == 1:
 		if bg_horde_group:
 			var want_horde := z > -61.0
@@ -460,9 +468,9 @@ func update_zone_culling(cam_or_pos) -> void:
 		if snow_particles:
 			var in_morgue := cam_pos.x < -18.3 and cam_pos.x > -40.7 and z > -56.6 and z < -40.4
 			var in_shed := cam_pos.x > 11.9 and cam_pos.x < 23.1 and z > -88.1 and z < -75.9
-			snow_particles.visible = not in_morgue and not in_shed
-			snow_particles.position.x = clampf(cam_pos.x, -18.0, 18.0)
-			snow_particles.position.z = clampf(cam_pos.z - 4.0, -106.0, -44.0)
+			snow_particles.visible = not in_morgue and not in_shed and not is_inside_building(cam_pos)
+			snow_particles.position.x = clampf(cam_pos.x, -70.0, 70.0)
+			snow_particles.position.z = clampf(cam_pos.z - 4.0, -186.0, -44.0)
 	if show_side_trees != _last_side_trees:
 		_last_side_trees = show_side_trees
 		var b_side := show_side_trees == 1
@@ -483,6 +491,11 @@ func set_all_zones_visible_for_bake(all_vis: bool) -> void:
 	if cabin_group: cabin_group.visible = all_vis
 	if sawmill_group: sawmill_group.visible = all_vis
 	if bg_horde_group: bg_horde_group.visible = all_vis
+	if forest_group: forest_group.visible = all_vis
+	for bz: Dictionary in building_zones:
+		var bg: Node3D = bz["group"]
+		if bg and is_instance_valid(bg):
+			bg.visible = all_vis
 	for mmi in _tree_bucket_left:
 		if is_instance_valid(mmi): mmi.visible = all_vis
 	for mmi in _tree_bucket_right:
@@ -1950,26 +1963,31 @@ func _build_snow_courtyard() -> void:
 	courtyard_group = g
 	add_child(g)
 	_add_reflection_probe(g, Vector3(0.0, 4.5, -48.0), Vector3(48.0, 14.0, 46.0), false, 1.05)
+	_plan_forest_layout()
 
+	# One 1 m heightfield for the courtyard, sawmill and the whole north forest (x -75..75, z -27.5..-190.5). The
+	# lattice keeps the original half-metre Z phase, so every legacy sample is bit-identical.
 	var hmap_body := StaticBody3D.new()
 	hmap_body.name = "SnowTerrainCollider"
 	hmap_body.collision_layer = 1
 	hmap_body.set_meta(&"surface", "snow")
 	var hmap_cs := CollisionShape3D.new()
 	var hmap := HeightMapShape3D.new()
-	hmap.map_width = 89
-	hmap.map_depth = 92
+	var hm_w := 151
+	var hm_d := 164
+	hmap.map_width = hm_w
+	hmap.map_depth = hm_d
 	var hdata := PackedFloat32Array()
-	hdata.resize(89 * 92)
-	for iz in 92:
-		var wz := -118.5 + float(iz)
-		var row_off := iz * 89
-		for ix in 89:
-			var wx := -44.0 + float(ix)
+	hdata.resize(hm_w * hm_d)
+	for iz in hm_d:
+		var wz := -190.5 + float(iz)
+		var row_off := iz * hm_w
+		for ix in hm_w:
+			var wx := -75.0 + float(ix)
 			hdata[row_off + ix] = _snow_height_at(wx, wz)
 	hmap.map_data = hdata
 	hmap_cs.shape = hmap
-	hmap_cs.position = Vector3(0.0, 0.0, -73.0)
+	hmap_cs.position = Vector3(0.0, 0.0, -109.0)
 	hmap_body.add_child(hmap_cs)
 	g.add_child(hmap_body)
 
@@ -1988,6 +2006,22 @@ func _build_snow_courtyard() -> void:
 			snowfield.position = Vector3(-22.0 + float(cx_i) * 44.0, 0.0, -107.125 + float(cz_i) * 22.75)
 			snowfield.custom_aabb = AABB(Vector3(-22.0, -0.4, -11.375), Vector3(44.0, 2.4, 22.75))
 			g.add_child(snowfield)
+	# North forest + flank chunks on the same lattice (x -88..88, z down to -209.5); the far ring fades with distance
+	for cz_n in range(-4, 4):
+		for cx_n in range(-2, 2):
+			if cz_n >= 0 and (cx_n == -1 or cx_n == 0):
+				continue
+			var sf := MeshInstance3D.new()
+			sf.mesh = chunk_mesh
+			sf.material_override = mats["snow_ground"]
+			sf.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			sf.position = Vector3(-66.0 + float(cx_n + 2) * 44.0, 0.0, -107.125 + float(cz_n) * 22.75)
+			sf.custom_aabb = AABB(Vector3(-22.0, -0.4, -11.375), Vector3(44.0, 2.4, 22.75))
+			if cx_n == -2 or cx_n == 1 or cz_n <= -3:
+				sf.visibility_range_end = 125.0
+				sf.visibility_range_end_margin = 15.0
+				sf.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
+			g.add_child(sf)
 
 	_add_box(g, Vector3(-6.8, 3.0, -28.2), Vector3(9.2, 6.2, 0.7), mats["brick"])
 	_add_box(g, Vector3(6.8, 3.0, -28.2), Vector3(9.2, 6.2, 0.7), mats["brick"])
@@ -2144,13 +2178,19 @@ func _build_snow_courtyard() -> void:
 		var nx := lerpf(-28.0, 26.0, float(ni) / 17.0) + h_rng.randf_range(-1.2, 1.2)
 		var nz := -116.5 - h_rng.randf_range(0.0, 4.5)
 		var nsc := h_rng.randf_range(1.1, 1.65)
-		fir_xforms.append(Transform3D(Basis.from_euler(Vector3(0, h_rng.randf_range(0, TAU), 0)).scaled(Vector3.ONE * nsc), Vector3(nx, _snow_height_at(nx, nz) - 0.15, nz)))
+		var nyaw := h_rng.randf_range(0, TAU)
+		if _forest_road_or_creek(Vector2(nx, nz)):
+			continue
+		fir_xforms.append(Transform3D(Basis.from_euler(Vector3(0, nyaw, 0)).scaled(Vector3.ONE * nsc), Vector3(nx, _snow_height_at(nx, nz) - 0.15, nz)))
 	for si in range(8):
 		var sz := -74.0 - float(si) * 5.6
 		for sx_base: float in [-26.5, 26.5]:
 			var sx := sx_base + h_rng.randf_range(-1.5, 1.5)
 			var ssc := h_rng.randf_range(1.05, 1.55)
-			fir_xforms.append(Transform3D(Basis.from_euler(Vector3(0, h_rng.randf_range(0, TAU), 0)).scaled(Vector3.ONE * ssc), Vector3(sx, _snow_height_at(sx, sz) - 0.15, sz)))
+			var syaw := h_rng.randf_range(0, TAU)
+			if _forest_road_or_creek(Vector2(sx, sz)):
+				continue
+			fir_xforms.append(Transform3D(Basis.from_euler(Vector3(0, syaw, 0)).scaled(Vector3.ONE * ssc), Vector3(sx, _snow_height_at(sx, sz) - 0.15, sz)))
 
 	for trunk in [
 		[Vector3(-14.66, -0.1, -39.18), 1.72],
@@ -2299,10 +2339,10 @@ func _build_snow_courtyard() -> void:
 	g.add_child(moon_break)
 	moon_break.look_at_from_position(Vector3(-13.39, 2.54, -34.82), Vector3(-12.21, 1.74, -37.15))
 
-	# Expanded perimeter boundaries enclosing West Quarantine Morgue (X=-42.5) and Extended North Logging Yard (Z=-114.5)!
-	_add_box(g, Vector3(-42.5, 3, -72), Vector3(1, 6, 92), mats["timber"]).visible = false
-	_add_box(g, Vector3(28, 3, -72), Vector3(1, 6, 92), mats["timber"]).visible = false
-	_add_box(g, Vector3(-7, 3, -114.5), Vector3(72, 6, 1), mats["timber"]).visible = false
+	# Courtyard side boundaries stop at the sawmill palisade (z = -66); north of it the forest walls take over
+	# (_build_expanded_forest: x = +-75, z = -189, palisade carried out to both edges)
+	_add_box(g, Vector3(-42.5, 3, -46.5), Vector3(1, 6, 41), mats["timber"]).visible = false
+	_add_box(g, Vector3(28, 3, -46.5), Vector3(1, 6, 41), mats["timber"]).visible = false
 	# Close the southern snow terrain edge outside the tunnel facade (|X| > 11.4, Z = -27.5) so nobody can walk off the snow void!
 	_add_box(g, Vector3(-27.0, 3.0, -27.8), Vector3(31.5, 6.0, 1.0), mats["timber"]).visible = false
 	_add_box(g, Vector3( 19.8, 3.0, -27.8), Vector3(17.0, 6.0, 1.0), mats["timber"]).visible = false
@@ -2337,14 +2377,20 @@ func _build_cabin() -> void:
 
 	_add_glb(g, "cabin_facade", Vector3(0, -0.03, 2.36), Vector3.ZERO, Vector3(1.20, 1.13, 1.29))
 
-	_add_box(g, Vector3(0, 0.06, 0), Vector3(7.4, 0.16, 6.2), mats["timber"]).visible = false
-	# Rear cabin wall split to create a real 2.2m rear pass-through doorway into the north snow yard!
-	_add_box(g, Vector3(-2.4, 2.2, -3.05), Vector3(2.6, 4.4, 0.26), mats["timber"]).visible = false
-	_add_box(g, Vector3( 2.4, 2.2, -3.05), Vector3(2.6, 4.4, 0.26), mats["timber"]).visible = false
-	_add_box(g, Vector3(-3.65, 2.2, 0.0), Vector3(0.26, 4.4, 6.2), mats["timber"]).visible = false
-	_add_box(g, Vector3(3.65, 2.2, 0.0), Vector3(0.26, 4.4, 6.2), mats["timber"]).visible = false
-	_add_box(g, Vector3(-2.35, 2.2, 3.1), Vector3(2.7, 4.4, 0.28), mats["timber"]).visible = false
-	_add_box(g, Vector3(2.35, 2.2, 3.1), Vector3(2.7, 4.4, 0.28), mats["timber"]).visible = false
+	# Collision shell traced from the cabin_facade log walls (ray-cast audit): the old shell sat 0.45 m inside the
+	# side walls, put a fake rear "doorway" through solid logs and missed the real front door by 0.25 m.
+	# Floor boards are at y ~0.21; log walls: west inner x -4.10, east inner x +4.32, rear inner z -2.31, front 3.05.
+	_add_box(g, Vector3(0.0, 0.12, 0.35), Vector3(8.4, 0.18, 5.6), mats["timber"]).visible = false
+	_add_box(g, Vector3(0.1, 2.2, -2.49), Vector3(9.4, 4.4, 0.40), mats["timber"]).visible = false
+	_add_box(g, Vector3(-4.32, 2.2, 0.35), Vector3(0.44, 4.4, 5.4), mats["timber"]).visible = false
+	_add_box(g, Vector3(4.52, 2.2, 0.35), Vector3(0.44, 4.4, 5.4), mats["timber"]).visible = false
+	# Front wall either side of the real 1.9 m door opening (x -0.70 .. +1.20), plus the hearth corner
+	_add_box(g, Vector3(-2.62, 2.2, 3.14), Vector3(3.84, 4.4, 0.24), mats["timber"]).visible = false
+	_add_box(g, Vector3(2.97, 2.2, 3.14), Vector3(3.54, 4.4, 0.24), mats["timber"]).visible = false
+	_add_box(g, Vector3(-2.09, 2.6, 2.72), Vector3(2.62, 5.2, 0.62), mats["concrete"]).visible = false
+	# Built-in bunk / table platform on the east side (top ~1.1 m) and the rear shelving
+	_add_box(g, Vector3(2.88, 0.56, 0.27), Vector3(2.80, 1.12, 1.90), mats["timber"]).visible = false
+	_add_box(g, Vector3(2.25, 1.1, -2.17), Vector3(1.6, 2.2, 0.32), mats["timber"]).visible = false
 
 	_add_glb(g, "wine_barrel", Vector3(-1.72, 0.14, 4.25), Vector3(0, 0.4, 0.06), Vector3(0.86, 0.86, 0.86))
 	_add_glb(g, "wooden_crate", Vector3(-2.55, 0.0, 4.85), Vector3(0, 0.35, -0.05), Vector3(0.88, 0.88, 0.88))
@@ -2355,14 +2401,20 @@ func _build_cabin() -> void:
 	_add_glb(g, "winter_grass", Vector3(2.45, 0.0, 6.45), Vector3(0, 2.1, 0), Vector3(1.40, 1.40, 1.40))
 	_add_glb(g, "dead_quiver_branch_01", Vector3(-1.45, 0.02, 7.20), Vector3(0, 0.5, 0), Vector3(1.15, 1.15, 1.15))
 
-	_add_glb(g, "hanging_industrial_lamp", Vector3(-1.85, 3.35, -1.2), Vector3.ZERO, Vector3(0.95, 0.95, 0.95))
-	# Pitch-dark charred interior backing behind doorway so zombies emerge from an eerie dark cabin void (Ref #15!)
-	var dark_void := StandardMaterial3D.new()
-	dark_void.metallic_specular = 0.0
-	dark_void.albedo_color = Color(0.009, 0.007, 0.005)
-	dark_void.roughness = 0.98
-	_add_box(g, Vector3(-2.6, 2.0, 0.5), Vector3(0.18, 3.8, 4.6), dark_void, Vector3.ZERO, false)
-	_add_box(g, Vector3(2.6, 2.0, 0.5), Vector3(0.18, 3.8, 4.6), dark_void, Vector3.ZERO, false)
+	# Exposed rafters + ridge purlin under the sagging shingle roof (and across its collapsed west bay). The roof
+	# underside was ray-cast: rafter tops stay >= 0.10 m below it and both ends bed into the wall logs.
+	var raft := _trim_mat("wood_dark")
+	_add_box(g, Vector3(0.35, 5.80, 0.30), Vector3(0.16, 0.24, 5.62), raft, Vector3.ZERO, false)
+	for rz: float in [-1.75, -0.85, 0.05, 0.95, 1.85, 2.65]:
+		_beam(g, Vector3(-4.25, 3.50, rz), Vector3(0.27, 5.75, rz), 0.11, 0.17, raft)
+		_beam(g, Vector3(0.43, 5.75, rz), Vector3(4.40, 3.62, rz), 0.11, 0.17, raft)
+	# Work lamp now hangs from the -0.85 rafter instead of floating under the roof hole
+	_add_glb(g, "hanging_industrial_lamp", Vector3(-1.85, 4.66, -0.85), Vector3.ZERO, Vector3(0.95, 0.95, 0.95))
+	# Fallen roof debris under the collapsed bay
+	_add_glb(g, "splinter_heap", Vector3(-1.6, 0.21, -0.6), Vector3(0.0, 0.6, 0.0), Vector3(0.75, 0.55, 0.7))
+	_add_glb(g, "plaster_fall", Vector3(-2.5, 0.21, -1.1), Vector3(0.0, -0.4, 0.0), Vector3(0.55, 0.40, 0.55))
+	# Banked coals in the stone hearth (front-left), the cabin's flickering key light
+	_hearth_fire(g, Vector3(-2.08, 0.42, 2.62), 1.6, 6.0, Vector3(0.0, 0.0, -1.0), false)
 	var cl := OmniLight3D.new()
 	cl.light_color = Color(0.86, 0.88, 0.92)
 	cl.light_energy = 0.12
@@ -2422,8 +2474,9 @@ func _build_cabin() -> void:
 	porch_pool.look_at_from_position(g.to_global(Vector3(0.55, 4.67, 4.12)), g.to_global(Vector3(0.42, 0.0, 9.7)))
 	_add_glb(g, "split_siding", Vector3(0.0, 2.85, 3.24), Vector3(-0.026, -0.014, 0.021), Vector3(1.40, 0.76, 1.08))
 	_add_glb(g, "hanging_industrial_lamp", Vector3(0.55, 4.94, 3.70), Vector3(0.10, -0.30, -0.09), Vector3.ONE * 0.86)
-	_add_glb(g, "threshold_lining", Vector3(0.02, 0.06, 3.48), Vector3(0, 0.012, -0.009), Vector3(0.96, 0.91, 1))
-	_add_glb(g, "ward_door", Vector3(0.97, 0.10, 3.45), Vector3(0, 1.70, -0.045), Vector3(1.04, 1.21, 1))
+	# Door lining centred on the real log opening (x -0.75..1.25); the torn-off door leans on the logs beside it
+	_add_glb(g, "threshold_lining", Vector3(0.27, 0.06, 3.48), Vector3(0, 0.012, -0.009), Vector3(0.96, 0.91, 1))
+	_add_glb(g, "ward_door", Vector3(1.62, 0.02, 3.52), Vector3(-0.08, 0.0, 0.186), Vector3(1.04, 1.21, 1))
 	_add_glb(g, "splinter_heap", Vector3(-1.65, 0.00, 6.02), Vector3(-0.04, -0.73, 0), Vector3(0.82, 0.64, 0.68))
 	_add_glb(g, "split_siding", Vector3(-3.47, -0.08, 4.02), Vector3(0.02, 0.10, 0.028), Vector3(0.84, 0.99, 1.01))
 	_add_glb(g, "split_siding", Vector3(3.33, -0.12, 4.14), Vector3(-0.03, -0.14, -0.034), Vector3(0.77, 1.05, 0.96))
@@ -2489,10 +2542,10 @@ func _build_sawmill_perimeter() -> void:
 	add_child(g)
 
 	# 1. Perimeter fence at z = -66.0 extended west to x = -43.0 (ZERO bypass gap!) with Breach Gate opening at x = 5.5..10.5 (750 PTS)
-	_add_box(g, Vector3(-18.75, 1.35, -66.0), Vector3(48.5, 2.7, 0.28), mats["timber"])
-	_add_box(g, Vector3(19.25, 1.35, -66.0), Vector3(17.5, 2.7, 0.28), mats["timber"])
+	_add_box(g, Vector3(-18.75, 1.15, -66.0), Vector3(48.5, 3.1, 0.28), mats["timber"])
+	_add_box(g, Vector3(19.25, 1.15, -66.0), Vector3(17.5, 3.1, 0.28), mats["timber"])
 	for px: float in [-38.0, -30.0, -22.0, -14.0, -6.0, 2.0, 5.4, 10.6, 16.0, 22.0]:
-		_add_box(g, Vector3(px, 1.55, -66.0), Vector3(0.28, 3.1, 0.28), mats["timber"], Vector3.ZERO, false)
+		_add_box(g, Vector3(px, 1.35, -66.0), Vector3(0.34, 3.5, 0.34), mats["timber"], Vector3.ZERO, false)
 	# Warm gate guide lantern so player immediately spots the Sawmill Breach Gate in blackout night!
 	var gate_l := OmniLight3D.new()
 	gate_l.light_color = Color(1.0, 0.68, 0.26)
@@ -2795,7 +2848,7 @@ func _build_quarantine_morgue() -> void:
 	_add_box(g, Vector3(-41.6, h_m + 2.5, -48.5), Vector3(1.8, 6.0, 16.6), mats["concrete"]).visible = false
 	_add_box(g, Vector3(-18.4, h_m + 2.15, -53.45), Vector3(0.4, 4.4, 6.5), mats["concrete"])
 	_add_box(g, Vector3(-18.4, h_m + 2.15, -43.55), Vector3(0.4, 4.4, 6.5), mats["concrete"])
-	_add_box(g, Vector3(-18.4, h_m + 3.75, -48.5), Vector3(0.4, 1.25, 3.6), mats["concrete"])
+	_add_box(g, Vector3(-18.4, h_m + 3.75, -48.5), Vector3(0.44, 1.25, 3.6), mats["concrete"])
 
 	# Quarantine Breach Gate (1000 PTS, swings outward East cleanly away from Electric Trap switch!)
 	var gate := InteractableObject.new()
@@ -2913,7 +2966,7 @@ func _build_extended_logging_yard() -> void:
 	# Timber foreman booth wall holding Wall-Buy M1 GARAND .30-06 (1400 PTS)!
 	var by := _snow_height_at(9.0, -95.5)
 	_add_box(g, Vector3(9.0, by + 1.5, -95.5), Vector3(0.32, 3.0, 3.6), mats["timber"])
-	_spawn_wall_buy(g, "WallBuy_Garand", 13, 1400, 250, Vector3(8.72, by + 1.45, -95.5), -PI * 0.5)
+	_spawn_wall_buy(g, "WallBuy_Garand", 13, 1400, 250, Vector3(8.795, by + 1.45, -95.5), -PI * 0.5)
 	var booth_l := OmniLight3D.new()
 	booth_l.light_color = Color(1.0, 0.80, 0.48)
 	booth_l.light_energy = 4.0
@@ -2953,6 +3006,9 @@ func _spawn_wall_buy(parent_grp: Node3D, node_name: String, w_idx: int, price: i
 
 	# Dark PBR steel mounting plaque + chalk border frame (never blows out flat white under flashlight!)
 	_add_box(wb, Vector3(0.0, 0.0, -0.02), Vector3(1.24, 0.56, 0.05), mats["metal"], Vector3.ZERO, false)
+	# Timber backing board seats the plaque on the wall (bridges up to 0.12 m of standoff, buried into the wall)
+	var backer := _add_box(wb, Vector3(0.0, 0.0, -0.1095), Vector3(1.34, 0.66, 0.125), _trim_mat("wood_dark"), Vector3.ZERO, false)
+	backer.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	var chalk_m := StandardMaterial3D.new()
 	chalk_m.albedo_color = Color(0.86, 0.92, 1.0); chalk_m.emission_enabled = true
 	chalk_m.emission = Color(0.55, 0.80, 1.0); chalk_m.emission_energy_multiplier = 0.75
@@ -3421,10 +3477,12 @@ func _build_occluders() -> void:
 	_add_box_occluder(occ_root, Vector3(-6.80, 3.0, -28.2), Vector3(9.0, 5.9, 0.34))
 	_add_box_occluder(occ_root, Vector3(6.80, 3.0, -28.2), Vector3(9.0, 5.9, 0.34))
 	_add_box_occluder(occ_root, Vector3(0.0, 4.92, -28.2), Vector3(4.6, 2.25, 0.34))
-	# Timber cabin solid back & side walls (world z = -56)
-	_add_box_occluder(occ_root, Vector3(0.0, 2.2, -59.05), Vector3(7.0, 4.1, 0.14))
-	_add_box_occluder(occ_root, Vector3(-3.65, 2.2, -56.0), Vector3(0.14, 4.1, 5.8))
-	_add_box_occluder(occ_root, Vector3(3.65, 2.2, -56.0), Vector3(0.14, 4.1, 5.8))
+	# Timber cabin log walls (group at world z = -56); the rear window (x -2.25..-1.0, y 0.5..2.0) stays open
+	_add_box_occluder(occ_root, Vector3(-3.30, 2.0, -58.45), Vector3(1.9, 3.4, 0.12))
+	_add_box_occluder(occ_root, Vector3(1.75, 2.0, -58.45), Vector3(5.3, 3.4, 0.12))
+	_add_box_occluder(occ_root, Vector3(-1.62, 2.85, -58.45), Vector3(1.5, 1.7, 0.12))
+	_add_box_occluder(occ_root, Vector3(-4.35, 2.0, -55.65), Vector3(0.12, 3.4, 5.2))
+	_add_box_occluder(occ_root, Vector3(4.60, 2.0, -55.65), Vector3(0.12, 3.4, 5.2))
 
 
 func _build_voxel_gi() -> void:
@@ -3693,7 +3751,7 @@ func bake_navigation_mesh() -> NavigationMesh:
 	nm.geometry_parsed_geometry_type = NavigationMesh.PARSED_GEOMETRY_STATIC_COLLIDERS
 	nm.geometry_collision_mask = 1
 	nm.geometry_source_geometry_mode = NavigationMesh.SOURCE_GEOMETRY_ROOT_NODE_CHILDREN
-	nm.filter_baking_aabb = AABB(Vector3(-46.0, -3.0, -120.0), Vector3(92.0, 12.0, 132.0))
+	nm.filter_baking_aabb = AABB(Vector3(-77.0, -3.0, -192.0), Vector3(154.0, 15.0, 204.0))
 	# Breach gates are baked open: zombies only ever spawn in, and chase the player through, wings that are unlocked
 	var gates: Array[Dictionary] = []
 	for inter: InteractableObject in interactables:
@@ -5213,3 +5271,1620 @@ func _surge_step(u: float, lights: Array[Light3D]) -> void:
 		else:
 			k = lerpf(1.25, 1.0, (u - 0.72) / 0.28)
 		l.light_energy = base * k
+
+
+# =====================================================================================================================
+# Expanded northern snow forest (x -74..+74, z -66..-188) behind the Sawmill gate: winding logging roads, a frozen
+# creek with a footbridge, lantern-lit signpost trails, groves, boulders, split-rail fences and three walk-in
+# buildings. Every building has two exits so a horde can be looped straight through it.
+# =====================================================================================================================
+
+const FOREST_HALF_X := 74.5
+const FOREST_NORTH_Z := -188.5
+const FARMHOUSE_C := Vector3(-38.0, 0.0, -118.0)
+const RANGER_C := Vector3(38.0, 0.0, -126.0)
+const BARN_C := Vector3(0.0, 0.0, -160.0)
+
+var forest_group: Node3D
+var farmhouse_group: Node3D
+var ranger_group: Node3D
+var barn_group: Node3D
+var forest_spawn_points: Array[Vector3] = []
+## {"name": String, "group": Node3D, "box": AABB (world, walls + porch), "inside": AABB (world, interior)}
+var building_zones: Array[Dictionary] = []
+var _forest_roads: Array[PackedVector2Array] = []
+var _forest_creek: PackedVector2Array = PackedVector2Array()
+var _forest_keepout: Array[Rect2] = []
+var _forest_keepout_pts: Array[Vector3] = [] # (x, z, radius)
+var _road_mat: StandardMaterial3D = null
+var _ice_mat: StandardMaterial3D = null
+var _canvas_mat: StandardMaterial3D = null
+var _roof_mat: StandardMaterial3D = null
+var _bld_vis_state: Dictionary = {}
+
+
+## Human-readable area name for a world position (feedback tickets, debug overlays)
+func zone_name_at(p: Vector3) -> String:
+	for bz: Dictionary in building_zones:
+		var b: AABB = bz["box"]
+		if b.grow(0.4).has_point(Vector3(p.x, b.position.y + 0.5, p.z)):
+			return str(bz["name"])
+	if p.z > -8.6:
+		if p.x > 10.05:
+			return "Boiler Wing"
+		if p.y > 2.4:
+			return "Grand Staircase"
+		return "Lobby"
+	if p.z > -28.75 and absf(p.x) < 3.0:
+		return "Catacomb"
+	if p.x < -18.3 and p.x > -40.8 and p.z < -40.4 and p.z > -56.6:
+		return "Quarantine Morgue"
+	if p.z > -66.0:
+		if absf(p.x) < 3.8 and p.z < -52.9 and p.z > -59.2:
+			return "Timber Cabin"
+		return "Courtyard"
+	if p.z > -114.0 and absf(p.x) < 30.0:
+		if p.x > 11.9 and p.x < 23.1 and p.z < -75.9 and p.z > -88.1:
+			return "Sawmill Shed"
+		if p.x < -9.5 and p.x > -16.5 and p.z < -80.5 and p.z > -87.5:
+			return "Watchtower"
+		return "Sawmill Yard"
+	return "Deep Forest"
+
+
+func is_inside_building(p: Vector3) -> bool:
+	for bz: Dictionary in building_zones:
+		var ib: AABB = bz["inside"]
+		if ib.has_point(p):
+			return true
+	return false
+
+
+# ---- Rendered-ground helpers ------------------------------------------------------------------------------------------
+
+func _snow_grid_step() -> Vector2:
+	# Vertex spacing of the snowfield PlaneMesh chunks (see _build_snow_courtyard)
+	var low_geo := OS.has_feature("web") or _is_compat_renderer()
+	return Vector2(44.0 / (57.0 if low_geo else 113.0), 22.75 / (29.0 if low_geo else 57.0))
+
+
+func _vis_ground_h(wx: float, wz: float) -> float:
+	# Height of the RENDERED snow: the shader displaces lattice vertices by snow_height_fast() and the GPU interpolates
+	# linearly between them, so ground-hugging ribbons follow the lattice, not the analytic field
+	var st := _snow_grid_step()
+	var gx := (wx + 88.0) / st.x
+	var gz := (wz + 209.5) / st.y
+	var ix := floorf(gx)
+	var iz := floorf(gz)
+	var fx := gx - ix
+	var fz := gz - iz
+	var x0 := -88.0 + ix * st.x
+	var z0 := -209.5 + iz * st.y
+	var h00 := _snow_height_at(x0, z0)
+	var h10 := _snow_height_at(x0 + st.x, z0)
+	var h01 := _snow_height_at(x0, z0 + st.y)
+	var h11 := _snow_height_at(x0 + st.x, z0 + st.y)
+	return lerpf(lerpf(h00, h10, fx), lerpf(h01, h11, fx), fz)
+
+
+func _snow_normal_at(wx: float, wz: float) -> Vector3:
+	var h0 := _snow_height_at(wx, wz)
+	var hx := _snow_height_at(wx + 0.25, wz) - h0
+	var hz := _snow_height_at(wx, wz + 0.25) - h0
+	return Vector3(-hx, 0.25, -hz).normalized()
+
+
+func _footprint_ground(cx: float, cz: float, hx: float, hz: float) -> Vector2:
+	# (lowest, highest) snow height under a world-aligned rectangle, sampled every 0.5 m
+	var lo := INF
+	var hi := -INF
+	var x := cx - hx
+	while x <= cx + hx + 0.001:
+		var z := cz - hz
+		while z <= cz + hz + 0.001:
+			var h := _snow_height_at(x, z)
+			lo = minf(lo, h)
+			hi = maxf(hi, h)
+			z += 0.5
+		x += 0.5
+	return Vector2(lo, hi)
+
+
+func _catmull(p0: Vector2, p1: Vector2, p2: Vector2, p3: Vector2, t: float) -> Vector2:
+	var t2 := t * t
+	var t3 := t2 * t
+	return 0.5 * ((p1 * 2.0) + (p2 - p0) * t + (p0 * 2.0 - p1 * 5.0 + p2 * 4.0 - p3) * t2 + (p1 * 3.0 - p0 - p2 * 3.0 + p3) * t3)
+
+
+func _smooth_path(ctrl: PackedVector2Array, step := 0.55) -> PackedVector2Array:
+	var out := PackedVector2Array()
+	var n := ctrl.size()
+	if n < 2:
+		return ctrl
+	for i in range(n - 1):
+		var p0 := ctrl[maxi(i - 1, 0)]
+		var p1 := ctrl[i]
+		var p2 := ctrl[i + 1]
+		var p3 := ctrl[mini(i + 2, n - 1)]
+		var steps := maxi(2, int(ceil(p1.distance_to(p2) / step)))
+		for s in range(steps):
+			out.append(_catmull(p0, p1, p2, p3, float(s) / float(steps)))
+	out.append(ctrl[n - 1])
+	return out
+
+
+func _dist_to_path(p: Vector2, path: PackedVector2Array) -> float:
+	var best := INF
+	for i in range(path.size() - 1):
+		var a := path[i]
+		var ab := path[i + 1] - a
+		var t := clampf((p - a).dot(ab) / maxf(ab.length_squared(), 0.0001), 0.0, 1.0)
+		best = minf(best, p.distance_to(a + ab * t))
+	return best
+
+
+func _forest_blocked(p: Vector2, road_clear := 5.5, creek_clear := 3.2) -> bool:
+	for r: Rect2 in _forest_keepout:
+		if r.has_point(p):
+			return true
+	for kp: Vector3 in _forest_keepout_pts:
+		if p.distance_to(Vector2(kp.x, kp.y)) < kp.z:
+			return true
+	for road: PackedVector2Array in _forest_roads:
+		if _dist_to_path(p, road) < road_clear:
+			return true
+	if _forest_creek.size() > 1 and _dist_to_path(p, _forest_creek) < creek_clear:
+		return true
+	return false
+
+
+func _st_vert(st: SurfaceTool, v: Array) -> void:
+	# v = [position, normal, uv, color]
+	st.set_color(v[3])
+	st.set_normal(v[1])
+	st.set_uv(v[2])
+	st.add_vertex(v[0])
+
+
+func _st_tri_up(st: SurfaceTool, a: Array, b: Array, c: Array) -> void:
+	# Emits the triangle with its front face toward +Y (Godot front faces wind clockwise)
+	var pa: Vector3 = a[0]
+	var pb: Vector3 = b[0]
+	var pc: Vector3 = c[0]
+	if (pb - pa).cross(pc - pa).y <= 0.0:
+		_st_vert(st, a)
+		_st_vert(st, b)
+		_st_vert(st, c)
+	else:
+		_st_vert(st, a)
+		_st_vert(st, c)
+		_st_vert(st, b)
+
+
+func _ground_ribbon(parent: Node3D, ctrl: PackedVector2Array, width: float, mat: Material, lift: float, end_fade := 4.0) -> MeshInstance3D:
+	# Terrain-hugging decal strip (roads, frozen creek): 9 vertices across, alpha feathered at both edges and ends
+	var pts := _smooth_path(ctrl, 0.55)
+	var n := pts.size()
+	if n < 2:
+		return null
+	var across := 9
+	var total := 0.0
+	var dist_at := PackedFloat32Array()
+	dist_at.resize(n)
+	for i in range(n):
+		if i > 0:
+			total += pts[i].distance_to(pts[i - 1])
+		dist_at[i] = total
+	var rows: Array = []
+	for i in range(n):
+		var tg: Vector2
+		if i == 0:
+			tg = pts[1] - pts[0]
+		elif i == n - 1:
+			tg = pts[i] - pts[i - 1]
+		else:
+			tg = pts[i + 1] - pts[i - 1]
+		tg = tg.normalized()
+		var side := Vector2(-tg.y, tg.x)
+		var end_a := minf(smoothstep(0.0, end_fade, dist_at[i]), smoothstep(0.0, end_fade, total - dist_at[i])) if end_fade > 0.0 else 1.0
+		var row: Array = []
+		for k in range(across):
+			var u := float(k) / float(across - 1)
+			var q := pts[i] + side * ((u - 0.5) * width)
+			var e := absf(u - 0.5) * 2.0
+			var a := (1.0 - smoothstep(0.42, 1.0, e)) * end_a
+			row.append([Vector3(q.x, _vis_ground_h(q.x, q.y) + lift, q.y), _snow_normal_at(q.x, q.y), q * 0.22, Color(1.0, 1.0, 1.0, a)])
+		rows.append(row)
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	for i in range(n - 1):
+		var r0: Array = rows[i]
+		var r1: Array = rows[i + 1]
+		for k in range(across - 1):
+			_st_tri_up(st, r0[k], r1[k], r1[k + 1])
+			_st_tri_up(st, r0[k], r1[k + 1], r0[k + 1])
+	st.generate_tangents()
+	var mi := MeshInstance3D.new()
+	mi.mesh = st.commit()
+	mi.material_override = mat
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	mi.visibility_range_end = 95.0
+	mi.visibility_range_end_margin = 12.0
+	mi.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
+	parent.add_child(mi)
+	return mi
+
+
+func _get_road_mat() -> StandardMaterial3D:
+	if _road_mat:
+		return _road_mat
+	var m := StandardMaterial3D.new()
+	m.albedo_texture = load("res://assets/textures/snow_mud_albedo.jpg")
+	m.albedo_color = Color(0.82, 0.80, 0.78, 1.0)
+	m.normal_enabled = true
+	m.normal_texture = load("res://assets/textures/snow_mud_normal.jpg")
+	m.normal_scale = 1.15
+	m.roughness_texture = load("res://assets/textures/snow_mud_rough.jpg")
+	m.roughness = 0.92
+	m.ao_enabled = true
+	m.ao_texture = load("res://assets/textures/snow_mud_ao.jpg")
+	m.vertex_color_use_as_albedo = true
+	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	m.render_priority = -1
+	m.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS_ANISOTROPIC
+	m.set_meta(&"surface", "snow")
+	_road_mat = m
+	return m
+
+
+func _get_ice_mat() -> StandardMaterial3D:
+	if _ice_mat:
+		return _ice_mat
+	var m := StandardMaterial3D.new()
+	m.albedo_texture = load("res://assets/textures/snow_pure_albedo.jpg")
+	m.albedo_color = Color(0.50, 0.60, 0.68, 1.0)
+	m.normal_enabled = true
+	m.normal_texture = load("res://assets/textures/snow_pure_normal.jpg")
+	m.normal_scale = 0.35
+	m.roughness = 0.12
+	m.metallic_specular = 0.85
+	m.vertex_color_use_as_albedo = true
+	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	m.render_priority = -1
+	m.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS_ANISOTROPIC
+	_ice_mat = m
+	return m
+
+
+func _get_canvas_mat() -> StandardMaterial3D:
+	if _canvas_mat == null:
+		_canvas_mat = _make_pbr("tactical_cloth", 0.92, 0.0, Color(0.52, 0.50, 0.44), Vector3(1.6, 1.6, 1.6), 1.0, true)
+		_canvas_mat.set_meta(&"surface", "plaster")
+	return _canvas_mat
+
+
+func _get_roof_mat() -> StandardMaterial3D:
+	# Rusted corrugated iron, world-projected from above so the ribs always run down-slope on ridge-along-X roofs
+	if _roof_mat == null:
+		_roof_mat = _make_pbr("corrugated_roof", 0.62, 0.55, Color(1.0, 0.97, 0.94), Vector3(0.45, 0.45, 0.45), 1.35, true)
+		_roof_mat.set_meta(&"surface", "metal")
+	return _roof_mat
+
+
+# ---- Building kit -----------------------------------------------------------------------------------------------------
+
+func _beam(parent: Node3D, a: Vector3, b: Vector3, w: float, h: float, mat: Material, col := false) -> MeshInstance3D:
+	# Box whose long axis runs from a to b (local space of parent)
+	var d := b - a
+	var ln := d.length()
+	if ln < 0.001:
+		return null
+	var up := Vector3.UP if absf(d.normalized().y) < 0.98 else Vector3.RIGHT
+	var mi := _add_box(parent, Vector3.ZERO, Vector3(w, h, ln), mat, Vector3.ZERO, col)
+	mi.transform = Transform3D(Basis.looking_at(d / ln, up), (a + b) * 0.5)
+	return mi
+
+
+func _kit_wall(p: Node3D, a: Vector2, b: Vector2, h: float, t: float, mat: Material, openings: Array) -> void:
+	# Straight axis-aligned wall from a to b (local XZ) standing on y = -0.05, built from solid segments around
+	# openings [[center_from_a, width, sill_y, top_y], ...]. Segments tile the wall plane with no overlap.
+	var ln := a.distance_to(b)
+	var d := (b - a) / ln
+	var along_x := absf(d.x) > 0.5
+	var ops := openings.duplicate()
+	ops.sort_custom(func(o1, o2): return float(o1[0]) < float(o2[0]))
+	var segs: Array = []
+	var cur := 0.0
+	var y_lo := -0.05
+	for o in ops:
+		var s0 := float(o[0]) - float(o[1]) * 0.5
+		var s1 := float(o[0]) + float(o[1]) * 0.5
+		if s0 > cur + 0.001:
+			segs.append([cur, s0, y_lo, h])
+		if float(o[2]) > 0.001:
+			segs.append([s0, s1, y_lo, float(o[2])])
+		if float(o[3]) < h - 0.001:
+			segs.append([s0, s1, float(o[3]), h])
+		cur = s1
+	if cur < ln - 0.001:
+		segs.append([cur, ln, y_lo, h])
+	for s in segs:
+		var mid := a + d * ((float(s[0]) + float(s[1])) * 0.5)
+		var sl := float(s[1]) - float(s[0])
+		var sh := float(s[3]) - float(s[2])
+		var sz := Vector3(sl, sh, t) if along_x else Vector3(t, sh, sl)
+		_add_box(p, Vector3(mid.x, (float(s[2]) + float(s[3])) * 0.5, mid.y), sz, mat, Vector3.ZERO, true)
+
+
+func _kit_openings_trim(p: Node3D, a: Vector2, b: Vector2, t: float, openings: Array, trim: Material, glass_skip: Array = []) -> void:
+	# Jambs + head lining each opening's reveal (proud of both wall faces by 0.025 m), a projecting sill and a
+	# mullioned pane for windows. Jambs stop under the head so no two trim faces share a plane.
+	var ln := a.distance_to(b)
+	var d := (b - a) / ln
+	var along_x := absf(d.x) > 0.5
+	var fw := 0.09
+	var td := t + 0.05
+	var oi := -1
+	for o in openings:
+		oi += 1
+		var c := a + d * float(o[0])
+		var w := float(o[1])
+		var sill := float(o[2])
+		var top := float(o[3])
+		var is_door := sill <= 0.001
+		var j_lo := (sill + 0.06) if not is_door else -0.05
+		var j_hi := top - fw
+		for side: float in [-1.0, 1.0]:
+			var jc := c + d * (side * (w * 0.5 - fw * 0.5))
+			var jh := j_hi - j_lo
+			_add_box(p, Vector3(jc.x, (j_lo + j_hi) * 0.5, jc.y), Vector3(fw, jh, td) if along_x else Vector3(td, jh, fw), trim, Vector3.ZERO, true)
+		_add_box(p, Vector3(c.x, top - fw * 0.5, c.y), Vector3(w, fw, td) if along_x else Vector3(td, fw, w), trim, Vector3.ZERO, true)
+		if is_door:
+			# Oak threshold board 1.5 cm proud of the floor so the doorway never shows the plinth or a shared plane
+			_add_box(p, Vector3(c.x, -0.0175, c.y), Vector3(w - 2.0 * fw, 0.065, t + 0.06) if along_x else Vector3(t + 0.06, 0.065, w - 2.0 * fw), trim, Vector3.ZERO, true)
+			continue
+		_add_box(p, Vector3(c.x, sill + 0.03, c.y), Vector3(w + 0.16, 0.06, t + 0.14) if along_x else Vector3(t + 0.14, 0.06, w + 0.16), trim, Vector3.ZERO, true)
+		var pw := w - 2.0 * fw
+		var ph := (top - fw) - (sill + 0.06)
+		var pc := Vector3(c.x, sill + 0.06 + ph * 0.5, c.y)
+		if not (oi in glass_skip):
+			var pane := _add_box(p, pc, Vector3(pw, ph, 0.012) if along_x else Vector3(0.012, ph, pw), _glass_material("clear"), Vector3.ZERO, false)
+			pane.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		var mull := _trim_mat("wood_dark")
+		_add_box(p, pc, Vector3(0.045, ph, 0.05) if along_x else Vector3(0.05, ph, 0.045), mull, Vector3.ZERO, false)
+		_add_box(p, pc, Vector3(pw, 0.045, 0.05) if along_x else Vector3(0.05, 0.045, pw), mull, Vector3.ZERO, false)
+
+
+func _kit_shell(g: Node3D, W: float, D: float, h: float, t: float, wall_mat: Material, trim: Material, walls: Dictionary, glass_skip: Dictionary = {}) -> void:
+	# Rectangular shell centred on the group origin, ridge along local X: gable walls at x = +-W/2 run the full depth,
+	# eave walls at z = +-D/2 sit between them. walls = {"n"/"s"/"e"/"w": openings}; offsets run -X -> +X or -Z -> +Z.
+	var hx := W * 0.5
+	var hz := D * 0.5
+	var ez := hz - t * 0.5
+	var gx := hx - t * 0.5
+	var e_a := -(hx - t)
+	var e_b := hx - t
+	var specs := [
+		["n", Vector2(e_a, -ez), Vector2(e_b, -ez)],
+		["s", Vector2(e_a, ez), Vector2(e_b, ez)],
+		["w", Vector2(-gx, -hz), Vector2(-gx, hz)],
+		["e", Vector2(gx, -hz), Vector2(gx, hz)],
+	]
+	for sp in specs:
+		# Openings are authored at absolute local X (n/s walls) or Z (e/w walls); convert to offsets along the wall
+		var ops: Array = []
+		var a2: Vector2 = sp[1]
+		for o in walls.get(sp[0], []):
+			var start := a2.x if (sp[0] == "n" or sp[0] == "s") else a2.y
+			ops.append([float(o[0]) - start, o[1], o[2], o[3]])
+		_kit_wall(g, sp[1], sp[2], h, t, wall_mat, ops)
+		_kit_openings_trim(g, sp[1], sp[2], t, ops, trim, glass_skip.get(sp[0], []))
+	# Corner posts, proud of both faces by 0.03 m
+	for sx: float in [-1.0, 1.0]:
+		for sz: float in [-1.0, 1.0]:
+			_add_box(g, Vector3(sx * gx, (h - 0.05) * 0.5, sz * ez), Vector3(t + 0.06, h + 0.05, t + 0.06), trim, Vector3.ZERO, true)
+	# Top plates: gable plates run the full depth (+0.03), eave plates sit between them
+	for sx: float in [-1.0, 1.0]:
+		_add_box(g, Vector3(sx * gx, h + 0.08, 0.0), Vector3(t + 0.10, 0.16, D + 0.06), trim, Vector3.ZERO, true)
+	var ep_len := (hx - t * 0.5 - (t + 0.10) * 0.5) * 2.0
+	for sz: float in [-1.0, 1.0]:
+		_add_box(g, Vector3(0.0, h + 0.08, sz * ez), Vector3(ep_len, 0.16, t + 0.10), trim, Vector3.ZERO, true)
+
+
+func _kit_gable(g: Node3D, x_c: float, D: float, t: float, y_base: float, rise: float, mat: Material) -> void:
+	# Solid triangular gable (prism) whose sloped top faces lie exactly on the roof underside planes
+	var hz := D * 0.5
+	var x0 := x_c - t * 0.5
+	var x1 := x_c + t * 0.5
+	var pa := [Vector3(0, y_base, -hz), Vector3(0, y_base, hz), Vector3(0, y_base + rise, 0)]
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var quad := func(q0: Vector3, q1: Vector3, q2: Vector3, q3: Vector3, nrm: Vector3) -> void:
+		_add_oriented_tri(st, q0, Vector2(q0.z + q0.x, -q0.y), nrm, q1, Vector2(q1.z + q1.x, -q1.y), nrm, q2, Vector2(q2.z + q2.x, -q2.y), nrm, nrm)
+		_add_oriented_tri(st, q0, Vector2(q0.z + q0.x, -q0.y), nrm, q2, Vector2(q2.z + q2.x, -q2.y), nrm, q3, Vector2(q3.z + q3.x, -q3.y), nrm, nrm)
+	for xs: float in [x0, x1]:
+		var nrm := Vector3(1, 0, 0) if xs == x1 else Vector3(-1, 0, 0)
+		var v0: Vector3 = pa[0] + Vector3(xs, 0, 0)
+		var v1: Vector3 = pa[1] + Vector3(xs, 0, 0)
+		var v2: Vector3 = pa[2] + Vector3(xs, 0, 0)
+		_add_oriented_tri(st, v0, Vector2(v0.z, -v0.y), nrm, v1, Vector2(v1.z, -v1.y), nrm, v2, Vector2(v2.z, -v2.y), nrm, nrm)
+	var n_s := Vector3(0.0, hz, rise).normalized()
+	var n_n := Vector3(0.0, hz, -rise).normalized()
+	quad.call(Vector3(x0, y_base, hz), Vector3(x1, y_base, hz), Vector3(x1, y_base + rise, 0), Vector3(x0, y_base + rise, 0), n_s)
+	quad.call(Vector3(x0, y_base, -hz), Vector3(x1, y_base, -hz), Vector3(x1, y_base + rise, 0), Vector3(x0, y_base + rise, 0), n_n)
+	st.generate_tangents()
+	var mi := MeshInstance3D.new()
+	mi.mesh = st.commit()
+	mi.material_override = mat
+	g.add_child(mi)
+	var sb := StaticBody3D.new()
+	sb.collision_layer = 1
+	sb.set_meta(&"surface", str(mat.get_meta(&"surface", "wood")) if mat else "wood")
+	var cs := CollisionShape3D.new()
+	var cps := ConvexPolygonShape3D.new()
+	cps.points = PackedVector3Array([
+		Vector3(x0, y_base, -hz), Vector3(x0, y_base, hz), Vector3(x0, y_base + rise, 0),
+		Vector3(x1, y_base, -hz), Vector3(x1, y_base, hz), Vector3(x1, y_base + rise, 0)])
+	cs.shape = cps
+	sb.add_child(cs)
+	g.add_child(sb)
+
+
+func _kit_roof(g: Node3D, W: float, D: float, t: float, y_tp: float, tan_th: float, roof_mat: Material, frame_mat: Material,
+		gable_mat: Material, ov_e := 0.5, ov_g := 0.45, rafter_step := 0.95, trusses: Array = []) -> float:
+	# Gabled roof, ridge along local X: two slope sheets resting on the eave plates, a ridge cap, gable prisms,
+	# ridge beam and exposed rafters (optionally full A-frame trusses at the given X stations). Returns ridge underside y.
+	var hz := D * 0.5
+	var th := atan(tan_th)
+	var c := cos(th)
+	var s := sin(th)
+	var rise := hz * tan_th
+	var ridge_y := y_tp + rise
+	var rt := 0.09
+	var s_len := (hz + ov_e) / c
+	var sheet_len := W + ov_g * 2.0
+	for side: float in [-1.0, 1.0]:
+		var u := Vector3(0.0, -s, side * c)
+		var n := Vector3(0.0, c, side * s)
+		var ctr := Vector3(0.0, ridge_y, 0.0) + u * (s_len * 0.5) + n * (rt * 0.5)
+		var sheet := _add_box(g, ctr, Vector3(sheet_len, rt, s_len), roof_mat, Vector3(side * th, 0.0, 0.0), true)
+		sheet.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+		# Fascia board along the eave edge
+		var eave_pt := Vector3(0.0, ridge_y, 0.0) + u * s_len
+		_add_box(g, eave_pt + n * (rt * 0.5) + u * 0.02, Vector3(sheet_len, 0.20, 0.04), frame_mat, Vector3(side * th, 0.0, 0.0), false)
+	var cap_w := minf(0.26, (rt / maxf(s, 0.2)) * 1.6)
+	_add_box(g, Vector3(0.0, ridge_y + 0.10, 0.0), Vector3(sheet_len + 0.04, 0.20, cap_w), _trim_mat("galvanized"), Vector3.ZERO, false)
+	for sx: float in [-1.0, 1.0]:
+		_kit_gable(g, sx * (W * 0.5 - t * 0.5), D, t, y_tp, rise, gable_mat)
+	# Ridge beam, embedded 0.03 m into both gables
+	_add_box(g, Vector3(0.0, ridge_y - 0.005 - 0.11, 0.0), Vector3(W - 2.0 * t + 0.06, 0.22, 0.14), frame_mat, Vector3.ZERO, false)
+	var off := (0.005 + 0.08) / c
+	var x := -(W * 0.5 - t) + 0.35
+	while x <= (W * 0.5 - t) - 0.35 + 0.001:
+		var near_truss := false
+		for tx0: float in trusses:
+			if absf(x - tx0) < 0.32:
+				near_truss = true
+		for side: float in ([] if near_truss else [-1.0, 1.0]):
+			var za := side * 0.07
+			var zb := side * (hz - t + 0.04)
+			var ya := y_tp + (hz - absf(za)) * tan_th - off
+			var yb := y_tp + (hz - absf(zb)) * tan_th - off
+			_beam(g, Vector3(x, ya, za), Vector3(x, yb, zb), 0.08, 0.16, frame_mat)
+		x += rafter_step
+	for tx: float in trusses:
+		# Tie beam bedded into both eave walls just under the plates, king post, and two raking struts
+		_add_box(g, Vector3(tx, y_tp - 0.28, 0.0), Vector3(0.20, 0.24, D - 2.0 * t + 0.16), frame_mat, Vector3.ZERO, false)
+		var kp_top := ridge_y - 0.005 - 0.22
+		var kp_bot := y_tp - 0.16
+		_add_box(g, Vector3(tx, (kp_top + kp_bot) * 0.5, 0.0), Vector3(0.18, kp_top - kp_bot, 0.18), frame_mat, Vector3.ZERO, false)
+		for side: float in [-1.0, 1.0]:
+			var zm := side * (hz - t) * 0.55
+			var ym := y_tp + (hz - absf(zm)) * tan_th - (0.005 + 0.2) / c
+			_beam(g, Vector3(tx, kp_bot + 0.45, side * 0.08), Vector3(tx, ym, zm), 0.14, 0.14, frame_mat)
+			var zr := side * (hz - t + 0.04)
+			var zr0 := side * 0.09
+			var yr0 := y_tp + (hz - absf(zr0)) * tan_th - (0.005 + 0.11) / c
+			var yr1 := y_tp + (hz - absf(zr)) * tan_th - (0.005 + 0.11) / c
+			_beam(g, Vector3(tx, yr0, zr0), Vector3(tx, yr1, zr), 0.16, 0.22, frame_mat)
+	return ridge_y
+
+
+func _kit_door_leaves(g: Node3D, c2: Vector2, along: Vector2, inward: Vector2, clear_w: float, clear_h: float, t: float, double := true) -> void:
+	# Ward-door leaves swung fully open and parked flat against the inner wall face beside the opening
+	if not _has_prop("ward_door"):
+		return
+	var leaves: Array = [[-1.0, clear_w * 0.5], [1.0, clear_w * 0.5]] if double else [[1.0, clear_w]]
+	for lf in leaves:
+		var sgn: float = lf[0]
+		var lw: float = lf[1]
+		var hinge := c2 + along * (sgn * clear_w * 0.5) + inward * (t * 0.5 + 0.115)
+		var x_axis := Vector3(along.x * sgn, 0.0, along.y * sgn)
+		var bas := Basis(x_axis, Vector3.UP, x_axis.cross(Vector3.UP))
+		var piv := Node3D.new()
+		piv.transform = Transform3D(bas, Vector3(hinge.x, 0.0, hinge.y))
+		g.add_child(piv)
+		var leaf := _add_glb(piv, "ward_door", Vector3.ZERO, Vector3.ZERO, Vector3(lw / 1.21, clear_h / 2.23, 1.0))
+		_strip_glb_collision(leaf)
+		_add_blocker(piv, Vector3(lw * 0.5, clear_h * 0.5, 0.0), Vector3(lw, clear_h, 0.12))
+
+
+func _kit_stairs(g: Node3D, top: Vector3, dir: Vector2, width: float, ground_local: float, mat: Material, stringer: Material) -> float:
+	# Solid timber steps from a landing edge `top` (local, y = tread height) down `dir` to the ground, plus an
+	# invisible ramp collider through the nosings so feet and navigation glide over them. Returns the run length.
+	var rise := top.y - ground_local
+	if rise <= 0.06:
+		return 0.0
+	var n := maxi(1, int(ceil(rise / 0.19)))
+	var r := rise / float(n)
+	var run := 0.29
+	var side := Vector2(-dir.y, dir.x)
+	var along_x := absf(dir.x) > 0.5
+	for i in range(n - 1):
+		var tread_y := top.y - float(i + 1) * r
+		var mid2 := Vector2(top.x, top.z) + dir * (run * (float(i) + 0.5))
+		var block_h := tread_y - (ground_local - 0.35)
+		_add_box(g, Vector3(mid2.x, tread_y - block_h * 0.5, mid2.y), Vector3(run, block_h, width) if along_x else Vector3(width, block_h, run), mat, Vector3.ZERO, false)
+	var total_run := run * float(n)
+	for sd: float in [-1.0, 1.0]:
+		var s0 := Vector2(top.x, top.z) + side * (sd * (width * 0.5 + 0.035))
+		_beam(g, Vector3(s0.x, top.y - 0.08, s0.y), Vector3(s0.x + dir.x * total_run, ground_local - 0.12, s0.y + dir.y * total_run), 0.07, 0.26, stringer)
+	var a := Vector3(top.x, top.y - 0.02, top.z)
+	var b := Vector3(top.x + dir.x * total_run, ground_local - 0.02, top.z + dir.y * total_run)
+	var ramp := _beam(g, a + Vector3(0, -0.06, 0), b + Vector3(0, -0.06, 0), width, 0.12, mat, true)
+	ramp.visible = false
+	return total_run
+
+
+func _kit_railing(g: Node3D, a: Vector3, b: Vector3, h: float, mat: Material, post_mat: Material) -> void:
+	# Porch/deck railing: top + bottom rail, square balusters every 0.16 m, one collider for the run
+	var d := b - a
+	var ln := d.length()
+	if ln < 0.2:
+		return
+	_beam(g, a + Vector3(0, h - 0.045, 0), b + Vector3(0, h - 0.045, 0), 0.07, 0.09, post_mat)
+	_beam(g, a + Vector3(0, 0.12, 0), b + Vector3(0, 0.12, 0), 0.06, 0.06, post_mat)
+	var xfs: Array[Transform3D] = []
+	var k := 0.16
+	while k < ln - 0.08:
+		var p := a + d * (k / ln) + Vector3(0, (h - 0.09 + 0.15) * 0.5, 0)
+		xfs.append(Transform3D(Basis.IDENTITY, p))
+		k += 0.16
+	_add_box_multimesh(g, xfs, Vector3(0.045, h - 0.09 - 0.15, 0.045), mat, false)
+	var blk := _beam(g, a + Vector3(0, h * 0.5, 0), b + Vector3(0, h * 0.5, 0), 0.10, h, mat, true)
+	blk.visible = false
+
+
+func _hearth_fire(parent: Node3D, pos: Vector3, key_energy := 2.4, rng := 7.5, out_dir := Vector3(0.0, 0.0, 1.0), with_logs := true) -> void:
+	# Glowing coal bed + two charred logs; the flickering hearth light is the room's key light on every renderer
+	var coal := StandardMaterial3D.new()
+	coal.albedo_color = Color(0.09, 0.05, 0.03)
+	coal.roughness = 0.9
+	coal.emission_enabled = true
+	coal.emission = Color(1.0, 0.36, 0.08)
+	coal.emission_texture = load("res://assets/textures/mud_rocks_albedo.jpg")
+	coal.emission_operator = BaseMaterial3D.EMISSION_OP_MULTIPLY
+	coal.emission_energy_multiplier = 3.2
+	coal.uv1_triplanar = true
+	coal.uv1_scale = Vector3(2.2, 2.2, 2.2)
+	var bed := _add_box(parent, pos + Vector3(0.0, 0.03, 0.0), Vector3(0.78, 0.06, 0.42), coal, Vector3.ZERO, false)
+	bed.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	if with_logs and _has_prop("fallen_log"):
+		_add_glb(parent, "fallen_log", pos + Vector3(0.0, 0.055, -0.06), Vector3(0.0, 0.18, 0.0), Vector3(0.30, 0.55, 0.55), Vector3.ZERO, _trim_mat("charred"))
+		_add_glb(parent, "fallen_log", pos + Vector3(0.02, 0.10, 0.07), Vector3(0.0, -0.32, 0.12), Vector3(0.27, 0.5, 0.5), Vector3.ZERO, _trim_mat("charred"))
+	var l := OmniLight3D.new()
+	l.light_color = Color(1.0, 0.52, 0.20)
+	l.light_energy = key_energy
+	l.omni_range = rng
+	l.omni_attenuation = 1.6
+	l.shadow_enabled = false
+	l.light_volumetric_fog_energy = 0.35
+	l.set_meta("keep_vol_fog", true)
+	l.position = pos + Vector3(0.0, 0.45, 0.0) + out_dir * 0.35
+	_tag_dynamic(l)
+	parent.add_child(l)
+	var fl := DestructibleProp.Flicker.new()
+	fl.amount = 0.32
+	fl.speed = 7.5
+	fl.lights.append(l)
+	fl.mats.append(coal)
+	parent.add_child(fl)
+
+
+func _lantern_post(parent: Node3D, p2: Vector2, arm_yaw: float, lit := true) -> void:
+	# Trail lantern: timber post + arm with a hanging oil lantern. Real light on desktop, emissive glow everywhere.
+	var gy := _snow_height_at(p2.x, p2.y)
+	var root := Node3D.new()
+	root.position = Vector3(p2.x, gy, p2.y)
+	root.rotation.y = arm_yaw
+	parent.add_child(root)
+	_add_box(root, Vector3(0.0, 1.30, 0.0), Vector3(0.16, 3.2, 0.16), mats["timber"], Vector3.ZERO, true)
+	_add_box(root, Vector3(0.34, 2.62, 0.0), Vector3(0.78, 0.10, 0.10), mats["timber"], Vector3.ZERO, false)
+	_beam(root, Vector3(0.07, 2.20, 0.0), Vector3(0.42, 2.57, 0.0), 0.06, 0.06, mats["timber"])
+	_cyl(root, Vector3(0.62, 2.47, 0.0), 0.006, 0.20, _trim_mat("iron_dark"), Basis.IDENTITY, 6)
+	if _has_prop("wooden_lantern"):
+		_add_glb(root, "wooden_lantern", Vector3(0.62, 1.79, 0.0), Vector3.ZERO, Vector3.ONE * 1.1)
+	var bulb := MeshInstance3D.new()
+	var bsm := SphereMesh.new()
+	bsm.radius = 0.045
+	bsm.height = 0.09
+	bulb.mesh = bsm
+	bulb.material_override = mats["bulb_warm"]
+	bulb.position = Vector3(0.62, 2.02, 0.0)
+	bulb.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	root.add_child(bulb)
+	if lit and _light_spill_ok():
+		var l := OmniLight3D.new()
+		l.light_color = Color(1.0, 0.70, 0.36)
+		l.light_energy = 2.1
+		l.omni_range = 7.5
+		l.omni_attenuation = 1.5
+		l.shadow_enabled = false
+		l.light_volumetric_fog_energy = 0.6
+		l.set_meta("keep_vol_fog", true)
+		l.position = Vector3(0.62, 1.95, 0.25)
+		_tag_dynamic(l)
+		root.add_child(l)
+		var fl := DestructibleProp.Flicker.new()
+		fl.amount = 0.12
+		fl.speed = 5.0
+		fl.lights.append(l)
+		root.add_child(fl)
+	_forest_keepout_pts.append(Vector3(p2.x, p2.y, 2.2))
+
+
+func _signpost(parent: Node3D, p2: Vector2, entries: Array) -> void:
+	# Fingerpost: one painted plank per destination [label, world target xz], each pointing at its target
+	var gy := _snow_height_at(p2.x, p2.y)
+	var root := Node3D.new()
+	root.position = Vector3(p2.x, gy, p2.y)
+	parent.add_child(root)
+	_add_box(root, Vector3(0.0, 1.25, 0.0), Vector3(0.14, 3.1, 0.14), mats["timber"], Vector3.ZERO, true)
+	_add_box(root, Vector3(0.0, 2.84, 0.0), Vector3(0.20, 0.06, 0.20), _trim_mat("wood_dark"), Vector3.ZERO, false)
+	var paint := Color(0.86, 0.83, 0.74)
+	var y := 2.55
+	for e in entries:
+		var tgt: Vector2 = e[1]
+		var dv := (tgt - p2).normalized()
+		var arm := Node3D.new()
+		arm.position = Vector3(0.0, y, 0.0)
+		arm.rotation.y = atan2(-dv.y, dv.x)
+		root.add_child(arm)
+		_add_box(arm, Vector3(0.66, 0.0, 0.0), Vector3(1.16, 0.20, 0.035), _trim_mat("wood_dark"), Vector3.ZERO, false)
+		var txt := str(e[0])
+		var lf := _sign_label(arm, txt + "  >", Vector3(0.66, 0.0, 0.024), 1.02, 0.0024, paint, 44)
+		lf.shaded = true
+		var lb := _sign_label(arm, "<  " + txt, Vector3(0.66, 0.0, -0.024), 1.02, 0.0024, paint, 44)
+		lb.rotation.y = PI
+		lb.shaded = true
+		y -= 0.30
+	_forest_keepout_pts.append(Vector3(p2.x, p2.y, 2.0))
+
+
+func _split_rail_fence(parent: Node3D, pts: PackedVector2Array) -> void:
+	# Post-and-rail fence following the snow: posts every <= 2.5 m, two rails per bay, one collider per bay
+	var path := _smooth_path(pts, 2.4)
+	var rail_mat: Material = mats["bark"]
+	for i in range(path.size()):
+		var p := path[i]
+		var gy := _snow_height_at(p.x, p.y)
+		_add_box(parent, Vector3(p.x, gy + 0.40, p.y), Vector3(0.15, 1.45, 0.15), mats["timber"], Vector3(0.0, float(i) * 0.7, 0.0), false)
+		if i == 0:
+			continue
+		var q := path[i - 1]
+		var gq := _snow_height_at(q.x, q.y)
+		for ry: float in [0.42, 0.92]:
+			_beam(parent, Vector3(q.x, gq + ry, q.y), Vector3(p.x, gy + ry + 0.02, p.y), 0.09, 0.11, rail_mat)
+		var blk := _beam(parent, Vector3(q.x, gq + 0.6, q.y), Vector3(p.x, gy + 0.6, p.y), 0.12, 1.2, rail_mat, true)
+		blk.visible = false
+
+
+func _add_glb_forest_chunks(parent: Node3D, key: String, xfs: Array[Transform3D], cell: float, vis_end: float, lod_bias := 1.0) -> void:
+	# Large-cell MultiMesh chunks for the open forest (few draw calls, per-chunk LOD and distance fade)
+	if xfs.is_empty() or not _has_prop(key):
+		return
+	var cells := {}
+	for xf in xfs:
+		var ck := Vector2i(int(floor(xf.origin.x / cell)), int(floor(xf.origin.z / cell)))
+		if not cells.has(ck):
+			var arr: Array[Transform3D] = []
+			cells[ck] = arr
+		(cells[ck] as Array[Transform3D]).append(xf)
+	for ck in cells.keys():
+		var chunk: Array[Transform3D] = cells[ck]
+		var mmis: Array[MultiMeshInstance3D] = []
+		_add_glb_multimesh(parent, key, chunk, null, lod_bias, mmis)
+		for mmi in mmis:
+			mmi.visibility_range_end = vis_end
+			mmi.visibility_range_end_margin = 12.0
+			mmi.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
+
+
+func _path_point(path: PackedVector2Array, d: float) -> Array:
+	# [point, unit tangent] at arc length d along a polyline
+	var acc := 0.0
+	for i in range(path.size() - 1):
+		var seg := path[i].distance_to(path[i + 1])
+		if acc + seg >= d or i == path.size() - 2:
+			var t := clampf((d - acc) / maxf(seg, 0.0001), 0.0, 1.0)
+			return [path[i].lerp(path[i + 1], t), (path[i + 1] - path[i]).normalized()]
+		acc += seg
+	return [path[0], Vector2(1, 0)]
+
+
+func _forest_road_or_creek(p: Vector2) -> bool:
+	for road: PackedVector2Array in _forest_roads:
+		if _dist_to_path(p, road) < 4.5:
+			return true
+	return _forest_creek.size() > 1 and _dist_to_path(p, _forest_creek) < 3.0
+
+
+func _plan_forest_layout() -> void:
+	# Roads, creek and clearings are planned before any trees are placed (the courtyard's legacy horizon rows are
+	# filtered against them too, so no trunk ever stands in a road, the creek or a building)
+	if not _forest_roads.is_empty():
+		return
+	var main := PackedVector2Array()
+	var zz := -106.0
+	while zz >= -152.0:
+		main.append(Vector2(-1.4 * sin(zz * 0.14), zz))
+		zz -= 3.0
+	_forest_roads.append(main)
+	# West logging road to the Caretaker's farmhouse porch, east road to the Ranger outpost ramp
+	_forest_roads.append(_smooth_path(PackedVector2Array([Vector2(-1.2, -127.0), Vector2(-7.0, -128.6), Vector2(-14.0, -126.4),
+		Vector2(-20.0, -121.8), Vector2(-24.5, -118.6), Vector2(-28.6, -117.4)]), 1.5))
+	_forest_roads.append(_smooth_path(PackedVector2Array([Vector2(1.2, -131.0), Vector2(7.5, -133.0), Vector2(15.0, -131.2),
+		Vector2(21.0, -127.6), Vector2(27.6, -126.0)]), 1.5))
+	_forest_creek = _smooth_path(PackedVector2Array([Vector2(-31.0, -67.0), Vector2(-33.5, -82.0), Vector2(-32.0, -96.0),
+		Vector2(-27.0, -109.0), Vector2(-21.5, -120.5), Vector2(-23.5, -134.0), Vector2(-29.0, -148.0),
+		Vector2(-34.0, -162.0), Vector2(-37.5, -176.0), Vector2(-40.0, -195.0)]), 1.5)
+	_forest_keepout.append(Rect2(-52.0, -129.0, 28.0, 22.0))   # farmhouse, porch, stoop, yard
+	_forest_keepout.append(Rect2(23.0, -136.0, 30.0, 20.0))    # ranger outpost, deck, ramp, landing
+	_forest_keepout.append(Rect2(-17.0, -174.0, 34.0, 28.0))   # logging barn clearing
+	_forest_keepout.append(Rect2(-48.0, -138.0, 20.0, 12.0))   # farmhouse paddock
+	_forest_keepout.append(Rect2(-30.0, -114.0, 60.0, 48.0))   # authored sawmill / logging yard
+
+
+func _build_expanded_forest() -> void:
+	_plan_forest_layout()
+	var g := Node3D.new()
+	g.name = "NorthForest"
+	forest_group = g
+	add_child(g)
+	var low := OS.has_feature("web") or _is_compat_renderer()
+	if not low:
+		_add_reflection_probe(g, Vector3(0.0, 6.0, -140.0), Vector3(150.0, 16.0, 104.0), false, 0.95)
+
+	# ---- Boundary: invisible walls behind a dense rim of trees, and the sawmill palisade carried out to both edges
+	_add_box(g, Vector3(-75.0, 3.0, -127.25), Vector3(1.0, 8.0, 123.5), mats["timber"]).visible = false
+	_add_box(g, Vector3(75.0, 3.0, -127.25), Vector3(1.0, 8.0, 123.5), mats["timber"]).visible = false
+	_add_box(g, Vector3(0.0, 3.0, -189.0), Vector3(151.0, 8.0, 1.0), mats["timber"]).visible = false
+	for seg in [[-75.5, -43.0], [28.0, 75.5]]:
+		var x0: float = seg[0]
+		var x1: float = seg[1]
+		_add_box(g, Vector3((x0 + x1) * 0.5, 1.15, -66.0), Vector3(x1 - x0, 3.1, 0.28), mats["timber"])
+		var px := x0 + 4.0
+		while px < x1 - 1.0:
+			_add_box(g, Vector3(px, 1.35, -66.0), Vector3(0.34, 3.5, 0.34), mats["timber"], Vector3.ZERO, false)
+			px += 8.0
+
+	# ---- Spawn ring in the deep woods (joins the sawmill spawns, so it unlocks with the Sawmill gate)
+	forest_spawn_points.clear()
+	for sp2: Vector2 in [Vector2(-20.0, -146.5), Vector2(16.5, -149.0), Vector2(-21.0, -173.0), Vector2(22.0, -175.0),
+			Vector2(0.0, -181.0), Vector2(-56.0, -98.0), Vector2(56.0, -100.0), Vector2(-61.0, -148.0), Vector2(61.0, -158.0),
+			Vector2(-28.0, -184.0), Vector2(37.0, -183.0), Vector2(-54.0, -131.0), Vector2(53.0, -140.0)]:
+		forest_spawn_points.append(Vector3(sp2.x, _snow_height_at(sp2.x, sp2.y) + 0.1, sp2.y))
+		_forest_keepout_pts.append(Vector3(sp2.x, sp2.y, 3.6))
+	for fsp: Vector3 in forest_spawn_points:
+		sawmill_spawn_points.append(fsp)
+
+	# ---- Roads and the frozen creek (terrain-hugging feathered strips; the main road is the shader's own track)
+	_ground_ribbon(g, _forest_roads[1], 5.0, _get_road_mat(), 0.07 if low else 0.045, 5.0)
+	_ground_ribbon(g, _forest_roads[2], 5.0, _get_road_mat(), 0.07 if low else 0.045, 5.0)
+	_ground_ribbon(g, _forest_creek, 3.2, _get_ice_mat(), 0.06 if low else 0.035, 6.0)
+	# Footbridge where the farm road crosses the creek
+	var best_d := INF
+	var cross := Vector2.ZERO
+	var cross_dir := Vector2(1, 0)
+	var wroad: PackedVector2Array = _forest_roads[1]
+	for i in range(wroad.size() - 1):
+		var dd := _dist_to_path(wroad[i], _forest_creek)
+		if dd < best_d:
+			best_d = dd
+			cross = wroad[i]
+			cross_dir = (wroad[i + 1] - wroad[i]).normalized()
+	if best_d < 2.0:
+		_footbridge(g, cross, cross_dir)
+		_forest_keepout_pts.append(Vector3(cross.x, cross.y, 6.0))
+
+	# ---- Signposts and lantern trails
+	_signpost(g, Vector2(3.6, -121.5), [["CARETAKER'S FARM", Vector2(FARMHOUSE_C.x, FARMHOUSE_C.z)], ["RANGER STATION", Vector2(RANGER_C.x, RANGER_C.z)],
+		["LOGGING BARN", Vector2(BARN_C.x, BARN_C.z)], ["SAWMILL - ASYLUM", Vector2(0.0, -90.0)]])
+	_signpost(g, Vector2(-17.0, -129.4), [["CARETAKER'S FARM", Vector2(FARMHOUSE_C.x, FARMHOUSE_C.z)], ["LOGGING ROAD", Vector2(0.0, -126.0)]])
+	var lamp_spots: Array = []
+	for rd in [[1, [7.0, 17.0, 27.0]], [2, [6.0, 15.0, 24.0]]]:
+		var path: PackedVector2Array = _forest_roads[int(rd[0])]
+		var k := 0
+		for dist: float in rd[1]:
+			var pp: Array = _path_point(path, dist)
+			var tg: Vector2 = pp[1]
+			var side := Vector2(-tg.y, tg.x) * (3.4 if k % 2 == 0 else -3.4)
+			lamp_spots.append([pp[0] + side, atan2(side.y, -side.x)])
+			k += 1
+	for zl: float in [-133.0, -143.0]:
+		var mx := -1.4 * sin(zl * 0.14)
+		lamp_spots.append([Vector2(mx + 3.6, zl), PI])
+	lamp_spots.append([Vector2(-3.9, -150.6), 0.0])
+	lamp_spots.append([Vector2(3.9, -150.6), PI])
+	for ls in lamp_spots:
+		_lantern_post(g, ls[0], float(ls[1]), true)
+
+	# ---- Split-rail fences: farm paddock, the ranger road verge and the barn yard
+	_split_rail_fence(g, PackedVector2Array([Vector2(-46.5, -124.6), Vector2(-47.0, -130.5), Vector2(-46.0, -136.6), Vector2(-38.0, -137.2), Vector2(-30.2, -136.0), Vector2(-29.6, -130.0)]))
+	var eroad: PackedVector2Array = _forest_roads[2]
+	var verge := PackedVector2Array()
+	var dv := 9.0
+	while dv <= 21.0:
+		var vp: Array = _path_point(eroad, dv)
+		var vt: Vector2 = vp[1]
+		verge.append(vp[0] + Vector2(-vt.y, vt.x) * 3.6)
+		dv += 3.0
+	_split_rail_fence(g, verge)
+	_split_rail_fence(g, PackedVector2Array([Vector2(-15.0, -150.5), Vector2(-15.5, -158.0), Vector2(-14.5, -166.0)]))
+
+	# ---- Granite boulder clusters, fallen timber, undergrowth
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 77031
+	for cc: Vector2 in [Vector2(-58.0, -90.0), Vector2(50.0, -86.0), Vector2(-62.0, -141.0), Vector2(60.0, -151.0),
+			Vector2(-14.0, -182.0), Vector2(28.0, -181.0), Vector2(-50.0, -168.0), Vector2(46.0, -108.0), Vector2(14.0, -141.0)]:
+		for _b in range(4 if not low else 2):
+			var bp := cc + Vector2(rng.randf_range(-3.2, 3.2), rng.randf_range(-3.2, 3.2))
+			var bs := rng.randf_range(0.9, 2.1)
+			var yaw := rng.randf_range(0.0, TAU)
+			if _forest_blocked(bp, 4.5, 3.0):
+				continue
+			var bn := _add_glb(g, "rubble_boulder", Vector3(bp.x, _snow_height_at(bp.x, bp.y) - 0.12 * bs, bp.y), Vector3(0.0, yaw, 0.0), Vector3.ONE * bs, Vector3(0.92, 0.80, 1.36))
+			_set_vis_range(bn, 90.0)
+			_forest_keepout_pts.append(Vector3(bp.x, bp.y, 1.2 * bs))
+	var log_n := 0
+	var tries := 0
+	while log_n < (12 if not low else 7) and tries < 200:
+		tries += 1
+		var lp := Vector2(rng.randf_range(-70.0, 70.0), rng.randf_range(-184.0, -70.0))
+		if _forest_blocked(lp, 5.0, 3.0):
+			continue
+		var lyaw := rng.randf_range(0.0, TAU)
+		var ls2 := rng.randf_range(1.0, 1.45)
+		var ln := _add_glb(g, "fallen_log", Vector3(lp.x, _snow_height_at(lp.x, lp.y) - 0.04, lp.y), Vector3(0.0, lyaw, rng.randf_range(-0.03, 0.03)), Vector3.ONE * ls2, Vector3(2.7, 0.25, 0.24))
+		_set_vis_range(ln, 80.0)
+		_forest_keepout_pts.append(Vector3(lp.x, lp.y, 1.6 * ls2))
+		log_n += 1
+
+	# ---- Groves: jittered grid over the new valley plus a dense rim outside the walls
+	var spacing := 8.6 if low else 6.4
+	var fir: Array[Transform3D] = []
+	var dead: Array[Transform3D] = []
+	var young: Array[Transform3D] = []
+	var trunks := StaticBody3D.new()
+	trunks.name = "ForestTrunks"
+	trunks.collision_layer = 1
+	trunks.set_meta(&"surface", "wood")
+	g.add_child(trunks)
+	var nx := int(176.0 / spacing)
+	var nz := int(180.0 / spacing)
+	for zi in range(nz):
+		for xi in range(nx):
+			var px := -88.0 + (float(xi) + 0.5) * spacing + rng.randf_range(-0.4, 0.4) * spacing
+			var pz := -27.5 - (float(zi) + 0.5) * spacing + rng.randf_range(-0.4, 0.4) * spacing
+			var keep_roll := rng.randf()
+			var sp_roll := rng.randf()
+			var s_roll := rng.randf()
+			var yaw := rng.randf_range(0.0, TAU)
+			if pz < -207.0 or absf(px) > 87.0:
+				continue
+			if pz > -66.0 and px > -46.0 and px < 31.0:
+				continue # the walled courtyard keeps its authored planting
+			var playable := absf(px) < FOREST_HALF_X - 0.6 and pz > FOREST_NORTH_Z + 0.6 and pz < -66.8
+			var p2 := Vector2(px, pz)
+			if playable and _forest_blocked(p2):
+				continue
+			if not playable and absf(px) < FOREST_HALF_X + 0.8 and pz > FOREST_NORTH_Z - 0.8 and pz < -65.0:
+				continue # never straddle the boundary wall
+			if keep_roll > (0.80 if playable else 0.93):
+				continue
+			var y := _snow_height_at(px, pz) - 0.12
+			var scl: float
+			var target: Array[Transform3D]
+			var trunk_r := 0.0
+			var fir_w := 0.58 if playable else 0.76
+			if sp_roll < fir_w:
+				scl = lerpf(0.95, 1.5, s_roll) if playable else lerpf(1.2, 1.75, s_roll)
+				target = fir
+				trunk_r = 0.24 * scl
+			elif sp_roll < fir_w + 0.22:
+				scl = lerpf(1.0, 1.6, s_roll)
+				target = dead
+				trunk_r = 0.20 * scl
+			else:
+				scl = lerpf(0.8, 1.5, s_roll)
+				target = young
+			target.append(Transform3D(Basis.from_euler(Vector3(0.0, yaw, 0.0)).scaled(Vector3.ONE * scl), Vector3(px, y, pz)))
+			if playable and trunk_r > 0.0:
+				var cs := CollisionShape3D.new()
+				var cyl := CylinderShape3D.new()
+				cyl.radius = trunk_r
+				cyl.height = 6.0
+				cs.shape = cyl
+				cs.position = Vector3(px, y + 3.0, pz)
+				trunks.add_child(cs)
+	var cell := 48.0 if low else 40.0
+	var vis_end := 64.0 if low else 90.0
+	var bias := 0.7 if low else 1.0
+	_add_glb_forest_chunks(g, "fir_tree", fir, cell, vis_end, bias)
+	_add_glb_forest_chunks(g, "dead_winter_tree", dead, cell, vis_end, bias)
+	_add_glb_forest_chunks(g, "young_fir", young, cell, vis_end * 0.8, bias)
+
+	# Undergrowth clumps and creek-bank stones (visual only, faded early)
+	var grass: Array[Transform3D] = []
+	var ferns: Array[Transform3D] = []
+	var stones: Array[Transform3D] = []
+	for _u in range(150 if not low else 60):
+		var up := Vector2(rng.randf_range(-72.0, 72.0), rng.randf_range(-186.0, -68.0))
+		var u_s := rng.randf_range(0.55, 1.15)
+		var u_y := rng.randf_range(0.0, TAU)
+		var pick := rng.randf()
+		if _forest_blocked(up, 3.2, 2.2):
+			continue
+		var uxf := Transform3D(Basis.from_euler(Vector3(0.0, u_y, 0.0)).scaled(Vector3.ONE * u_s), Vector3(up.x, _snow_height_at(up.x, up.y) - 0.04, up.y))
+		if pick < 0.55:
+			grass.append(uxf)
+		else:
+			ferns.append(uxf)
+	var cdist := 4.0
+	var clen := 0.0
+	for i in range(_forest_creek.size() - 1):
+		clen += _forest_creek[i].distance_to(_forest_creek[i + 1])
+	while cdist < clen - 4.0:
+		var cp: Array = _path_point(_forest_creek, cdist)
+		var ct: Vector2 = cp[1]
+		var sd := 1.0 if rng.randf() < 0.5 else -1.0
+		var sp := (cp[0] as Vector2) + Vector2(-ct.y, ct.x) * sd * rng.randf_range(1.8, 2.5)
+		var ss := rng.randf_range(0.22, 0.46)
+		if sp.distance_to(cross) > 5.0:
+			stones.append(Transform3D(Basis.from_euler(Vector3(0.0, rng.randf_range(0.0, TAU), 0.0)).scaled(Vector3.ONE * ss), Vector3(sp.x, _snow_height_at(sp.x, sp.y) - 0.10 * ss, sp.y)))
+		cdist += rng.randf_range(2.6, 4.4) * (1.6 if low else 1.0)
+	_add_glb_forest_chunks(g, "winter_grass", grass, cell, 42.0, 0.85)
+	_add_glb_forest_chunks(g, "undergrowth_fern", ferns, cell, 42.0, 0.85)
+	_add_glb_forest_chunks(g, "rubble_boulder", stones, cell, 60.0, 0.85)
+
+	# Cold moon-fill over the new clearings so the valley reads at night without a flashlight
+	for fill in [[Vector3(-30.0, 9.0, -120.0), 24.0], [Vector3(30.0, 9.0, -128.0), 24.0], [Vector3(0.0, 10.0, -160.0), 26.0]]:
+		var fl := OmniLight3D.new()
+		fl.light_color = Color(0.52, 0.62, 0.82)
+		fl.light_energy = 0.55
+		fl.omni_range = float(fill[1])
+		fl.omni_attenuation = 1.3
+		fl.light_specular = 0.08
+		fl.shadow_enabled = false
+		fl.light_volumetric_fog_energy = 0.0
+		fl.position = fill[0]
+		fl.set_meta("base_energy", 0.55)
+		outdoor_fill_lights.append(fl)
+		g.add_child(fl)
+
+
+func _set_vis_range(n: Node, vis_end: float) -> void:
+	if n == null:
+		return
+	for c in n.find_children("*", "MeshInstance3D", true, false):
+		var mi := c as MeshInstance3D
+		mi.visibility_range_end = vis_end
+		mi.visibility_range_end_margin = 10.0
+		mi.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
+	if n is MeshInstance3D:
+		(n as MeshInstance3D).visibility_range_end = vis_end
+
+
+func _footbridge(parent: Node3D, c2: Vector2, dir: Vector2, length := 7.6, width := 2.3) -> void:
+	# Timber footbridge: two log stringers on the banks, a plank deck with sloped approaches, post-and-rail sides
+	var root := Node3D.new()
+	root.name = "CreekFootbridge"
+	root.position = Vector3(c2.x, 0.0, c2.y)
+	root.rotation.y = atan2(-dir.y, dir.x)
+	parent.add_child(root)
+	var hl := length * 0.5
+	var flat := hl - 1.5
+	var gmax := -INF
+	var k := -hl
+	while k <= hl + 0.01:
+		var q := c2 + dir * k
+		for sd: float in [-1.0, 0.0, 1.0]:
+			var qq := q + Vector2(-dir.y, dir.x) * (sd * width * 0.5)
+			gmax = maxf(gmax, _snow_height_at(qq.x, qq.y))
+		k += 0.5
+	var deck_y := gmax + 0.42
+	var g_a := _snow_height_at(c2.x - dir.x * hl, c2.y - dir.y * hl)
+	var g_b := _snow_height_at(c2.x + dir.x * hl, c2.y + dir.y * hl)
+	var deck_mat: Material = mats["timber"]
+	var trim := _trim_mat("wood_dark")
+	# Deck: flat span + two approach ramps, all walkable colliders (plank texture runs across the deck)
+	_beam(root, Vector3(-flat, deck_y - 0.06, 0.0), Vector3(flat, deck_y - 0.06, 0.0), width, 0.12, deck_mat, true)
+	_beam(root, Vector3(-hl - 0.25, g_a - 0.08, 0.0), Vector3(-flat + 0.02, deck_y - 0.06, 0.0), width, 0.12, deck_mat, true)
+	_beam(root, Vector3(flat - 0.02, deck_y - 0.06, 0.0), Vector3(hl + 0.25, g_b - 0.08, 0.0), width, 0.12, deck_mat, true)
+	for sz: float in [-0.8, 0.8]:
+		_beam(root, Vector3(-hl + 0.4, g_a + 0.02, sz), Vector3(0.0, deck_y - 0.23, sz), 0.24, 0.22, mats["bark"])
+		_beam(root, Vector3(0.0, deck_y - 0.23, sz), Vector3(hl - 0.4, g_b + 0.02, sz), 0.24, 0.22, mats["bark"])
+	for sz: float in [-1.0, 1.0]:
+		var zr := sz * (width * 0.5 + 0.06)
+		var posts := [Vector3(-flat, deck_y, zr), Vector3(0.0, deck_y, zr), Vector3(flat, deck_y, zr)]
+		for pp: Vector3 in posts:
+			_add_box(root, pp + Vector3(0.0, 0.42, 0.0), Vector3(0.12, 1.08, 0.12), trim, Vector3.ZERO, true)
+		var ea := Vector3(-hl + 0.3, g_a + 0.55, zr)
+		var eb := Vector3(hl - 0.3, g_b + 0.55, zr)
+		_add_box(root, ea + Vector3(0.0, -0.2, 0.0), Vector3(0.12, 0.9, 0.12), trim, Vector3.ZERO, false)
+		_add_box(root, eb + Vector3(0.0, -0.2, 0.0), Vector3(0.12, 0.9, 0.12), trim, Vector3.ZERO, false)
+		_beam(root, ea, posts[0] + Vector3(0.0, 0.92, 0.0), 0.08, 0.08, deck_mat)
+		_beam(root, posts[0] + Vector3(0.0, 0.92, 0.0), posts[2] + Vector3(0.0, 0.92, 0.0), 0.08, 0.08, deck_mat)
+		_beam(root, posts[2] + Vector3(0.0, 0.92, 0.0), eb, 0.08, 0.08, deck_mat)
+		_beam(root, posts[0] + Vector3(0.0, 0.45, 0.0), posts[2] + Vector3(0.0, 0.45, 0.0), 0.06, 0.07, deck_mat)
+		var blk := _beam(root, posts[0] + Vector3(0.0, 0.5, 0.0), posts[2] + Vector3(0.0, 0.5, 0.0), 0.1, 1.0, deck_mat, true)
+		blk.visible = false
+
+
+# ---- The three forest buildings ---------------------------------------------------------------------------------------
+
+func _register_building(name_s: String, g: Node3D, box_local: AABB, inside_local: AABB) -> void:
+	var o := g.position
+	building_zones.append({"name": name_s, "group": g,
+		"box": AABB(box_local.position + o, box_local.size), "inside": AABB(inside_local.position + o, inside_local.size)})
+
+
+func _build_forest_buildings() -> void:
+	_build_farmhouse()
+	_build_ranger_outpost()
+	_build_logging_barn()
+	# Hundreds of static kit boxes per building collapse into one mesh per material (colliders are kept as-is)
+	for grp: Node3D in [farmhouse_group, ranger_group, barn_group]:
+		_merge_static_boxes(grp, 0.0)
+	_merge_static_boxes(forest_group, 40.0)
+
+
+func _merge_static_boxes(root: Node3D, cell: float) -> void:
+	# Bakes every visible, opaque, static BoxMesh under root into one ArrayMesh per material (and per cell when
+	# cell > 0). Anything that can move, break or be bought (breakables, pendulums, interactables) is left alone.
+	if root == null:
+		return
+	var inv := root.global_transform.affine_inverse()
+	var buckets := {}
+	var merged: Array[MeshInstance3D] = []
+	for n in root.find_children("*", "MeshInstance3D", true, false):
+		var mi := n as MeshInstance3D
+		if not (mi.mesh is BoxMesh) or mi.material_override == null or not mi.visible:
+			continue
+		var bm := mi.material_override as BaseMaterial3D
+		if bm != null and bm.transparency != BaseMaterial3D.TRANSPARENCY_DISABLED:
+			continue
+		var dynamic := false
+		var par := mi.get_parent()
+		while par != null and par != root:
+			if par is DestructibleProp or par is DestructibleProp.SwingingLight or par is InteractableObject or par is RigidBody3D or not (par as Node3D).visible:
+				dynamic = true
+				break
+			par = par.get_parent()
+		if dynamic:
+			continue
+		var xf := inv * mi.global_transform
+		var key := str(mi.material_override.get_instance_id())
+		if cell > 0.0:
+			key += "_%d_%d" % [floori(xf.origin.x / cell), floori(xf.origin.z / cell)]
+		if not buckets.has(key):
+			buckets[key] = {"st": SurfaceTool.new(), "mat": mi.material_override, "shadow": false}
+		var b: Dictionary = buckets[key]
+		(b["st"] as SurfaceTool).append_from(mi.mesh, 0, xf)
+		if mi.cast_shadow != GeometryInstance3D.SHADOW_CASTING_SETTING_OFF:
+			b["shadow"] = true
+		merged.append(mi)
+	for key in buckets.keys():
+		var b: Dictionary = buckets[key]
+		var out := MeshInstance3D.new()
+		out.name = "MergedKit"
+		out.mesh = (b["st"] as SurfaceTool).commit()
+		out.material_override = b["mat"]
+		out.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if bool(b["shadow"]) else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		root.add_child(out)
+	for mi in merged:
+		for ch in mi.get_children():
+			ch.reparent(root)
+		mi.get_parent().remove_child(mi)
+		mi.queue_free()
+
+
+func _build_farmhouse() -> void:
+	# Caretaker's timber farmhouse: gable-front to the east road, covered porch with railing and steps, living room
+	# with a brick fireplace, kitchen and a rear mudroom door to the west. Ridge runs along X.
+	var W := 11.0
+	var D := 8.0
+	var h := 2.9
+	var t := 0.22
+	var c := FARMHOUSE_C
+	var gr := _footprint_ground(c.x + 0.6, c.z, W * 0.5 + 3.6, D * 0.5 + 0.9)
+	var floor_y := gr.y + 0.32
+	var g := Node3D.new()
+	g.name = "CaretakerFarmhouse"
+	g.position = Vector3(c.x, floor_y, c.z)
+	farmhouse_group = g
+	add_child(g)
+	var lo := gr.x - floor_y
+	var wall_mat: Material = mats["timber"]
+	var trim := _trim_mat("wood_dark")
+	var pl_bot := lo - 0.45
+	_add_box(g, Vector3(0.0, (pl_bot - 0.05) * 0.5, 0.0), Vector3(W + 0.30, -0.05 - pl_bot, D + 0.30), mats["brick"])
+	_add_box(g, Vector3(0.0, -0.025, 0.0), Vector3(W - 2.0 * t + 0.10, 0.05, D - 2.0 * t + 0.10), mats["parquet"])
+	var walls := {
+		"e": [[0.6, 2.15, 0.0, 2.72], [-2.75, 1.1, 0.95, 2.25], [3.15, 1.0, 0.95, 2.25]],
+		"w": [[1.6, 2.15, 0.0, 2.72], [-1.6, 1.0, 0.95, 2.25]],
+		"n": [[-3.2, 1.1, 0.95, 2.25]],
+		"s": [[-2.8, 1.1, 0.95, 2.25], [2.4, 1.1, 0.95, 2.25]],
+	}
+	_kit_shell(g, W, D, h, t, wall_mat, trim, walls, {"n": [0]})
+	var y_tp := h + 0.16
+	_kit_roof(g, W, D, t, y_tp, 0.70, _get_roof_mat(), trim, wall_mat, 0.5, 0.45, 0.95, [])
+	_kit_door_leaves(g, Vector2(W * 0.5 - t * 0.5, 0.6), Vector2(0, 1), Vector2(-1, 0), 1.97, 2.63, t)
+	_kit_door_leaves(g, Vector2(-(W * 0.5 - t * 0.5), 1.6), Vector2(0, 1), Vector2(1, 0), 1.97, 2.63, t)
+	# Kitchen / living partition with a finished end post (open to the south so the house loops)
+	var inner_n := -(D * 0.5 - t)
+	_add_box(g, Vector3(-0.6, (h - 0.05) * 0.5, (inner_n - 0.6) * 0.5), Vector3(0.14, h + 0.05, -0.6 - inner_n), wall_mat)
+	_add_box(g, Vector3(-0.6, (h - 0.05) * 0.5, -0.6), Vector3(0.20, h + 0.05, 0.20), trim)
+	_add_box(g, Vector3(-0.6, h + 0.05, (inner_n + 0.06 - 0.7) * 0.5), Vector3(0.20, 0.10, -0.7 - inner_n - 0.06), trim, Vector3.ZERO, false)
+	_spawn_wall_buy(g, "WallBuy_BenelliM4", 9, 1650, 300, Vector3(-0.53 + 0.048, 1.45, -2.2), PI * 0.5)
+
+	# Brick fireplace on the north wall (living room) with an exterior chimney stack
+	var fz := inner_n
+	var fx := 2.6
+	_add_box(g, Vector3(fx, 0.05, fz + 0.52), Vector3(2.36, 0.10, 1.04), mats["brick"])
+	for cx: float in [fx - 0.79, fx + 0.79]:
+		_add_box(g, Vector3(cx, 0.625, fz + 0.31), Vector3(0.42, 1.05, 0.62), mats["brick"])
+	_add_box(g, Vector3(fx, 0.625, fz + 0.03), Vector3(1.16, 1.05, 0.04), _trim_mat("charred"), Vector3.ZERO, false)
+	_add_box(g, Vector3(fx, 1.23, fz + 0.37), Vector3(2.36, 0.16, 0.74), trim)
+	_add_box(g, Vector3(fx, (1.31 + h) * 0.5, fz + 0.25), Vector3(2.0, h - 1.31, 0.50), mats["brick"])
+	_hearth_fire(g, Vector3(fx, 0.10, fz + 0.30), 2.8, 9.0)
+	_spawn_glass_bottle(g, "whiskey", Vector3(fx - 0.75, 1.31, fz + 0.60))
+	_spawn_glass_bottle(g, "medicine", Vector3(fx + 0.70, 1.31, fz + 0.62))
+	_spawn_frame(g, Vector3(fx, 2.1, fz + 0.50 + 0.036), 0.0, 0.015, 0.8)
+	var ctop := y_tp + 2.75
+	_add_box(g, Vector3(fx, (pl_bot + ctop) * 0.5, -D * 0.5 - 0.425), Vector3(1.5, ctop - pl_bot, 0.85), mats["brick"])
+	_add_box(g, Vector3(fx, ctop + 0.05, -D * 0.5 - 0.425), Vector3(1.66, 0.10, 1.01), _trim_mat("concrete_dark"), Vector3.ZERO, false)
+	_cyl(g, Vector3(fx, ctop + 0.32, -D * 0.5 - 0.425), 0.13, 0.45, _trim_mat("concrete_dark"), Basis.IDENTITY, 14)
+
+	# East porch: deck, skirt, posts, header, lean-to roof, railing and steps aligned to the front door
+	var px0 := W * 0.5 - 0.08
+	var px1 := W * 0.5 + 2.5
+	var pz := D * 0.5 + 0.3
+	_add_box(g, Vector3((px0 + px1) * 0.5, -0.11, 0.0), Vector3(px1 - px0, 0.14, pz * 2.0), mats["timber"])
+	var sk_top := -0.18
+	var sk_bot := lo - 0.35
+	_add_box(g, Vector3(px1 - 0.04, (sk_top + sk_bot) * 0.5, 0.0), Vector3(0.08, sk_top - sk_bot, pz * 2.0), trim)
+	for sz: float in [-1.0, 1.0]:
+		_add_box(g, Vector3((px0 + px1) * 0.5, (sk_top + sk_bot) * 0.5, sz * (pz - 0.04)), Vector3(px1 - px0 - 0.16, sk_top - sk_bot, 0.08), trim)
+	var post_x := px1 - 0.15
+	var post_zs := [-4.15, -0.62, 1.82, 4.15]
+	for pzz: float in post_zs:
+		_add_box(g, Vector3(post_x, (-0.04 + 2.39) * 0.5, pzz), Vector3(0.16, 2.43, 0.16), trim)
+	_add_box(g, Vector3(post_x, 2.47, 0.0), Vector3(0.18, 0.16, pz * 2.0), trim, Vector3.ZERO, false)
+	var r_x0 := W * 0.5
+	var r_y0 := 2.72
+	var hdr_top := 2.55
+	var slope := (r_y0 - hdr_top) / (post_x - r_x0)
+	var r_x1 := px1 + 0.3
+	var alpha := atan(slope)
+	var r_len := (r_x1 - r_x0) / cos(alpha)
+	var r_mid := Vector3((r_x0 + r_x1) * 0.5, r_y0 - slope * (r_x1 - r_x0) * 0.5, 0.0) + Vector3(sin(alpha), cos(alpha), 0.0) * 0.035
+	_add_box(g, r_mid, Vector3(r_len, 0.07, pz * 2.0 + 0.1), mats["timber"], Vector3(0.0, 0.0, -alpha), true)
+	for rz: float in [-3.4, -1.2, 1.2, 3.4]:
+		_beam(g, Vector3(r_x0 + 0.02, r_y0 - 0.075, rz), Vector3(post_x, hdr_top - 0.075, rz), 0.07, 0.13, trim)
+	_kit_railing(g, Vector3(post_x, -0.04, -4.15), Vector3(post_x, -0.04, -0.62), 0.95, trim, trim)
+	_kit_railing(g, Vector3(post_x, -0.04, 1.82), Vector3(post_x, -0.04, 4.15), 0.95, trim, trim)
+	_kit_railing(g, Vector3(W * 0.5 + 0.1, -0.04, -4.15), Vector3(post_x, -0.04, -4.15), 0.95, trim, trim)
+	_kit_railing(g, Vector3(W * 0.5 + 0.1, -0.04, 4.15), Vector3(post_x, -0.04, 4.15), 0.95, trim, trim)
+	var g_front := _snow_height_at(c.x + px1 + 0.8, c.z + 0.6) - floor_y
+	_kit_stairs(g, Vector3(px1, -0.04, 0.6), Vector2(1, 0), 2.2, g_front, mats["timber"], trim)
+	# Porch lantern hung from the lean-to on a short chain
+	if _has_prop("wooden_lantern"):
+		var lx := W * 0.5 + 0.3
+		var under := r_y0 - slope * (lx - r_x0)
+		_cyl(g, Vector3(lx, under - 0.05, -1.2), 0.006, 0.12, _trim_mat("iron_dark"), Basis.IDENTITY, 6)
+		_add_glb(g, "wooden_lantern", Vector3(lx, under - 0.1 - 0.64, -1.2), Vector3.ZERO, Vector3.ONE * 1.1)
+		var pb := _add_box(g, Vector3(lx, under - 0.1 - 0.42, -1.2), Vector3(0.07, 0.10, 0.07), mats["bulb_warm"], Vector3.ZERO, false)
+		pb.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		if _light_spill_ok():
+			var pl := OmniLight3D.new()
+			pl.light_color = Color(1.0, 0.70, 0.36)
+			pl.light_energy = 1.8
+			pl.omni_range = 7.0
+			pl.shadow_enabled = false
+			pl.light_volumetric_fog_energy = 0.5
+			pl.set_meta("keep_vol_fog", true)
+			pl.position = Vector3(lx + 0.3, under - 0.55, -1.2)
+			_tag_dynamic(pl)
+			g.add_child(pl)
+
+	# West mudroom stoop + steps
+	var sx0 := -W * 0.5 - 1.4
+	var sx1 := -W * 0.5 + 0.08
+	_add_box(g, Vector3((sx0 + sx1) * 0.5, -0.11, 1.6), Vector3(sx1 - sx0, 0.14, 2.6), mats["timber"])
+	_add_box(g, Vector3(sx0 + 0.04, (sk_top + sk_bot) * 0.5, 1.6), Vector3(0.08, sk_top - sk_bot, 2.6), trim)
+	for sz2: float in [0.3, 2.9]:
+		_add_box(g, Vector3((sx0 + sx1) * 0.5, (sk_top + sk_bot) * 0.5, sz2 + (0.04 if sz2 < 1.0 else -0.04)), Vector3(sx1 - sx0 - 0.16, sk_top - sk_bot, 0.08), trim)
+	var g_back := _snow_height_at(c.x + sx0 - 0.8, c.z + 1.6) - floor_y
+	_kit_stairs(g, Vector3(sx0, -0.04, 1.6), Vector2(-1, 0), 2.2, g_back, mats["timber"], trim)
+
+	# Kitchen
+	_add_glb(g, "wooden_table", Vector3(-2.9, 0.0, -1.3), Vector3.ZERO, Vector3.ONE * 1.15, Vector3(1.8, 0.55, 0.66))
+	for ch in [[Vector3(-3.5, 0.0, -0.72), PI], [Vector3(-2.3, 0.0, -0.72), PI + 0.15], [Vector3(-3.5, 0.0, -1.88), 0.0], [Vector3(-2.25, 0.0, -1.95), -0.35]]:
+		_add_glb(g, "wooden_chair", ch[0], Vector3(0.0, float(ch[1]), 0.0), Vector3.ONE, Vector3(0.26, 0.9, 0.25))
+	var tab_top := 0.549 * 1.15 + 0.001
+	_spawn_oil_lamp(g, Vector3(-2.55, tab_top, -1.22))
+	_spawn_glass_bottle(g, "whiskey", Vector3(-3.35, tab_top, -1.42))
+	_spawn_glass_bottle(g, "jar", Vector3(-3.05, tab_top, -1.12))
+	_add_glb(g, "gothic_cabinet", Vector3(-1.65, 0.0, inner_n + 0.572), Vector3.ZERO, Vector3.ONE, Vector3(1.7, 2.3, 1.1))
+	_add_glb(g, "wooden_bookshelf", Vector3(-(W * 0.5 - t) + 0.301, 0.0, -3.05), Vector3(0.0, PI * 0.5, 0.0), Vector3.ONE, Vector3(1.37, 2.06, 0.58))
+	_add_glb(g, "wine_barrel", Vector3(-4.5, 0.0, 3.35), Vector3(0.0, 0.6, 0.0), Vector3.ONE, Vector3(0.75, 0.88, 0.76))
+	_spawn_crate(g, Vector3(-3.6, 0.0, 3.40), 0.10, 1.1)
+	_spawn_crate(g, Vector3(-3.55, 0.378, 3.42), -0.22, 0.95)
+	_spawn_crate(g, Vector3(-1.9, 0.0, 3.35), 1.45, 1.05)
+	# Living room
+	for ch2 in [[Vector3(1.9, 0.0, -1.85), PI + 0.35], [Vector3(3.35, 0.0, -1.95), PI - 0.3]]:
+		_add_glb(g, "wooden_chair", ch2[0], Vector3(0.0, float(ch2[1]), 0.0), Vector3.ONE, Vector3(0.26, 0.9, 0.25))
+	_add_glb(g, "folding_wooden_stool", Vector3(4.2, 0.0, -2.5), Vector3(0.0, 0.4, 0.0), Vector3.ONE)
+	_add_glb(g, "vintage_cabinet", Vector3(0.75, 0.0, (D * 0.5 - t) - 0.288), Vector3(0.0, PI, 0.0), Vector3.ONE, Vector3(2.0, 2.2, 0.66))
+	_spawn_frame(g, Vector3(0.45, 1.75, inner_n + 0.036), 0.0, -0.02, 0.8)
+	if not OS.has_feature("web") and not _is_compat_renderer():
+		_add_reflection_probe(g, Vector3(0.0, 1.6, 0.0), Vector3(W - 0.4, 3.4, D - 0.4), true, 1.0)
+	_register_building("Caretaker Farmhouse", g,
+		AABB(Vector3(-W * 0.5 - 1.5, -1.0, -D * 0.5 - 0.9), Vector3(W + 4.1, 7.5, D + 1.8)),
+		AABB(Vector3(-W * 0.5 + t, -0.3, -D * 0.5 + t), Vector3(W - 2.0 * t, 3.4, D - 2.0 * t)))
+
+
+func _build_ranger_outpost() -> void:
+	# Ranger's radio outpost on a stilted platform: wide west ramp onto a railed deck, straight-through front/rear
+	# doors (kite lane), comms desk + flickering lamp, sector map board, bunks and supplies. Ridge along X.
+	var W := 8.4
+	var D := 6.4
+	var h := 2.75
+	var t := 0.2
+	var c := RANGER_C
+	var gr := _footprint_ground(c.x - 0.5, c.z, W * 0.5 + 2.3, D * 0.5 + 0.4)
+	var floor_y := gr.y + 1.05
+	var g := Node3D.new()
+	g.name = "RangerOutpost"
+	g.position = Vector3(c.x, floor_y, c.z)
+	ranger_group = g
+	add_child(g)
+	var lo := gr.x - floor_y
+	var wall_mat: Material = mats["timber"]
+	var trim := _trim_mat("wood_dark")
+	var pl_bot := lo - 0.4
+	# Boarded crawlspace on log stilts
+	_add_box(g, Vector3(0.0, (pl_bot - 0.05) * 0.5, 0.0), Vector3(W + 0.10, -0.05 - pl_bot, D + 0.10), wall_mat)
+	for sx: float in [-1.0, -0.33, 0.33, 1.0]:
+		for sz: float in [-1.0, 1.0]:
+			var sp := Vector3(sx * (W * 0.5 + 0.03), 0.0, sz * (D * 0.5 + 0.03))
+			_cyl(g, Vector3(sp.x, (pl_bot - 0.06) * 0.5, sp.z), 0.15, -0.06 - pl_bot, mats["bark"], Basis.IDENTITY, 12)
+	_add_box(g, Vector3(0.0, -0.025, 0.0), Vector3(W - 2.0 * t + 0.10, 0.05, D - 2.0 * t + 0.10), mats["timber"])
+	var walls := {
+		"w": [[0.0, 2.15, 0.0, 2.62]],
+		"e": [[0.0, 2.15, 0.0, 2.62]],
+		"n": [[-2.0, 1.1, 1.0, 2.1], [2.7, 0.9, 1.0, 2.1]],
+		"s": [[0.6, 1.0, 1.0, 2.1]],
+	}
+	_kit_shell(g, W, D, h, t, wall_mat, trim, walls, {"s": [0]})
+	var y_tp := h + 0.16
+	var ridge := _kit_roof(g, W, D, t, y_tp, 0.72, _get_roof_mat(), trim, wall_mat, 0.45, 0.45, 0.9, [])
+	_kit_door_leaves(g, Vector2(-(W * 0.5 - t * 0.5), 0.0), Vector2(0, 1), Vector2(1, 0), 1.97, 2.53, t)
+	_kit_door_leaves(g, Vector2(W * 0.5 - t * 0.5, 0.0), Vector2(0, 1), Vector2(-1, 0), 1.97, 2.53, t)
+
+	# West deck, railing and wide ramp
+	var dx0 := -W * 0.5 - 2.6
+	var dx1 := -W * 0.5 + 0.08
+	var dz := D * 0.5 + 0.3
+	_add_box(g, Vector3((dx0 + dx1) * 0.5, -0.11, 0.0), Vector3(dx1 - dx0, 0.14, dz * 2.0), mats["timber"])
+	_add_box(g, Vector3((dx0 + dx1) * 0.5, (pl_bot - 0.18) * 0.5, 0.0), Vector3(dx1 - dx0 - 0.2, -0.18 - pl_bot, dz * 2.0 - 0.2), wall_mat)
+	for cz: float in [-1.0, 1.0]:
+		_cyl(g, Vector3(dx0 + 0.05, (pl_bot - 0.18) * 0.5, cz * (dz - 0.05)), 0.14, -0.18 - pl_bot, mats["bark"], Basis.IDENTITY, 12)
+	_kit_railing(g, Vector3(dx0 + 0.06, -0.04, -dz + 0.06), Vector3(dx0 + 0.06, -0.04, -1.55), 1.0, trim, trim)
+	_kit_railing(g, Vector3(dx0 + 0.06, -0.04, 1.55), Vector3(dx0 + 0.06, -0.04, dz - 0.06), 1.0, trim, trim)
+	_kit_railing(g, Vector3(dx0 + 0.06, -0.04, -dz + 0.06), Vector3(dx1 - 0.1, -0.04, -dz + 0.06), 1.0, trim, trim)
+	_kit_railing(g, Vector3(dx0 + 0.06, -0.04, dz - 0.06), Vector3(dx1 - 0.1, -0.04, dz - 0.06), 1.0, trim, trim)
+	var g_ramp := _snow_height_at(c.x + dx0 - 3.0, c.z) - floor_y
+	var r_rise := -0.04 - g_ramp
+	var r_run := maxf(1.2, r_rise / tan(deg_to_rad(18.0)))
+	var r_a := Vector3(dx0 + 0.02, -0.04 - 0.07, 0.0)
+	var r_b := Vector3(dx0 - r_run - 0.35, g_ramp - 0.07 - 0.35 * tan(deg_to_rad(18.0)), 0.0)
+	_beam(g, r_a, r_b, 3.0, 0.14, mats["timber"], true)
+	var cl := 0.45
+	while cl < r_run:
+		var cp := r_a.lerp(r_b, cl / (r_run + 0.35)) + Vector3(0.0, 0.085, 0.0)
+		_beam(g, cp - Vector3(0.025, 0.0, 1.42), cp + Vector3(0.025, 0.0, 1.42), 0.05, 0.03, trim)
+		cl += 0.45
+	for rz: float in [-1.55, 1.55]:
+		_kit_railing(g, Vector3(dx0 + 0.06, -0.04, rz), Vector3(dx0 - r_run + 0.2, g_ramp, rz), 1.0, trim, trim)
+
+	# East landing + stairs out of the rear door
+	var lx0 := W * 0.5 - 0.08
+	var lx1 := W * 0.5 + 1.6
+	_add_box(g, Vector3((lx0 + lx1) * 0.5, -0.11, 0.0), Vector3(lx1 - lx0, 0.14, 2.6), mats["timber"])
+	_add_box(g, Vector3((lx0 + lx1) * 0.5 + 0.06, (pl_bot - 0.18) * 0.5, 0.0), Vector3(lx1 - lx0 - 0.3, -0.18 - pl_bot, 2.3), wall_mat)
+	for lz: float in [-1.0, 1.0]:
+		_kit_railing(g, Vector3(lx0 + 0.15, -0.04, lz * 1.24), Vector3(lx1 - 0.04, -0.04, lz * 1.24), 1.0, trim, trim)
+	var g_rear := _snow_height_at(c.x + lx1 + 1.5, c.z) - floor_y
+	_kit_stairs(g, Vector3(lx1, -0.04, 0.0), Vector2(1, 0), 2.2, g_rear, mats["timber"], trim)
+
+	# Radio mast on the east gable
+	var mx := W * 0.5 + 0.75
+	var mz := -2.2
+	var m_top := ridge + 2.6
+	_cyl(g, Vector3(mx, (pl_bot + m_top) * 0.5, mz), 0.05, m_top - pl_bot, _trim_mat("galvanized"), Basis.IDENTITY, 10)
+	for by: float in [1.4, 2.6]:
+		_beam(g, Vector3(W * 0.5 - 0.01, by, mz), Vector3(mx, by, mz), 0.05, 0.05, _trim_mat("iron_dark"))
+	var beacon := MeshInstance3D.new()
+	var bsm := SphereMesh.new()
+	bsm.radius = 0.07
+	bsm.height = 0.14
+	beacon.mesh = bsm
+	var bm := StandardMaterial3D.new()
+	bm.albedo_color = Color(0.9, 0.15, 0.1)
+	bm.emission_enabled = true
+	bm.emission = Color(1.0, 0.12, 0.08)
+	bm.emission_energy_multiplier = 3.0
+	beacon.material_override = bm
+	beacon.position = Vector3(mx, m_top + 0.06, mz)
+	g.add_child(beacon)
+
+	# Interior: comms desk, radio, flickering desk lamp, chair
+	var inner_n := -(D * 0.5 - t)
+	var inner_s := D * 0.5 - t
+	_add_glb(g, "wooden_table", Vector3(-1.9, 0.0, inner_n + 0.45), Vector3.ZERO, Vector3.ONE * 1.3, Vector3(1.8, 0.55, 0.66))
+	var desk_top := 0.549 * 1.3 + 0.001
+	var radio := _add_glb(g, "ammo_box", Vector3(-2.45, desk_top, inner_n + 0.32), Vector3(0.0, PI * 0.5, 0.0), Vector3.ONE * 1.2)
+	_strip_glb_collision(radio)
+	_cyl(g, Vector3(-2.62, desk_top + 0.27 + 0.45, inner_n + 0.32), 0.0045, 0.9, _trim_mat("iron_dark"), Basis(Vector3.FORWARD, 0.06), 6)
+	_add_glb(g, "clipboard", Vector3(-1.75, desk_top, inner_n + 0.58), Vector3(0.0, 0.3, 0.0), Vector3.ONE)
+	_spawn_desk_lamp(g, Vector3(-0.95, desk_top, inner_n + 0.36), true)
+	_add_glb(g, "wooden_chair", Vector3(-1.9, 0.0, inner_n + 1.25), Vector3(0.0, PI, 0.0), Vector3.ONE, Vector3(0.26, 0.9, 0.25))
+	_spawn_wall_buy(g, "WallBuy_AK74M", 8, 1800, 300, Vector3(0.75, 1.45, inner_n + 0.048), 0.0)
+	# Sector map board on the south wall
+	var mb := Node3D.new()
+	mb.name = "SectorMapBoard"
+	mb.position = Vector3(-1.8, 1.55, inner_s)
+	mb.rotation.y = PI
+	g.add_child(mb)
+	_add_box(mb, Vector3(0.0, 0.0, 0.025), Vector3(1.9, 1.15, 0.05), trim, Vector3.ZERO, false)
+	_add_box(mb, Vector3(0.0, 0.0, 0.056), Vector3(1.76, 1.01, 0.012), mats["old_paper"], Vector3.ZERO, false)
+	var ink := Color(0.10, 0.09, 0.07)
+	_sign_label(mb, "BLACKWOOD STATE FOREST - RANGER DISTRICT 4", Vector3(0.0, 0.43, 0.086), 1.6, 0.0016, ink, 40).shaded = true
+	var pins := [[Vector2(-0.55, 0.12), "FARM"], [Vector2(0.62, 0.05), "STATION"], [Vector2(0.05, 0.33), "BARN"], [Vector2(0.0, -0.36), "ASYLUM"]]
+	var red := StandardMaterial3D.new()
+	red.albedo_color = Color(0.55, 0.06, 0.05)
+	red.roughness = 0.7
+	for pi in range(pins.size()):
+		var pv: Vector2 = pins[pi][0]
+		_add_box(mb, Vector3(pv.x, pv.y - 0.05, 0.08), Vector3(0.24, 0.17, 0.004), mats["old_paper"], Vector3(0.0, 0.0, 0.05 * float(pi % 3 - 1)), false)
+		_sign_label(mb, str(pins[pi][1]), Vector3(pv.x, pv.y - 0.05, 0.098), 0.2, 0.0011, ink, 32).shaded = true
+		_cyl(mb, Vector3(pv.x, pv.y + 0.02, 0.092), 0.012, 0.02, red, Basis(Vector3.RIGHT, PI * 0.5), 8)
+		if pi > 0:
+			var pa: Vector2 = pins[0][0]
+			_beam(mb, Vector3(pa.x, pa.y + 0.02, 0.1), Vector3(pv.x, pv.y + 0.02, 0.1), 0.004, 0.004, red)
+	# Bunk bed against the south wall
+	var bx := 2.3
+	var bz := inner_s - 0.47
+	for px: float in [bx - 0.98, bx + 0.98]:
+		for pz2: float in [bz - 0.41, bz + 0.41]:
+			_add_box(g, Vector3(px, 0.925, pz2), Vector3(0.08, 1.85, 0.08), trim, Vector3.ZERO, false)
+	for ly: float in [0.34, 1.32]:
+		for pz3: float in [bz - 0.41, bz + 0.41]:
+			_add_box(g, Vector3(bx, ly, pz3), Vector3(1.88, 0.12, 0.05), trim, Vector3.ZERO, false)
+		_add_box(g, Vector3(bx, ly + 0.03, bz), Vector3(1.88, 0.03, 0.77), mats["timber"], Vector3.ZERO, false)
+		_add_box(g, Vector3(bx, ly + 0.11, bz), Vector3(1.84, 0.13, 0.74), _get_canvas_mat(), Vector3.ZERO, false)
+	_add_blocker(g, Vector3(bx, 0.925, bz), Vector3(2.04, 1.85, 0.9))
+	# Supplies in the north-east corner
+	_add_glb(g, "military_crate", Vector3(3.0, 0.0, inner_n + 0.42), Vector3.ZERO, Vector3.ONE * 1.2, Vector3(1.15, 0.19, 0.62))
+	_add_glb(g, "military_crate", Vector3(3.02, 0.229, inner_n + 0.44), Vector3(0.0, 0.08, 0.0), Vector3.ONE * 1.15, Vector3(1.15, 0.19, 0.62))
+	_spawn_crate(g, Vector3(1.75, 0.0, inner_n + 0.36), 0.15, 1.1)
+	_spawn_crate(g, Vector3(1.78, 0.378, inner_n + 0.38), -0.2, 0.95)
+	_add_glb(g, "ammo_box", Vector3(3.1, 0.448, inner_n + 0.45), Vector3(0.0, 0.4, 0.0), Vector3.ONE)
+	_spawn_glass_bottle(g, "medicine", Vector3(-2.9, desk_top, inner_n + 0.66))
+	# Lantern trail lamp at the ramp foot
+	_lantern_post(forest_group if forest_group else self, Vector2(c.x + dx0 - r_run - 1.4, c.z - 2.6), PI * 0.5, true)
+	if not OS.has_feature("web") and not _is_compat_renderer():
+		_add_reflection_probe(g, Vector3(0.0, 1.4, 0.0), Vector3(W - 0.4, 3.0, D - 0.4), true, 1.0)
+	_register_building("Ranger Outpost", g,
+		AABB(Vector3(dx0 - r_run, -2.0, -dz), Vector3(lx1 - dx0 + r_run + 1.5, 7.0, dz * 2.0)),
+		AABB(Vector3(-W * 0.5 + t, -0.3, -D * 0.5 + t), Vector3(W - 2.0 * t, 3.2, D - 2.0 * t)))
+
+
+func _spawn_desk_lamp(parent: Node3D, pos: Vector3, flicker := true) -> DestructibleProp:
+	# Shootable linen-shade desk lamp (same parts as the lobby lamps) that stutters like failing wiring
+	var lamp_prop := DestructibleProp.new()
+	lamp_prop.name = "FlickerDeskLamp"
+	lamp_prop.prop_type = "lamp"
+	lamp_prop.flicker = flicker
+	lamp_prop.position = pos
+	lamp_prop.fx_center = Vector3(0.0, 0.30, 0.0)
+	_add_prop_collider(lamp_prop, Vector3(0.26, 0.42, 0.26), Vector3(0.0, 0.21, 0.0))
+	var lb := _add_mesh(lamp_prop, "lamp_base", Vector3.ZERO, mats["wood_carved"], Vector3.ZERO, Vector3(0.78, 0.78, 0.78))
+	if lb:
+		lb.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	var ls := _add_mesh(lamp_prop, "lamp_shade", Vector3.ZERO, mats["lamp_shade"], Vector3.ZERO, Vector3(0.78, 0.78, 0.78))
+	if ls:
+		ls.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		lamp_prop.hide_on_break.append(ls)
+	_dress_lamp_bulb(lamp_prop, Vector3(0.0, 0.30, 0.0))
+	var l := OmniLight3D.new()
+	l.light_color = Color(1.0, 0.80, 0.56)
+	l.light_energy = 3.2
+	l.light_specular = 0.2
+	l.omni_range = 7.5
+	l.omni_attenuation = 1.7
+	l.light_volumetric_fog_energy = 0.3
+	l.set_meta("keep_vol_fog", true)
+	l.shadow_enabled = false
+	l.position = Vector3(0.0, 0.34, 0.0)
+	_tag_dynamic(l)
+	lamp_prop.add_child(l)
+	lamp_prop.linked_lights.append(l)
+	parent.add_child(lamp_prop)
+	return lamp_prop
+
+
+func _build_logging_barn() -> void:
+	# Old logging barn / timber workshop: huge sliding double doors on the south eave, a rear side door in the east
+	# gable, five exposed A-frame trusses, workbenches, lumber, crates and a swinging work lamp. Ridge along X.
+	var W := 18.0
+	var D := 12.0
+	var h := 4.2
+	var t := 0.24
+	var c := BARN_C
+	var gr := _footprint_ground(c.x + 0.8, c.z + 0.6, W * 0.5 + 2.4, D * 0.5 + 2.8)
+	var floor_y := gr.y + 0.15
+	var g := Node3D.new()
+	g.name = "LoggingBarn"
+	g.position = Vector3(c.x, floor_y, c.z)
+	barn_group = g
+	add_child(g)
+	var lo := gr.x - floor_y
+	var wall_mat: Material = mats["timber"]
+	var trim := _trim_mat("wood_dark")
+	var pl_bot := lo - 0.45
+	_add_box(g, Vector3(0.0, (pl_bot - 0.05) * 0.5, 0.0), Vector3(W + 0.30, -0.05 - pl_bot, D + 0.30), mats["concrete"])
+	_add_box(g, Vector3(0.0, -0.025, 0.0), Vector3(W - 2.0 * t + 0.10, 0.05, D - 2.0 * t + 0.10), _trim_mat("concrete_dark"))
+	var walls := {
+		"s": [[0.0, 4.8, 0.0, 3.9], [-6.6, 1.4, 1.2, 2.5], [6.6, 1.4, 1.2, 2.5]],
+		"n": [[-4.5, 1.4, 2.3, 3.4], [4.5, 1.4, 2.3, 3.4]],
+		"e": [[-3.2, 2.15, 0.0, 2.72], [2.6, 1.2, 1.2, 2.4]],
+		"w": [[0.0, 1.4, 2.6, 3.6]],
+	}
+	_kit_shell(g, W, D, h, t, wall_mat, trim, walls, {"n": [1], "s": [2]})
+	var y_tp := h + 0.16
+	var trusses := [-6.0, -3.0, 0.0, 3.0, 6.0]
+	_kit_roof(g, W, D, t, y_tp, 0.75, _get_roof_mat(), trim, wall_mat, 0.55, 0.5, 1.0, trusses)
+	_kit_door_leaves(g, Vector2(W * 0.5 - t * 0.5, -3.2), Vector2(0, 1), Vector2(-1, 0), 1.97, 2.63, t)
+
+	# Sliding barn doors parked open on an iron track across the south face
+	var oz := D * 0.5
+	_add_box(g, Vector3(0.0, 4.02, oz + 0.05), Vector3(10.2, 0.10, 0.10), _trim_mat("iron_dark"), Vector3.ZERO, false)
+	for sd: float in [-1.0, 1.0]:
+		var lxc := sd * (2.4 + 1.24)
+		_add_box(g, Vector3(lxc, 1.96, oz + 0.045), Vector3(2.46, 4.04, 0.07), wall_mat, Vector3.ZERO, true)
+		for ry: float in [0.55, 3.35]:
+			_add_box(g, Vector3(lxc, ry, oz + 0.105), Vector3(2.40, 0.16, 0.05), trim, Vector3.ZERO, false)
+		var ang := atan2(3.35 - 0.55, 2.2) * (1.0 if sd > 0.0 else -1.0)
+		_add_box(g, Vector3(lxc, 1.95, oz + 0.095), Vector3(sqrt(2.2 * 2.2 + 2.8 * 2.8), 0.15, 0.03), trim, Vector3(0.0, 0.0, ang), false)
+		for rx: float in [-0.85, 0.85]:
+			_cyl(g, Vector3(lxc + rx, 4.02, oz + 0.12), 0.055, 0.05, _trim_mat("iron_dark"), Basis(Vector3.RIGHT, PI * 0.5), 12)
+	# Front ramp and east stoop/stairs
+	var g_front := _snow_height_at(c.x, c.z + oz + 2.5) - floor_y
+	var f_run := maxf(0.8, (-0.04 - g_front) / tan(deg_to_rad(14.0)))
+	_beam(g, Vector3(0.0, -0.04 - 0.08, oz + 0.05), Vector3(0.0, g_front - 0.08 - 0.06, oz + 0.15 + f_run + 0.3), 4.6, 0.16, mats["concrete"], true)
+	var ex0 := W * 0.5 - 0.08
+	var ex1 := W * 0.5 + 1.3
+	_add_box(g, Vector3((ex0 + ex1) * 0.5, -0.11, -3.2), Vector3(ex1 - ex0, 0.14, 2.5), mats["timber"])
+	_add_box(g, Vector3((ex0 + ex1) * 0.5 + 0.06, (pl_bot - 0.18) * 0.5, -3.2), Vector3(ex1 - ex0 - 0.3, -0.18 - pl_bot, 2.2), mats["concrete"])
+	var g_east := _snow_height_at(c.x + ex1 + 1.2, c.z - 3.2) - floor_y
+	_kit_stairs(g, Vector3(ex1, -0.04, -3.2), Vector2(1, 0), 2.2, g_east, mats["timber"], trim)
+
+	# Workbenches with clutter along the north wall
+	var inner_n := -(D * 0.5 - t)
+	var bench_top := 0.549 * 1.45 + 0.001
+	for bxp: float in [-4.0, 2.2]:
+		_add_glb(g, "wooden_table", Vector3(bxp, 0.0, inner_n + 0.497), Vector3.ZERO, Vector3.ONE * 1.45, Vector3(1.8, 0.55, 0.66))
+	_spawn_oil_lamp(g, Vector3(-3.2, bench_top, inner_n + 0.42))
+	_spawn_glass_bottle(g, "whiskey", Vector3(-4.45, bench_top, inner_n + 0.62))
+	_spawn_glass_bottle(g, "medicine", Vector3(1.5, bench_top, inner_n + 0.46))
+	_add_glb(g, "ammo_box", Vector3(2.9, bench_top, inner_n + 0.46), Vector3(0.0, 0.2, 0.0), Vector3.ONE)
+	_add_glb(g, "clipboard", Vector3(2.3, bench_top, inner_n + 0.70), Vector3(0.0, -0.4, 0.0), Vector3.ONE)
+	_add_glb(g, "cardboard_box", Vector3(-4.95, bench_top, inner_n + 0.40), Vector3(0.0, 0.25, 0.0), Vector3.ONE * 0.9)
+	# Lumber: a log deck along the west gable and a stickered plank stack
+	_add_glb(g, "sawmill_log_stack", Vector3(-(W * 0.5 - t) + 1.64, 0.0, 1.2), Vector3(0.0, PI * 0.5, 0.0), Vector3.ONE, Vector3(6.5, 1.8, 3.1))
+	var sx := 5.0
+	var sz := -1.0
+	for bx2: float in [-1.15, 0.0, 1.15]:
+		_add_box(g, Vector3(sx + bx2, 0.05, sz), Vector3(0.12, 0.10, 1.2), trim, Vector3.ZERO, false)
+	for layer in range(6):
+		var ly := 0.10 + float(layer) * 0.095
+		_add_box(g, Vector3(sx, ly + 0.025, sz), Vector3(2.6, 0.05, 1.1), mats["timber"], Vector3.ZERO, false)
+		if layer < 5:
+			for bx3: float in [-1.1, 0.0, 1.1]:
+				_add_box(g, Vector3(sx + bx3, ly + 0.0725, sz), Vector3(0.05, 0.045, 1.16), trim, Vector3.ZERO, false)
+	_add_blocker(g, Vector3(sx, 0.33, sz), Vector3(2.7, 0.66, 1.2))
+	# Crates, barrels and cases
+	_spawn_crate(g, Vector3(6.8, 0.0, 4.6), 0.2, 1.15)
+	_spawn_crate(g, Vector3(7.75, 0.0, 4.45), -0.4, 1.0)
+	_spawn_crate(g, Vector3(6.85, 0.393, 4.62), 0.55, 0.95)
+	_spawn_crate(g, Vector3(-6.2, 0.0, 5.0), 1.2, 1.05)
+	_add_glb(g, "wine_barrel", Vector3(7.95, 0.0, 3.05), Vector3.ZERO, Vector3.ONE, Vector3(0.75, 0.88, 0.76))
+	_add_glb(g, "wine_barrel", Vector3(7.85, 0.0, 1.95), Vector3(0.0, 1.1, 0.0), Vector3.ONE, Vector3(0.75, 0.88, 0.76))
+	_add_glb(g, "military_crate", Vector3(-3.0, 0.0, 4.95), Vector3(0.0, 0.1, 0.0), Vector3.ONE * 1.2, Vector3(1.15, 0.19, 0.62))
+	_add_glb(g, "ammo_box", Vector3(-3.1, 0.229, 4.95), Vector3(0.0, -0.3, 0.0), Vector3.ONE)
+
+	# Swinging work lamp under the centre truss tie beam
+	if _has_prop("hanging_industrial_lamp"):
+		var piv := DestructibleProp.SwingingLight.new()
+		piv.name = "BarnWorkLampPendulum"
+		piv.position = Vector3(0.0, y_tp - 0.40, 0.0)
+		piv.length = 1.9
+		piv.hit_radius = 0.5
+		g.add_child(piv)
+		_cyl(piv, Vector3(0.0, -0.35, 0.0), 0.008, 0.70, _trim_mat("iron_dark"), Basis.IDENTITY, 6)
+		_add_glb(piv, "hanging_industrial_lamp", Vector3(0.0, -0.70, 0.0), Vector3.ZERO, Vector3.ONE * 0.95)
+		piv.add_hit_body(Vector3(0.52, 0.36, 0.52), Vector3(0.0, -1.72, 0.0))
+		var wl := OmniLight3D.new()
+		wl.light_color = Color(1.0, 0.76, 0.46)
+		wl.light_energy = 3.4
+		wl.omni_range = 15.0
+		wl.omni_attenuation = 1.4
+		wl.shadow_enabled = false
+		wl.light_volumetric_fog_energy = 0.5
+		wl.set_meta("keep_vol_fog", true)
+		wl.position = Vector3(0.0, -1.85, 0.0)
+		_tag_dynamic(wl)
+		piv.add_child(wl)
+		if _light_spill_ok():
+			var sp := SpotLight3D.new()
+			sp.name = "BarnWorkBeam"
+			sp.light_color = Color(1.0, 0.80, 0.52)
+			sp.light_energy = 7.0
+			sp.spot_range = 8.5
+			sp.spot_angle = 48.0
+			sp.spot_attenuation = 0.9
+			sp.light_volumetric_fog_energy = 0.7
+			sp.set_meta("keep_vol_fog", true)
+			sp.shadow_enabled = true
+			sp.position = Vector3(0.0, -1.80, 0.0)
+			sp.rotation = Vector3(-PI * 0.5, 0.0, 0.0)
+			_tag_dynamic(sp)
+			piv.add_child(sp)
+	# Outdoor log deck west of the barn
+	var olp := Vector2(c.x - 12.5, c.z + 1.5)
+	_add_glb(forest_group if forest_group else g, "sawmill_log_stack", Vector3(olp.x, _snow_height_at(olp.x, olp.y), olp.y), Vector3(0.0, PI * 0.5 + 0.08, 0.0), Vector3.ONE, Vector3(6.5, 1.8, 3.1))
+	if not OS.has_feature("web") and not _is_compat_renderer():
+		_add_reflection_probe(g, Vector3(0.0, 2.6, 0.0), Vector3(W - 0.5, 5.4, D - 0.5), true, 1.0)
+	_register_building("Logging Barn", g,
+		AABB(Vector3(-W * 0.5 - 0.6, -1.0, -D * 0.5 - 0.6), Vector3(W + 3.6, 10.5, D + 1.2 + f_run)),
+		AABB(Vector3(-W * 0.5 + t, -0.3, -D * 0.5 + t), Vector3(W - 2.0 * t, 5.0, D - 2.0 * t)))
+
+
+func _update_forest_culling(cam_pos: Vector3, outdoor_on: bool) -> void:
+	if forest_group and forest_group.visible != outdoor_on:
+		forest_group.visible = outdoor_on
+	var web := OS.has_feature("web")
+	var cull_d := (85.0 if daylight_mode else 58.0) if web else (115.0 if daylight_mode else 72.0)
+	for bz: Dictionary in building_zones:
+		var grp: Node3D = bz["group"]
+		if grp == null or not is_instance_valid(grp):
+			continue
+		var b: AABB = bz["box"]
+		var dx := cam_pos.x - clampf(cam_pos.x, b.position.x, b.end.x)
+		var dz := cam_pos.z - clampf(cam_pos.z, b.position.z, b.end.z)
+		var want := outdoor_on and (dx * dx + dz * dz) < cull_d * cull_d
+		if grp.visible != want:
+			grp.visible = want
