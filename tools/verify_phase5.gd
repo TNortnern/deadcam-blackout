@@ -9,6 +9,8 @@ extends SceneTree
 ##     Warden Juggernaut + 60 s extraction finale only ends in victory once the countdown is out and the Warden is dead
 ##   - authored grenade throw, RMB guard rules, Spitter telegraph, Butcher, Siege Brute, forest building reachability,
 ##     reflection-probe atlas budget and the Report Feedback backend (clips, screenshot, metadata, ticket flow)
+##   - grenade SFX, frag rest + 9.5 m blast, Molotov 5.4 m spread, Shock Grenade 7.2 m field + 3.2 m chain, every
+##     variant's electrocution behaviour, the electrocution death finisher and restart cleanup
 ## Run on both renderers:  godot --path . --rendering-method <forward_plus|gl_compatibility> --script tools/verify_phase5.gd
 
 var gm: GameManager
@@ -310,6 +312,10 @@ func _run() -> void:
 
 	# --- 10. Report Feedback backend: screenshot, 10/20/30 s clips, metadata, ticket database ---
 	await _feedback_backend(fails)
+
+	# --- 11. grenades & Shock Grenade: SFX, frag ballistics / blast, Molotov spread, shock reach + chain, per-variant
+	#     electrocution, death finisher, restart cleanup (last: it restarts the run) ---
+	await _grenades_and_shock(fails)
 
 	for f in fails:
 		print("PHASE5_FAIL: ", f)
@@ -1170,3 +1176,310 @@ func _walk_line(start: Vector3, yaw: float, secs: float) -> Dictionary:
 	Input.action_release("move_forward")
 	await physics_frame
 	return {"end": p.global_position, "air": air, "stall": stall}
+
+
+func _visible_omnis(n: Node) -> int:
+	var c := 0
+	for l in n.find_children("*", "OmniLight3D", true, false):
+		if (l as OmniLight3D).is_visible_in_tree() and (l as OmniLight3D).light_energy > 0.01:
+			c += 1
+	return c
+
+
+func _gz(v: int, pos: Vector3, hp: float = 5000.0) -> ZombieAI:
+	var z := _heavy_dummy(v, pos)
+	z.max_health = hp
+	z.health = hp
+	z.target = p
+	return z
+
+
+func _clear_grenade_fx() -> void:
+	for h: Dictionary in p._hazards:
+		if is_instance_valid(h.get("node")):
+			(h["node"] as Node).queue_free()
+	p._hazards.clear()
+	for g: Dictionary in p._grenades:
+		if is_instance_valid(g.get("node")):
+			(g["node"] as Node).queue_free()
+	p._grenades.clear()
+
+
+## Grenade / Shock Grenade suite: SFX assets, frag ballistics + 9.5 m blast, Molotov spread, shock field reach,
+## chain lightning, per-variant electrocution behaviour, death finisher and restart cleanup.
+func _grenades_and_shock(fails: Array[String]) -> void:
+	gm.clear_zombies()
+	_clear_grenade_fx()
+	await _phys(4)
+	_place_player(Vector3(0.0, 0.05, 4.0), 0.0)
+	p.god_mode = true
+	p.grab_immunity = 99.0
+
+	# 1. All six grenade / shock WAVs import and load as real AudioStreams (no synth fallback)
+	var wavs := ["grenade_bounce_metal", "frag_explode", "molotov_shatter", "shock_detonate", "shock_arc_loop", "zombie_electrocute"]
+	var bad_wav: Array[String] = []
+	for wn in wavs:
+		var path := "res://assets/audio/%s.wav" % wn
+		if not ResourceLoader.exists(path) or not (load(path) is AudioStream):
+			bad_wav.append(wn)
+	var player_sfx := p._sfx_grenade_bounce != null and p._sfx_frag_explode != null and p._sfx_molotov_shatter != null and p._sfx_shock_detonate != null and p._sfx_shock_arc != null
+	print("GRENADE_SFX missing=", bad_wav, " player_streams_loaded=", player_sfx)
+	if not bad_wav.is_empty() or not player_sfx:
+		fails.append("grenade sfx: WAVs missing or not loaded as AudioStream (%s, player=%s)" % [str(bad_wav), str(player_sfx)])
+
+	# 2. Frag: bounces, then settles and stops spinning
+	p.grenade_counts = {"frag": 2, "molotov": 1, "shock": 1}
+	p.equipped_grenade = "frag"
+	p._grenade_cd = 0.0
+	var g0 := p._grenades.size()
+	p.throw_grenade(false)
+	var g: Dictionary = p._grenades[p._grenades.size() - 1] if p._grenades.size() > g0 else {}
+	var rested := false
+	var still := false
+	if not g.is_empty():
+		g["fuse"] = 99.0
+		for _k in range(300):
+			await _phys(1)
+			if bool(g.get("rest", false)):
+				rested = true
+				break
+		var n := g["node"] as Node3D
+		var b0 := n.global_transform.basis
+		await _phys(12)
+		still = n.global_transform.basis.is_equal_approx(b0) and (g["vel"] as Vector3).length() < 0.05
+	print("FRAG rest=", rested, " still_after_rest=", still, " bounces=", g.get("bounces", -1))
+	if not rested or not still:
+		fails.append("frag: grenade did not settle and stop spinning (rest=%s still=%s)" % [str(rested), str(still)])
+	_clear_grenade_fx()
+
+	# 3. Frag blast: kills inside 4.5 m, knocks back / damages at 8.5 m, crater + blast FX
+	gm.clear_zombies()
+	await _phys(3)
+	var fp := Vector3(0.3, 0.05, 3.5)
+	var z_near := _gz(ZombieAI.Variant.ASYLUM_PATIENT, fp + Vector3(0.0, 0.0, -4.0), 110.0)
+	var z_far := _gz(ZombieAI.Variant.ASYLUM_PATIENT, fp + Vector3(0.0, 0.0, -8.5), 400.0)
+	await _phys(20)
+	var far_p0 := z_far.global_position
+	p._detonate_frag(fp + Vector3(0.0, 0.1, 0.0))
+	await _phys(12)
+	var kinds := {}
+	for h: Dictionary in p._hazards:
+		kinds[str(h["kind"])] = true
+	var far_hurt := is_instance_valid(z_far) and z_far.health < 400.0
+	var far_moved := is_instance_valid(z_far) and z_far.global_position.distance_to(far_p0) > 0.05
+	print("FRAG_BLAST near_dead=", z_near.dead, " far_hp=", snappedf(z_far.health, 1.0), " far_moved=", far_moved, " fx=", kinds.keys(), " radius=", PlayerBodycam.FRAG_RADIUS)
+	if absf(PlayerBodycam.FRAG_RADIUS - 9.5) > 0.01 or not z_near.dead or not far_hurt or not far_moved:
+		fails.append("frag: 9.5 m blast did not kill at 4 m and hurt / knock back at 8.5 m")
+	if not kinds.has("frag_blast") or not kinds.has("crater"):
+		fails.append("frag: blast FX or crater missing")
+	_clear_grenade_fx()
+
+	# 4. Molotov: 5.4 m core, satellite pockets, immediate splash ignition
+	gm.clear_zombies()
+	await _phys(3)
+	var zm := _gz(ZombieAI.Variant.ASYLUM_PATIENT, fp + Vector3(0.0, 0.0, -2.5))
+	await _phys(10)
+	p._detonate_molotov(fp + Vector3(0.0, 0.2, 0.0), Vector3(0.0, -3.0, -14.0))
+	await _phys(2)
+	var core_r := 0.0
+	var sats := 0
+	for h: Dictionary in p._hazards:
+		if str(h["kind"]) == "fire":
+			if bool(h.get("satellite", false)):
+				sats += 1
+			else:
+				core_r = maxf(core_r, float(h["radius"]))
+	print("MOLOTOV core_r=", core_r, " satellites=", sats, " splash_burn=", snappedf(zm.burn_timer, 0.01))
+	if absf(core_r - 5.4) > 0.01 or sats < 1 or zm.burn_timer <= 0.0:
+		fails.append("molotov: 5.4 m core / satellite pools / splash ignition missing (r=%s sats=%d)" % [str(core_r), sats])
+	_clear_grenade_fx()
+
+	# 5. Shock field: 7.2 m primary + 3.2 m chain (9.0 m via 6.2 m), 14 m clear, seated canister, shader corona,
+	#    3D ImmediateMesh lightning, no flat CylinderMesh disc
+	gm.clear_zombies()
+	await _phys(3)
+	var sp_pos := Vector3(0.3, 0.05, 3.0)
+	var zs: Array[ZombieAI] = []
+	for d in [2.5, 6.2, 9.0, 14.0]:
+		zs.append(_gz(ZombieAI.Variant.ASYLUM_PATIENT, sp_pos + Vector3(0.0, 0.0, -float(d))))
+	await _phys(20)
+	p._detonate_shock(sp_pos)
+	await _phys(24)
+	var timers: Array = []
+	for z in zs:
+		timers.append(snappedf(z.shock_timer, 0.01))
+	var field: Dictionary = {}
+	for h: Dictionary in p._hazards:
+		if str(h["kind"]) == "shock":
+			field = h
+	var seated := false
+	var shader_ok := false
+	var bolts_ok := false
+	var cyl := 0
+	if not field.is_empty():
+		var root_n := field["node"] as Node3D
+		var can := root_n.find_child("ShockCanister", true, false) as Node3D
+		if can:
+			seated = absf(can.global_position.y - (field["pos"] as Vector3).y) < 0.06 and can.global_transform.basis.y.normalized().dot(Vector3.UP) > 0.99
+		var ef := root_n.find_child("ElectricField", true, false) as MeshInstance3D
+		if ef and ef.material_override is ShaderMaterial:
+			var sh := (ef.material_override as ShaderMaterial).shader
+			shader_ok = sh != null and sh.resource_path == "res://shaders/electric_field.gdshader"
+		var lm := root_n.find_child("Lightning", true, false) as MeshInstance3D
+		bolts_ok = lm != null and lm.mesh is ImmediateMesh and (lm.mesh as ImmediateMesh).get_surface_count() > 0
+		for mi in root_n.find_children("*", "MeshInstance3D", true, false):
+			if (mi as MeshInstance3D).mesh is CylinderMesh:
+				cyl += 1
+	print("SHOCK_FIELD timers(2.5/6.2/9.0/14m)=", timers, " seated=", seated, " field_shader=", shader_ok, " bolts=", bolts_ok, " cylinders=", cyl, " r=", PlayerBodycam.SHOCK_RADIUS, " chain=", PlayerBodycam.SHOCK_CHAIN_RADIUS)
+	if zs[0].shock_timer <= 0.0 or zs[1].shock_timer <= 0.0:
+		fails.append("shock: zombies inside the 7.2 m field were not shocked")
+	if zs[2].shock_timer <= 0.0:
+		fails.append("shock: chain lightning did not jump 2.8 m from the 6.2 m zombie to the 9.0 m one")
+	if zs[3].shock_timer > 0.0:
+		fails.append("shock: the 14 m zombie was shocked (reach leak)")
+	if not seated or not shader_ok or not bolts_ok or cyl > 0:
+		fails.append("shock: canister seat / electric_field shader / ImmediateMesh bolts / flat disc check failed")
+	_clear_grenade_fx()
+	gm.clear_zombies()
+	await _phys(3)
+
+	# 6. Spitter: shock chokes the spit telegraph, no glob leaves
+	var sp := _gz(ZombieAI.Variant.SPITTER, Vector3(0.0, 0.05, -1.0))
+	await _phys(15)
+	var gl0 := _active_globs()
+	sp._start_special("spit", ZombieAI.SPIT_WINDUP)
+	await _phys(18)
+	sp.apply_shock(2.8, sp.global_position + Vector3(2.0, 0.0, 0.0))
+	var spit_cancelled := sp._special != "spit" and sp._tele_charge <= 0.001
+	await _phys(70)
+	print("SPITTER_SHOCK cancelled=", spit_cancelled, " glob_leaked=", _active_globs() > gl0)
+	if not spit_cancelled or _active_globs() > gl0:
+		fails.append("shock: Spitter spit telegraph was not cancelled")
+	gm.clear_zombies()
+	await _phys(3)
+
+	# 7. Screamer: shriek cancelled
+	var sc := _gz(ZombieAI.Variant.SCREAMER, Vector3(0.0, 0.05, -1.0))
+	await _phys(15)
+	sc._start_special("scream", 1.25)
+	await _phys(10)
+	sc.apply_shock(2.8)
+	print("SCREAMER_SHOCK special='", sc._special, "' state=", ZombieAI.State.keys()[sc.state])
+	if sc._special == "scream" or sc.state == ZombieAI.State.SPECIAL:
+		fails.append("shock: Screamer scream was not cancelled")
+	gm.clear_zombies()
+	await _phys(3)
+
+	# 8. Exploder: sac overload only after >= 2.2 s of cumulative current
+	var ex := _gz(ZombieAI.Variant.EXPLODER, Vector3(0.0, 0.05, -1.0))
+	await _phys(15)
+	var alive_at_1_8 := false
+	for k in range(170):
+		if k % 18 == 0:
+			ex.apply_shock(2.8)
+		await _phys(1)
+		if k == 108:
+			alive_at_1_8 = not ex.dead
+		if ex.dead:
+			break
+	print("EXPLODER_SHOCK alive@1.8s=", alive_at_1_8, " overloaded=", ex.dead, " accum=", snappedf(ex._shock_accum, 0.01))
+	if not alive_at_1_8 or not ex.dead:
+		fails.append("shock: Exploder sac overload timing wrong (alive@1.8s=%s dead=%s)" % [str(alive_at_1_8), str(ex.dead)])
+	gm.clear_zombies()
+	await _phys(3)
+
+	# 9. Siege Brute: current cooks the back tank; pound ring and bull rush cancelled
+	var sg := _gz(ZombieAI.Variant.SIEGE_BRUTE, Vector3(0.0, 0.05, -1.0))
+	await _phys(20)
+	var tank0 := sg._back_tank_hp
+	sg._start_special("siege_pound", 1.18)
+	await _phys(6)
+	var rings_before := CombatDirector.instance.active_slam_telegraphs(sg) if CombatDirector.instance else 0
+	sg.apply_shock(2.8)
+	await _phys(2)
+	var rings_after := CombatDirector.instance.active_slam_telegraphs(sg) if CombatDirector.instance else 0
+	await _phys(40)
+	var tank_cooked := sg._back_tank_hp < tank0
+	await _phys(80)
+	sg.shock_timer = 0.0
+	sg.state = ZombieAI.State.CHARGE
+	sg.state_timer = 1.5
+	sg._shock_age = 99.0
+	sg.apply_shock(2.8)
+	var rush_cancelled := sg.state != ZombieAI.State.CHARGE
+	print("SIEGE_SHOCK tank ", tank0, "->", snappedf(sg._back_tank_hp, 0.1), " pound_rings ", rings_before, "->", rings_after, " bull_rush_cancelled=", rush_cancelled)
+	if not tank_cooked or rings_before < 1 or rings_after != 0 or not rush_cancelled:
+		fails.append("shock: Siege Brute tank damage / pound ring cancel / bull-rush cancel failed")
+	gm.clear_zombies()
+	await _phys(3)
+
+	# 10. Butcher: electrocution buckles it into the stagger-kneel
+	var bu := _gz(ZombieAI.Variant.BUTCHER, Vector3(0.0, 0.05, -1.0))
+	await _phys(15)
+	bu.apply_shock(2.8)
+	await _phys(30)
+	print("BUTCHER_SHOCK kneel=", snappedf(bu._kneel_amt, 0.01))
+	if bu._kneel_amt < 0.2:
+		fails.append("shock: Butcher did not drop into the stagger-kneel")
+	gm.clear_zombies()
+	await _phys(3)
+
+	# 11. Warden: 0.55x duration, no stun-lock under a continuous field
+	var wd := _gz(ZombieAI.Variant.BRUISER, Vector3(0.0, 0.05, -1.0))
+	wd.make_boss_warden()
+	wd.max_health = 50000.0
+	wd.health = 50000.0
+	await _phys(20)
+	wd.apply_shock(2.8)
+	var boss_dur := wd.shock_timer
+	var stag := 0
+	for k in range(150):
+		if k % 18 == 0:
+			wd.apply_shock(2.8)
+		await _phys(1)
+		if wd.state == ZombieAI.State.STAGGER:
+			stag += 1
+	print("WARDEN_SHOCK dur=", snappedf(boss_dur, 0.01), " stagger_frames=", stag, "/150")
+	if absf(boss_dur - 2.8 * 0.55) > 0.02 or stag > 60:
+		fails.append("shock: Warden duration %.2f (want 1.54) or stun-locked (%d/150 frames)" % [boss_dur, stag])
+	gm.clear_zombies()
+	await _phys(3)
+
+	# 12. Electrocution death finisher: corpse arcs, no light leak, freed on settle
+	var dz := _gz(ZombieAI.Variant.ASYLUM_PATIENT, Vector3(0.0, 0.05, -1.0), 120.0)
+	await _phys(15)
+	dz.apply_shock(2.8, dz.global_position + Vector3(1.5, 0.0, 0.0))
+	await _phys(10)
+	dz.apply_shot([{"zone": "CHEST", "pos": dz.global_position + Vector3(0.0, 1.2, 0.0), "dir": Vector3(-1.0, 0.0, 0.0), "dmg": 900.0, "dist": 2.0}], 0)
+	await _phys(6)
+	var corpse_arcs := dz.dead and dz._corpse_shock_timer > 0.0 and dz._shock_fx_on
+	var leak := _visible_omnis(dz)
+	for _k in range(360):
+		await _phys(1)
+		if not is_instance_valid(dz) or dz._shock_fx_mi == null:
+			break
+	var cleaned := not is_instance_valid(dz) or (dz._shock_fx_mi == null and not dz._shock_fx_on)
+	print("SHOCK_DEATH corpse_arcs=", corpse_arcs, " visible_omni=", leak, " cleaned_on_settle=", cleaned)
+	if not corpse_arcs or leak > 0 or not cleaned:
+		fails.append("shock: electrocution death finisher arcs / light leak / settle cleanup failed")
+	gm.clear_zombies()
+	await _phys(3)
+
+	# 13. Restart wipes live grenade FX (fields, blasts, streaks, craters)
+	p._detonate_shock(Vector3(0.3, 0.05, 2.0))
+	p._detonate_frag(Vector3(0.3, 0.15, 0.0))
+	await _phys(3)
+	var live_before := p._hazards.size()
+	gm.restart_game()
+	await _phys(6)
+	gm.zombies_to_spawn = 0
+	gm.wave_intermission_dur = 99999.0
+	gm.clear_zombies()
+	var orphans := 0
+	for n in gm.find_children("ShockField", "Node3D", true, false):
+		if is_instance_valid(n) and not n.is_queued_for_deletion():
+			orphans += 1
+	print("RESTART_FX hazards ", live_before, "->", p._hazards.size(), " streaks=", p._streaks.size(), " orphan_fields=", orphans)
+	if live_before == 0 or not p._hazards.is_empty() or not p._streaks.is_empty() or orphans > 0:
+		fails.append("restart: grenade / shock FX survived a restart")
+	p.god_mode = false

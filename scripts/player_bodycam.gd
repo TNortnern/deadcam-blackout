@@ -643,6 +643,7 @@ var sfx_flame_loop: AudioStreamPlayer = null
 static var _fire_shader: Shader = null
 static var _char_shader: Shader = null
 static var _smoke_wisp_tex: Texture2D = null
+static var _smoke_puff_tex: Texture2D = null
 static var _fire_plume_tex: Texture2D = null
 static var _napalm_puff_tex: Texture2D = null
 static var _ember_mat: StandardMaterial3D = null
@@ -809,6 +810,51 @@ var equipped_grenade: String = "frag"
 var _grenade_cd: float = 0.0
 var _grenades: Array[Dictionary] = []
 var _hazards: Array[Dictionary] = []
+var _gfx_parts: Array[Dictionary] = [] # grenade sparks / glass glints / fuze smoke
+var _streaks: Array[Dictionary] = [] # motion-blurred shrapnel sparks and flung dirt (one shared ImmediateMesh)
+var _streak_mi: MeshInstance3D = null
+var _streak_mesh: ImmediateMesh = null
+var _grenade_sfx_nodes: Array[AudioStreamPlayer3D] = [] # live spatial one-shots (bounces, blasts), voice-capped
+# Throwable tuning (M67 frag, Molotov, shock canister)
+const GRENADE_THROW_SPEED := 16.5
+const GRENADE_THROW_SPEED_MOLOTOV := 15.5
+const GRENADE_GRAVITY := 11.0 # 9.8 m/s^2 plus a little effective drag on a tumbling body
+const GRENADE_REST_FLOOR := 0.36
+const GRENADE_REST_WALL := 0.48
+const GRENADE_TANG_FRICTION := 0.68 # share of sliding speed lost per floor impact (half on walls)
+const FRAG_FUSE := 2.3
+const FRAG_RADIUS := 9.5
+const FRAG_CORE_RADIUS := 4.8
+const FRAG_CORE_DMG := 340.0
+const FRAG_DISMEMBER_RADIUS := 4.2
+const FRAG_KNOCKDOWN_RADIUS := 6.8
+const FRAG_SELF_RADIUS := 5.5
+const FRAG_SELF_MAX := 52.0
+const FRAG_RING_EXTENT := 7.9 # half size of the ground-hugging pressure-wave sheet (front tops out at 7.5 m)
+const MOLOTOV_RADIUS := 5.4
+const MOLOTOV_DUR := 10.0
+const MOLOTOV_SPLASH_RADIUS := 4.8
+const SHOCK_FUSE := 1.45
+const SHOCK_RADIUS := 7.2
+const SHOCK_CHAIN_RADIUS := 3.2
+const SHOCK_DUR := 6.5
+static var _sfx_grenade_bounce: AudioStream = null
+static var _sfx_frag_explode: AudioStream = null
+static var _sfx_molotov_shatter: AudioStream = null
+static var _sfx_shock_detonate: AudioStream = null
+static var _sfx_shock_arc: AudioStream = null
+static var _sfx_shock_arc_loop: AudioStream = null
+static var _electric_field_shader: Shader = null
+static var _blast_ring_shader: Shader = null
+static var _shock_dome_shader: Shader = null
+static var _shock_band_shader: Shader = null
+static var _bolt_mat: StandardMaterial3D = null
+static var _shock_spark_mesh: QuadMesh = null
+static var _glass_glint_mesh: QuadMesh = null
+static var _streak_dirt_mat: StandardMaterial3D = null
+static var _blast_flash_mesh: QuadMesh = null
+static var _fuze_smoke_mesh: QuadMesh = null
+static var _grenade_aabb_cache: Dictionary = {}
 
 # Authored first-person grenade throw (KEY_G -> start_grenade_throw). Timeline, seconds:
 #   0.00-0.12 weapon stows down-right | 0.12-0.38 grenade hand rises, left hand pulls pin / lights rag / arms collar
@@ -1067,6 +1113,17 @@ func _preload_combat_fx() -> void:
 		_sfx_molotov_ignite = load("res://assets/audio/molotov_ignite.wav")
 	if ResourceLoader.exists("res://assets/audio/shock_arm.wav"):
 		_sfx_shock_arm = load("res://assets/audio/shock_arm.wav")
+	# Dedicated throwable detonations / bounces / arc loop (tools/gen_grenade_sfx.py); missing -> legacy shotgun pitch
+	if ResourceLoader.exists("res://assets/audio/grenade_bounce_metal.wav"):
+		_sfx_grenade_bounce = load("res://assets/audio/grenade_bounce_metal.wav")
+	if ResourceLoader.exists("res://assets/audio/frag_explode.wav"):
+		_sfx_frag_explode = load("res://assets/audio/frag_explode.wav")
+	if ResourceLoader.exists("res://assets/audio/molotov_shatter.wav"):
+		_sfx_molotov_shatter = load("res://assets/audio/molotov_shatter.wav")
+	if ResourceLoader.exists("res://assets/audio/shock_detonate.wav"):
+		_sfx_shock_detonate = load("res://assets/audio/shock_detonate.wav")
+	if ResourceLoader.exists("res://assets/audio/shock_arc_loop.wav"):
+		_sfx_shock_arc = load("res://assets/audio/shock_arc_loop.wav")
 	if ResourceLoader.exists("res://assets/audio/guard_raise.wav"):
 		_sfx_guard_raise = load("res://assets/audio/guard_raise.wav")
 
@@ -8256,19 +8313,24 @@ func _instantiate_grenade_visual(g_type: String) -> Node3D:
 	}
 	var glb_path := str(glb_map.get(g_type, glb_map["frag"]))
 	var holder := Node3D.new()
+	holder.name = "Grenade_%s" % g_type
+	var inst: Node3D = null
 	if ResourceLoader.exists(glb_path):
 		if not _grenade_scene_cache.has(glb_path):
 			_grenade_scene_cache[glb_path] = load(glb_path)
 		var pk := _grenade_scene_cache[glb_path] as PackedScene
 		if pk:
-			var inst := pk.instantiate() as Node3D
-			for mn in inst.find_children("*", "MeshInstance3D", true, false):
-				var mi := mn as MeshInstance3D
-				mi.layers = 1
-				mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-			holder.add_child(inst)
+			inst = pk.instantiate() as Node3D
+			if inst:
+				for mn in inst.find_children("*", "MeshInstance3D", true, false):
+					var mi := mn as MeshInstance3D
+					mi.layers = 1
+					mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+				holder.add_child(inst)
+	var bb := _grenade_local_aabb(g_type, inst)
 	if g_type == "molotov" or g_type == "shock":
 		var glow := OmniLight3D.new()
+		glow.name = "Glow"
 		glow.position = Vector3(0.0, 0.14 if g_type == "molotov" else 0.06, 0.0)
 		glow.light_color = Color(1.0, 0.48, 0.10) if g_type == "molotov" else Color(0.22, 0.82, 1.0)
 		glow.light_energy = 1.4
@@ -8278,34 +8340,90 @@ func _instantiate_grenade_visual(g_type: String) -> Node3D:
 		glow.light_volumetric_fog_energy = 0.0
 		holder.add_child(glow)
 	if g_type == "molotov":
-		# The rag lit in the hand keeps burning in flight: a camera-facing flipbook flame on the rag tip
+		# The rag lit in the hand keeps blazing in flight: two layered flipbook flames on the rag tip
 		_ensure_fire_fx_assets()
 		if _fire_shader != null:
-			var fm := ShaderMaterial.new()
-			fm.shader = _fire_shader
-			if _fire_plume_tex:
-				fm.set_shader_parameter("fire_tex", _fire_plume_tex)
-				fm.set_shader_parameter("has_fire_tex", 1.0)
-			fm.set_shader_parameter("atlas_fps", 22.0)
-			fm.set_shader_parameter("blue_core", 0.10)
-			fm.set_shader_parameter("flame_speed", 4.4)
-			fm.set_shader_parameter("phase_seed", randf_range(0.0, 40.0))
-			fm.set_shader_parameter("intensity", 1.5)
-			fm.set_shader_parameter("smoke_mix", 0.15)
-			fm.set_shader_parameter("fade_alpha", 1.0)
-			fm.set_shader_parameter("billboard_y", 1.0)
-			fm.set_shader_parameter("jet_mode", 1.0)
-			var fq := QuadMesh.new()
-			fq.size = Vector2(0.10, 0.16)
-			fq.center_offset = Vector3(0.0, 0.05, 0.0)
-			var fl := MeshInstance3D.new()
-			fl.name = "RagFlame"
-			fl.mesh = fq
-			fl.material_override = fm
-			fl.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-			fl.position = GRENADE_RAG_TIP
-			holder.add_child(fl)
+			for layer in range(2):
+				var fm := ShaderMaterial.new()
+				fm.shader = _fire_shader
+				if _fire_plume_tex:
+					fm.set_shader_parameter("fire_tex", _fire_plume_tex)
+					fm.set_shader_parameter("has_fire_tex", 1.0)
+					fm.set_shader_parameter("flip_x", -1.0 if layer == 1 else 1.0)
+				fm.set_shader_parameter("atlas_fps", 22.0 if layer == 0 else 27.0)
+				fm.set_shader_parameter("blue_core", 0.10)
+				fm.set_shader_parameter("flame_speed", 4.4 if layer == 0 else 5.6)
+				fm.set_shader_parameter("phase_seed", randf_range(0.0, 40.0))
+				fm.set_shader_parameter("intensity", 1.5 if layer == 0 else 1.15)
+				fm.set_shader_parameter("smoke_mix", 0.15 if layer == 0 else 0.05)
+				fm.set_shader_parameter("fade_alpha", 1.0)
+				fm.set_shader_parameter("billboard_y", 1.0)
+				fm.set_shader_parameter("jet_mode", 1.0)
+				var fq := QuadMesh.new()
+				fq.size = Vector2(0.10, 0.16) if layer == 0 else Vector2(0.075, 0.12)
+				fq.center_offset = Vector3(0.0, 0.05, 0.0)
+				var fl := MeshInstance3D.new()
+				fl.name = "RagFlame" if layer == 0 else "RagFlameCross"
+				fl.mesh = fq
+				fl.material_override = fm
+				fl.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+				fl.position = GRENADE_RAG_TIP + (Vector3.ZERO if layer == 0 else Vector3(0.004, 0.008, 0.003))
+				fl.rotation.y = PI * 0.5 * float(layer)
+				holder.add_child(fl)
+	elif g_type == "frag":
+		# Faint striker / fuze-train ember glowing at the fuze head once the spoon has flown
+		_ensure_fire_fx_assets()
+		if _ember_mesh:
+			var sp := MeshInstance3D.new()
+			sp.name = "FuzeEmber"
+			sp.mesh = _ember_mesh
+			sp.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			sp.position = Vector3(0.0, bb.end.y if bb.size.y > 0.01 else 0.06, 0.0)
+			sp.scale = Vector3.ONE * 0.6
+			holder.add_child(sp)
+	elif g_type == "shock" and inst != null:
+		# Live capacitor band strobing on the real canister mesh in flight
+		var bm := ShaderMaterial.new()
+		bm.shader = _get_shock_band_shader()
+		bm.set_shader_parameter("band_h", GRENADE_SHOCK_BAND_H)
+		bm.set_shader_parameter("glow", 1.0)
+		for mn in inst.find_children("*", "MeshInstance3D", true, false):
+			(mn as MeshInstance3D).material_overlay = bm
+		holder.set_meta(&"band_mat", bm)
 	return holder
+
+
+## Bounding box of a grenade GLB in its own space (cached per type; computed from the first instance seen).
+func _grenade_local_aabb(g_type: String, inst: Node3D) -> AABB:
+	if _grenade_aabb_cache.has(g_type):
+		return _grenade_aabb_cache[g_type]
+	if inst == null:
+		return AABB()
+	var out := AABB()
+	var first := true
+	for mn in inst.find_children("*", "MeshInstance3D", true, false):
+		var mi := mn as MeshInstance3D
+		if mi.mesh == null:
+			continue
+		var xf := Transform3D.IDENTITY
+		var n: Node = mi
+		while n != null and n != inst:
+			if n is Node3D:
+				xf = (n as Node3D).transform * xf
+			n = n.get_parent()
+		var box := xf * mi.mesh.get_aabb()
+		out = box if first else out.merge(box)
+		first = false
+	if not first:
+		_grenade_aabb_cache[g_type] = out
+	return out
+
+
+static func _get_shock_band_shader() -> Shader:
+	if _shock_band_shader == null:
+		_shock_band_shader = Shader.new()
+		_shock_band_shader.code = _SHOCK_BAND_SHADER_CODE
+	return _shock_band_shader
 
 
 ## Instant throw: the projectile is in `_grenades` when this returns (scripted tests and AI-free callers rely on it).
@@ -8368,13 +8486,41 @@ func _release_grenade_projectile(g_type: String, from_hand: bool = true) -> bool
 	node.global_position = desired_spawn
 	if from_hand and vm_model != null and is_instance_valid(vm_model) and vm_model.is_inside_tree():
 		node.global_basis = vm_model.global_basis.orthonormalized()
-	var vel := fwd * 13.8 + up * 3.4 + velocity * 0.35
+	# Tactical overhand throw: 16.5 m/s (bottle 15.5 m/s) along the view with a slight loft
+	var spd := GRENADE_THROW_SPEED_MOLOTOV if g_type == "molotov" else GRENADE_THROW_SPEED
+	var vel := fwd * spd + up * 1.1 + Vector3.UP * 1.35 + velocity * 0.35
+	# End-over-end tumble off the fingertips (top rolls forward), plus a little wobble
+	var ang := -right * randf_range(9.0, 13.5) + Vector3(randf_range(-1.5, 1.5), randf_range(-2.5, 2.5), randf_range(-1.5, 1.5))
+	if g_type == "molotov":
+		ang *= 0.7
+	var bb := _grenade_local_aabb(g_type, null)
+	var rest_r := 0.035
+	if bb.size.length() > 0.01:
+		rest_r = clampf(maxf(bb.size.x, bb.size.z) * 0.5, 0.02, 0.06)
+	var fuse := 4.0
+	if g_type == "frag":
+		fuse = FRAG_FUSE
+	elif g_type == "shock":
+		fuse = SHOCK_FUSE
 	_grenades.append({
 		"node": node,
 		"type": g_type,
 		"vel": vel,
-		"fuse": 1.55 if g_type == "frag" else (0.90 if g_type == "shock" else 4.0),
+		"ang_vel": ang,
+		"fuse": fuse,
 		"age": 0.0,
+		"rolling": false,
+		"floor_n": Vector3.UP,
+		"rest": false,
+		"rest_t": 0.0,
+		"bounces": 0,
+		"rest_r": rest_r,
+		"fx_t": 0.0,
+		"snd_cd": 0.0,
+		"band_mat": node.get_meta(&"band_mat") if node.has_meta(&"band_mat") else null,
+		"glow": node.get_node_or_null("Glow"),
+		"ember": node.get_node_or_null("FuzeEmber"),
+		"flame": node.get_node_or_null("RagFlame"),
 	})
 	recoil_vel.y += 0.06
 	trauma = minf(1.0, trauma + 0.08)
@@ -8884,66 +9030,38 @@ func _has_aoe_los(origin: Vector3, target_pos: Vector3, blast_normal: Vector3 = 
 
 
 func _update_grenades(delta: float) -> void:
+	_update_gfx_parts(delta)
+	_update_streaks(delta)
 	if _grenades.is_empty():
 		return
 	var space := get_world_3d().direct_space_state
 	var i := _grenades.size() - 1
 	while i >= 0:
 		var g: Dictionary = _grenades[i]
-		var node: Node3D = g["node"]
-		if not is_instance_valid(node):
+		var nv = g.get("node")
+		if nv == null or not is_instance_valid(nv):
 			_grenades.remove_at(i)
 			i -= 1
 			continue
+		var node := nv as Node3D
 		g["age"] = float(g["age"]) + delta
-		var vel: Vector3 = g["vel"]
-		vel.y -= 18.0 * delta
-		var p0 := node.global_position
-		var p1 := p0 + vel * delta
-		var step_v := p1 - p0
-		var step_d := step_v.length()
+		g["snd_cd"] = maxf(0.0, float(g.get("snd_cd", 0.0)) - delta)
 		var g_type := str(g["type"])
-		var hit := {}
-		if space and step_d > 0.001:
-			var q := PhysicsRayQueryParameters3D.create(p0, p1, 1)
-			q.exclude = [get_rid()]
-			hit = space.intersect_ray(q)
-		# Direct zombie shatter check for Molotovs!
-		if g_type == "molotov" and step_d > 0.001:
-			var max_zd := p0.distance_to(hit["position"]) if not hit.is_empty() else step_d
-			var zh := ZombieAI.raycast_all_zombies(p0, step_v / step_d, max_zd)
-			if not zh.is_empty():
-				node.global_position = _project_to_floor(zh["pos"] as Vector3)
-				_detonate_grenade(g)
-				node.queue_free()
-				_grenades.remove_at(i)
-				i -= 1
-				continue
-		if not hit.is_empty():
-			var hpos: Vector3 = hit["position"]
-			var hnrm: Vector3 = hit["normal"]
-			node.global_position = hpos + hnrm * 0.05
-			if g_type == "molotov":
-				if hnrm.y < 0.5:
-					node.global_position = _project_to_floor(hpos + hnrm * 0.22)
-				_detonate_grenade(g)
-				node.queue_free()
-				_grenades.remove_at(i)
-				i -= 1
-				continue
-			vel = vel.bounce(hnrm) * 0.44
-			if vel.length() < 0.8:
-				vel = Vector3.ZERO
-			elif sfx_casing and not _sfx_shell_clink.is_empty():
-				sfx_casing.stream = _sfx_shell_clink[0]
-				sfx_casing.pitch_scale = 0.62
-				sfx_casing.play()
+		var shatter := false
+		if bool(g.get("rest", false)):
+			g["rest_t"] = float(g.get("rest_t", 0.0)) + delta
+			_grenade_settle_pose(g, node, delta)
+		elif bool(g.get("rolling", false)):
+			_grenade_roll_step(g, node, space, delta)
 		else:
-			node.global_position = p1
-		node.rotation += Vector3(6.5, 4.2, -5.0) * delta
-		g["vel"] = vel
-		if float(g["age"]) >= float(g["fuse"]):
-			if g_type == "molotov":
+			shatter = _grenade_air_step(g, node, space, delta)
+		_update_grenade_flight_fx(g, node, delta)
+		var go := shatter or float(g["age"]) >= float(g["fuse"])
+		# Shock canister: the capacitor dumps 0.35 s after it comes to rest on the floor
+		if g_type == "shock" and bool(g.get("rest", false)) and float(g.get("rest_t", 0.0)) >= 0.35:
+			go = true
+		if go:
+			if g_type == "molotov" and not shatter:
 				node.global_position = _project_to_floor(node.global_position)
 			_detonate_grenade(g)
 			node.queue_free()
@@ -8951,40 +9069,1648 @@ func _update_grenades(delta: float) -> void:
 		i -= 1
 
 
+## One airborne step: gravity + air drag, free tumble, swept collision with separate normal restitution
+## (floor 0.36 / wall 0.48) and tangential friction. Returns true when a Molotov shatters.
+func _grenade_air_step(g: Dictionary, node: Node3D, space: PhysicsDirectSpaceState3D, delta: float) -> bool:
+	var g_type := str(g["type"])
+	var vel: Vector3 = g["vel"]
+	vel.y -= GRENADE_GRAVITY * delta
+	vel *= exp(-0.05 * delta)
+	var ang: Vector3 = g.get("ang_vel", Vector3.ZERO)
+	ang *= exp(-0.12 * delta)
+	var rest_r := float(g.get("rest_r", 0.035))
+	var p0 := node.global_position
+	var p1 := p0 + vel * delta
+	var step_v := p1 - p0
+	var step_d := step_v.length()
+	var hit := {}
+	if space and step_d > 0.0005:
+		var q := PhysicsRayQueryParameters3D.create(p0, p1 + step_v / step_d * rest_r, 1)
+		q.exclude = [get_rid()]
+		hit = space.intersect_ray(q)
+	# The bottle bursts on whatever it meets first, zombies included
+	if g_type == "molotov" and step_d > 0.0005:
+		var max_zd := p0.distance_to(hit["position"]) if not hit.is_empty() else step_d
+		var zh := ZombieAI.raycast_all_zombies(p0, step_v / step_d, max_zd)
+		if not zh.is_empty():
+			node.global_position = _project_to_floor(zh["pos"] as Vector3)
+			g["vel"] = vel
+			return true
+	if hit.is_empty():
+		node.global_position = p1
+		_grenade_spin(node, ang, delta)
+		g["vel"] = vel
+		g["ang_vel"] = ang
+		return false
+	var hpos: Vector3 = hit["position"]
+	var hnrm: Vector3 = (hit["normal"] as Vector3).normalized()
+	if g_type == "molotov":
+		node.global_position = hpos + hnrm * 0.05
+		if hnrm.y < 0.5:
+			node.global_position = _project_to_floor(hpos + hnrm * 0.22)
+		g["vel"] = vel
+		return true
+	node.global_position = hpos + hnrm * rest_r
+	var vn := vel.dot(hnrm)
+	if vn >= 0.0:
+		g["vel"] = vel
+		g["ang_vel"] = ang
+		return false
+	var is_floor := hnrm.y > 0.6
+	var v_n := hnrm * vn
+	var v_t := vel - v_n
+	var impact := -vn
+	v_t *= 1.0 - GRENADE_TANG_FRICTION * (1.0 if is_floor else 0.5)
+	vel = v_t - v_n * (GRENADE_REST_FLOOR if is_floor else GRENADE_REST_WALL)
+	g["bounces"] = int(g.get("bounces", 0)) + 1
+	# Impact bleeds the tumble, scuffs in some roll from the sliding contact and knocks it slightly off-axis
+	var jolt := Vector3(randf_range(-1.0, 1.0), randf_range(-1.0, 1.0), randf_range(-1.0, 1.0)) * minf(impact, 6.0) * 0.5
+	ang = (ang * 0.5 + hnrm.cross(v_t) / maxf(rest_r, 0.02) * 0.25 + jolt).limit_length(40.0)
+	_grenade_impact_sfx(g, hpos, impact)
+	if is_floor and absf(vel.dot(hnrm)) < 1.0:
+		# Too little bounce left: it drops onto the floor and rolls
+		g["rolling"] = true
+		g["floor_n"] = hnrm
+		vel -= hnrm * vel.dot(hnrm)
+	elif vel.length() < 0.25 or int(g["bounces"]) > 14:
+		vel = Vector3.ZERO
+		ang = Vector3.ZERO
+		g["rest"] = true
+	g["vel"] = vel
+	g["ang_vel"] = ang
+	return false
+
+
+## Floor contact: slope pull + lumpy rolling resistance, rolls about the long axis, bumps walls, falls off ledges.
+func _grenade_roll_step(g: Dictionary, node: Node3D, space: PhysicsDirectSpaceState3D, delta: float) -> void:
+	var vel: Vector3 = g["vel"]
+	var n: Vector3 = g.get("floor_n", Vector3.UP)
+	var rest_r := float(g.get("rest_r", 0.035))
+	var grav := Vector3(0.0, -GRENADE_GRAVITY, 0.0)
+	var g_t := grav - n * grav.dot(n)
+	vel += g_t * delta
+	vel -= n * vel.dot(n)
+	var spd := vel.length()
+	var decel := (2.8 if str(g["type"]) == "shock" else 2.2) + 0.35 * spd
+	var new_spd := maxf(0.0, spd - decel * delta)
+	if new_spd < 0.05 and g_t.length() < 2.0:
+		g["vel"] = Vector3.ZERO
+		g["ang_vel"] = Vector3.ZERO
+		g["rolling"] = false
+		g["rest"] = true
+		g["floor_n"] = n
+		return
+	vel = vel * (new_spd / spd) if spd > 0.0001 else Vector3.ZERO
+	var p0 := node.global_position
+	var p1 := p0 + vel * delta
+	if space:
+		var step_v := p1 - p0
+		var sd := step_v.length()
+		if sd > 0.0005:
+			var q := PhysicsRayQueryParameters3D.create(p0, p1 + step_v / sd * rest_r, 1)
+			q.exclude = [get_rid()]
+			var wh := space.intersect_ray(q)
+			if not wh.is_empty():
+				var wn: Vector3 = (wh["normal"] as Vector3).normalized()
+				if wn.y <= 0.6:
+					var vn := vel.dot(wn)
+					if vn < 0.0:
+						_grenade_impact_sfx(g, wh["position"] as Vector3, -vn)
+						var v_t := (vel - wn * vn) * (1.0 - GRENADE_TANG_FRICTION * 0.5)
+						vel = v_t - wn * vn * GRENADE_REST_WALL
+					p1 = p0
+		var fq := PhysicsRayQueryParameters3D.create(p1 + n * 0.15, p1 - n * (rest_r + 0.22), 1)
+		fq.exclude = [get_rid()]
+		var fh := space.intersect_ray(fq)
+		if fh.is_empty() or (fh["normal"] as Vector3).y < 0.6:
+			# Rolled off a ledge / stair nosing: back to ballistic flight
+			g["rolling"] = false
+			node.global_position = p1
+			g["vel"] = vel
+			return
+		n = (fh["normal"] as Vector3).normalized()
+		p1 = (fh["position"] as Vector3) + n * rest_r
+		g["floor_n"] = n
+	node.global_position = p1
+	spd = vel.length()
+	var b := node.global_basis
+	if spd > 0.02:
+		# A grenade body rolls about its long axis: swing that axis across the motion, then turn about it
+		var axis := n.cross(vel).normalized()
+		var tgt := axis if b.y.dot(axis) >= 0.0 else -axis
+		b = _rotate_basis_toward(b, b.y, tgt, 10.0 * delta)
+		var w := spd / maxf(rest_r, 0.02)
+		b = Basis(axis, w * delta) * b
+		g["ang_vel"] = axis * w
+	node.global_basis = b.orthonormalized()
+	g["vel"] = vel
+
+
+## At rest: no more spin. Frag / shock bodies ease onto their side (long axis flat on the floor) and stay put.
+func _grenade_settle_pose(g: Dictionary, node: Node3D, delta: float) -> void:
+	g["ang_vel"] = Vector3.ZERO
+	var n: Vector3 = g.get("floor_n", Vector3.UP)
+	var b := node.global_basis
+	var flat := b.y - n * b.y.dot(n)
+	if flat.length_squared() < 1e-6:
+		flat = b.x - n * b.x.dot(n)
+	if flat.length_squared() < 1e-6:
+		return
+	flat = flat.normalized()
+	if b.y.angle_to(flat) > 0.01:
+		node.global_basis = _rotate_basis_toward(b, b.y, flat, 5.0 * delta).orthonormalized()
+
+
+static func _rotate_basis_toward(b: Basis, from: Vector3, to: Vector3, max_ang: float) -> Basis:
+	var c := from.cross(to)
+	var a := from.angle_to(to)
+	if a < 0.0001 or c.length_squared() < 1e-10:
+		return b
+	return Basis(c.normalized(), minf(a, max_ang)) * b
+
+
+static func _grenade_spin(node: Node3D, ang: Vector3, delta: float) -> void:
+	var w := ang.length()
+	if w > 0.001:
+		node.global_basis = (Basis(ang / w, w * delta) * node.global_basis).orthonormalized()
+
+
+func _grenade_impact_sfx(g: Dictionary, at: Vector3, impact: float) -> void:
+	if impact <= 1.3 or float(g.get("snd_cd", 0.0)) > 0.0:
+		return
+	g["snd_cd"] = 0.07
+	var k := clampf((impact - 1.3) / 9.0, 0.0, 1.0)
+	var vol := lerpf(-17.0, -1.0, sqrt(k))
+	var pitch := randf_range(0.92, 1.08) * lerpf(1.06, 0.94, k) * (1.08 if str(g["type"]) == "shock" else 1.0)
+	if _sfx_grenade_bounce:
+		_play_world_oneshot(_sfx_grenade_bounce, at, vol, pitch, 4.0, 40.0)
+	elif sfx_casing and not _sfx_shell_clink.is_empty():
+		sfx_casing.stream = _sfx_shell_clink[0]
+		sfx_casing.pitch_scale = 0.62
+		sfx_casing.play()
+
+
+## Live flight / rest FX: frag fuze smoke + ember, Molotov rag embers, shock capacitor strobe + spark ticks.
+func _update_grenade_flight_fx(g: Dictionary, node: Node3D, delta: float) -> void:
+	var g_type := str(g["type"])
+	var web := OS.has_feature("web")
+	var t := float(g["age"])
+	g["fx_t"] = float(g.get("fx_t", 0.0)) - delta
+	var emit := float(g["fx_t"]) <= 0.0
+	var gvel: Vector3 = g.get("vel", Vector3.ZERO)
+	if g_type == "frag":
+		var em := g.get("ember") as Node3D
+		var top := node.global_position
+		if em != null:
+			em.scale = Vector3.ONE * (0.40 + 0.35 * randf())
+			top = em.global_position
+		if emit:
+			g["fx_t"] = randf_range(0.10, 0.16) if web else randf_range(0.045, 0.075)
+			var drift := gvel * -0.06 + Vector3(randf_range(-0.08, 0.08), randf_range(0.18, 0.34), randf_range(-0.08, 0.08))
+			_spawn_gfx_part("fuze_smoke", top, drift, randf_range(0.8, 1.2), randf_range(0.7, 1.0))
+			if randf() < 0.3:
+				_spawn_gfx_part("spark_fire", top, Vector3(randf_range(-0.6, 0.6), randf_range(0.3, 1.0), randf_range(-0.6, 0.6)), randf_range(0.12, 0.25), 0.45)
+	elif g_type == "molotov":
+		var fl := g.get("flame") as Node3D
+		if emit and fl != null:
+			g["fx_t"] = randf_range(0.10, 0.16) if web else randf_range(0.035, 0.06)
+			var ev := gvel * -0.06 + Vector3(randf_range(-0.35, 0.35), randf_range(0.4, 1.2), randf_range(-0.35, 0.35))
+			_spawn_flame_ember(fl.global_position + Vector3(0.0, 0.05, 0.0), ev, randf_range(0.5, 1.0))
+		var gl := g.get("glow") as OmniLight3D
+		if gl != null:
+			gl.light_energy = 1.25 + 0.35 * sin(t * 27.0) + randf_range(-0.12, 0.12)
+	elif g_type == "shock":
+		# Capacitor charge pulse quickens as the fuse runs down
+		var fuse_k := clampf(t / maxf(float(g["fuse"]), 0.1), 0.0, 1.0)
+		var pulse := 0.5 + 0.5 * sin(t * TAU * lerpf(4.0, 14.0, fuse_k))
+		var bm := g.get("band_mat") as ShaderMaterial
+		if bm:
+			bm.set_shader_parameter("axis_origin", node.global_position)
+			bm.set_shader_parameter("axis_dir", node.global_basis.y.normalized())
+			bm.set_shader_parameter("glow", lerpf(0.9, 2.4, pulse) * (0.85 + 0.15 * randf()))
+			bm.set_shader_parameter("t_anim", t)
+		var gl := g.get("glow") as OmniLight3D
+		if gl != null:
+			gl.light_energy = lerpf(0.6, 1.9, pulse)
+		if emit:
+			g["fx_t"] = randf_range(0.12, 0.20) if web else randf_range(0.05, 0.10)
+			var sv := Vector3(randf_range(-1.0, 1.0), randf_range(-0.2, 1.0), randf_range(-1.0, 1.0)).normalized() * randf_range(0.8, 2.2) - gvel * 0.05
+			_spawn_gfx_part("spark_shock", node.global_position + node.global_basis.y * GRENADE_SHOCK_BAND_H, sv, randf_range(0.10, 0.22), 0.55)
+
+
 func _detonate_grenade(g: Dictionary) -> void:
 	var g_type := str(g["type"])
 	var pos: Vector3 = (g["node"] as Node3D).global_position
-	var dist_p := global_position.distance_to(pos)
-	trauma = minf(1.0, trauma + clampf(1.0 - dist_p / 14.0, 0.15, 0.85))
-	if sfx_gun and _weapon_audio.size() > 2 and _weapon_audio[2]:
-		_play_gun_sfx(_weapon_audio[2], 0.56 if g_type == "frag" else (1.35 if g_type == "shock" else 0.78))
 	if g_type == "frag":
-		var radius := 6.5
-		for z_raw in ZombieAI._all_zombies.duplicate():
-			var z := z_raw as ZombieAI
-			if not is_instance_valid(z) or z.dead:
-				continue
-			var d := z.global_position.distance_to(pos)
-			if d <= radius and absf(z.global_position.y - pos.y) <= 2.8 and _has_aoe_los(pos, z.global_position):
-				var falloff := clampf(1.0 - (d / radius) * 0.72, 0.28, 1.0)
-				var dir := (z.global_position + Vector3(0, 1.0, 0) - pos).normalized()
-				z.prime_blast_death(dir, falloff)
-				var res := z.apply_shot([{"zone": "CHEST", "pos": z.global_position + Vector3(0, 1.0, 0), "dir": dir, "dmg": 265.0 * falloff, "dist": d}], 2)
-				if not bool(res.get("corpse_hit", false)):
-					emit_signal("hit_confirmed", bool(res.get("headshot", false)), bool(res.get("killed", false)))
-				if not z.dead:
-					z.velocity += dir * (8.5 * falloff)
-		# Realistic Frag self-damage if player stands right on their own grenade (respects god_mode)
-		if dist_p <= 4.5 and absf(global_position.y - pos.y) <= 2.8 and _has_aoe_los(pos, global_position):
-			var self_dmg := clampf(48.0 * (1.0 - dist_p / 4.5), 10.0, 48.0)
-			take_damage(self_dmg, pos)
-		_spawn_hazard_pool("frag_flash", pos, 0.35, 3.0)
-		_broadcast_blast(pos, radius)
+		_detonate_frag(pos)
 	elif g_type == "molotov":
-		_spawn_hazard_pool("fire", _project_to_floor(pos), 7.0, 3.6)
-		_broadcast_blast(pos, 3.6)
+		var tv: Vector3 = g.get("vel", Vector3.ZERO)
+		_detonate_molotov(pos, tv)
 	elif g_type == "shock":
-		_spawn_hazard_pool("shock", _project_to_floor(pos), 5.5, 4.8)
+		_detonate_shock(pos)
+
+
+## M67 shrapnel damage: 340 at ground zero easing to 255 at the 4.8 m lethal core edge, then inverse-square to ~58 at 9.5 m.
+static func _frag_damage_at(d: float) -> float:
+	if d <= FRAG_CORE_RADIUS:
+		var u := d / FRAG_CORE_RADIUS
+		return FRAG_CORE_DMG - 85.0 * u * u
+	var v := clampf((d - FRAG_CORE_RADIUS) / (FRAG_RADIUS - FRAG_CORE_RADIUS), 0.0, 1.0)
+	return 255.0 / (1.0 + 3.397 * v * v)
+
+
+func _detonate_frag(pos: Vector3) -> void:
+	var floor_p := _project_to_floor(pos)
+	var grounded := pos.y - floor_p.y <= 1.2
+	var dist_p := global_position.distance_to(pos)
+	# Bodycam concussion: distance-scaled shake + a sensor glitch pulse
+	if dist_p <= 11.0:
+		var k := 1.0 - dist_p / 11.0
+		trauma = minf(1.0, trauma + lerpf(0.12, 0.85, k))
+		hit_glitch = maxf(hit_glitch, lerpf(0.10, 0.62, k * k))
+		hit_ca_boost = maxf(hit_ca_boost, 0.022 * k)
+	else:
+		trauma = minf(1.0, trauma + 0.08)
+	if _sfx_frag_explode:
+		_play_world_oneshot(_sfx_frag_explode, pos + Vector3(0.0, 0.3, 0.0), 4.0, randf_range(0.95, 1.04), 14.0, 160.0)
+	elif sfx_gun and _weapon_audio.size() > 2 and _weapon_audio[2]:
+		_play_gun_sfx(_weapon_audio[2], 0.56)
+	for z_raw in ZombieAI._all_zombies.duplicate():
+		if not is_instance_valid(z_raw):
+			continue
+		var z := z_raw as ZombieAI
+		if z == null or z.dead:
+			continue
+		var d := z.global_position.distance_to(pos)
+		if d > FRAG_RADIUS or absf(z.global_position.y - pos.y) > 3.2 or not _has_aoe_los(pos, z.global_position):
+			continue
+		var zc := z.global_position + Vector3(0.0, 1.0, 0.0)
+		var dir := (zc - pos).normalized()
+		var dmg := _frag_damage_at(d)
+		var falloff := clampf(dmg / FRAG_CORE_DMG, 0.0, 1.0)
+		z.prime_blast_death(dir, falloff)
+		var close := d <= FRAG_DISMEMBER_RADIUS
+		var hits: Array = [{"zone": "CHEST", "pos": zc, "dir": dir, "dmg": dmg * (0.78 if close else 1.0), "dist": d}]
+		if close and randf() < lerpf(0.9, 0.35, d / FRAG_DISMEMBER_RADIUS):
+			# Close blast: the limb facing ground zero takes a shrapnel slug heavy enough to tear it off
+			var zb := z.global_transform.basis
+			var sgn := 1.0 if zb.x.dot(-dir) > 0.0 else -1.0
+			var legs := pos.y < z.global_position.y + 0.6 and randf() < 0.65
+			var zone := ("LEG" if legs else "ARM") + ("_R" if sgn > 0.0 else "_L")
+			var lpos := z.global_position + Vector3(0.0, 0.45 if legs else 1.25, 0.0) + zb.x.normalized() * sgn * (0.14 if legs else 0.30)
+			hits.append({"zone": zone, "pos": lpos, "dir": dir, "dmg": dmg * 0.36, "dist": d})
+		var res := z.apply_shot(hits, 2)
+		if not bool(res.get("corpse_hit", false)):
+			emit_signal("hit_confirmed", bool(res.get("headshot", false)), bool(res.get("killed", false)))
+		if is_instance_valid(z) and not z.dead:
+			var flat := Vector3(dir.x, 0.0, dir.z)
+			flat = flat.normalized() if flat.length_squared() > 0.0004 else Vector3(randf_range(-1.0, 1.0), 0.0, randf_range(-1.0, 1.0)).normalized()
+			if d <= FRAG_KNOCKDOWN_RADIUS:
+				var kd := lerpf(9.5, 5.0, d / FRAG_KNOCKDOWN_RADIUS)
+				if z.has_method("apply_knockdown"):
+					z.call("apply_knockdown", flat * kd)
+				else:
+					z.apply_knockback(flat * kd * 1.2)
+					if z.has_method("apply_stagger"):
+						z.call("apply_stagger", 0.85)
+			else:
+				var kb := lerpf(5.5, 2.5, (d - FRAG_KNOCKDOWN_RADIUS) / (FRAG_RADIUS - FRAG_KNOCKDOWN_RADIUS))
+				z.apply_knockback(flat * kb)
+				if z.has_method("apply_stagger"):
+					z.call("apply_stagger", 0.45)
+	# Self-damage only from your own grenade at close range (take_damage respects god_mode)
+	if dist_p <= FRAG_SELF_RADIUS and absf(global_position.y - pos.y) <= 3.0 and _has_aoe_los(pos, global_position):
+		var sk := 1.0 - dist_p / FRAG_SELF_RADIUS
+		take_damage(clampf(FRAG_SELF_MAX * pow(sk, 1.25), 8.0, FRAG_SELF_MAX), pos)
+	_spawn_frag_blast(pos, floor_p, grounded)
+	if grounded:
+		_spawn_crater(floor_p, 3.8)
+	_broadcast_blast(pos, FRAG_RADIUS)
+
+
+func _detonate_molotov(pos: Vector3, throw_vel: Vector3) -> void:
+	var web := OS.has_feature("web")
+	var fp := _project_to_floor(pos)
+	var dist_p := global_position.distance_to(fp)
+	trauma = minf(1.0, trauma + clampf(1.0 - dist_p / 14.0, 0.08, 0.45))
+	if _sfx_molotov_shatter:
+		_play_world_oneshot(_sfx_molotov_shatter, fp + Vector3(0.0, 0.2, 0.0), 2.0, randf_range(0.95, 1.05), 8.0, 70.0)
+	elif sfx_gun and _weapon_audio.size() > 2 and _weapon_audio[2]:
+		_play_gun_sfx(_weapon_audio[2], 0.78)
+	# 0.22 s ignition flash, flying glass and burning fuel droplets
+	_spawn_flash(fp + Vector3(0.0, 0.5, 0.0), Color(1.0, 0.62, 0.22), 10.0, 0.22, 9.0)
+	# Fuel splash flashes over into a rolling fireball for half a second before the pool settles in
+	_spawn_hazard_pool("frag_flash", fp + Vector3(0.0, _floor_fx_local_y(fp, Vector3.ZERO), 0.0), 0.6, 2.6, false, true)
+	for _k in range(8 if web else 22):
+		var gd := Vector3(randf_range(-1.0, 1.0), randf_range(0.2, 1.0), randf_range(-1.0, 1.0)).normalized()
+		_spawn_gfx_part("glass", fp + Vector3(0.0, 0.12, 0.0), gd * randf_range(2.0, 6.5), randf_range(0.35, 0.8), randf_range(0.6, 1.1), fp.y)
+	for _k in range(6 if web else 16):
+		var ev := Vector3(randf_range(-3.2, 3.2), randf_range(1.2, 4.2), randf_range(-3.2, 3.2))
+		_spawn_flame_ember(fp + Vector3(randf_range(-0.2, 0.2), 0.15, randf_range(-0.2, 0.2)), ev, randf_range(0.5, 1.2))
+	_spawn_hazard_pool("fire", fp, MOLOTOV_DUR, MOLOTOV_RADIUS)
+	_spawn_molotov_satellites(fp, throw_vel)
+	# Splash ignition: soaked in burning fuel. The scald never finishes a zombie by itself, the fire takes
+	# the kill a tick later (charred death + burn-kill scoring).
+	for z_raw in ZombieAI._all_zombies.duplicate():
+		if not is_instance_valid(z_raw):
+			continue
+		var z := z_raw as ZombieAI
+		if z == null or z.dead:
+			continue
+		if z.global_position.distance_to(fp) > MOLOTOV_SPLASH_RADIUS or absf(z.global_position.y - fp.y) > 2.4 or not _has_aoe_los(fp, z.global_position):
+			continue
+		z.apply_burn(5.0, 36.0)
+		var splash := minf(45.0, z.health - 1.0)
+		if splash > 0.0:
+			z.apply_status_damage(splash)
+	_broadcast_blast(fp, 3.6)
+
+
+## Organic multi-lobe gasoline splatter: 3 smaller burning pockets thrown on along the bottle's travel,
+## each pulled back from any wall so the flames never poke through it.
+func _spawn_molotov_satellites(center: Vector3, throw_vel: Vector3) -> void:
+	var space := get_world_3d().direct_space_state
+	var fwd := Vector3(throw_vel.x, 0.0, throw_vel.z)
+	var base_ang := atan2(fwd.z, fwd.x) if fwd.length_squared() > 0.25 else randf() * TAU
+	for k in range(3):
+		var ang := base_ang + (float(k) - 1.0) * randf_range(0.7, 1.15) + randf_range(-0.25, 0.25)
+		var dir := Vector3(cos(ang), 0.0, sin(ang))
+		var dist := randf_range(1.6, 3.2)
+		var sr := randf_range(1.9, 2.4)
+		var from := center + Vector3(0.0, 0.3, 0.0)
+		if space:
+			var h := _wall_ray(space, from, from + dir * (dist + sr * 0.45))
+			if not h.is_empty():
+				dist = from.distance_to(h["position"] as Vector3) - sr * 0.45
+				if dist < 0.5:
+					continue
+		var fp := _project_to_floor(from + dir * dist)
+		if absf(fp.y - center.y) > 1.4:
+			continue
+		_spawn_hazard_pool("fire", fp, randf_range(7.5, 9.0), sr, false, true)
+
+
+func _detonate_shock(pos: Vector3) -> void:
+	var fp := _project_to_floor(pos)
+	var dist_p := global_position.distance_to(fp)
+	# Bodycam EMP static
+	if dist_p <= 8.5:
+		var k := 1.0 - dist_p / 8.5
+		hit_glitch = maxf(hit_glitch, lerpf(0.22, 0.85, k))
+		trauma = minf(1.0, trauma + lerpf(0.15, 0.6, k))
+		hit_ca_boost = maxf(hit_ca_boost, 0.03 * k)
+	if _sfx_shock_detonate:
+		_play_world_oneshot(_sfx_shock_detonate, fp + Vector3(0.0, 0.3, 0.0), 3.0, randf_range(0.97, 1.03), 10.0, 90.0)
+	elif sfx_gun and _weapon_audio.size() > 2 and _weapon_audio[2]:
+		_play_gun_sfx(_weapon_audio[2], 1.35)
+	_spawn_shock_field(fp)
+
+
+## Loading-screen pipeline warm-up: builds every grenade / shock FX material in front of the camera for a frame
+## (frag flash ring, fireball, soot, crater, debris; shock canister band, electric_field corona, EMP dome,
+## lightning ribbons and sparks) so the first live throw never compiles a shader mid-fight. Silent: no blast SFX,
+## the arc loop is stopped. Pair with clear_grenade_fx_warmup().
+func warm_grenade_fx(center: Vector3) -> void:
+	var fp := _project_to_floor(center + Vector3(0.0, 0.5, 0.0))
+	_spawn_frag_blast(fp + Vector3(0.0, 0.25, 0.0), fp, true)
+	_spawn_crater(fp, 3.8)
+	_spawn_gfx_part("glass", fp + Vector3(0.0, 0.4, 0.0), Vector3.ZERO, 0.5, 1.0, fp.y)
+	_spawn_gfx_part("fuze_smoke", fp + Vector3(0.0, 0.4, 0.0), Vector3.ZERO, 0.5, 1.0, fp.y)
+	_spawn_streak("fire", fp + Vector3(0.0, 0.5, 0.0), Vector3(3.0, 1.0, 0.0), 0.5, 0.02, fp.y)
+	_spawn_streak("dirt", fp + Vector3(0.0, 0.5, 0.0), Vector3(-3.0, 1.0, 0.0), 0.5, 0.03, fp.y)
+	_draw_streaks()
+	_spawn_shock_field(fp + Vector3(0.8, 0.0, 0.0), true)
+	for h: Dictionary in _hazards:
+		var arc := h.get("arc") as AudioStreamPlayer3D
+		if arc != null and is_instance_valid(arc):
+			arc.stop()
+		if str(h.get("kind", "")) == "shock":
+			# Draw the lightning ribbons this very frame (their material compiles on first draw)
+			h["fade"] = 1.0
+			_add_lightning_bolt_warm(h)
+
+
+func _add_lightning_bolt_warm(h: Dictionary) -> void:
+	var mesh := h.get("bolt_mesh") as ImmediateMesh
+	if mesh == null or camera == null:
+		return
+	var tip: Vector3 = h["emitter"]
+	var bolts: Array = []
+	_add_lightning_bolt(bolts, tip, tip + Vector3(1.2, -0.2, 0.4), 0.02, 1.0, 1, 0.1, tip.y - 0.3)
+	_rebuild_lightning_bolts(mesh, camera.global_position, bolts)
+
+
+func clear_grenade_fx_warmup() -> void:
+	var i := _hazards.size() - 1
+	while i >= 0:
+		var h: Dictionary = _hazards[i]
+		if str(h.get("kind", "")) in ["frag_blast", "crater", "shock", "flash"]:
+			if is_instance_valid(h.get("node")):
+				(h["node"] as Node).queue_free()
+			_hazards.remove_at(i)
+		i -= 1
+	for gp: Dictionary in _gfx_parts:
+		if is_instance_valid(gp.get("node")):
+			(gp["node"] as Node).queue_free()
+	_gfx_parts.clear()
+	_streaks.clear()
+	if _streak_mesh:
+		_streak_mesh.clear_surfaces()
+
+
+## True when the floor under `p` is the courtyard / forest snowfield (its visual surface is displaced in the shader).
+func _is_snow_floor(p: Vector3) -> bool:
+	if not is_inside_tree():
+		return false
+	var space := get_world_3d().direct_space_state
+	if space == null:
+		return false
+	var q := PhysicsRayQueryParameters3D.create(p + Vector3(0.0, 0.6, 0.0), p - Vector3(0.0, 1.5, 0.0), 1)
+	q.exclude = [get_rid()]
+	var h := space.intersect_ray(q)
+	if h.is_empty():
+		return false
+	var col = h.get("collider")
+	return col is Object and is_instance_valid(col) and (col as Object).has_meta(&"surface") and str((col as Object).get_meta(&"surface")) == "snow"
+
+
+## CPU estimate of the snow surface (WorldBuilder._snow_height_at; the drift hash differs from the GPU by ~0.1 m),
+## or NAN when no world is available. Good enough to seat billboards; floor sheets displace on the GPU instead.
+func _snow_surface_y(wx: float, wz: float) -> float:
+	var gmw = game_manager.get("world") if game_manager else null
+	if gmw == null or not is_instance_valid(gmw) or not (gmw as Object).has_method("_snow_height_at"):
+		return NAN
+	return float((gmw as Object).call("_snow_height_at", wx, wz))
+
+
+## Floor FX sheet (blast ring, scorch, shock corona, fuel char). A flat plane sinks into the snowfield's drifts and
+## ruts (only the low ruts showed through), so on snow the plane is subdivided and the material displaces every vertex
+## onto the GPU snow surface (`snow_conform`, snow_height.gdshaderinc) - the CPU mirror is off by up to half a metre.
+## Indoor floors are flat and keep a single quad. Callers give the instance `extra_cull_margin` for the displacement.
+func _floor_fx_mesh(at: Vector3, size: float, mat: ShaderMaterial, lift := 0.07) -> PlaneMesh:
+	var pm := PlaneMesh.new()
+	pm.size = Vector2(size, size)
+	var snow := _is_snow_floor(at)
+	if mat:
+		mat.set_shader_parameter("snow_conform", 1.0 if snow else 0.0)
+		mat.set_shader_parameter("conform_lift", lift)
+	if snow:
+		var step := 0.5 if OS.has_feature("web") else 0.22
+		var n := clampi(int(ceil(size / step)), 4, 96)
+		pm.subdivide_width = n - 1
+		pm.subdivide_depth = n - 1
+	return pm
+
+
+## Snow-aware ground height under a horizontal offset from a floor FX root, relative to the root (0 indoors).
+func _floor_fx_local_y(root_pos: Vector3, off: Vector3) -> float:
+	if not _is_snow_floor(root_pos):
+		return 0.0
+	var sy := _snow_surface_y(root_pos.x + off.x, root_pos.z + off.z)
+	if is_nan(sy):
+		return 0.0
+	return clampf(sy - root_pos.y, -0.6, 0.6)
+
+
+## Free floor distance around `center` (horizontal rays at knee height), for clipping floor FX against walls.
+func _wall_clearance(center: Vector3, max_d: float, rays: int = 8) -> PackedFloat32Array:
+	var out := PackedFloat32Array()
+	out.resize(rays)
+	out.fill(max_d)
+	var space := get_world_3d().direct_space_state
+	if space == null:
+		return out
+	var from := center + Vector3(0.0, 0.3, 0.0)
+	for k in range(rays):
+		var a := TAU * float(k) / float(rays)
+		var h := _wall_ray(space, from, from + Vector3(cos(a), 0.0, sin(a)) * max_d)
+		if not h.is_empty():
+			out[k] = from.distance_to(h["position"] as Vector3)
+	return out
+
+
+## Horizontal wall probe that looks past the snowfield heightfield: a drift rising above knee height is ground the
+## floor FX follow (see _floor_fx_mesh), not a wall to clip against.
+func _wall_ray(space: PhysicsDirectSpaceState3D, from: Vector3, to: Vector3) -> Dictionary:
+	var excl: Array[RID] = [get_rid()]
+	for _i in range(2):
+		var q := PhysicsRayQueryParameters3D.create(from, to, 1)
+		q.exclude = excl
+		var h := space.intersect_ray(q)
+		if h.is_empty():
+			return h
+		var col = h.get("collider")
+		if col is Object and is_instance_valid(col) and (col as Object).has_meta(&"surface") and str((col as Object).get_meta(&"surface")) == "snow":
+			excl.append(h["rid"] as RID)
+			continue
+		return h
+	return {}
+
+
+static func _min_of(arr: PackedFloat32Array, fallback: float) -> float:
+	var m := fallback
+	for v in arr:
+		m = minf(m, v)
+	return m
+
+
+func _play_world_oneshot(st: AudioStream, at: Vector3, vol_db := 0.0, pitch := 1.0, unit := 6.0, max_d := 60.0) -> void:
+	if st == null or not is_inside_tree():
+		return
+	var cap := 6 if OS.has_feature("web") else 12
+	var j := _grenade_sfx_nodes.size() - 1
+	while j >= 0:
+		if not is_instance_valid(_grenade_sfx_nodes[j]):
+			_grenade_sfx_nodes.remove_at(j)
+		j -= 1
+	while _grenade_sfx_nodes.size() >= cap:
+		var old: AudioStreamPlayer3D = _grenade_sfx_nodes.pop_front()
+		if is_instance_valid(old):
+			old.queue_free()
+	var pl := AudioStreamPlayer3D.new()
+	pl.stream = st
+	pl.unit_size = unit
+	pl.max_distance = max_d
+	pl.volume_db = vol_db
+	pl.max_db = 6.0
+	pl.pitch_scale = pitch
+	pl.attenuation_filter_cutoff_hz = 12000.0
+	_fx_parent().add_child(pl)
+	pl.global_position = at
+	pl.finished.connect(pl.queue_free)
+	pl.play()
+	_grenade_sfx_nodes.append(pl)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Blast / shock FX building blocks
+# ---------------------------------------------------------------------------------------------------------------
+
+const _BLAST_RING_SHADER_CODE := """
+shader_type spatial;
+render_mode blend_add, depth_draw_never, unshaded, shadows_disabled, cull_disabled, fog_disabled;
+// Ground pressure wave of a detonation: a dusty, broken ring racing outward with a hot flash inside it.
+// `front` is the ring radius in units of the sheet's half extent (the sheet itself never scales).
+uniform float fade = 1.0;
+uniform float seed = 0.0;
+uniform float front = 0.5;
+uniform vec3 tint : source_color = vec3(1.0, 0.80, 0.55);
+uniform float snow_conform = 0.0;
+uniform float conform_lift = 0.07;
+#include "res://shaders/snow_height.gdshaderinc"
+void vertex(){
+	if (snow_conform > 0.5) {
+		vec3 wp = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+		VERTEX.y += snow_height_fast(wp.xz) + conform_lift - wp.y;
+	}
+}
+float h21(vec2 p){p=fract(p*vec2(127.1,311.7));p+=dot(p,p+34.5);return fract(p.x*p.y);}
+float vn(vec2 p){vec2 i=floor(p);vec2 f=fract(p);vec2 u=f*f*(3.0-2.0*f);return mix(mix(h21(i),h21(i+vec2(1,0)),u.x),mix(h21(i+vec2(0,1)),h21(i+vec2(1,1)),u.x),u.y);}
+void fragment(){
+	vec2 p = (UV - 0.5) * 2.0;
+	float r = length(p);
+	float a = atan(p.y, p.x);
+	float rr = r / max(front, 0.01);
+	float n = vn(vec2(a * 4.0 + seed, rr * 5.0)) * 0.7 + vn(vec2(a * 11.0 - seed, rr * 9.0)) * 0.3;
+	float w = 0.02 + 0.06 * front;
+	float x = (r - front) / w;
+	float ring = exp(-x * x);
+	// thin dust skirt trailing just behind the front
+	float skirt = smoothstep(front * 0.78, front, r) * (1.0 - step(front, r)) * 0.35;
+	float inner = (1.0 - smoothstep(0.0, front, r)) * (0.10 + 0.55 * exp(-rr * 3.0)) * (0.6 + 0.4 * vn(p * 9.0 + seed));
+	ALBEDO = tint * ((ring + skirt) * (0.35 + 0.9 * n) + inner) * fade * 1.4;
+}
+"""
+
+const _SHOCK_DOME_SHADER_CODE := """
+shader_type spatial;
+render_mode blend_add, depth_draw_never, unshaded, shadows_disabled, cull_disabled, fog_disabled;
+// Expanding ionised EMP plasma shell: bright fresnel rim with crackling cells
+uniform float fade = 1.0;
+uniform vec3 tint : source_color = vec3(0.45, 0.85, 1.0);
+void fragment(){
+	float fr = 1.0 - abs(dot(normalize(NORMAL), normalize(VIEW)));
+	float rim = pow(clamp(fr, 0.0, 1.0), 3.0);
+	// Crawling plasma filaments across the shell (smooth bands, no blocky cells)
+	float n = 0.5 + 0.5 * sin(UV.y * 70.0 + TIME * 38.0 + 3.0 * sin(UV.x * 41.0 - TIME * 17.0));
+	n *= 0.5 + 0.5 * sin(UV.x * 23.0 + TIME * 11.0);
+	ALBEDO = tint * (rim * 1.7 + pow(clamp(fr, 0.0, 1.0), 5.0) * n * 1.2) * fade;
+}
+"""
+
+
+static func _get_blast_ring_shader() -> Shader:
+	if _blast_ring_shader == null:
+		_blast_ring_shader = Shader.new()
+		_blast_ring_shader.code = _BLAST_RING_SHADER_CODE
+	return _blast_ring_shader
+
+
+static func _get_shock_dome_shader() -> Shader:
+	if _shock_dome_shader == null:
+		_shock_dome_shader = Shader.new()
+		_shock_dome_shader.code = _SHOCK_DOME_SHADER_CODE
+	return _shock_dome_shader
+
+
+static func _get_electric_field_shader() -> Shader:
+	if _electric_field_shader == null and ResourceLoader.exists("res://shaders/electric_field.gdshader"):
+		_electric_field_shader = load("res://shaders/electric_field.gdshader") as Shader
+	return _electric_field_shader
+
+
+static func _make_glow_sprite_mat(cols: PackedColorArray, tint: Color) -> StandardMaterial3D:
+	var grad := Gradient.new()
+	grad.offsets = PackedFloat32Array([0.0, 0.18, 0.45, 1.0])
+	grad.colors = cols
+	var gt := GradientTexture2D.new()
+	gt.gradient = grad
+	gt.fill = GradientTexture2D.FILL_RADIAL
+	gt.fill_from = Vector2(0.5, 0.5)
+	gt.fill_to = Vector2(1.0, 0.5)
+	gt.width = 32
+	gt.height = 32
+	var m := StandardMaterial3D.new()
+	m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	m.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	m.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
+	m.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
+	m.billboard_keep_scale = true
+	m.disable_receive_shadows = true
+	m.disable_fog = true
+	m.albedo_texture = gt
+	m.albedo_color = tint
+	return m
+
+
+func _ensure_grenade_fx_assets() -> void:
+	_ensure_fire_fx_assets()
+	if _shock_spark_mesh == null:
+		_shock_spark_mesh = QuadMesh.new()
+		_shock_spark_mesh.size = Vector2(0.05, 0.05)
+		_shock_spark_mesh.material = _make_glow_sprite_mat(PackedColorArray([Color(1.0, 1.0, 1.0, 1.0), Color(0.62, 0.92, 1.0, 0.95), Color(0.20, 0.62, 1.0, 0.45), Color(0.05, 0.25, 1.0, 0.0)]), Color(0.75, 0.95, 1.0, 1.0))
+	if _glass_glint_mesh == null:
+		_glass_glint_mesh = QuadMesh.new()
+		_glass_glint_mesh.size = Vector2(0.03, 0.03)
+		_glass_glint_mesh.material = _make_glow_sprite_mat(PackedColorArray([Color(1.0, 1.0, 1.0, 1.0), Color(0.92, 0.90, 0.80, 0.8), Color(0.70, 0.62, 0.45, 0.3), Color(0.5, 0.4, 0.3, 0.0)]), Color(0.95, 0.92, 0.85, 0.85))
+	if _blast_flash_mesh == null:
+		# White-hot thermal flash of the detonation (soft radial sprite, HDR so it blooms)
+		_blast_flash_mesh = QuadMesh.new()
+		_blast_flash_mesh.size = Vector2(1.0, 1.0)
+		_blast_flash_mesh.material = _make_glow_sprite_mat(PackedColorArray([Color(1.0, 1.0, 1.0, 1.0), Color(1.0, 0.92, 0.70, 0.85), Color(1.0, 0.55, 0.18, 0.30), Color(0.9, 0.3, 0.05, 0.0)]), Color(1.6, 1.45, 1.2, 1.0))
+	if _streak_dirt_mat == null:
+		# Flung soil / snow-crust clods: soft-edged dark streaks (alpha blended, never blocky meshes)
+		var grad := Gradient.new()
+		grad.offsets = PackedFloat32Array([0.0, 0.5, 1.0])
+		grad.colors = PackedColorArray([Color(1.0, 1.0, 1.0, 0.0), Color(1.0, 1.0, 1.0, 1.0), Color(1.0, 1.0, 1.0, 0.0)])
+		var gt := GradientTexture2D.new()
+		gt.gradient = grad
+		gt.width = 64
+		gt.height = 4
+		gt.fill_from = Vector2(0.0, 0.5)
+		gt.fill_to = Vector2(1.0, 0.5)
+		_streak_dirt_mat = StandardMaterial3D.new()
+		_streak_dirt_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		_streak_dirt_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		_streak_dirt_mat.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
+		_streak_dirt_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+		_streak_dirt_mat.vertex_color_use_as_albedo = true
+		_streak_dirt_mat.disable_receive_shadows = true
+		_streak_dirt_mat.albedo_texture = gt
+	if _fuze_smoke_mesh == null and _smoke_wisp_tex != null:
+		_fuze_smoke_mesh = QuadMesh.new()
+		_fuze_smoke_mesh.size = Vector2(0.22, 0.22)
+		var sm := StandardMaterial3D.new()
+		sm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		sm.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
+		sm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		sm.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
+		sm.billboard_keep_scale = true
+		sm.disable_receive_shadows = true
+		sm.albedo_texture = _smoke_wisp_tex
+		sm.albedo_color = Color(0.66, 0.65, 0.63, 0.30)
+		_fuze_smoke_mesh.material = sm
+
+
+## Lightweight ballistic FX particle (sparks, shrapnel, glass, debris, fuze smoke). Freed on restart.
+func _spawn_gfx_part(kind: String, pos: Vector3, vel: Vector3, dur: float, size: float = 1.0, floor_y: float = -INF) -> void:
+	_ensure_grenade_fx_assets()
+	var mesh: Mesh = null
+	match kind:
+		"spark_fire":
+			mesh = _ember_mesh
+		"spark_shock":
+			mesh = _shock_spark_mesh
+		"glass":
+			mesh = _glass_glint_mesh
+		"fuze_smoke":
+			mesh = _fuze_smoke_mesh
+	if mesh == null or not is_inside_tree():
+		return
+	var cap := 60 if OS.has_feature("web") else 160
+	while _gfx_parts.size() >= cap:
+		var old: Dictionary = _gfx_parts.pop_front()
+		if is_instance_valid(old.get("node")):
+			(old["node"] as Node).queue_free()
+	var mi := MeshInstance3D.new()
+	mi.mesh = mesh
+	mi.layers = 1
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_fx_parent().add_child(mi)
+	mi.global_position = pos
+	mi.scale = Vector3.ONE * size
+	_gfx_parts.append({
+		"node": mi,
+		"kind": kind,
+		"vel": vel,
+		"age": 0.0,
+		"dur": maxf(dur, 0.05),
+		"size": size,
+		"base_scale": mi.scale,
+		"floor_y": floor_y,
+		"spin": Vector3(randf_range(-14.0, 14.0), randf_range(-14.0, 14.0), randf_range(-14.0, 14.0)),
+		"seed": randf_range(0.0, TAU),
+	})
+
+
+## Motion-blurred ballistic streak: "fire" = incandescent shrapnel spark, "dirt" = flung soil / snow crust clod.
+## Drawn as camera-facing soft ribbons along the velocity (one shared ImmediateMesh), freed on restart.
+func _spawn_streak(kind: String, pos: Vector3, vel: Vector3, dur: float, width: float, floor_y: float = -INF) -> void:
+	var cap := 40 if OS.has_feature("web") else 120
+	while _streaks.size() >= cap:
+		_streaks.pop_front()
+	_streaks.append({"kind": kind, "pos": pos, "vel": vel, "age": 0.0, "dur": maxf(dur, 0.05), "w": width, "floor_y": floor_y, "rest": false})
+
+
+func _update_streaks(delta: float) -> void:
+	if _streaks.is_empty():
+		if _streak_mesh:
+			_streak_mesh.clear_surfaces()
+		return
+	var i := _streaks.size() - 1
+	while i >= 0:
+		var st: Dictionary = _streaks[i]
+		st["age"] = float(st["age"]) + delta
+		if float(st["age"]) >= float(st["dur"]):
+			_streaks.remove_at(i)
+			i -= 1
+			continue
+		var vel: Vector3 = st["vel"]
+		var fire := str(st["kind"]) == "fire"
+		vel.y -= (7.5 if fire else 9.8) * delta
+		vel *= exp(-delta * (1.1 if fire else 0.45))
+		var pos: Vector3 = st["pos"] + vel * delta
+		var fy := float(st["floor_y"])
+		if fy > -1e20 and pos.y < fy + 0.02 and vel.y < 0.0:
+			pos.y = fy + 0.02
+			if fire:
+				vel = Vector3(vel.x * 0.45, -vel.y * 0.3, vel.z * 0.45)
+			else:
+				# a clod lands and stays: no bounce, it just settles out of sight
+				vel = Vector3.ZERO
+				st["rest"] = true
+				st["dur"] = minf(float(st["dur"]), float(st["age"]) + 0.25)
+		st["pos"] = pos
+		st["vel"] = vel
+		i -= 1
+	_draw_streaks()
+
+
+func _draw_streaks() -> void:
+	if camera == null or not is_inside_tree():
+		return
+	if _streak_mi == null or not is_instance_valid(_streak_mi):
+		_streak_mesh = ImmediateMesh.new()
+		_streak_mi = MeshInstance3D.new()
+		_streak_mi.name = "BlastStreaks"
+		_streak_mi.mesh = _streak_mesh
+		_streak_mi.top_level = true
+		_streak_mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		_streak_mi.gi_mode = GeometryInstance3D.GI_MODE_DISABLED
+		_streak_mi.extra_cull_margin = 16.0
+		_fx_parent().add_child(_streak_mi)
+		_streak_mi.global_transform = Transform3D.IDENTITY
+	_ensure_grenade_fx_assets()
+	_streak_mesh.clear_surfaces()
+	var cam_pos := camera.global_position
+	for pass_i in range(2):
+		var want_fire := pass_i == 0
+		var any := false
+		for st: Dictionary in _streaks:
+			if (str(st["kind"]) == "fire") == want_fire:
+				any = true
+				break
+		if not any:
+			continue
+		_streak_mesh.surface_begin(Mesh.PRIMITIVE_TRIANGLES, _ensure_lightning_mat() if want_fire else _streak_dirt_mat)
+		for st: Dictionary in _streaks:
+			if (str(st["kind"]) == "fire") != want_fire:
+				continue
+			var u := float(st["age"]) / float(st["dur"])
+			var head: Vector3 = st["pos"]
+			var vel: Vector3 = st["vel"]
+			var tail := head - vel * (0.045 if want_fire else 0.05)
+			if head.distance_squared_to(tail) < 0.0016:
+				tail = head - (vel.normalized() if vel.length_squared() > 0.0001 else Vector3.UP) * 0.04
+			var col: Color
+			var w := float(st["w"])
+			if want_fire:
+				# white-hot -> orange -> dull red as the fragment cools
+				col = Color(1.0, 0.92, 0.70).lerp(Color(1.0, 0.36, 0.08), clampf(u * 1.6, 0.0, 1.0))
+				col.a = 1.0 - u * u
+			else:
+				col = Color(0.075, 0.062, 0.052, 0.88 * (1.0 - smoothstep(0.7, 1.0, u)))
+				if bool(st["rest"]):
+					w *= 0.6
+			var side := (head - tail).cross(cam_pos - head)
+			if side.length_squared() < 1e-10:
+				continue
+			side = side.normalized() * w
+			_streak_mesh.surface_set_color(col)
+			_streak_mesh.surface_set_uv(Vector2(0.0, 0.5))
+			_streak_mesh.surface_add_vertex(tail - side * 0.4)
+			_streak_mesh.surface_set_uv(Vector2(1.0, 0.5))
+			_streak_mesh.surface_add_vertex(tail + side * 0.4)
+			_streak_mesh.surface_set_uv(Vector2(1.0, 0.5))
+			_streak_mesh.surface_add_vertex(head + side)
+			_streak_mesh.surface_set_uv(Vector2(0.0, 0.5))
+			_streak_mesh.surface_add_vertex(tail - side * 0.4)
+			_streak_mesh.surface_set_uv(Vector2(1.0, 0.5))
+			_streak_mesh.surface_add_vertex(head + side)
+			_streak_mesh.surface_set_uv(Vector2(0.0, 0.5))
+			_streak_mesh.surface_add_vertex(head - side)
+		_streak_mesh.surface_end()
+
+
+func _update_gfx_parts(delta: float) -> void:
+	if _gfx_parts.is_empty():
+		return
+	var i := _gfx_parts.size() - 1
+	while i >= 0:
+		var p: Dictionary = _gfx_parts[i]
+		var nv = p.get("node")
+		p["age"] = float(p["age"]) + delta
+		var dur := float(p["dur"])
+		if not is_instance_valid(nv) or float(p["age"]) >= dur:
+			if is_instance_valid(nv):
+				(nv as Node).queue_free()
+			_gfx_parts.remove_at(i)
+			i -= 1
+			continue
+		var node := nv as MeshInstance3D
+		var u := float(p["age"]) / dur
+		var kind := str(p["kind"])
+		var vel: Vector3 = p["vel"]
+		if kind == "fuze_smoke":
+			vel *= exp(-delta * 1.4)
+			vel.y += 0.25 * delta
+		elif kind == "spark_shock":
+			vel.y -= 6.5 * delta
+			vel *= exp(-delta * 1.6)
+		else:
+			vel.y -= 9.8 * delta
+			vel *= exp(-delta * 0.8)
+		var pos := node.global_position + vel * delta
+		var fy := float(p["floor_y"])
+		if kind != "fuze_smoke" and fy > -1e20 and pos.y < fy + 0.012 and vel.y < 0.0:
+			pos.y = fy + 0.012
+			vel.y = -vel.y * 0.38
+			vel.x *= 0.55
+			vel.z *= 0.55
+		node.global_position = pos
+		p["vel"] = vel
+		if kind == "fuze_smoke":
+			node.scale = Vector3.ONE * (float(p["size"]) * (1.0 + 2.6 * u))
+			node.transparency = clampf(0.25 + 0.75 * u, 0.0, 1.0)
+		else:
+			var flick := 0.75 + 0.25 * sin(float(p["age"]) * 47.0 + float(p["seed"]))
+			node.scale = Vector3.ONE * (float(p["size"]) * (1.0 - u * u) * flick + 0.001)
+			node.transparency = clampf(smoothstep(0.55, 1.0, u), 0.0, 0.98)
+		i -= 1
+
+
+## Generic short light-only flash hazard (Molotov ignition, etc.). Allowed on WebGL2: it lives for a fraction of a second.
+func _spawn_flash(pos: Vector3, col: Color, peak: float, dur: float, rng: float) -> void:
+	var root_n := Node3D.new()
+	root_n.position = pos
+	var light := OmniLight3D.new()
+	light.light_color = col
+	light.light_energy = peak
+	light.omni_range = rng
+	light.shadow_enabled = false
+	light.light_cull_mask = 0xFFFFD
+	light.light_volumetric_fog_energy = 0.0
+	light.light_bake_mode = Light3D.BAKE_DISABLED
+	root_n.add_child(light)
+	_fx_parent().add_child(root_n)
+	_hazards.append({"node": root_n, "light": light, "kind": "flash", "pos": pos, "radius": 0.0, "age": 0.0, "dur": maxf(dur, 0.05), "tick": 0.0, "peak": peak})
+
+
+## Organic scorched blast crater: slow 18 s fade, no hard circle edge, shrunk near walls so it never shows through them.
+func _spawn_crater(fp: Vector3, size: float) -> void:
+	_ensure_fire_fx_assets()
+	if _char_shader == null:
+		return
+	var clear := _min_of(_wall_clearance(fp, size * 0.5, 8), size * 0.5)
+	var sz := clampf(2.0 * (clear + 0.3), 1.2, size)
+	var root_n := Node3D.new()
+	root_n.position = fp + Vector3(0.0, 0.014, 0.0)
+	var mat := ShaderMaterial.new()
+	mat.shader = _char_shader
+	mat.set_shader_parameter("fade_alpha", 1.0)
+	mat.set_shader_parameter("seed", randf_range(0.0, 50.0))
+	var yaw_c := randf() * TAU
+	var mi := MeshInstance3D.new()
+	mi.mesh = _floor_fx_mesh(root_n.position, sz, mat, 0.06)
+	mi.material_override = mat
+	mi.extra_cull_margin = 1.0
+	mi.rotation.y = yaw_c
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	root_n.add_child(mi)
+	_fx_parent().add_child(root_n)
+	_hazards.append({"node": root_n, "light": null, "kind": "crater", "pos": fp, "radius": 0.0, "age": 0.0, "dur": 18.0, "tick": 0.0, "char_mat": mat})
+
+
+## M67 detonation: thermal flash + ground pressure ring, billowing fireball into a dark soot / dirt column,
+## ballistic incandescent shrapnel and tumbling debris.
+func _spawn_frag_blast(pos: Vector3, floor_p: Vector3, grounded: bool) -> void:
+	_ensure_grenade_fx_assets()
+	var web := OS.has_feature("web")
+	var root_n := Node3D.new()
+	root_n.name = "FragBlast"
+	root_n.position = pos
+	var light := OmniLight3D.new()
+	light.position = Vector3(0.0, 0.6, 0.0)
+	light.light_color = Color(1.0, 0.93, 0.80)
+	light.light_energy = 18.0
+	light.omni_range = 18.0
+	light.omni_attenuation = 1.1
+	light.shadow_enabled = false
+	light.light_cull_mask = 0xFFFFD
+	light.light_volumetric_fog_energy = 0.0
+	light.light_bake_mode = Light3D.BAKE_DISABLED
+	root_n.add_child(light)
+	var flash_mi := MeshInstance3D.new()
+	flash_mi.name = "ThermalFlash"
+	flash_mi.mesh = _blast_flash_mesh
+	flash_mi.position = Vector3(0.0, 0.45, 0.0)
+	flash_mi.scale = Vector3.ONE * 4.2
+	flash_mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	root_n.add_child(flash_mi)
+	var ring_mi: MeshInstance3D = null
+	var ring_mat: ShaderMaterial = null
+	if grounded:
+		ring_mat = ShaderMaterial.new()
+		ring_mat.shader = _get_blast_ring_shader()
+		ring_mat.set_shader_parameter("seed", randf_range(0.0, 60.0))
+		ring_mat.set_shader_parameter("front", 0.05)
+		ring_mi = MeshInstance3D.new()
+		# Full-size ground-hugging sheet: the pressure front moves in the shader, the mesh never scales
+		ring_mi.mesh = _floor_fx_mesh(floor_p, FRAG_RING_EXTENT * 2.0, ring_mat, 0.09)
+		ring_mi.material_override = ring_mat
+		ring_mi.extra_cull_margin = 1.0
+		ring_mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		ring_mi.position = Vector3(0.0, floor_p.y - pos.y + 0.04, 0.0)
+		root_n.add_child(ring_mi)
+	var fire_mats: Array[ShaderMaterial] = []
+	var fire_nodes: Array[MeshInstance3D] = []
+	if _fire_shader != null:
+		for bi in range(2 if web else 3):
+			var sm := ShaderMaterial.new()
+			sm.shader = _fire_shader
+			if _napalm_puff_tex:
+				sm.set_shader_parameter("fire_tex", _napalm_puff_tex)
+				sm.set_shader_parameter("has_fire_tex", 1.0)
+				sm.set_shader_parameter("atlas_fps", randf_range(16.0, 24.0))
+				sm.set_shader_parameter("flip_x", -1.0 if (bi % 2) == 1 else 1.0)
+			sm.set_shader_parameter("age_norm", 0.0)
+			sm.set_shader_parameter("flame_speed", 4.5)
+			sm.set_shader_parameter("phase_seed", randf_range(0.0, 30.0))
+			sm.set_shader_parameter("intensity", 1.9)
+			sm.set_shader_parameter("smoke_mix", 0.2)
+			sm.set_shader_parameter("fade_alpha", 1.0)
+			sm.set_shader_parameter("billboard_y", 1.0)
+			sm.set_shader_parameter("jet_mode", 1.0)
+			var qm := QuadMesh.new()
+			qm.size = Vector2(1.0, 1.0)
+			qm.material = sm
+			var bmi := MeshInstance3D.new()
+			bmi.mesh = qm
+			bmi.position = Vector3(randf_range(-0.3, 0.3), 0.35 + float(bi) * 0.25, randf_range(-0.3, 0.3))
+			bmi.scale = Vector3.ONE * 1.3
+			bmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			root_n.add_child(bmi)
+			fire_mats.append(sm)
+			fire_nodes.append(bmi)
+	var soot: Array[Dictionary] = []
+	# Dense soft puffs build the column (the thin gunsmoke wisp averages 7% alpha and vanished at night)
+	if _smoke_puff_tex == null and ResourceLoader.exists("res://assets/textures/smoke_puff.png"):
+		_smoke_puff_tex = load("res://assets/textures/smoke_puff.png") as Texture2D
+	var soot_tex: Texture2D = _smoke_puff_tex if _smoke_puff_tex != null else _smoke_wisp_tex
+	if soot_tex != null:
+		var n_soot := 3 if web else 9
+		for si in range(n_soot):
+			var dust := si >= n_soot - 2 and not web
+			var smat := StandardMaterial3D.new()
+			smat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+			smat.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
+			smat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+			smat.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
+			smat.billboard_keep_scale = true
+			smat.albedo_texture = soot_tex
+			# Ground burst: pale snow-powder / soil dust skirt, then a grey-brown soot column (lit by the fireball)
+			smat.albedo_color = Color(0.68, 0.64, 0.58, 0.0) if dust else Color(0.42, 0.38, 0.34, 0.0)
+			var sq := QuadMesh.new()
+			sq.size = Vector2.ONE
+			sq.material = smat
+			var smi := MeshInstance3D.new()
+			smi.mesh = sq
+			smi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			var base := Vector3(randf_range(-0.4, 0.4), 0.4, randf_range(-0.4, 0.4))
+			smi.position = base
+			smi.scale = Vector3.ONE * 0.8
+			root_n.add_child(smi)
+			var col_k := float(si) / maxf(float(n_soot - 2), 1.0)
+			soot.append({
+				"node": smi,
+				"mat": smat,
+				"base": base,
+				"rise": 0.35 if dust else lerpf(1.2, 4.4, clampf(col_k, 0.0, 1.0)),
+				"grow": randf_range(4.2, 5.2) if dust else randf_range(2.0, 3.0) + float(si) * 0.28,
+				"spread": Vector2(randf_range(-1.6, 1.6), randf_range(-1.6, 1.6)) if dust else Vector2(randf_range(-0.6, 0.6), randf_range(-0.6, 0.6)),
+				"delay": 0.0 if dust else 0.04 + float(si) * 0.05,
+				"alpha": 0.80 if dust else 0.95,
+			})
+	_fx_parent().add_child(root_n)
+	# Incandescent shrapnel: fast motion-blurred streaks fanning out low and wide
+	for _k in range(10 if web else 30):
+		var d := Vector3(randf_range(-1.0, 1.0), randf_range(0.02, 0.75), randf_range(-1.0, 1.0)).normalized()
+		_spawn_streak("fire", pos + Vector3(0.0, 0.12, 0.0), d * randf_range(14.0, 30.0), randf_range(0.22, 0.65), randf_range(0.016, 0.030), floor_p.y)
+	# Glowing embers that hang in the air a little longer
+	for _k in range(4 if web else 10):
+		var d2 := Vector3(randf_range(-1.0, 1.0), randf_range(0.3, 1.0), randf_range(-1.0, 1.0)).normalized()
+		_spawn_gfx_part("spark_fire", pos + Vector3(0.0, 0.2, 0.0), d2 * randf_range(4.0, 9.0), randf_range(0.6, 1.3), randf_range(1.4, 2.2), floor_p.y)
+	# Flung soil / snow crust: dark soft streaks on steep ballistic arcs (ground bursts only)
+	if grounded:
+		for _k in range(6 if web else 22):
+			var d3 := Vector3(randf_range(-1.0, 1.0), randf_range(0.55, 1.4), randf_range(-1.0, 1.0)).normalized()
+			_spawn_streak("dirt", pos + Vector3(randf_range(-0.2, 0.2), 0.06, randf_range(-0.2, 0.2)), d3 * randf_range(4.5, 11.0), randf_range(0.9, 1.6), randf_range(0.030, 0.050), floor_p.y)
+	_hazards.append({
+		"node": root_n,
+		"light": light,
+		"kind": "frag_blast",
+		"pos": pos,
+		"radius": FRAG_RADIUS,
+		"age": 0.0,
+		"dur": 2.6,
+		"tick": 0.0,
+		"fire_mats": fire_mats,
+		"fire_nodes": fire_nodes,
+		"soot": soot,
+		"ring": ring_mi,
+		"ring_mat": ring_mat,
+		"flash": flash_mi,
+	})
+
+
+func _update_frag_blast(h: Dictionary, delta: float, age: float) -> void:
+	var light := h.get("light") as OmniLight3D
+	if light != null:
+		light.light_energy = 26.0 * exp(-age * 14.0) + 3.6 * exp(-age * 3.2)
+		light.light_color = Color(1.0, 0.93, 0.80).lerp(Color(1.0, 0.50, 0.16), clampf(age / 0.15, 0.0, 1.0))
+	var flash := h.get("flash") as MeshInstance3D
+	if flash != null:
+		flash.visible = age < 0.26
+		if flash.visible:
+			var fu := clampf(age / 0.26, 0.0, 1.0)
+			flash.scale = Vector3.ONE * lerpf(5.0, 7.5, sqrt(fu))
+			flash.transparency = clampf(pow(fu, 1.3), 0.0, 1.0)
+	var ring := h.get("ring") as MeshInstance3D
+	if ring != null:
+		ring.visible = age < 0.34
+		if ring.visible:
+			var rt := clampf(age / 0.24, 0.0, 1.0)
+			# Pressure front races from 0.35 m out to 7.5 m (`front` is in units of the sheet's half extent)
+			var front_m := lerpf(0.35, 7.5, 1.0 - pow(1.0 - rt, 2.2))
+			var rm := h.get("ring_mat") as ShaderMaterial
+			if rm:
+				rm.set_shader_parameter("front", front_m / FRAG_RING_EXTENT)
+				rm.set_shader_parameter("fade", pow(1.0 - clampf(age / 0.34, 0.0, 1.0), 1.3))
+	var uf := clampf(age / 0.55, 0.0, 1.0) # a frag fireball is a brief flash-over, the dust column carries the rest
+	var fmats: Array = h.get("fire_mats", [])
+	var fnodes: Array = h.get("fire_nodes", [])
+	for sm_raw in fmats:
+		var sm := sm_raw as ShaderMaterial
+		if sm:
+			sm.set_shader_parameter("fade_alpha", clampf(1.0 - pow(uf, 1.4), 0.0, 1.0))
+			sm.set_shader_parameter("intensity", lerpf(1.9, 0.3, uf))
+			sm.set_shader_parameter("smoke_mix", lerpf(0.2, 0.95, uf))
+			sm.set_shader_parameter("age_norm", uf)
+	for fn_raw in fnodes:
+		var fn := fn_raw as MeshInstance3D
+		if fn != null:
+			fn.visible = uf < 1.0
+			var ex := lerpf(1.3, 3.0, sqrt(uf))
+			fn.scale = Vector3(ex, ex, 1.0)
+			fn.position.y += delta * 2.4
+	var dur := float(h["dur"])
+	for se: Dictionary in h.get("soot", []):
+		var snode := se.get("node") as MeshInstance3D
+		var smat := se.get("mat") as StandardMaterial3D
+		if snode == null or smat == null:
+			continue
+		var delay := float(se["delay"])
+		var su := clampf((age - delay) / maxf(dur - delay, 0.1), 0.0, 1.0)
+		var e := 1.0 - (1.0 - su) * (1.0 - su)
+		var spread: Vector2 = se["spread"]
+		snode.position = (se["base"] as Vector3) + Vector3(spread.x * e, float(se["rise"]) * e, spread.y * e)
+		var sc := lerpf(0.8, float(se["grow"]), e)
+		snode.scale = Vector3(sc, sc, 1.0)
+		smat.albedo_color.a = float(se["alpha"]) * minf(1.0, su * 6.0) * pow(1.0 - su, 1.3)
+
+
+func _build_shock_canister() -> Node3D:
+	var path := "res://assets/models/weapon_grenade_shock.glb"
+	if not ResourceLoader.exists(path):
+		return null
+	if not _grenade_scene_cache.has(path):
+		_grenade_scene_cache[path] = load(path)
+	var pk := _grenade_scene_cache[path] as PackedScene
+	if pk == null:
+		return null
+	var inst := pk.instantiate() as Node3D
+	if inst == null:
+		return null
+	var web := OS.has_feature("web")
+	for mn in inst.find_children("*", "MeshInstance3D", true, false):
+		var mi := mn as MeshInstance3D
+		mi.layers = 1
+		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF if web else GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+	var bb := _grenade_local_aabb("shock", inst)
+	var seat := Node3D.new()
+	seat.name = "ShockCanister"
+	if bb.size.y > 0.01:
+		# Stand it upright with its base flat on the floor and its axis over ground zero
+		var c := bb.get_center()
+		inst.position = Vector3(-c.x, -bb.position.y, -c.z)
+	seat.add_child(inst)
+	var bm := ShaderMaterial.new()
+	bm.shader = _get_shock_band_shader()
+	bm.set_shader_parameter("band_h", GRENADE_SHOCK_BAND_H)
+	bm.set_shader_parameter("glow", 1.5)
+	bm.set_shader_parameter("axis_dir", Vector3.UP)
+	for mn in inst.find_children("*", "MeshInstance3D", true, false):
+		(mn as MeshInstance3D).material_overlay = bm
+	seat.set_meta(&"band_mat", bm)
+	seat.set_meta(&"inst", inst)
+	seat.set_meta(&"top", bb.size.y if bb.size.y > 0.01 else 0.225)
+	return seat
+
+
+## Shock grenade active field: seated canister, EMP flash + plasma dome, organic floor corona, spatial arc loop
+## and live branched lightning into every zombie it holds (plus chain arcs between them).
+func _spawn_shock_field(fp: Vector3, warmup := false) -> void:
+	_ensure_grenade_fx_assets()
+	var web := OS.has_feature("web")
+	var rad := SHOCK_RADIUS
+	var root_n := Node3D.new()
+	root_n.name = "ShockField"
+	root_n.position = fp
+	var tip_h := 0.24
+	var band_mat: ShaderMaterial = null
+	var can_inst: Node3D = null
+	var can := _build_shock_canister()
+	if can != null:
+		can.rotation.y = randf() * TAU
+		root_n.add_child(can)
+		tip_h = float(can.get_meta(&"top", 0.225)) + 0.015
+		band_mat = can.get_meta(&"band_mat") as ShaderMaterial
+		can_inst = can.get_meta(&"inst") as Node3D
+	var light := OmniLight3D.new()
+	light.position = Vector3(0.0, tip_h + 0.25, 0.0)
+	light.light_color = Color(0.42, 0.84, 1.0)
+	light.light_energy = 16.0
+	light.omni_range = rad * 1.45
+	light.omni_attenuation = 1.2
+	light.shadow_enabled = false
+	light.light_cull_mask = 0xFFFFD
+	light.light_volumetric_fog_energy = 0.0
+	light.light_bake_mode = Light3D.BAKE_DISABLED
+	root_n.add_child(light)
+	var field_mat: ShaderMaterial = null
+	var fs := _get_electric_field_shader()
+	if fs != null:
+		var half := rad * 2.15 * 0.5
+		field_mat = ShaderMaterial.new()
+		field_mat.shader = fs
+		field_mat.set_shader_parameter("seed", randf_range(0.0, 100.0))
+		field_mat.set_shader_parameter("fade_alpha", 1.0)
+		field_mat.set_shader_parameter("pulse_strength", 1.6)
+		field_mat.set_shader_parameter("impact_ring", 0.0)
+		var clr := _wall_clearance(fp, half, 16)
+		var clip := PackedFloat32Array()
+		for v in clr:
+			clip.append(clampf((v + 0.08) / half, 0.05, 1.2))
+		field_mat.set_shader_parameter("clip_r", clip)
+		field_mat.set_shader_parameter("clip_on", 1.0)
+		var fmi := MeshInstance3D.new()
+		fmi.name = "ElectricField"
+		fmi.mesh = _floor_fx_mesh(fp, rad * 2.15, field_mat, 0.08)
+		fmi.material_override = field_mat
+		fmi.extra_cull_margin = 1.0
+		fmi.position.y = 0.025
+		fmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		root_n.add_child(fmi)
+	var dome_mat := ShaderMaterial.new()
+	dome_mat.shader = _get_shock_dome_shader()
+	dome_mat.set_shader_parameter("fade", 1.0)
+	var sph := SphereMesh.new()
+	sph.radius = 1.0
+	sph.height = 1.0
+	sph.is_hemisphere = true
+	sph.radial_segments = 20 if web else 32
+	sph.rings = 8 if web else 12
+	var dome := MeshInstance3D.new()
+	dome.name = "EmpDome"
+	dome.mesh = sph
+	dome.material_override = dome_mat
+	dome.scale = Vector3.ONE * 0.25
+	dome.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	root_n.add_child(dome)
+	var bolt_mesh := ImmediateMesh.new()
+	var bolt_mi := MeshInstance3D.new()
+	bolt_mi.name = "Lightning"
+	bolt_mi.mesh = bolt_mesh
+	bolt_mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	bolt_mi.top_level = true
+	root_n.add_child(bolt_mi)
+	var arc: AudioStreamPlayer3D = null
+	if _sfx_shock_arc != null:
+		var voices := 0
+		for hh: Dictionary in _hazards:
+			if is_instance_valid(hh.get("arc")):
+				voices += 1
+		if voices < (1 if web else 2):
+			if _sfx_shock_arc_loop == null:
+				_sfx_shock_arc_loop = _make_loop_stream(_sfx_shock_arc)
+			arc = AudioStreamPlayer3D.new()
+			arc.stream = _sfx_shock_arc_loop
+			arc.unit_size = 4.5
+			arc.max_distance = 30.0
+			arc.volume_db = -5.0
+			arc.pitch_scale = randf_range(0.96, 1.04)
+			arc.position = Vector3(0.0, tip_h, 0.0)
+			root_n.add_child(arc)
+	_fx_parent().add_child(root_n)
+	bolt_mi.global_transform = Transform3D.IDENTITY
+	if arc:
+		arc.play(randf_range(0.0, 1.5))
+	var tip := fp + Vector3(0.0, tip_h, 0.0)
+	for _k in range(12 if web else 34):
+		var d := Vector3(randf_range(-1.0, 1.0), randf_range(0.15, 1.1), randf_range(-1.0, 1.0)).normalized()
+		_spawn_gfx_part("spark_shock", tip, d * randf_range(3.5, 10.5), randf_range(0.35, 0.95), randf_range(0.7, 1.3), fp.y)
+	var h := {
+		"node": root_n,
+		"light": light,
+		"kind": "shock",
+		"pos": fp,
+		"radius": rad,
+		"age": 0.0,
+		"dur": SHOCK_DUR,
+		"tick": 0.0,
+		"fade": 1.0,
+		"emitter": tip,
+		"field_mat": field_mat,
+		"dome": dome,
+		"dome_mat": dome_mat,
+		"band_mat": band_mat,
+		"can_inst": can_inst,
+		"bolt_mesh": bolt_mesh,
+		"bolt_t": randf_range(0.06, 0.09),
+		"arc": arc,
+		"locked": [],
+		"chains": [],
+	}
+	_hazards.append(h)
+	if warmup:
+		return # loading-screen pipeline warm-up: materials only, nobody gets shocked
+	_shock_pulse(h)
+	_shock_refresh_bolts(h)
+
+
+func _update_shock_field(h: Dictionary, delta: float, age: float, fade: float) -> void:
+	var web := OS.has_feature("web")
+	var rad := float(h["radius"])
+	h["fade"] = fade
+	var u_ring := clampf(age / 0.32, 0.0, 1.0)
+	var crackle := 0.75 + 0.25 * randf()
+	var fm := h.get("field_mat") as ShaderMaterial
+	if fm:
+		fm.set_shader_parameter("impact_ring", 1.0 - (1.0 - u_ring) * (1.0 - u_ring))
+		fm.set_shader_parameter("fade_alpha", fade)
+		fm.set_shader_parameter("pulse_strength", (0.85 + 0.3 * crackle) * (1.0 + 1.4 * (1.0 - u_ring)))
+	var dome := h.get("dome") as MeshInstance3D
+	if dome != null:
+		dome.visible = age < 0.42
+		if dome.visible:
+			dome.scale = Vector3.ONE * lerpf(0.25, rad, 1.0 - pow(1.0 - u_ring, 2.4))
+			var dm := h.get("dome_mat") as ShaderMaterial
+			if dm:
+				dm.set_shader_parameter("fade", pow(1.0 - clampf(age / 0.42, 0.0, 1.0), 1.6))
+	var light := h.get("light") as OmniLight3D
+	if light != null:
+		if age < 0.12:
+			light.visible = true
+			light.light_energy = lerpf(16.0, 5.0, age / 0.12)
+		elif web:
+			# WebGL2 per-object light budget: only the detonation flash gets a dynamic light
+			light.visible = false
+		else:
+			light.light_energy = (3.0 + 2.6 * crackle * crackle) * fade
+	var bm := h.get("band_mat") as ShaderMaterial
+	var ci := h.get("can_inst") as Node3D
+	if bm and ci != null:
+		bm.set_shader_parameter("axis_origin", ci.global_position)
+		bm.set_shader_parameter("axis_dir", Vector3.UP)
+		bm.set_shader_parameter("glow", (1.1 + 1.6 * crackle) * maxf(fade, 0.15))
+		bm.set_shader_parameter("t_anim", age)
+	var arc := h.get("arc") as AudioStreamPlayer3D
+	if arc != null:
+		arc.volume_db = lerpf(-32.0, -5.0, fade)
+	h["bolt_t"] = float(h.get("bolt_t", 0.0)) - delta
+	if float(h["bolt_t"]) <= 0.0:
+		h["bolt_t"] = randf_range(0.06, 0.09)
+		_shock_refresh_bolts(h)
+	h["tick"] = float(h["tick"]) + delta
+	if float(h["tick"]) >= 0.30:
+		h["tick"] = 0.0
+		if fade > 0.05:
+			_shock_pulse(h)
+
+
+## Zombies the field holds (LOS inside the 7.2 m radius), plus up to 2 chain-lightning jumps per held zombie
+## onto fresh zombies within 3.2 m of it.
+func _shock_pulse(h: Dictionary) -> void:
+	var pos: Vector3 = h["pos"]
+	var rad := float(h["radius"])
+	var locked: Array = []
+	var taken := {}
+	var all: Array = ZombieAI._all_zombies.duplicate()
+	for z_raw in all:
+		if not is_instance_valid(z_raw):
+			continue
+		var z := z_raw as ZombieAI
+		if z == null or z.dead:
+			continue
+		if z.global_position.distance_to(pos) > rad or absf(z.global_position.y - pos.y) > 2.4:
+			continue
+		if not _has_aoe_los(pos, z.global_position):
+			continue
+		locked.append(z)
+		taken[z.get_instance_id()] = true
+		_zombie_apply_shock(z, 2.8, pos, false)
+	var chains: Array = []
+	var space := get_world_3d().direct_space_state
+	for zf_raw in locked:
+		if not is_instance_valid(zf_raw):
+			continue
+		var zf := zf_raw as ZombieAI
+		var a := _shock_anchor(zf)
+		var cnt := 0
+		for z_raw in all:
+			if cnt >= 2:
+				break
+			if not is_instance_valid(z_raw):
+				continue
+			var z2 := z_raw as ZombieAI
+			if z2 == null or z2.dead or taken.has(z2.get_instance_id()):
+				continue
+			if z2.global_position.distance_to(zf.global_position) > SHOCK_CHAIN_RADIUS:
+				continue
+			var b := _shock_anchor(z2)
+			if space:
+				var q := PhysicsRayQueryParameters3D.create(a, b, 1)
+				q.exclude = [get_rid()]
+				if not space.intersect_ray(q).is_empty():
+					continue
+			taken[z2.get_instance_id()] = true
+			chains.append([zf, z2])
+			_zombie_apply_shock(z2, 2.4, zf.global_position, true)
+			cnt += 1
+	h["locked"] = locked
+	h["chains"] = chains
+
+
+func _zombie_apply_shock(z: ZombieAI, dur: float, src: Vector3, chain: bool) -> void:
+	if z.get_method_argument_count(&"apply_shock") >= 3:
+		z.call(&"apply_shock", dur, src, chain)
+	else:
+		z.call(&"apply_shock", dur)
+
+
+func _shock_anchor(z: ZombieAI) -> Vector3:
+	if z.has_method("get_shock_anchor_pos"):
+		var v = z.call("get_shock_anchor_pos")
+		if v is Vector3:
+			return v
+	return z.global_position + Vector3(0.0, 1.1, 0.0)
+
+
+func _shock_refresh_bolts(h: Dictionary) -> void:
+	var mesh := h.get("bolt_mesh") as ImmediateMesh
+	if mesh == null:
+		return
+	var fade := float(h.get("fade", 1.0))
+	if fade <= 0.03 or camera == null:
+		mesh.clear_surfaces()
+		return
+	var web := OS.has_feature("web")
+	var pos: Vector3 = h["pos"]
+	var tip: Vector3 = h["emitter"]
+	var rad := float(h["radius"])
+	var space := get_world_3d().direct_space_state
+	var bolts: Array = []
+	var floor_y := pos.y + 0.03
+	# 1) Ambient strikes out to the field perimeter (stopped by walls, sparking where they hit)
+	var n_amb := randi_range(2, 3) if web else randi_range(4, 6)
+	n_amb = maxi(1, int(round(float(n_amb) * clampf(fade * 1.6, 0.0, 1.0))))
+	var spark_budget := 1 if web else 3
+	for _k in range(n_amb):
+		var ang := randf() * TAU
+		var d := rad * randf_range(0.45, 1.0) * lerpf(0.6, 1.0, fade)
+		var target := pos + Vector3(cos(ang) * d, 0.02, sin(ang) * d)
+		var struck := false
+		if space:
+			var q := PhysicsRayQueryParameters3D.create(tip, target, 1)
+			q.exclude = [get_rid()]
+			var hh := space.intersect_ray(q)
+			if not hh.is_empty():
+				target = hh["position"] as Vector3
+				struck = true
+		if not struck:
+			var fpp := _project_to_floor(target + Vector3(0.0, 0.6, 0.0))
+			if absf(fpp.y - pos.y) < 1.5:
+				target = fpp
+		_add_lightning_bolt(bolts, tip, target, 0.016, randf_range(0.55, 1.0), 1 if web else 2, d * 0.10, floor_y)
+		if spark_budget > 0 and randf() < 0.6:
+			spark_budget -= 1
+			for _s in range(2):
+				_spawn_gfx_part("spark_shock", target + Vector3(0.0, 0.03, 0.0), Vector3(randf_range(-1.6, 1.6), randf_range(0.8, 2.6), randf_range(-1.6, 1.6)), randf_range(0.15, 0.35), randf_range(0.6, 1.0), target.y)
+	# 2) Lock-on bolts into every held zombie
+	for zr in h.get("locked", []):
+		if not is_instance_valid(zr):
+			continue
+		var z := zr as ZombieAI
+		if z == null or z.dead:
+			continue
+		_add_lightning_bolt(bolts, tip, _shock_anchor(z), 0.024, randf_range(0.85, 1.0), 1, 0.25, floor_y)
+	# 3) Chain arcs zombie -> zombie
+	for pr in h.get("chains", []):
+		var pa: Array = pr
+		if pa.size() < 2 or not is_instance_valid(pa[0]) or not is_instance_valid(pa[1]):
+			continue
+		var za := pa[0] as ZombieAI
+		var zb := pa[1] as ZombieAI
+		if za == null or zb == null or zb.dead:
+			continue
+		_add_lightning_bolt(bolts, _shock_anchor(za), _shock_anchor(zb), 0.02, randf_range(0.7, 1.0), 1, 0.1, floor_y)
+	var k_fade := maxf(fade, 0.25)
+	for b: Dictionary in bolts:
+		b["a"] = float(b["a"]) * k_fade
+	_rebuild_lightning_bolts(mesh, camera.global_position, bolts)
+
+
+## Jagged lightning path: recursive midpoint displacement perpendicular to the strike axis, with an optional arch
+## and a floor clamp so ground strikes crawl over the floor instead of through it.
+static func _lightning_path(a: Vector3, b: Vector3, jag: float, levels: int, arch: float, floor_y: float) -> PackedVector3Array:
+	var pts := PackedVector3Array([a, b])
+	var seg_len := a.distance_to(b)
+	var axis := (b - a) / seg_len if seg_len > 0.0001 else Vector3.UP
+	var disp := seg_len * jag
+	for _l in range(levels):
+		var nxt := PackedVector3Array()
+		for k in range(pts.size() - 1):
+			var p0 := pts[k]
+			var p1 := pts[k + 1]
+			nxt.append(p0)
+			var off := Vector3(randf_range(-1.0, 1.0), randf_range(-1.0, 1.0), randf_range(-1.0, 1.0))
+			off -= axis * off.dot(axis)
+			nxt.append((p0 + p1) * 0.5 + off * disp)
+		nxt.append(pts[pts.size() - 1])
+		pts = nxt
+		disp *= 0.55
+	var n := pts.size()
+	for k in range(1, n - 1):
+		var p := pts[k]
+		p.y += sin(float(k) / float(n - 1) * PI) * arch
+		if p.y < floor_y:
+			p.y = floor_y
+		pts[k] = p
+	return pts
+
+
+static func _add_lightning_bolt(bolts: Array, a: Vector3, b: Vector3, w: float, inten: float, forks: int, arch: float, floor_y: float) -> void:
+	var dist := a.distance_to(b)
+	if dist < 0.05:
+		return
+	var levels := 5 if dist > 4.0 else (4 if dist > 1.2 else 3)
+	var pts := _lightning_path(a, b, 0.14, levels, arch, floor_y)
+	bolts.append({"pts": pts, "w": w, "a": inten})
+	var n := pts.size()
+	if n < 4:
+		return
+	for _f in range(forks):
+		if randf() > 0.65:
+			continue
+		var from := pts[randi_range(1, n - 3)]
+		var rem := b - from
+		var rl := rem.length()
+		if rl < 0.2:
+			continue
+		var dir := (rem / rl + Vector3(randf_range(-0.9, 0.9), randf_range(-0.4, 0.7), randf_range(-0.9, 0.9))).normalized()
+		var bpts := _lightning_path(from, from + dir * rl * randf_range(0.25, 0.5), 0.2, 3, 0.0, floor_y)
+		bolts.append({"pts": bpts, "w": w * 0.55, "a": inten * 0.65})
+
+
+static func _ensure_lightning_mat() -> StandardMaterial3D:
+	if _bolt_mat == null:
+		# Soft across-the-ribbon profile: transparent edges, hot centre line
+		var grad := Gradient.new()
+		grad.offsets = PackedFloat32Array([0.0, 0.5, 1.0])
+		grad.colors = PackedColorArray([Color(1.0, 1.0, 1.0, 0.0), Color(1.0, 1.0, 1.0, 1.0), Color(1.0, 1.0, 1.0, 0.0)])
+		var gt := GradientTexture2D.new()
+		gt.gradient = grad
+		gt.width = 64
+		gt.height = 4
+		gt.fill = GradientTexture2D.FILL_LINEAR
+		gt.fill_from = Vector2(0.0, 0.5)
+		gt.fill_to = Vector2(1.0, 0.5)
+		_bolt_mat = StandardMaterial3D.new()
+		_bolt_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		_bolt_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		_bolt_mat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+		_bolt_mat.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
+		_bolt_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+		_bolt_mat.vertex_color_use_as_albedo = true
+		_bolt_mat.disable_receive_shadows = true
+		_bolt_mat.disable_fog = true
+		_bolt_mat.albedo_texture = gt
+	return _bolt_mat
+
+
+## Camera-facing double-layer lightning ribbons (wide electric-cyan halo + thin white-hot core) into an ImmediateMesh.
+## `bolts`: [{ "pts": PackedVector3Array (world), "w": half-width m, "a": intensity 0..1 }].
+func _rebuild_lightning_bolts(mesh: ImmediateMesh, cam_pos: Vector3, bolts: Array) -> void:
+	mesh.clear_surfaces()
+	var any := false
+	for b: Dictionary in bolts:
+		if (b["pts"] as PackedVector3Array).size() >= 2:
+			any = true
+			break
+	if not any:
+		return
+	mesh.surface_begin(Mesh.PRIMITIVE_TRIANGLES, _ensure_lightning_mat())
+	for layer in range(2):
+		var halo := layer == 0
+		for b: Dictionary in bolts:
+			var pts: PackedVector3Array = b["pts"]
+			var n := pts.size()
+			if n < 2:
+				continue
+			var w := float(b["w"]) * (4.5 if halo else 1.0)
+			var inten := float(b["a"])
+			var col := Color(0.25, 0.70, 1.0, 0.32 * inten) if halo else Color(0.86, 0.96, 1.0, inten)
+			var prev_l := Vector3.ZERO
+			var prev_r := Vector3.ZERO
+			for k in range(n):
+				var p := pts[k]
+				var tng := pts[mini(k + 1, n - 1)] - pts[maxi(k - 1, 0)]
+				var side := tng.cross(cam_pos - p)
+				if side.length_squared() < 1e-10:
+					side = Vector3.UP.cross(tng)
+				if side.length_squared() < 1e-10:
+					side = Vector3.RIGHT
+				side = side.normalized() * w * (1.0 - 0.55 * float(k) / float(n - 1))
+				var l := p - side
+				var r := p + side
+				if k > 0:
+					mesh.surface_set_color(col)
+					mesh.surface_set_uv(Vector2(0.0, 0.5))
+					mesh.surface_add_vertex(prev_l)
+					mesh.surface_set_uv(Vector2(1.0, 0.5))
+					mesh.surface_add_vertex(prev_r)
+					mesh.surface_set_uv(Vector2(1.0, 0.5))
+					mesh.surface_add_vertex(r)
+					mesh.surface_set_uv(Vector2(0.0, 0.5))
+					mesh.surface_add_vertex(prev_l)
+					mesh.surface_set_uv(Vector2(1.0, 0.5))
+					mesh.surface_add_vertex(r)
+					mesh.surface_set_uv(Vector2(0.0, 0.5))
+					mesh.surface_add_vertex(l)
+				prev_l = l
+				prev_r = r
+	mesh.surface_end()
 
 
 func _ensure_fire_fx_assets() -> void:
@@ -9029,8 +10755,17 @@ func _ensure_fire_fx_assets() -> void:
 render_mode blend_mix, depth_draw_never, unshaded, shadows_disabled;
 uniform float fade_alpha = 1.0;
 uniform float seed = 0.0;
+uniform float snow_conform = 0.0;
+uniform float conform_lift = 0.07;
+#include "res://shaders/snow_height.gdshaderinc"
+void vertex(){
+	if (snow_conform > 0.5) {
+		vec3 wp = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+		VERTEX.y += snow_height_fast(wp.xz) + conform_lift - wp.y;
+	}
+}
 float h21(vec2 p){p=fract(p*vec2(127.1,311.7));p+=dot(p,p+34.5);return fract(p.x*p.y);}
-float vn(vec2 p){vec2 i=floor(p),f=fract(p);vec2 u=f*f*(3.0-2.0*f);return mix(mix(h21(i),h21(i+vec2(1,0)),u.x),mix(h21(i+vec2(0,1)),h21(i+vec2(1,1)),u.x),u.y);}
+float vn(vec2 p){vec2 i=floor(p);vec2 f=fract(p);vec2 u=f*f*(3.0-2.0*f);return mix(mix(h21(i),h21(i+vec2(1,0)),u.x),mix(h21(i+vec2(0,1)),h21(i+vec2(1,1)),u.x),u.y);}
 void fragment(){
 	vec2 p=(UV-0.5)*2.0;
 	float r=length(p);
@@ -9207,9 +10942,17 @@ func _update_flame_embers(delta: float) -> void:
 		i -= 1
 
 
-func _spawn_hazard_pool(kind: String, pos: Vector3, dur: float, radius: float, from_flamer := false) -> void:
+func _spawn_hazard_pool(kind: String, pos: Vector3, dur: float, radius: float, from_flamer := false, satellite := false) -> void:
+	if kind == "shock":
+		_spawn_shock_field(pos)
+		return
 	_ensure_fire_fx_assets()
 	var is_web := OS.has_feature("web")
+	# Big grenade pools: measure free floor around the centre so flames and the char decal stay on this side of walls
+	var clip_walls := kind == "fire" and not from_flamer
+	var clear_rays := PackedFloat32Array()
+	if clip_walls:
+		clear_rays = _wall_clearance(pos, radius, 8)
 	if from_flamer:
 		# Keep the clinging napalm trail bounded: retire the oldest flamethrower pools gracefully (fade, never pop)
 		var flamer_cap := 3 if is_web else 6
@@ -9225,7 +10968,7 @@ func _spawn_hazard_pool(kind: String, pos: Vector3, dur: float, radius: float, f
 	root_n.position = pos + Vector3(0.0, 0.02, 0.0)
 	var light: OmniLight3D = null
 	# Skip dynamic hazard OmniLights on WebGL2 so overlapping flame pools never exceed 8-light per-object budget!
-	if not is_web or kind == "frag_flash":
+	if (not is_web or kind == "frag_flash") and not satellite:
 		light = OmniLight3D.new()
 		light.position = Vector3(0.0, 0.72, 0.0)
 		light.shadow_enabled = false
@@ -9246,6 +10989,7 @@ func _spawn_hazard_pool(kind: String, pos: Vector3, dur: float, radius: float, f
 	var fire_mats: Array[ShaderMaterial] = []
 	var fire_nodes: Array[MeshInstance3D] = []
 	var fire_base_hs: Array[float] = []
+	var fire_seat_ys: Array[float] = []
 	var smoke_entries: Array[Dictionary] = []
 	var char_mat: ShaderMaterial = null
 
@@ -9253,14 +10997,16 @@ func _spawn_hazard_pool(kind: String, pos: Vector3, dur: float, radius: float, f
 		# Organic feathered-edge scorched soot & glowing ember char stain on the floor (ZERO circular cylinder primitives!)
 		if _char_shader != null:
 			var char_mi := MeshInstance3D.new()
-			var pm := PlaneMesh.new()
-			pm.size = Vector2(radius * 1.65, radius * 1.65)
+			var char_sz := radius * 1.65
+			if clip_walls:
+				char_sz = clampf(2.0 * (_min_of(clear_rays, radius) + 0.35), 1.2, char_sz)
 			char_mat = ShaderMaterial.new()
 			char_mat.shader = _char_shader
 			char_mat.set_shader_parameter("fade_alpha", 1.0)
 			char_mat.set_shader_parameter("seed", randf_range(0.0, 50.0))
-			pm.material = char_mat
-			char_mi.mesh = pm
+			char_mi.mesh = _floor_fx_mesh(root_n.position, char_sz, char_mat, 0.06)
+			char_mi.material_override = char_mat
+			char_mi.extra_cull_margin = 1.0
 			char_mi.position.y = 0.012
 			char_mi.layers = 1
 			char_mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
@@ -9271,6 +11017,12 @@ func _spawn_hazard_pool(kind: String, pos: Vector3, dur: float, radius: float, f
 			var r_sc := clampf(radius / 3.0, 0.58, 1.32)
 			var plume_cnt := (4 if is_web else 7) if from_flamer else (6 if is_web else 11)
 			var core_cnt := 2 if from_flamer else 4
+			if satellite:
+				plume_cnt = 3 if is_web else 7
+				core_cnt = 2
+			elif not from_flamer:
+				# A full Molotov spread (5.4 m) needs proportionally more tongues to read as one blaze
+				plume_cnt = int(round(float(plume_cnt) * clampf(radius / 3.6, 1.0, 1.45) * (1.0 if is_web else 1.4)))
 			for fi in range(plume_cnt):
 				var sm := ShaderMaterial.new()
 				sm.shader = _fire_shader
@@ -9298,8 +11050,18 @@ func _spawn_hazard_pool(kind: String, pos: Vector3, dur: float, radius: float, f
 				var fmi := MeshInstance3D.new()
 				fmi.mesh = qm
 				var ang := float(fi) * 2.39996 + randf_range(-0.30, 0.30)
-				var dist := (randf_range(0.0, 0.18) if is_core else randf_range(0.20, 0.50)) * radius
-				fmi.position = Vector3(cos(ang) * dist, ph * 0.44, sin(ang) * dist)
+				var rim_max := 0.66 if (radius > 4.0 and not from_flamer) else 0.50
+				var dist := (randf_range(0.0, 0.18) if is_core else randf_range(0.20, rim_max)) * radius
+				if clip_walls and clear_rays.size() == 8:
+					# Pull the tongue in so its quad never crosses the nearest wall in that direction
+					var ai := int(round(fposmod(ang, TAU) / TAU * 8.0)) % 8
+					var lim := minf(clear_rays[ai], minf(clear_rays[(ai + 1) % 8], clear_rays[(ai + 7) % 8]))
+					dist = clampf(minf(dist, lim - pw * 0.5 - 0.1), 0.0, dist)
+				var seat_off := Vector3(cos(ang) * dist, 0.0, sin(ang) * dist)
+				# Seat each tongue on the real surface (snow drifts and ruts) so none floats or sinks out of sight
+				var seat_y := _floor_fx_local_y(root_n.position, seat_off)
+				fmi.position = seat_off + Vector3(0.0, ph * 0.44 + seat_y, 0.0)
+				fire_seat_ys.append(seat_y)
 				fmi.layers = 1
 				fmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 				root_n.add_child(fmi)
@@ -9310,6 +11072,8 @@ func _spawn_hazard_pool(kind: String, pos: Vector3, dur: float, radius: float, f
 		# Rising dark oily soot smoke wisps curling above the gasoline fire
 		if _smoke_wisp_tex != null:
 			var smoke_cnt := (1 if is_web else 2) if from_flamer else (2 if is_web else 4)
+			if satellite:
+				smoke_cnt = 0 if is_web else 1
 			for si in range(smoke_cnt):
 				var smat := StandardMaterial3D.new()
 				smat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
@@ -9369,23 +11133,10 @@ func _spawn_hazard_pool(kind: String, pos: Vector3, dur: float, radius: float, f
 				root_n.add_child(bmi)
 				fire_mats.append(sm)
 				fire_nodes.append(bmi)
-	elif kind == "shock":
-		var disc := MeshInstance3D.new()
-		var cm := CylinderMesh.new()
-		cm.top_radius = radius * 0.78; cm.bottom_radius = radius * 0.85; cm.height = 0.025; cm.radial_segments = 20
-		var mat := StandardMaterial3D.new()
-		mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-		mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-		mat.albedo_color = Color(0.20, 0.78, 1.0, 0.28)
-		cm.material = mat
-		disc.mesh = cm
-		disc.layers = 1
-		disc.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		root_n.add_child(disc)
 
 	# Spatial gasoline crackle & roar on burning pools (bounded voice count so many pools never stack into mud)
 	var crackle: AudioStreamPlayer3D = null
-	if kind == "fire" and _sfx_fire_crackle != null:
+	if kind == "fire" and _sfx_fire_crackle != null and not satellite:
 		var voices := 0
 		for hh: Dictionary in _hazards:
 			if is_instance_valid(hh.get("crackle")):
@@ -9418,10 +11169,12 @@ func _spawn_hazard_pool(kind: String, pos: Vector3, dur: float, radius: float, f
 		"fire_mats": fire_mats,
 		"fire_nodes": fire_nodes,
 		"fire_base_hs": fire_base_hs,
+		"fire_seat_ys": fire_seat_ys,
 		"smoke": smoke_entries,
 		"char_mat": char_mat,
 		"crackle": crackle,
 		"from_flamer": from_flamer,
+		"satellite": satellite,
 	})
 
 
@@ -9431,25 +11184,40 @@ func _update_hazards(delta: float) -> void:
 	var i := _hazards.size() - 1
 	while i >= 0:
 		var h: Dictionary = _hazards[i]
-		var node: Node3D = h["node"]
+		var nv = h.get("node")
 		h["age"] = float(h["age"]) + delta
 		var dur: float = float(h["dur"])
-		if not is_instance_valid(node) or float(h["age"]) >= dur:
-			if is_instance_valid(node):
-				node.queue_free()
+		if not is_instance_valid(nv) or float(h["age"]) >= dur:
+			if is_instance_valid(nv):
+				(nv as Node).queue_free()
 			_hazards.remove_at(i)
 			i -= 1
 			continue
 		var age_f: float = float(h["age"])
 		var fade := clampf(1.0 - maxf(0.0, (age_f - dur * 0.7) / maxf(dur * 0.3, 0.05)), 0.0, 1.0)
-		var light: OmniLight3D = h["light"]
 		var kind := str(h["kind"])
-		if is_instance_valid(light):
-			var flicker := 0.82 + 0.30 * sin(age_f * (38.0 if kind == "shock" else 21.0)) + 0.14 * sin(age_f * 37.0)
-			light.light_energy = (12.0 if kind == "frag_flash" else 4.8) * fade * flicker
+		var lv = h.get("light")
+		var light: OmniLight3D = lv as OmniLight3D if is_instance_valid(lv) else null
+		if kind == "frag_blast":
+			_update_frag_blast(h, delta, age_f)
+		elif kind == "shock":
+			_update_shock_field(h, delta, age_f, fade)
+		elif kind == "crater":
+			var cm := h.get("char_mat") as ShaderMaterial
+			if cm:
+				cm.set_shader_parameter("fade_alpha", 1.0 - smoothstep(dur * 0.45, dur, age_f))
+		elif kind == "flash":
+			if light != null:
+				var uf := clampf(age_f / dur, 0.0, 1.0)
+				light.light_energy = float(h.get("peak", 8.0)) * (1.0 - uf) * (1.0 - uf)
+		else:
+			if light != null:
+				var flicker := 0.82 + 0.30 * sin(age_f * 21.0) + 0.14 * sin(age_f * 37.0)
+				light.light_energy = (12.0 if kind == "frag_flash" else 4.8) * fade * flicker
 		var fmats: Array = h.get("fire_mats", [])
 		var fnodes: Array = h.get("fire_nodes", [])
 		var fbhs: Array = h.get("fire_base_hs", [])
+		var fsys: Array = h.get("fire_seat_ys", [])
 		if kind == "fire":
 			var rise_in := clampf(age_f / 0.18, 0.15, 1.0)
 			var h_sc := rise_in * lerpf(0.32, 1.0, fade)
@@ -9463,7 +11231,7 @@ func _update_hazards(delta: float) -> void:
 				if is_instance_valid(fn):
 					fn.scale = Vector3(lerpf(0.68, 1.0, fade), h_sc, 1.0)
 					if fi < fbhs.size():
-						fn.position.y = float(fbhs[fi]) * 0.44 * h_sc
+						fn.position.y = float(fbhs[fi]) * 0.44 * h_sc + (float(fsys[fi]) if fi < fsys.size() else 0.0)
 			var cmat := h.get("char_mat") as ShaderMaterial
 			if cmat:
 				cmat.set_shader_parameter("fade_alpha", fade)
@@ -9474,7 +11242,8 @@ func _update_hazards(delta: float) -> void:
 			h["ember_t"] = float(h.get("ember_t", 0.0)) - delta
 			if float(h["ember_t"]) <= 0.0 and fade > 0.2:
 				var web_e := OS.has_feature("web")
-				h["ember_t"] = randf_range(0.20, 0.34) if web_e else randf_range(0.07, 0.15)
+				var sat_k := 2.0 if bool(h.get("satellite", false)) else 1.0
+				h["ember_t"] = (randf_range(0.20, 0.34) if web_e else randf_range(0.07, 0.15)) * sat_k
 				var er := float(h["radius"]) * 0.42
 				var ep: Vector3 = (h["pos"] as Vector3) + Vector3(randf_range(-er, er), randf_range(0.20, 0.75), randf_range(-er, er))
 				var ev := Vector3(randf_range(-0.45, 0.45), randf_range(0.9, 2.1), randf_range(-0.45, 0.45))
@@ -9509,22 +11278,21 @@ func _update_hazards(delta: float) -> void:
 					var ex := lerpf(0.45, 2.35, sqrt(u)) * blast_r
 					fn.scale = Vector3(ex, ex, 1.0)
 					fn.position.y += delta * 1.6
-		if kind == "fire" or kind == "shock":
+		if kind == "fire":
 			h["tick"] = float(h["tick"]) + delta
 			if float(h["tick"]) >= 0.30:
 				h["tick"] = 0.0
 				var pos: Vector3 = h["pos"]
 				var rad: float = float(h["radius"])
 				for z_raw in ZombieAI._all_zombies.duplicate():
+					if not is_instance_valid(z_raw):
+						continue
 					var z := z_raw as ZombieAI
-					if not is_instance_valid(z) or z.dead:
+					if z == null or z.dead:
 						continue
 					if z.global_position.distance_to(pos) <= rad and absf(z.global_position.y - pos.y) <= 2.4 and _has_aoe_los(pos, z.global_position):
-						if kind == "fire":
-							z.apply_burn(3.5, 32.0)
-						else:
-							z.apply_shock(2.2)
-				if kind == "fire" and not dead and global_position.distance_to(pos) <= rad * 0.82 and absf(global_position.y - pos.y) <= 1.8:
+						z.apply_burn(3.5, 32.0)
+				if not dead and global_position.distance_to(pos) <= rad * 0.82 and absf(global_position.y - pos.y) <= 1.8:
 					take_damage(10.0, pos)
 		i -= 1
 
@@ -10425,6 +12193,17 @@ func heal_full(reset_unlocks: bool = false) -> void:
 		if is_instance_valid(h.get("node")):
 			(h["node"] as Node).queue_free()
 	_hazards.clear()
+	for gp: Dictionary in _gfx_parts:
+		if is_instance_valid(gp.get("node")):
+			(gp["node"] as Node).queue_free()
+	_gfx_parts.clear()
+	_streaks.clear()
+	if _streak_mesh:
+		_streak_mesh.clear_surfaces()
+	for sn in _grenade_sfx_nodes:
+		if is_instance_valid(sn):
+			sn.queue_free()
+	_grenade_sfx_nodes.clear()
 	for r: Dictionary in _rockets:
 		if is_instance_valid(r.get("node")):
 			(r["node"] as Node).queue_free()

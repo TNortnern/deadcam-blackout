@@ -2,7 +2,7 @@ shader_type spatial;
 render_mode blend_mix, depth_draw_opaque, cull_back, specular_schlick_ggx;
 // Hyperreal winter courtyard ground: real scanned snow/boot-tracks + height-blended frozen gravel mud,
 // synchronized wall/fence snowbanks, analytical recessed bootprints, shadowed HDR crystal glints & snow SSS.
-// NOTE: snow_height_fast() MUST stay 1:1 synchronized with WorldBuilder._snow_height_at()!
+// NOTE: snow_height_fast() lives in snow_height.gdshaderinc; WorldBuilder._snow_height_at() approximates it on the CPU.
 
 uniform sampler2D snow_albedo : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
 uniform sampler2D snow_normal : hint_normal, filter_linear_mipmap_anisotropic, repeat_enable;
@@ -58,20 +58,8 @@ vec3 unpack_nrm(vec3 c) {
 	return vec3(xy, sqrt(max(1.0 - dot(xy, xy), 0.01)));
 }
 
-// Fast pure-ALU snowdrift + wall snowbank height (1:1 synchronized with WorldBuilder._snow_height_at)
-float snow_height_fast(vec2 ground) {
-	float edge = smoothstep(1.5, 5.2, abs(ground.x + 1.4 * sin(ground.y * 0.14)));
-	float drift = vnoise(ground * 0.36) * (0.18 + 0.50 * edge);
-	float track_x = ground.x + sin(ground.y * 0.29) * 0.67;
-	float rut_d = abs(track_x) - 0.72;
-	float rut = exp(-6.5 * rut_d * rut_d);
-	float in_yard = smoothstep(-27.8, -28.8, ground.y);
-	float wall_bank = in_yard * smoothstep(2.1, 3.8, abs(ground.x)) * exp(-abs(-28.4 - ground.y) * 0.75) * 0.34;
-	float fb_u = (abs(ground.x) - 8.4) / 1.45;
-	float fence_bank = in_yard * exp(-fb_u * fb_u) * 0.22;
-	float cabin_bank = smoothstep(-51.5, -53.4, ground.y) * smoothstep(1.6, 3.4, abs(ground.x)) * 0.28;
-	return drift - 0.11 * rut + 0.06 * sin(ground.x * 1.4 + ground.y * 0.9) + wall_bank + fence_bank + cabin_bank;
-}
+// Snowdrift + wall snowbank height lives in the shared include so floor FX sheets displace with identical float32 math
+#include "res://shaders/snow_height.gdshaderinc"
 
 // Sparse organic compressed bootprints along central trodden path (only abs(x) < 2.2)
 vec2 eval_bootprint(vec2 xz) {

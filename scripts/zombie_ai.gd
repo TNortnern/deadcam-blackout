@@ -40,6 +40,42 @@ var burn_dps: float = 26.0
 var _burn_tick: float = 0.0
 var shock_timer: float = 0.0
 var _shock_tick: float = 0.0
+# --- Electrocution (Shock Grenade / electric traps): authored convulsion layer, body arcs and death finisher ---
+var _shock_source: Vector3 = Vector3.INF # world position the current bolt came from (INF = unknown)
+var _shock_is_chain: bool = false # arrived as a chain-jump from another body (softer jolt)
+var _shock_peak: float = 0.0 # 0..1 bolt-strike jolt, snaps to 1 on a full strike and decays over ~0.6 s
+var _shock_accum: float = 0.0 # cumulative seconds of exposure (Exploder sac overload), bleeds off slowly once clear
+var _shock_dur: float = 0.0 # length of the current exposure window (drives the 0.08x -> 0.22x drift recovery)
+var _shock_blend: float = 0.0 # 0..1 smoothed weight of the electrocution pose layer
+var _shock_kneel: float = 0.0 # Runner: momentum skid onto one knee
+var _shock_skid_t: float = 0.0
+var _shock_clock: float = 0.0 # deterministic convulsion clock (frozen by set_shock_preview for contact sheets)
+var _shock_age: float = 99.0 # seconds since the last full bolt strike
+var _shock_sfx_cd: float = 0.0
+var _corpse_shock_timer: float = 0.0 # residual galvanic twitching on a ragdoll that died electrocuted
+var _corpse_twitch_t: float = 0.0
+var _shock_fx_mi: MeshInstance3D = null
+var _shock_fx_mesh: ImmediateMesh = null
+var _shock_fx_on: bool = false
+var _shock_fx_intensity: float = 0.0
+var _shock_arc_t: float = 0.0
+var _shock_spark_t: float = 0.0
+var _shock_smoke_t: float = 0.0
+var _shock_mist_t: float = 0.0
+var _shock_strobe_hz: float = 45.0
+var _shock_last_draw_frame: int = -100
+var _shock_rng: RandomNumberGenerator = null
+var _shock_nodes: Array[Dictionary] = [] # arc endpoints: {"bone": int, "local": Vector3 (bone space), "part": Node3D?}
+var _shock_pairs: Array[Vector3i] = [] # (node a, node b, 1 = kit hotspot pair)
+var _shock_arcs: Array[Dictionary] = [] # live jagged arcs (random shape re-rolled every 0.06-0.09 s)
+var _shock_sac_base: Dictionary = {} # Exploder kit sac -> [rest Transform3D, local AABB centre]
+static var _shock_arc_mat: StandardMaterial3D = null
+static var _sfx_electrocute: AudioStream = null
+static var _electrocute_loaded: bool = false
+static var _shock_spark_global_msec: int = 0 # crowd budgets for the shared pooled spark / mist emitters
+static var _shock_mist_global_msec: int = 0
+static var _shock_sfx_window_msec: int = 0
+static var _shock_sfx_window_count: int = 0
 var bleed_timer: float = 0.0
 var bleed_dps: float = 20.0
 var _bleed_tick: float = 0.0
@@ -414,9 +450,223 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 	var _spring_rot: Dictionary = {} # bone_idx -> Vector3
 	var _spring_vel: Dictionary = {} # bone_idx -> Vector3
 
+	# Electrocution pose layer (character-space rotations added on top of every other layer)
+	var sh_spine := Vector3.ZERO
+	var sh_neck := Vector3.ZERO
+	var sh_head := Vector3.ZERO
+	var sh_sh_l := Vector3.ZERO
+	var sh_sh_r := Vector3.ZERO
+	var sh_arm_l := Vector3.ZERO
+	var sh_arm_r := Vector3.ZERO
+	var sh_fore_l := Vector3.ZERO
+	var sh_fore_r := Vector3.ZERO
+	var sh_ul := Vector3.ZERO
+	var sh_ur := Vector3.ZERO
+	var sh_ll := Vector3.ZERO
+	var sh_lr := Vector3.ZERO
+	var sh_drop: float = 0.0 # pelvis drop, fraction of leg length
+
 	func setup(owner_z: ZombieAI) -> void:
 		zombie = owner_z
 		_bones_ready = true
+
+	static func _tr(t: float, hz: float, ph: float) -> float:
+		# Two incommensurate sines: an irregular, never-looping electrical tremor in -1..1
+		return sin((t * hz + ph) * TAU) * 0.62 + sin((t * hz * 1.618 + ph * 2.3) * TAU) * 0.38
+
+	static func _jolt(t: float, hz: float, ph: float) -> float:
+		# Soft square wave: muscle groups slamming between their locked extremes
+		return clampf(sin((t * hz + ph) * TAU) * 3.0, -1.0, 1.0)
+
+	static func _mir(v: Vector3) -> Vector3:
+		# Mirror a right-side limb rotation onto the left side
+		return Vector3(v.x, -v.y, -v.z)
+
+	func _clear_shock_layer() -> void:
+		sh_spine = Vector3.ZERO
+		sh_neck = Vector3.ZERO
+		sh_head = Vector3.ZERO
+		sh_sh_l = Vector3.ZERO
+		sh_sh_r = Vector3.ZERO
+		sh_arm_l = Vector3.ZERO
+		sh_arm_r = Vector3.ZERO
+		sh_fore_l = Vector3.ZERO
+		sh_fore_r = Vector3.ZERO
+		sh_ul = Vector3.ZERO
+		sh_ur = Vector3.ZERO
+		sh_ll = Vector3.ZERO
+		sh_lr = Vector3.ZERO
+		sh_drop = 0.0
+
+	## Authored per-variant electrocution poses. `b` holds the locked silhouette, `amp` drives the tremor
+	## (violent on the bolt strike, a steady buzz afterwards). Driven by zombie._shock_clock so a frozen
+	## clock (set_shock_preview) yields a crisp, repeatable mid-convulsion frame for contact sheets.
+	func _compose_shock(z: ZombieAI) -> void:
+		_clear_shock_layer()
+		var b := z._shock_blend
+		if b <= 0.002:
+			return
+		var t := z._shock_clock
+		var pk := z._shock_peak
+		var amp := b * (0.55 + 0.45 * pk)
+		var jolt := pk * pk * b
+		if z.is_crawler:
+			# Belly-flat floor seizure: neck and upper back arch off the ground, arms locked splayed and twitching
+			var f := 24.0
+			sh_spine = Vector3(-0.42 * b - 0.18 * jolt + _tr(t, f, 0.1) * 0.07 * amp, _tr(t, 9.0, 0.4) * 0.10 * amp, 0.0)
+			sh_head = Vector3(-0.55 * b + _tr(t, f, 0.7) * 0.12 * amp, _jolt(t, 7.5, 0.2) * 0.22 * amp, 0.0)
+			sh_arm_r = Vector3(0.35 * b + _tr(t, f, 0.3) * 0.16 * amp, -0.95 * b, 0.55 * b + _tr(t, 19.0, 0.9) * 0.14 * amp)
+			sh_arm_l = Vector3(0.35 * b + _tr(t, f, 0.6) * 0.16 * amp, 0.95 * b, -0.55 * b - _tr(t, 19.0, 0.2) * 0.14 * amp)
+			sh_fore_r = Vector3(-0.20 * b + _tr(t, 27.0, 0.5) * 0.14 * amp, 0.0, 0.0)
+			sh_fore_l = Vector3(-0.20 * b + _tr(t, 27.0, 0.8) * 0.14 * amp, 0.0, 0.0)
+			sh_ll = Vector3(_tr(t, 21.0, 0.3) * 0.12 * amp, 0.0, 0.0)
+			sh_lr = Vector3(_tr(t, 21.0, 0.75) * 0.12 * amp, 0.0, 0.0)
+			return
+		if z.is_boss:
+			# Warden: resists the knee drop, rears back with a roaring open-arm voltage flinch
+			var fb := 14.0
+			sh_spine = Vector3(-0.40 * b - 0.20 * jolt + _tr(t, fb, 0.0) * 0.05 * amp, _tr(t, 5.0, 0.3) * 0.06 * amp, 0.0)
+			sh_head = Vector3(-0.48 * b + _tr(t, fb * 1.4, 0.5) * 0.07 * amp, _jolt(t, 6.0, 0.1) * 0.10 * amp, 0.0)
+			sh_sh_r = Vector3(0.0, 0.0, 0.18 * b)
+			sh_sh_l = Vector3(0.0, 0.0, -0.18 * b)
+			sh_arm_r = Vector3(0.20 * b + _tr(t, fb, 0.2) * 0.08 * amp, -0.95 * b, 0.60 * b + _tr(t, fb, 0.6) * 0.10 * amp)
+			sh_arm_l = Vector3(0.20 * b + _tr(t, fb, 0.7) * 0.08 * amp, 0.95 * b, -0.60 * b - _tr(t, fb, 0.1) * 0.10 * amp)
+			sh_fore_r = Vector3(-0.55 * b + _tr(t, fb * 1.3, 0.4) * 0.10 * amp, 0.0, 0.0)
+			sh_fore_l = Vector3(-0.55 * b + _tr(t, fb * 1.3, 0.9) * 0.10 * amp, 0.0, 0.0)
+			sh_ll = Vector3(0.10 * b + _tr(t, fb, 0.35) * 0.05 * amp, 0.0, 0.0)
+			sh_lr = Vector3(0.10 * b + _tr(t, fb, 0.85) * 0.05 * amp, 0.0, 0.0)
+			return
+		match z.variant:
+			Variant.TACTICAL_SOLDIER:
+				# Rigid tetanic arch: spine snapped back, shoulders hiked and locked, elbows clamped to the ribs,
+				# head thrown back with a crisp 22 Hz jaw/neck tremor, stiff trembling knees
+				var f := 22.0
+				sh_spine = Vector3(-0.28 * b - 0.12 * jolt + _tr(t, f, 0.0) * 0.035 * amp, 0.0, 0.0)
+				sh_neck = Vector3(-0.10 * b + _tr(t, f, 0.3) * 0.04 * amp, 0.0, 0.0)
+				sh_head = Vector3(-0.32 * b + _tr(t, f, 0.6) * 0.08 * amp, _tr(t, f * 0.93, 0.2) * 0.07 * amp, 0.0)
+				sh_sh_r = Vector3(0.0, 0.0, 0.30 * b)
+				sh_sh_l = Vector3(0.0, 0.0, -0.30 * b)
+				sh_arm_r = Vector3(-0.42 * b + _tr(t, f, 0.15) * 0.05 * amp, 0.38 * b, -0.22 * b)
+				sh_arm_l = Vector3(-0.42 * b + _tr(t, f, 0.65) * 0.05 * amp, -0.38 * b, 0.22 * b)
+				sh_fore_r = Vector3(-1.35 * b + _tr(t, f, 0.8) * 0.10 * amp, 0.0, 0.0)
+				sh_fore_l = Vector3(-1.35 * b + _tr(t, f, 0.4) * 0.10 * amp, 0.0, 0.0)
+				sh_ll = Vector3(-0.04 * b + _tr(t, f, 0.1) * 0.07 * amp, 0.0, 0.0)
+				sh_lr = Vector3(-0.04 * b + _tr(t, f, 0.55) * 0.07 * amp, 0.0, 0.0)
+			Variant.ASYLUM_PATIENT:
+				# Hunched convulsive curl: spine folded and twisted, arms clamped across the ribs, head whipping
+				var f := 17.0
+				sh_spine = Vector3(0.48 * b + 0.15 * jolt + _tr(t, f, 0.0) * 0.06 * amp, 0.26 * b + _tr(t, 6.0, 0.3) * 0.10 * amp, 0.16 * b)
+				sh_head = Vector3(0.18 * b + _tr(t, f, 0.4) * 0.10 * amp, _jolt(t, 4.3, 0.1) * 0.42 * amp + _tr(t, 13.0, 0.7) * 0.12 * amp, _tr(t, 9.0, 0.5) * 0.10 * amp)
+				sh_arm_r = Vector3(-0.60 * b + _tr(t, f, 0.2) * 0.10 * amp, 0.95 * b, -0.05 * b)
+				sh_arm_l = Vector3(-0.72 * b + _tr(t, f, 0.6) * 0.10 * amp, -0.88 * b, 0.08 * b)
+				sh_fore_r = Vector3(-1.55 * b + _tr(t, f * 1.2, 0.3) * 0.12 * amp, 0.0, 0.0)
+				sh_fore_l = Vector3(-1.45 * b + _tr(t, f * 1.2, 0.8) * 0.12 * amp, 0.0, 0.0)
+				sh_ul = Vector3(-0.12 * b, 0.0, 0.0)
+				sh_ur = Vector3(-0.12 * b, 0.0, 0.0)
+				sh_ll = Vector3(0.25 * b + _tr(t, f, 0.25) * 0.06 * amp, 0.0, 0.0)
+				sh_lr = Vector3(0.25 * b + _tr(t, f, 0.75) * 0.06 * amp, 0.0, 0.0)
+			Variant.RUNNER:
+				# Hyper-fast 26 Hz full-body seizure, hooked hands splayed out (the skid-kneel comes from _shock_kneel)
+				var f := 26.0
+				sh_spine = Vector3(0.10 * b + _tr(t, f, 0.0) * 0.08 * amp, _tr(t, f * 0.5, 0.3) * 0.10 * amp, _tr(t, 11.0, 0.6) * 0.06 * amp)
+				sh_head = Vector3(-0.15 * b + _tr(t, f, 0.5) * 0.14 * amp, _tr(t, f * 0.8, 0.1) * 0.16 * amp, 0.0)
+				sh_arm_r = Vector3(0.10 * b + _tr(t, f, 0.2) * 0.18 * amp, -0.80 * b + _tr(t, f, 0.45) * 0.12 * amp, 0.70 * b + _tr(t, f, 0.7) * 0.15 * amp)
+				sh_arm_l = Vector3(0.10 * b + _tr(t, f, 0.9) * 0.18 * amp, 0.80 * b - _tr(t, f, 0.15) * 0.12 * amp, -0.70 * b - _tr(t, f, 0.35) * 0.15 * amp)
+				sh_fore_r = Vector3(-0.95 * b + _tr(t, f, 0.9) * 0.20 * amp, 0.0, 0.0)
+				sh_fore_l = Vector3(-0.95 * b + _tr(t, f, 0.3) * 0.20 * amp, 0.0, 0.0)
+				sh_ul = Vector3(_tr(t, f, 0.2) * 0.10 * amp, 0.0, 0.0)
+				sh_ur = Vector3(_tr(t, f, 0.6) * 0.10 * amp, 0.0, 0.0)
+				sh_ll = Vector3(0.12 * b + _tr(t, f, 0.4) * 0.12 * amp, 0.0, 0.0)
+				sh_lr = Vector3(0.12 * b + _tr(t, f, 0.85) * 0.12 * amp, 0.0, 0.0)
+			Variant.BRUISER:
+				# Heavy wide-braced fight-through: hunkered low, arms locked rigid outward against the current,
+				# head and neck slammed side to side by heavy low-frequency jolts
+				var f := 11.0
+				var slam := _jolt(t, f * 0.5, 0.0)
+				sh_spine = Vector3(0.16 * b + _tr(t, f, 0.0) * 0.04 * amp, _jolt(t, 2.6, 0.2) * 0.08 * amp, 0.0)
+				sh_neck = Vector3(0.0, slam * 0.12 * amp, 0.0)
+				sh_head = Vector3(0.08 * b, slam * 0.30 * amp + _tr(t, f, 0.3) * 0.05 * amp, slam * 0.10 * amp)
+				sh_sh_r = Vector3(0.0, 0.0, 0.12 * b)
+				sh_sh_l = Vector3(0.0, 0.0, -0.12 * b)
+				sh_arm_r = Vector3(-0.10 * b, -0.30 * b, 0.95 * b + _tr(t, f, 0.4) * 0.06 * amp)
+				sh_arm_l = Vector3(-0.10 * b, 0.30 * b, -0.95 * b - _tr(t, f, 0.9) * 0.06 * amp)
+				sh_fore_r = Vector3(-0.18 * b + _tr(t, f * 1.5, 0.2) * 0.05 * amp, 0.0, 0.0)
+				sh_fore_l = Vector3(-0.18 * b + _tr(t, f * 1.5, 0.7) * 0.05 * amp, 0.0, 0.0)
+				sh_ur = Vector3(-0.30 * b, 0.0, 0.20 * b)
+				sh_ul = Vector3(-0.30 * b, 0.0, -0.20 * b)
+				sh_lr = Vector3(0.55 * b + _tr(t, f, 0.1) * 0.04 * amp, 0.0, 0.0)
+				sh_ll = Vector3(0.55 * b + _tr(t, f, 0.6) * 0.04 * amp, 0.0, 0.0)
+				sh_drop = 0.06 * b
+			Variant.EXPLODER:
+				# Spine arched far back, both hands clutching and flinching off the overcharged chest sac
+				var f := 24.0
+				var flinch := maxf(0.0, _jolt(t, 3.2, 0.0)) * amp
+				var clutch := Vector3(-0.78 * b + 0.30 * flinch, 0.55 * b - 0.55 * flinch, 0.05 * b + 0.35 * flinch)
+				sh_spine = Vector3(-0.55 * b - 0.15 * jolt + _tr(t, f, 0.0) * 0.06 * amp, _tr(t, 5.0, 0.4) * 0.06 * amp, 0.0)
+				sh_head = Vector3(-0.38 * b + _tr(t, f, 0.5) * 0.10 * amp, _tr(t, 7.0, 0.2) * 0.14 * amp, 0.0)
+				sh_arm_r = clutch + Vector3(_tr(t, f, 0.3) * 0.06 * amp, 0.0, 0.0)
+				sh_arm_l = _mir(clutch) + Vector3(_tr(t, f, 0.8) * 0.06 * amp, 0.0, 0.0)
+				sh_fore_r = Vector3(-1.45 * b + 0.60 * flinch + _tr(t, f, 0.6) * 0.08 * amp, 0.0, 0.0)
+				sh_fore_l = Vector3(-1.45 * b + 0.60 * flinch + _tr(t, f, 0.1) * 0.08 * amp, 0.0, 0.0)
+				sh_ll = Vector3(0.18 * b + _tr(t, f, 0.2) * 0.06 * amp, 0.0, 0.0)
+				sh_lr = Vector3(0.18 * b + _tr(t, f, 0.7) * 0.06 * amp, 0.0, 0.0)
+			Variant.SPITTER:
+				# Neck whipping left-right, arms flinging wide then clawing frantically at the swollen throat
+				var f := 19.0
+				var claw := 0.5 + 0.5 * _jolt(t, 2.4, 0.15)
+				var whip := _jolt(t, 3.1, 0.0)
+				var wide := Vector3(0.25, -1.05, 0.40)
+				var throat := Vector3(-1.25, 0.55, 0.45)
+				var arm := wide.lerp(throat, claw) * b
+				sh_spine = Vector3(-0.22 * b + _tr(t, f, 0.0) * 0.05 * amp, _tr(t, 4.0, 0.3) * 0.10 * amp, 0.0)
+				sh_neck = Vector3(0.0, whip * 0.28 * amp, 0.0)
+				sh_head = Vector3(-0.30 * b + _tr(t, f, 0.4) * 0.10 * amp, whip * 0.40 * amp, _tr(t, 8.0, 0.6) * 0.08 * amp)
+				sh_arm_r = arm + Vector3(_tr(t, f, 0.2) * 0.10 * amp, 0.0, 0.0)
+				sh_arm_l = _mir(arm) + Vector3(_tr(t, f, 0.7) * 0.10 * amp, 0.0, 0.0)
+				sh_fore_r = Vector3(lerpf(-0.30, -1.85, claw) * b + _tr(t, f * 1.4, 0.5) * 0.15 * amp, 0.0, 0.0)
+				sh_fore_l = Vector3(lerpf(-0.30, -1.85, claw) * b + _tr(t, f * 1.4, 0.0) * 0.15 * amp, 0.0, 0.0)
+			Variant.SCREAMER:
+				# Silent choked vocal-cord seizure: hands slammed over the ears, elbows flared, spine rigid, head trembling
+				var f := 30.0
+				var cover := Vector3(-1.55 * b + _tr(t, f, 0.1) * 0.05 * amp, 0.30 * b, 0.75 * b)
+				sh_spine = Vector3(-0.40 * b - 0.12 * jolt + _tr(t, f, 0.0) * 0.04 * amp, 0.0, 0.0)
+				sh_neck = Vector3(-0.10 * b, 0.0, 0.0)
+				sh_head = Vector3(-0.34 * b + _tr(t, f, 0.3) * 0.09 * amp, _tr(t, 23.0, 0.6) * 0.08 * amp, 0.0)
+				sh_sh_r = Vector3(0.0, 0.0, 0.15 * b)
+				sh_sh_l = Vector3(0.0, 0.0, -0.15 * b)
+				sh_arm_r = cover
+				sh_arm_l = _mir(cover)
+				sh_fore_r = Vector3(-2.05 * b + _tr(t, f, 0.5) * 0.08 * amp, 0.0, 0.0)
+				sh_fore_l = Vector3(-2.05 * b + _tr(t, f, 0.9) * 0.08 * amp, 0.0, 0.0)
+			Variant.BUTCHER:
+				# Cleaver arm locked high and flared in a heavy forearm tremor, left hand wrenching at the sparking
+				# iron face-cage, torso twisted (the knee buckle is driven through _kneel_amt)
+				var f := 15.0
+				var wrench := _jolt(t, 2.8, 0.4) * 0.12 * amp
+				sh_spine = Vector3(-0.12 * b + _tr(t, f, 0.0) * 0.04 * amp, 0.38 * b + _tr(t, 4.0, 0.2) * 0.06 * amp, 0.06 * b)
+				sh_head = Vector3(-0.20 * b + _tr(t, f, 0.5) * 0.08 * amp, -0.20 * b + _jolt(t, 5.0, 0.3) * 0.12 * amp, 0.0)
+				sh_arm_r = Vector3(-1.55 * b + _tr(t, f, 0.1) * 0.08 * amp, -0.60 * b, 0.85 * b)
+				sh_fore_r = Vector3(-0.35 * b + _tr(t, f, 0.5) * 0.22 * amp, 0.0, 0.0)
+				sh_arm_l = Vector3(-1.70 * b + wrench, -0.50 * b, -0.30 * b)
+				sh_fore_l = Vector3(-1.85 * b + wrench * 1.5, 0.0, 0.0)
+			Variant.SIEGE_BRUTE:
+				# Braced wide-legged shudder, armoured fists hammering alternately at the welder visor and boiler chest
+				var f := 9.0
+				var ham := _jolt(t, 2.2, 0.0)
+				var r_w := 0.5 + 0.5 * ham
+				var visor := Vector3(-1.45, 0.50, 0.35)
+				var chest := Vector3(-0.65, 0.65, 0.15)
+				sh_spine = Vector3(0.18 * b + _tr(t, f, 0.0) * 0.05 * amp, ham * 0.10 * amp, 0.0)
+				sh_head = Vector3(0.20 * b + _tr(t, f, 0.3) * 0.06 * amp, _tr(t, 7.0, 0.4) * 0.10 * amp, 0.0)
+				sh_arm_r = chest.lerp(visor, r_w) * b + Vector3(_tr(t, f, 0.2) * 0.06 * amp, 0.0, 0.0)
+				sh_arm_l = _mir(chest.lerp(visor, 1.0 - r_w)) * b + Vector3(_tr(t, f, 0.7) * 0.06 * amp, 0.0, 0.0)
+				sh_fore_r = Vector3(lerpf(-1.35, -1.95, r_w) * b, 0.0, 0.0)
+				sh_fore_l = Vector3(lerpf(-1.35, -1.95, 1.0 - r_w) * b, 0.0, 0.0)
+				sh_ur = Vector3(-0.30 * b, 0.0, 0.20 * b)
+				sh_ul = Vector3(-0.30 * b, 0.0, -0.20 * b)
+				sh_lr = Vector3(0.55 * b + _tr(t, f, 0.1) * 0.04 * amp, 0.0, 0.0)
+				sh_ll = Vector3(0.55 * b + _tr(t, f, 0.6) * 0.04 * amp, 0.0, 0.0)
+				sh_drop = 0.06 * b
 
 	func add_spring_impulse(bone_idx: int, char_rot_vel: Vector3) -> void:
 		if bone_idx < 0:
@@ -451,21 +701,59 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 			delta_q = Quaternion(az, angles.z) * delta_q
 		sk.set_bone_pose_rotation(bone_idx, delta_q * sk.get_bone_pose_rotation(bone_idx))
 
+	## Swing `bone` (shortest arc, in its parent's space) so the bone -> `child` segment points along `dir_w` (world).
+	func _aim_bone(sk: Skeleton3D, sk_world_basis: Basis, bone: int, child: int, dir_w: Vector3, w: float) -> void:
+		if bone < 0 or child < 0 or w <= 0.001:
+			return
+		var seg := sk_world_basis * (sk.get_bone_global_pose(child).origin - sk.get_bone_global_pose(bone).origin)
+		if seg.length_squared() < 1e-8 or dir_w.length_squared() < 1e-8:
+			return
+		var from_d := seg.normalized()
+		var to_d := dir_w.normalized()
+		if from_d.dot(to_d) > 0.9999:
+			return
+		var q_w := Quaternion.IDENTITY.slerp(Quaternion(from_d, to_d), clampf(w, 0.0, 1.0))
+		var parent_idx := sk.get_bone_parent(bone)
+		var p_world := (sk_world_basis * sk.get_bone_global_pose(parent_idx).basis).orthonormalized() if parent_idx >= 0 else sk_world_basis
+		var q_p := Quaternion((p_world.inverse() * Basis(q_w) * p_world).orthonormalized())
+		sk.set_bone_pose_rotation(bone, q_p * sk.get_bone_pose_rotation(bone))
+
+	## Upper arm hanging at the side (slightly out from the shoulder and a touch forward), forearm straight under it.
+	func _hang_arm(sk: Skeleton3D, rig_basis: Basis, sk_world_basis: Basis, arm: int, fore: int, hand: int, w: float) -> void:
+		if arm < 0 or fore < 0:
+			return
+		var up := rig_basis.y.normalized()
+		var fwd := rig_basis.z.normalized() # the rig faces +Z
+		var out := sk_world_basis * (sk.get_bone_global_pose(arm).origin - sk.get_bone_global_pose(maxi(zombie.spine2_bone, 0)).origin)
+		out -= up * out.dot(up)
+		out -= fwd * out.dot(fwd)
+		out = out.normalized() if out.length_squared() > 1e-8 else Vector3.ZERO
+		_aim_bone(sk, sk_world_basis, arm, fore, -up + out * 0.16 + fwd * 0.10, w)
+		if hand >= 0:
+			var upper := sk_world_basis * (sk.get_bone_global_pose(fore).origin - sk.get_bone_global_pose(arm).origin)
+			_aim_bone(sk, sk_world_basis, fore, hand, upper, w * 0.9)
+
 	func _process_modification_with_delta(delta: float) -> void:
-		if not _bones_ready or zombie == null or zombie.dead or zombie.deterministic_pose:
+		if not _bones_ready or zombie == null or zombie.dead:
+			return
+		var is_shocked := zombie._shock_blend > 0.002
+		# Deterministic (contact-sheet) poses still take the electrocution layer so a frozen convulsion can be captured
+		if zombie.deterministic_pose and not is_shocked:
 			return
 		var sk := get_skeleton()
 		if sk == null:
 			return
 
+		var kn := maxf(zombie._kneel_amt, zombie._shock_kneel)
 		var has_springs := not _spring_vel.is_empty() or not _spring_rot.is_empty() or absf(_pelvis_spring_y) > 0.002 or absf(_pelvis_vel_y) > 0.01
 		var is_attack := zombie.state == State.WINDUP or zombie.state == State.STRIKE or zombie.state == State.RECOVER or zombie.state == State.SPECIAL or zombie.state == State.GRAB or zombie.state == State.CHARGE or zombie.state == State.LEAP or zombie.state == State.KNOCKDOWN or (zombie.state == State.STAGGER and zombie.parry_vulnerable > 0.0)
 		var is_burning := zombie.burn_timer > 0.0
 		var has_limp := zombie.crippled_side != 0 or zombie.disabled_arm_timer > 0.0 or zombie.is_crawler
 		var has_dismember := not zombie.dismembered.is_empty()
-		var has_heavy_pose := zombie._kneel_amt > 0.001 or zombie._vent_timer > 0.0 or zombie._armor_flinch > 0.001
-		if not has_springs and not is_attack and not is_burning and not has_limp and not has_dismember and not has_heavy_pose:
+		var has_heavy_pose := kn > 0.001 or zombie._vent_timer > 0.0 or zombie._armor_flinch > 0.001
+		if not has_springs and not is_attack and not is_burning and not has_limp and not has_dismember and not has_heavy_pose and not is_shocked:
 			return
+		_compose_shock(zombie)
 
 		var d := clampf(delta, 0.0001, 0.05)
 
@@ -498,14 +786,15 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 			_pelvis_vel_y += p_acc * d
 			_pelvis_spring_y = clampf(_pelvis_spring_y + _pelvis_vel_y * d, -0.28, 0.12)
 
-		if zombie.hips_bone >= 0 and (absf(_pelvis_spring_y) > 0.002 or zombie.crippled_side != 0 or zombie._kneel_amt > 0.001):
+		if zombie.hips_bone >= 0 and (absf(_pelvis_spring_y) > 0.002 or zombie.crippled_side != 0 or kn > 0.001 or sh_drop > 0.0005):
 			var hp := sk.get_bone_pose_position(zombie.hips_bone)
 			var m_drop := _pelvis_spring_y
-			if zombie.crippled_side != 0 and zombie._kneel_amt < 0.5:
+			if zombie.crippled_side != 0 and kn < 0.5:
 				m_drop -= (0.065 + 0.055 * maxf(0.0, sin(zombie.anim_phase)))
-			if zombie._kneel_amt > 0.001:
-				# Knee drop: lower the pelvis by ~45% of the leg length (measured in skeleton units, so rig scale never matters)
-				m_drop -= zombie._leg_length_sk() * 0.45 * zombie._kneel_amt
+			if kn > 0.001 or sh_drop > 0.0005:
+				# Knee drop: lower the pelvis by ~45% of the leg length (measured in skeleton units, so rig scale never matters);
+				# an electrocuted heavy also hunkers into its braced wide stance
+				m_drop -= zombie._leg_length_sk() * (0.45 * kn + sh_drop)
 			sk.set_bone_pose_position(zombie.hips_bone, Vector3(0.0, hp.y + m_drop, 0.0))
 
 		var atk_spine := Vector3.ZERO
@@ -694,7 +983,6 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 			atk_arm_l += Vector3(-0.30 * af, -0.35 * af, -0.20 * af)
 			atk_fore_r += Vector3(-0.60 * af, 0.0, 0.0)
 			atk_fore_l += Vector3(-0.60 * af, 0.0, 0.0)
-		var kn := zombie._kneel_amt
 		if kn > 0.001:
 			# Buckled onto the right knee, left boot planted forward, torso bowed and head hanging low (exposed)
 			atk_spine += Vector3(0.38 * kn, 0.0, 0.0)
@@ -739,17 +1027,32 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 		var rig_basis := zombie.rig_root.global_transform.basis.orthonormalized()
 		var sk_world_basis := sk.global_transform.basis.orthonormalized()
 
+		atk_spine += sh_spine
+		atk_head += sh_head
+		atk_arm_l += sh_arm_l
+		atk_arm_r += sh_arm_r
+		atk_fore_l += sh_fore_l
+		atk_fore_r += sh_fore_r
 		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.spine_bone, _spring_rot.get(zombie.spine_bone, Vector3.ZERO) + atk_spine * 0.35)
 		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.spine1_bone, _spring_rot.get(zombie.spine1_bone, Vector3.ZERO) + atk_spine * 0.45)
 		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.spine2_bone, _spring_rot.get(zombie.spine2_bone, Vector3.ZERO) + atk_spine * 0.65)
-		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.neck_bone, _spring_rot.get(zombie.neck_bone, Vector3.ZERO))
+		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.neck_bone, _spring_rot.get(zombie.neck_bone, Vector3.ZERO) + sh_neck)
 		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.head_bone, _spring_rot.get(zombie.head_bone, Vector3.ZERO) + atk_head)
 
-		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.l_shoulder_bone, _spring_rot.get(zombie.l_shoulder_bone, Vector3.ZERO) * 0.45)
+		if is_shocked and not zombie.is_crawler:
+			# The electrocution poses are authored from arms hanging at the sides of the posed torso, but the walk cycle
+			# frozen under the STAGGER lock holds them reaching forward, and a back-arch swings them further forward
+			# (that stacked the Exploder's clutch overhead and buried the patient's head). Drop the arms after the spine
+			# pass, weighted by the shock blend, then the authored shoulder / arm layer applies on top.
+			var hb := zombie._shock_blend
+			_hang_arm(sk, rig_basis, sk_world_basis, zombie.l_arm_bone, zombie.l_forearm_bone, zombie.l_hand_bone, hb)
+			_hang_arm(sk, rig_basis, sk_world_basis, zombie.r_arm_bone, zombie.r_forearm_bone, zombie.r_hand_bone, hb)
+
+		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.l_shoulder_bone, _spring_rot.get(zombie.l_shoulder_bone, Vector3.ZERO) * 0.45 + sh_sh_l)
 		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.l_arm_bone, _spring_rot.get(zombie.l_arm_bone, Vector3.ZERO) + atk_arm_l + arm_droop_l)
 		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.l_forearm_bone, _spring_rot.get(zombie.l_forearm_bone, Vector3.ZERO) * 0.5 + atk_fore_l)
 
-		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.r_shoulder_bone, _spring_rot.get(zombie.r_shoulder_bone, Vector3.ZERO) * 0.45)
+		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.r_shoulder_bone, _spring_rot.get(zombie.r_shoulder_bone, Vector3.ZERO) * 0.45 + sh_sh_r)
 		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.r_arm_bone, _spring_rot.get(zombie.r_arm_bone, Vector3.ZERO) + atk_arm_r + arm_droop_r)
 		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.r_forearm_bone, _spring_rot.get(zombie.r_forearm_bone, Vector3.ZERO) * 0.5 + atk_fore_r)
 
@@ -758,10 +1061,10 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 		var kneel_ll := Vector3(1.30, 0.0, 0.0) * kn
 		var kneel_ur := Vector3(0.10, 0.0, 0.06) * kn
 		var kneel_lr := Vector3(1.45, 0.0, 0.0) * kn
-		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.l_upleg_bone, _spring_rot.get(zombie.l_upleg_bone, Vector3.ZERO) + leg_l_mod * 0.4 + kneel_ul)
-		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.l_leg_bone, _spring_rot.get(zombie.l_leg_bone, Vector3.ZERO) * 1.15 + leg_l_mod + kneel_ll)
-		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.r_upleg_bone, _spring_rot.get(zombie.r_upleg_bone, Vector3.ZERO) + leg_r_mod * 0.4 + kneel_ur)
-		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.r_leg_bone, _spring_rot.get(zombie.r_leg_bone, Vector3.ZERO) * 1.15 + leg_r_mod + kneel_lr)
+		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.l_upleg_bone, _spring_rot.get(zombie.l_upleg_bone, Vector3.ZERO) + leg_l_mod * 0.4 + kneel_ul + sh_ul)
+		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.l_leg_bone, _spring_rot.get(zombie.l_leg_bone, Vector3.ZERO) * 1.15 + leg_l_mod + kneel_ll + sh_ll)
+		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.r_upleg_bone, _spring_rot.get(zombie.r_upleg_bone, Vector3.ZERO) + leg_r_mod * 0.4 + kneel_ur + sh_ur)
+		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.r_leg_bone, _spring_rot.get(zombie.r_leg_bone, Vector3.ZERO) * 1.15 + leg_r_mod + kneel_lr + sh_lr)
 
 		if not zombie.dismembered.is_empty():
 			zombie._apply_dismembered_local_scales()
@@ -2132,16 +2435,714 @@ func apply_burn(dur: float, dps: float = 26.0, from_stream: bool = false) -> voi
 			sk_mod.add_spring_impulse(spine2_bone, Vector3(-1.8, randf_range(-1.2, 1.2), 0.0))
 
 
-func apply_shock(dur: float) -> void:
+## Electrocution entry point (Shock Grenade field, electric traps, chain arcs). Safe to call every tick while a
+## zombie stands in a field: only the first call (or one after the re-strike gap) is a full bolt strike with a
+## stagger lock, directional jolt and crackle; refreshes just extend the timer and keep attacks cancelled.
+func apply_shock(dur: float, source_pos: Vector3 = Vector3.INF, is_chain: bool = false) -> void:
+	if dead or dur <= 0.0:
+		return
+	var eff := dur * (0.55 if is_boss else 1.0)
+	var heavy := _is_heavy()
+	var was_shocked := shock_timer > 0.05
+	var restrike_gap := 2.2 if is_boss else (1.25 if heavy else 1.0)
+	var full_strike := (not was_shocked) or _shock_age >= restrike_gap
+	shock_timer = maxf(shock_timer, eff)
+	_shock_dur = maxf(_shock_dur, shock_timer) if was_shocked else shock_timer
+	if source_pos.is_finite():
+		_shock_source = source_pos
+	_shock_is_chain = is_chain
+	_ensure_status_light()
+	_ensure_shock_fx()
+	_set_shock_fx_active(true)
+	var pre_state := state
+	var pre_special := _special
+	var pre_speed := Vector2(velocity.x, velocity.z).length()
+	_shock_interrupt()
+	if not full_strike:
+		_shock_peak = maxf(_shock_peak, 0.35 if is_chain else 0.45)
+		return
+
+	_shock_age = 0.0
+	_shock_peak = 0.8 if is_chain else 1.0
+	_shock_accum += 0.12
+	_shock_arc_t = 0.0 # re-roll the arcs on this very frame
+	_shock_spark_t = 0.0
+	if _shock_rng:
+		_shock_strobe_hz = _shock_rng.randf_range(35.0, 55.0)
+	var anchor := get_shock_anchor_pos()
+	var away := Vector3.ZERO
+	if source_pos.is_finite():
+		away = anchor - source_pos
+	away.y = 0.0
+	if away.length_squared() < 0.0004:
+		away = Vector3(randf_range(-1.0, 1.0), 0.0, randf_range(-1.0, 1.0))
+	if away.length_squared() < 0.0004:
+		away = -global_transform.basis.z
+	away = away.normalized()
+	var hd_char := (global_transform.basis.inverse() * away).normalized()
+	_react_local = hd_char
+
+	# Electrocution lock: the muscles seize. Regular bodies lock 0.85-1.35 s, heavies 0.65 s, the Warden 0.50 s
+	if pre_state != State.KNOCKDOWN and pre_state != State.SPAWNING and pre_state != State.TRIPPED:
+		var lock := 0.50 if is_boss else (0.65 if heavy else randf_range(0.85, 1.35))
+		if state == State.STAGGER:
+			state_timer = maxf(state_timer, lock)
+		else:
+			state = State.STAGGER
+			state_timer = lock
+	attack_cd = maxf(attack_cd, 0.35)
+	# Runner: struck mid-sprint or mid-pounce, the momentum folds it onto one knee in a skid
+	if variant == Variant.RUNNER and not is_crawler and (pre_speed > 2.4 or pre_state == State.LEAP or (pre_state == State.SPECIAL and pre_special == "leap")):
+		_shock_skid_t = 0.62
+
+	# Directional jolt away from the bolt on top of the authored convulsion
+	if sk_mod and sk_mod is ZombieSkeletonModifier:
+		var sm := sk_mod as ZombieSkeletonModifier
+		var k := (0.35 if is_boss else (0.6 if heavy else 1.0)) * (0.7 if is_chain else 1.0)
+		var bend := Vector3.UP.cross(hd_char)
+		bend = bend.normalized() if bend.length_squared() > 0.002 else Vector3.RIGHT
+		sm.add_spring_impulse(spine2_bone, bend * (8.5 * k))
+		sm.add_spring_impulse(spine1_bone, bend * (4.5 * k))
+		sm.add_spring_impulse(head_bone, -bend * (6.0 * k) + Vector3(-4.0 * k, randf_range(-3.0, 3.0) * k, 0.0))
+		sm.add_spring_impulse(l_arm_bone, Vector3(-7.0, 5.5, -4.0) * k)
+		sm.add_spring_impulse(r_arm_bone, Vector3(-7.0, -5.5, 4.0) * k)
+		sm.add_spring_impulse(l_forearm_bone, Vector3(-6.0 * k, 0.0, 0.0))
+		sm.add_spring_impulse(r_forearm_bone, Vector3(-6.0 * k, 0.0, 0.0))
+		sm.add_pelvis_drop(-1.4 * k)
+	_play_electrocute_sfx(heavy)
+	if VFXManager.instance and _shock_vfx_slot(true, 35):
+		VFXManager.instance.spawn_parry_sparks(anchor, (-away + Vector3.UP * 0.6).normalized())
+
+
+## Cancels every attack / telegraph in progress: swipes, grabs, Spitter spit charge, Screamer shriek, Butcher
+## cleaves, Bruiser slam, Siege pound, Bull Rush charges and Runner pounces.
+func _shock_interrupt() -> void:
+	var st := state
+	var attacking := st == State.WINDUP or st == State.STRIKE or st == State.GRAB or st == State.SPECIAL or st == State.CHARGE or st == State.LEAP or st == State.RECOVER
+	_drop_grab()
+	if attacking or st == State.CHASE:
+		_release_token()
+	_combo_left = 0
+	if st == State.SPECIAL:
+		var sp := _special
+		var scorer := target if (target and is_instance_valid(target) and target.has_signal("score_event")) else null
+		if sp == "spit":
+			_tele_charge = 0.0
+			if _tele_audio and _tele_audio.playing:
+				_tele_audio.stop()
+			if _tele_light and is_instance_valid(_tele_light):
+				_tele_light.visible = false
+			if _tele_drips and is_instance_valid(_tele_drips):
+				_tele_drips.emitting = false
+			if VFXManager.instance:
+				VFXManager.instance.spawn_tinted_mist(_mouth_position(), Vector3.UP, Color(0.45, 1.0, 0.75, 0.6), 0.9)
+			if scorer:
+				scorer.emit_signal("score_event", "SPIT INTERRUPTED", 40)
+		elif sp == "scream_wind" or sp == "scream":
+			if growl_player and growl_player.playing:
+				growl_player.stop() # the shriek chokes off in the throat
+			if scorer and sp == "scream_wind":
+				scorer.emit_signal("score_event", "SCREAM SILENCED", 50)
+		elif sp == "slam" or sp == "siege_pound":
+			_slam_cd = maxf(_slam_cd, 2.5)
+			if CombatDirector.instance:
+				CombatDirector.instance.cancel_slam_telegraph(self) # pull the floor warning ring with the pound
+		elif sp == "charge":
+			_special_cd = maxf(_special_cd, 4.0)
+		_special = ""
+		_special_cd = maxf(_special_cd, 2.4)
+	elif st == State.CHARGE:
+		velocity.x *= 0.2
+		velocity.z *= 0.2
+		_special_cd = maxf(_special_cd, 4.0)
+	elif st == State.LEAP:
+		floor_snap_length = 0.1
+		var keep := 0.55 if variant == Variant.RUNNER else 0.25 # the runner skids on its pounce momentum
+		velocity = Vector3(velocity.x * keep, minf(velocity.y, 0.0), velocity.z * keep)
+		_special_cd = maxf(_special_cd, 2.4)
+	if attacking:
+		state = State.STAGGER
+		state_timer = 0.45
+
+
+## Best live world-space point for an incoming electrical arc to strike (conductive kit steel where present).
+func get_shock_anchor_pos() -> Vector3:
+	var fb := global_position + Vector3(0.0, 0.45 if is_crawler else 1.15, 0.0)
+	if skeleton == null or not is_instance_valid(skeleton):
+		return fb
+	var suffixes: Array[String] = []
+	if not is_crawler:
+		match variant:
+			Variant.BUTCHER:
+				suffixes = ["__IronCage", "__BoneCleaver"]
+			Variant.SIEGE_BRUTE:
+				suffixes = ["__BoilerArmor", "__BackTank"]
+			Variant.EXPLODER:
+				suffixes = ["Spine2__SacCluster", "__SacCluster", "__Belly"]
+			Variant.SPITTER:
+				suffixes = ["__GoitreSac"]
+	for sfx in suffixes:
+		for pn in _kit_parts.keys():
+			if str(pn).ends_with(sfx):
+				var part = _kit_parts[pn]
+				if is_instance_valid(part) and (part as Node3D).is_visible_in_tree():
+					return _part_world_center(part as Node3D)
+	if variant == Variant.EXPLODER and not is_crawler and _exploder_sac and is_instance_valid(_exploder_sac) and _exploder_sac.is_visible_in_tree():
+		return _part_world_center(_exploder_sac)
+	var b := spine1_bone if (is_crawler and spine1_bone >= 0) else spine2_bone
+	if b >= 0 and b < skeleton.get_bone_count():
+		var p := skeleton.to_global(skeleton.get_bone_global_pose(b).origin)
+		if p.is_finite():
+			return p
+	return fb
+
+
+## Deterministic electrocution pose for contact sheets / visual checks: freezes the convulsion (pose, arcs,
+## strobe) at `phase_t` seconds into the seizure. Puts the zombie into deterministic_pose.
+func set_shock_preview(phase_t: float, intensity: float = 1.0) -> void:
 	if dead:
 		return
-	shock_timer = maxf(shock_timer, dur)
-	if state == State.CHASE or state == State.WINDUP or state == State.GRAB or state == State.SPECIAL:
-		_drop_grab()
-		_release_token()
-		state = State.STAGGER
-		state_timer = maxf(state_timer, 0.35)
+	deterministic_pose = true
+	var k := clampf(intensity, 0.0, 1.0)
+	shock_timer = maxf(shock_timer, 1.0)
+	_shock_dur = maxf(_shock_dur, shock_timer)
+	_shock_clock = phase_t
+	_shock_blend = k
+	_shock_peak = 0.5 * k
+	if variant == Variant.RUNNER and not is_crawler:
+		_shock_kneel = 0.85 * k
+	if variant == Variant.BUTCHER and not is_crawler and not is_boss:
+		_kneel_amt = maxf(_kneel_amt, 0.55 * k)
 	_ensure_status_light()
+	_ensure_shock_fx()
+	if _shock_rng:
+		_shock_rng.seed = int(phase_t * 1000.0) + 7919
+	_set_shock_fx_active(true)
+	_shock_fx_intensity = k
+	_regen_shock_arcs(_shock_arc_count(k, false))
+	_draw_shock_arcs()
+	if _status_light and is_instance_valid(_status_light):
+		_status_light.visible = k > 0.01
+		_status_light.light_color = Color(0.32, 0.84, 1.0)
+		_status_light.light_energy = 2.4 * k
+
+
+func _is_shock_conductive() -> bool:
+	return variant == Variant.BUTCHER or variant == Variant.SIEGE_BRUTE or variant == Variant.TACTICAL_SOLDIER
+
+
+## Movement multiplier while electrocuted: regulars drift 0.08x at peak recovering to 0.22x, heavies 0.15x, Warden 0.42x.
+func _shock_move_mult() -> float:
+	if is_boss:
+		return 0.42
+	if _is_heavy():
+		return 0.15
+	var u := clampf(shock_timer / maxf(_shock_dur, 0.01), 0.0, 1.0)
+	return lerpf(0.22, 0.08, maxf(_shock_peak, u))
+
+
+## Whole-body pitch of the rig while seizing (per variant silhouette; +x pitches forward).
+func _shock_rig_lean() -> float:
+	if is_boss:
+		return -0.16
+	match variant:
+		Variant.TACTICAL_SOLDIER: return -0.10
+		Variant.ASYLUM_PATIENT: return 0.16
+		Variant.RUNNER: return -0.04 + 0.34 * _shock_kneel
+		Variant.BRUISER: return 0.10
+		Variant.EXPLODER: return -0.14
+		Variant.SPITTER: return -0.06
+		Variant.SCREAMER: return -0.12
+		Variant.BUTCHER: return 0.04
+		Variant.SIEGE_BRUTE: return 0.08
+	return 0.0
+
+
+static func _ensure_electrocute_audio() -> void:
+	if _electrocute_loaded:
+		return
+	_electrocute_loaded = true
+	var p := "res://assets/audio/zombie_electrocute.wav"
+	if ResourceLoader.exists(p):
+		_sfx_electrocute = load(p)
+
+
+func _play_electrocute_sfx(heavy: bool, force := false) -> void:
+	if not force and _shock_sfx_cd > 0.0:
+		return
+	# Crowd limiter: at most 3 crackles start in any 120 ms window so a packed field never clips into mud
+	var now := Time.get_ticks_msec()
+	if now - _shock_sfx_window_msec > 120:
+		_shock_sfx_window_msec = now
+		_shock_sfx_window_count = 0
+	if not force and _shock_sfx_window_count >= 3:
+		return
+	_shock_sfx_window_count += 1
+	_shock_sfx_cd = 0.9
+	_ensure_electrocute_audio()
+	var pitch := randf_range(0.78, 0.88) if (heavy or is_boss) else randf_range(0.94, 1.12)
+	if _sfx_electrocute and impact_audio:
+		impact_audio.stream = _sfx_electrocute
+		impact_audio.pitch_scale = pitch * (1.35 if force else 1.0)
+		impact_audio.volume_db = 2.0 if force else (-4.0 if _shock_is_chain else -1.0)
+		impact_audio.play()
+	# Choked agony on the voice channel (the Screamer's vocal cords seize silent)
+	if variant != Variant.SCREAMER and growl_player and not _pain_streams.is_empty() and pain_sfx_cd <= 0.0:
+		pain_sfx_cd = 0.6
+		growl_player.stream = _pain_streams[randi() % _pain_streams.size()]
+		growl_player.pitch_scale = pitch * 1.15
+		growl_player.volume_db = -2.0
+		growl_player.play()
+
+
+static func _shock_vfx_slot(sparks: bool, gap_ms: int) -> bool:
+	# The spark / dust emitters are pooled and shared with gunfire: budget them across the whole crowd
+	var now := Time.get_ticks_msec()
+	if sparks:
+		if now - _shock_spark_global_msec < gap_ms:
+			return false
+		_shock_spark_global_msec = now
+	else:
+		if now - _shock_mist_global_msec < gap_ms:
+			return false
+		_shock_mist_global_msec = now
+	return true
+
+
+func _ensure_shock_fx() -> void:
+	if _shock_fx_mi != null and is_instance_valid(_shock_fx_mi):
+		return
+	if _shock_arc_mat == null:
+		var m := StandardMaterial3D.new()
+		m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		m.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+		m.cull_mode = BaseMaterial3D.CULL_DISABLED
+		m.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
+		m.vertex_color_use_as_albedo = true
+		m.albedo_color = Color(1.35, 1.6, 1.9, 1.0) # HDR push so the core blooms on Forward+; clamps cleanly on WebGL2
+		m.disable_receive_shadows = true
+		# Soft across-the-ribbon profile (transparent edges, hot centre) so arcs read as plasma, not flat paper strips
+		var grad := Gradient.new()
+		grad.offsets = PackedFloat32Array([0.0, 0.5, 1.0])
+		grad.colors = PackedColorArray([Color(1.0, 1.0, 1.0, 0.0), Color(1.0, 1.0, 1.0, 1.0), Color(1.0, 1.0, 1.0, 0.0)])
+		var gt := GradientTexture2D.new()
+		gt.gradient = grad
+		gt.width = 64
+		gt.height = 4
+		gt.fill_from = Vector2(0.0, 0.5)
+		gt.fill_to = Vector2(1.0, 0.5)
+		m.albedo_texture = gt
+		_shock_arc_mat = m
+	if _shock_rng == null:
+		_shock_rng = RandomNumberGenerator.new()
+		_shock_rng.seed = hash(get_instance_id())
+	_shock_fx_mesh = ImmediateMesh.new()
+	var mi := MeshInstance3D.new()
+	mi.name = "ShockArcFX"
+	mi.mesh = _shock_fx_mesh
+	mi.top_level = true # vertices are written in world space straight from the live bones
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	mi.gi_mode = GeometryInstance3D.GI_MODE_DISABLED
+	mi.extra_cull_margin = 1.0
+	mi.visible = false
+	add_child(mi)
+	_shock_fx_mi = mi
+	_build_shock_nodes()
+
+
+func _shock_node_for_part(mi: Node3D) -> Dictionary:
+	var cur: Node = mi.get_parent()
+	while cur != null and cur != skeleton:
+		if cur is BoneAttachment3D:
+			var ba := cur as BoneAttachment3D
+			var b := ba.bone_idx if ba.bone_idx >= 0 else skeleton.find_bone(ba.bone_name)
+			if b < 0:
+				return {}
+			var ctr := Vector3.ZERO
+			if mi is MeshInstance3D and (mi as MeshInstance3D).mesh != null:
+				ctr = (mi as MeshInstance3D).mesh.get_aabb().get_center()
+			return {"bone": b, "local": _accum_local_to(mi, ba) * ctr, "part": mi}
+		cur = cur.get_parent()
+	return {}
+
+
+## Endpoint table for the body arcs: core bones every body has, plus conductive kit hotspots per variant.
+func _build_shock_nodes() -> void:
+	_shock_nodes.clear()
+	_shock_pairs.clear()
+	if skeleton == null:
+		return
+	for b in [head_bone, spine2_bone, l_hand_bone, r_hand_bone, l_shoulder_bone, r_shoulder_bone, hips_bone, l_forearm_bone, r_forearm_bone, l_leg_bone, r_leg_bone]:
+		_shock_nodes.append({"bone": int(b), "local": Vector3.ZERO})
+	# 0 head, 1 spine2, 2 l_hand, 3 r_hand, 4 l_shoulder, 5 r_shoulder, 6 hips, 7 l_forearm, 8 r_forearm, 9 l_knee, 10 r_knee
+	for pr in [[0, 1], [1, 2], [1, 3], [4, 5], [1, 6], [2, 7], [3, 8], [6, 9], [6, 10], [0, 4], [0, 5]]:
+		_shock_pairs.append(Vector3i(int(pr[0]), int(pr[1]), 0))
+	if is_boss:
+		# Warden: visor and pauldron steel arcs
+		for pr in [[0, 4], [0, 5], [4, 5]]:
+			_shock_pairs.append(Vector3i(int(pr[0]), int(pr[1]), 1))
+	var suffixes: Array[String] = []
+	match variant:
+		Variant.BUTCHER: suffixes = ["__BoneCleaver", "__IronCage", "__HookPauldron"]
+		Variant.SIEGE_BRUTE: suffixes = ["__BoilerArmor", "__BackTank", "__WelderMask", "__BoilerPauldron"]
+		Variant.RUNNER: suffixes = ["__Shackle"]
+		Variant.EXPLODER: suffixes = ["__SacCluster", "__Belly"]
+		Variant.SPITTER: suffixes = ["__GoitreSac", "__DorsalSacs"]
+		Variant.BRUISER: suffixes = ["__Helmet", "__ChestPlate", "__Pauldron"]
+	var hot: Array[int] = []
+	for sfx in suffixes:
+		for pn in _kit_parts.keys():
+			if str(pn).ends_with(sfx) and is_instance_valid(_kit_parts[pn]):
+				var nd := _shock_node_for_part(_kit_parts[pn] as Node3D)
+				if not nd.is_empty():
+					hot.append(_shock_nodes.size())
+					_shock_nodes.append(nd)
+	if variant == Variant.EXPLODER and hot.is_empty() and _exploder_sac and is_instance_valid(_exploder_sac):
+		var nd2 := _shock_node_for_part(_exploder_sac)
+		if not nd2.is_empty():
+			hot.append(_shock_nodes.size())
+			_shock_nodes.append(nd2)
+	# Each hotspot jumps to the spine and to its neighbouring hotspot; Runner shackles / Exploder sac also to the hands
+	for i in range(hot.size()):
+		_shock_pairs.append(Vector3i(hot[i], 1, 1))
+		if i + 1 < hot.size():
+			_shock_pairs.append(Vector3i(hot[i], hot[i + 1], 1))
+		if variant == Variant.RUNNER or variant == Variant.EXPLODER or variant == Variant.SPITTER:
+			_shock_pairs.append(Vector3i(hot[i], 2 if (i % 2 == 0) else 3, 1))
+	if variant == Variant.BUTCHER and hot.size() >= 2:
+		_shock_pairs.append(Vector3i(hot[0], 3, 1)) # cleaver -> its gripping hand
+
+
+func _shock_node_pos(i: int, sk_xf: Transform3D) -> Vector3:
+	if i < 0 or i >= _shock_nodes.size():
+		return Vector3.INF
+	var n: Dictionary = _shock_nodes[i]
+	if n.has("part"):
+		var part = n["part"]
+		if not is_instance_valid(part) or not (part as Node3D).is_visible_in_tree():
+			return Vector3.INF
+	var b: int = int(n["bone"])
+	if b < 0 or b >= skeleton.get_bone_count():
+		return Vector3.INF
+	return sk_xf * (skeleton.get_bone_global_pose(b) * (n["local"] as Vector3))
+
+
+func _shock_arc_count(inten: float, corpse: bool) -> int:
+	if OS.has_feature("web"):
+		return 1 if corpse else 2
+	if corpse:
+		return 4 if inten > 0.45 else 3
+	return 6 if inten > 0.75 else 5
+
+
+func _regen_shock_arcs(count: int) -> void:
+	_shock_arcs.clear()
+	if _shock_pairs.is_empty() or _shock_rng == null:
+		return
+	var hot_idx: Array[int] = []
+	for pi in range(_shock_pairs.size()):
+		if _shock_pairs[pi].z == 1:
+			hot_idx.append(pi)
+	var segs := 5 if OS.has_feature("web") else 7
+	for ai in range(count):
+		var pick := 0
+		if not hot_idx.is_empty() and (ai == 0 or _shock_rng.randf() < 0.45):
+			pick = hot_idx[_shock_rng.randi() % hot_idx.size()]
+		else:
+			pick = _shock_rng.randi() % _shock_pairs.size()
+		var pr := _shock_pairs[pick]
+		var offs := PackedVector2Array()
+		for _si in range(segs - 1):
+			offs.append(Vector2(_shock_rng.randf_range(-1.0, 1.0), _shock_rng.randf_range(-1.0, 1.0)))
+		var arc := {
+			"a": pr.x, "b": pr.y, "offs": offs,
+			"ja": Vector3(_shock_rng.randf_range(-1.0, 1.0), _shock_rng.randf_range(-1.0, 1.0), _shock_rng.randf_range(-1.0, 1.0)) * 0.045,
+			"jb": Vector3(_shock_rng.randf_range(-1.0, 1.0), _shock_rng.randf_range(-1.0, 1.0), _shock_rng.randf_range(-1.0, 1.0)) * 0.045,
+			"amp": _shock_rng.randf_range(0.10, 0.20),
+			"gain": _shock_rng.randf_range(0.6, 1.0) * (1.15 if pr.z == 1 else 1.0),
+			"fhz": _shock_rng.randf_range(35.0, 55.0) * TAU,
+			"fph": _shock_rng.randf() * TAU,
+			"fork": (_shock_rng.randi_range(1, segs - 2) if _shock_rng.randf() < 0.4 else -1),
+			"fdir": Vector3(_shock_rng.randf_range(-1.0, 1.0), _shock_rng.randf_range(-0.4, 1.0), _shock_rng.randf_range(-1.0, 1.0)).normalized(),
+			"flen": _shock_rng.randf_range(0.07, 0.17),
+		}
+		_shock_arcs.append(arc)
+
+
+func _on_shock_skeleton_updated() -> void:
+	_draw_shock_arcs()
+
+
+## Rebuilds the arc ribbons from the final (animated + convulsion-posed or ragdoll) bone poses.
+func _draw_shock_arcs() -> void:
+	if _shock_fx_mesh == null:
+		return
+	_shock_last_draw_frame = Engine.get_process_frames()
+	_shock_fx_mesh.clear_surfaces()
+	if not _shock_fx_on or _shock_arcs.is_empty() or skeleton == null or not is_instance_valid(skeleton):
+		return
+	var vp := get_viewport()
+	var cam := vp.get_camera_3d() if vp else null
+	var cam_pos := cam.global_position if cam else global_position + Vector3(0.0, 1.6, 3.0)
+	if cam_pos.distance_squared_to(global_position) > 2025.0:
+		return # beyond 45 m the arcs are sub-pixel: skip the rebuild
+	var sk_xf := skeleton.global_transform
+	var w_k := clampf(_model_scale_val, 0.85, 1.6) * (1.25 if is_boss else 1.0)
+	var verts := PackedVector3Array()
+	var cols := PackedColorArray()
+	var uvs := PackedVector2Array()
+	for arc: Dictionary in _shock_arcs:
+		var pa := _shock_node_pos(int(arc["a"]), sk_xf)
+		var pb := _shock_node_pos(int(arc["b"]), sk_xf)
+		if not pa.is_finite() or not pb.is_finite():
+			continue
+		pa += arc["ja"] as Vector3
+		pb += arc["jb"] as Vector3
+		var seg := pb - pa
+		var ln := seg.length()
+		if ln < 0.03:
+			continue
+		var flick := 0.66 + 0.34 * sin(_shock_clock * float(arc["fhz"]) + float(arc["fph"])) # strobes, never blinks out
+		var g := float(arc["gain"]) * flick * _shock_fx_intensity
+		if g < 0.04:
+			continue
+		var dir := seg / ln
+		var p1 := dir.cross(Vector3.UP) if absf(dir.y) < 0.95 else dir.cross(Vector3.RIGHT)
+		p1 = p1.normalized()
+		var p2 := dir.cross(p1).normalized()
+		var offs: PackedVector2Array = arc["offs"]
+		var n := offs.size() + 1
+		var amp := float(arc["amp"]) * ln
+		var pts := PackedVector3Array()
+		pts.append(pa)
+		for i in range(1, n):
+			var t := float(i) / float(n)
+			var env := sin(PI * t)
+			var o := offs[i - 1]
+			pts.append(pa + seg * t + (p1 * o.x + p2 * o.y) * (amp * env))
+		pts.append(pb)
+		_shock_ribbon(verts, cols, uvs, pts, cam_pos, 0.055 * w_k, Color(0.22, 0.58, 1.0, 0.50 * g))
+		_shock_ribbon(verts, cols, uvs, pts, cam_pos, 0.016 * w_k, Color(0.90, 0.98, 1.0, minf(1.0, 1.1 * g)))
+		var fi := int(arc["fork"])
+		if fi > 0 and fi < pts.size() - 1:
+			var f0 := pts[fi]
+			var fl := float(arc["flen"])
+			var fd := arc["fdir"] as Vector3
+			var kink := f0 + fd * (fl * 0.5) + p1 * (fl * 0.25 * offs[0].x)
+			var fork_pts := PackedVector3Array([f0, kink, f0 + fd * fl])
+			_shock_ribbon(verts, cols, uvs, fork_pts, cam_pos, 0.011 * w_k, Color(0.70, 0.90, 1.0, 0.85 * g))
+	if verts.is_empty():
+		return
+	_shock_fx_mesh.surface_begin(Mesh.PRIMITIVE_TRIANGLES, _shock_arc_mat)
+	for vi in range(verts.size()):
+		_shock_fx_mesh.surface_set_color(cols[vi])
+		_shock_fx_mesh.surface_set_uv(uvs[vi])
+		_shock_fx_mesh.surface_add_vertex(verts[vi])
+	_shock_fx_mesh.surface_end()
+
+
+static func _shock_ribbon(verts: PackedVector3Array, cols: PackedColorArray, uvs: PackedVector2Array, pts: PackedVector3Array, cam_pos: Vector3, half_w: float, col: Color) -> void:
+	# Camera-facing strip along the bolt polyline (2 triangles per segment), tapered at both tips
+	var last := pts.size() - 1
+	for i in range(last):
+		var a := pts[i]
+		var b := pts[i + 1]
+		var side := (b - a).cross(cam_pos - (a + b) * 0.5)
+		if side.length_squared() < 1e-10:
+			continue
+		side = side.normalized()
+		var wa := half_w * (0.35 if i == 0 else 1.0)
+		var wb := half_w * (0.35 if i + 1 == last else 1.0)
+		verts.append_array(PackedVector3Array([a - side * wa, a + side * wa, b + side * wb, a - side * wa, b + side * wb, b - side * wb]))
+		uvs.append_array(PackedVector2Array([Vector2(0.0, 0.5), Vector2(1.0, 0.5), Vector2(1.0, 0.5), Vector2(0.0, 0.5), Vector2(1.0, 0.5), Vector2(0.0, 0.5)]))
+		for _k in range(6):
+			cols.append(col)
+
+
+func _set_shock_fx_active(on: bool) -> void:
+	if on and (_shock_fx_mi == null or not is_instance_valid(_shock_fx_mi)):
+		return
+	if on == _shock_fx_on:
+		return
+	_shock_fx_on = on
+	if _shock_fx_mi and is_instance_valid(_shock_fx_mi):
+		_shock_fx_mi.visible = on
+	if skeleton and is_instance_valid(skeleton):
+		var cb := Callable(self, "_on_shock_skeleton_updated")
+		if on and not skeleton.skeleton_updated.is_connected(cb):
+			skeleton.skeleton_updated.connect(cb)
+		elif not on and skeleton.skeleton_updated.is_connected(cb):
+			skeleton.skeleton_updated.disconnect(cb)
+	if not on:
+		if _shock_fx_mesh:
+			_shock_fx_mesh.clear_surfaces()
+		_shock_arcs.clear()
+		_restore_shock_sacs()
+
+
+func _free_shock_fx() -> void:
+	_set_shock_fx_active(false)
+	if _shock_fx_mi and is_instance_valid(_shock_fx_mi):
+		_shock_fx_mi.queue_free()
+	_shock_fx_mi = null
+	_shock_fx_mesh = null
+	_shock_nodes.clear()
+	_shock_pairs.clear()
+
+
+func _restore_shock_sacs() -> void:
+	for pn in _shock_sac_base.keys():
+		var mi = _kit_parts.get(pn)
+		if is_instance_valid(mi):
+			(mi as Node3D).transform = (_shock_sac_base[pn] as Array)[0]
+	_shock_sac_base.clear()
+
+
+## Per-frame electrocution FX: arc re-rolls, spark pops, ozone smoke, variant hotspots, desktop strobe light.
+func _update_shock_fx(delta: float, intensity: float) -> void:
+	_ensure_shock_fx()
+	_set_shock_fx_active(true)
+	if not _shock_fx_on:
+		return
+	var corpse := dead
+	_shock_fx_intensity = clampf(intensity, 0.0, 1.0)
+	var web := OS.has_feature("web")
+	_shock_arc_t -= delta
+	if _shock_arc_t <= 0.0:
+		_shock_arc_t = _shock_rng.randf_range(0.06, 0.09) * (1.8 if corpse else 1.0)
+		_regen_shock_arcs(_shock_arc_count(_shock_fx_intensity, corpse))
+	# Skeleton updates normally drive the redraw; keep the arcs glued on when it skips frames (culled anim, web)
+	if Engine.get_process_frames() - _shock_last_draw_frame > 2:
+		_draw_shock_arcs()
+	if VFXManager.instance:
+		_shock_spark_t -= delta
+		if _shock_spark_t <= 0.0:
+			_shock_spark_t = _shock_rng.randf_range(0.20, 0.36) / maxf(_shock_fx_intensity, 0.35) * (2.0 if web else 1.0) * (2.2 if corpse else 1.0)
+			if _shock_vfx_slot(true, 70):
+				var sp_pos := get_shock_anchor_pos()
+				if not _shock_arcs.is_empty() and skeleton:
+					var arc: Dictionary = _shock_arcs[_shock_rng.randi() % _shock_arcs.size()]
+					var ep := _shock_node_pos(int(arc["a"]) if _shock_rng.randf() < 0.5 else int(arc["b"]), skeleton.global_transform)
+					if ep.is_finite():
+						sp_pos = ep
+				var sd := Vector3(_shock_rng.randf_range(-1.0, 1.0), _shock_rng.randf_range(0.3, 1.0), _shock_rng.randf_range(-1.0, 1.0)).normalized()
+				VFXManager.instance.spawn_parry_sparks(sp_pos, sd)
+		_shock_smoke_t -= delta
+		if _shock_smoke_t <= 0.0:
+			_shock_smoke_t = _shock_rng.randf_range(0.55, 0.85) * (1.6 if web else 1.0)
+			if _shock_vfx_slot(false, 110):
+				# Thin rising ozone / scorched-hair smoke
+				VFXManager.instance.spawn_tinted_mist(get_shock_anchor_pos() + Vector3(0.0, 0.18, 0.0), Vector3.UP, Color(0.70, 0.78, 0.86, 0.22), 0.22)
+		if variant == Variant.SPITTER and not corpse and not is_crawler:
+			_shock_mist_t -= delta
+			if _shock_mist_t <= 0.0:
+				_shock_mist_t = 0.32
+				if _shock_vfx_slot(false, 90):
+					var fwd := Vector3(sin(rotation.y), 0.0, cos(rotation.y))
+					VFXManager.instance.spawn_tinted_mist(_mouth_position(), (fwd * 0.3 + Vector3.UP).normalized(), Color(0.45, 1.0, 0.80, 0.35), 0.35)
+	# Exploder: the volatile kit sacs swell and throb as the charge builds toward overload
+	if variant == Variant.EXPLODER and not corpse and not _exploder_detonated and not _kit_parts.is_empty():
+		var over := clampf(_shock_accum / 2.2, 0.0, 1.0)
+		var sc := 1.0 + _shock_blend * (0.04 + 0.05 * absf(sin(_shock_clock * 21.0))) + 0.06 * over * _shock_blend
+		for pn in _kit_parts.keys():
+			var nm := str(pn)
+			if not ("Sac" in nm or "Belly" in nm):
+				continue
+			var mi = _kit_parts[pn]
+			if not is_instance_valid(mi) or not (mi is MeshInstance3D) or (mi as MeshInstance3D).mesh == null:
+				continue
+			if not _shock_sac_base.has(pn):
+				_shock_sac_base[pn] = [(mi as Node3D).transform, (mi as MeshInstance3D).mesh.get_aabb().get_center()]
+			var base: Array = _shock_sac_base[pn]
+			var bxf: Transform3D = base[0]
+			var ctr: Vector3 = base[1]
+			(mi as Node3D).transform = Transform3D(bxf.basis * Basis.from_scale(Vector3.ONE * sc), bxf.origin + bxf.basis * (ctr * (1.0 - sc)))
+
+
+func _tick_shock_motion(delta: float) -> void:
+	_shock_age = minf(_shock_age + delta, 99.0)
+	if _shock_sfx_cd > 0.0:
+		_shock_sfx_cd = maxf(0.0, _shock_sfx_cd - delta)
+	var active := shock_timer > 0.0
+	if not active and _shock_blend <= 0.0 and _shock_kneel <= 0.0 and not _shock_fx_on:
+		return
+	_shock_clock += delta
+	var want := clampf(shock_timer / 0.35, 0.0, 1.0) if active else 0.0
+	_shock_blend = move_toward(_shock_blend, want, delta * (12.0 if want > _shock_blend else 3.5))
+	_shock_peak = move_toward(_shock_peak, 0.0, delta * 1.7)
+	_shock_skid_t = maxf(0.0, _shock_skid_t - delta)
+	var kw := 0.85 if (_shock_skid_t > 0.0 and active) else 0.0
+	_shock_kneel = move_toward(_shock_kneel, kw, delta * (9.0 if kw > _shock_kneel else 2.2))
+	var inten := _shock_blend * (0.7 + 0.3 * _shock_peak)
+	if inten > 0.01:
+		_update_shock_fx(delta, inten)
+	elif _shock_fx_on:
+		_set_shock_fx_active(false)
+
+
+## Volatile Sac Overload: ~2.2 s of cumulative current destabilises the Exploder's chest sac and it goes up.
+func _shock_overload_exploder() -> void:
+	var p := get_shock_anchor_pos()
+	if VFXManager.instance:
+		VFXManager.instance.spawn_parry_sparks(p, Vector3.UP)
+		VFXManager.instance.spawn_parry_sparks(p, (Vector3(sin(rotation.y), 0.0, cos(rotation.y)) + Vector3.UP).normalized())
+		VFXManager.instance.spawn_tinted_mist(p, Vector3.UP, Color(0.55, 0.85, 1.0, 0.7), 1.2)
+	_play_electrocute_sfx(false, true)
+	if target and is_instance_valid(target) and target.has_signal("score_event"):
+		target.emit_signal("score_event", "SAC OVERLOAD", 60)
+	apply_status_damage(health + 50.0) # the death path detonates the sac and starts the electrocution finisher
+
+
+## Electrocution death finisher: violent galvanic spasm on ragdoll entry, then residual arcs and twitches.
+func _shock_death_finisher() -> void:
+	shock_timer = 0.0
+	_shock_blend = 0.0
+	_shock_kneel = 0.0
+	if _status_light and is_instance_valid(_status_light):
+		_status_light.visible = false
+	_corpse_shock_timer = 1.25
+	_corpse_twitch_t = 0.05
+	_ensure_shock_fx()
+	_set_shock_fx_active(true)
+	_shock_arc_t = 0.0
+	if not _ragdoll_active:
+		return
+	var away := Vector3.ZERO
+	if _shock_source.is_finite():
+		away = global_position - _shock_source
+	away.y = 0.0
+	away = away.normalized() if away.length_squared() > 0.0004 else -global_transform.basis.z
+	var k := clampf(_impulse_scale, 0.25, 1.35)
+	_add_pending(_pb_spine2, (away * 10.0 + Vector3.UP * 7.0) * k)
+	_add_pending(_pb_head, Vector3(randf_range(-1.0, 1.0), 0.6, randf_range(-1.0, 1.0)) * (4.0 * k))
+	_add_pending(_pb_l_arm, Vector3(randf_range(-1.0, 1.0), 1.2, randf_range(-1.0, 1.0)).normalized() * (6.5 * k))
+	_add_pending(_pb_r_arm, Vector3(randf_range(-1.0, 1.0), 1.2, randf_range(-1.0, 1.0)).normalized() * (6.5 * k))
+	_add_pending(_pb_l_leg, Vector3(randf_range(-1.0, 1.0), 0.2, randf_range(-1.0, 1.0)).normalized() * (5.0 * k))
+	_add_pending(_pb_r_leg, Vector3(randf_range(-1.0, 1.0), 0.2, randf_range(-1.0, 1.0)).normalized() * (5.0 * k))
+
+
+func _tick_corpse_shock(delta: float) -> void:
+	_corpse_shock_timer = maxf(0.0, _corpse_shock_timer - delta)
+	_shock_clock += delta
+	if _status_light and is_instance_valid(_status_light):
+		_status_light.visible = false
+	var u := _corpse_shock_timer / 1.25
+	if u <= 0.0 or death_settled:
+		_corpse_shock_timer = 0.0
+		_free_shock_fx()
+		return
+	if _ragdoll_active:
+		_corpse_twitch_t -= delta
+		if _corpse_twitch_t <= 0.0:
+			_corpse_twitch_t = randf_range(0.08, 0.16) + (1.0 - u) * 0.12
+			var limbs := [_pb_l_arm, _pb_r_arm, _pb_head, _pb_l_leg, _pb_r_leg, _pb_spine2]
+			var pb = limbs[randi() % limbs.size()]
+			if is_instance_valid(pb):
+				var pbb := pb as PhysicalBone3D
+				var dir := Vector3(randf_range(-1.0, 1.0), randf_range(0.2, 1.0), randf_range(-1.0, 1.0)).normalized()
+				pbb.apply_central_impulse(dir * (pbb.mass * (0.55 + 0.9 * u)))
+	_update_shock_fx(delta, 0.30 + 0.62 * u) # residual crackle stays readable until the body settles
 
 
 func apply_bleed(dur: float, dps: float = 22.0) -> void:
@@ -2274,6 +3275,7 @@ func apply_status_damage(dmg: float) -> void:
 		return
 	health -= dmg
 	if health <= 0.0:
+		var died_shocked := shock_timer > 0.05
 		var died_burning := burn_timer > 0.05
 		if died_burning:
 			_corpse_smolder_timer = 1.80
@@ -2302,6 +3304,8 @@ func apply_status_damage(dmg: float) -> void:
 			target.emit_signal("hit_confirmed", false, true)
 		emit_signal("died", self, false)
 		_enter_ragdoll(Vector3(0.0, 0.15, -1.0).normalized(), dmg, "CHEST", 2.0, 1)
+		if died_shocked:
+			_shock_death_finisher()
 		_register_corpse(self)
 
 
@@ -2309,6 +3313,10 @@ func _tick_status_effects(delta: float) -> void:
 	if _burn_panic_cd > 0.0:
 		_burn_panic_cd = maxf(0.0, _burn_panic_cd - delta)
 	if dead:
+		if _corpse_shock_timer > 0.0:
+			_tick_corpse_shock(delta)
+		elif _shock_fx_on:
+			_free_shock_fx()
 		if _exploder_light and is_instance_valid(_exploder_light):
 			_exploder_light.visible = false
 		if _corpse_smolder_timer > 0.0 and not death_settled:
@@ -2329,10 +3337,17 @@ func _tick_status_effects(delta: float) -> void:
 		return
 	if variant == Variant.EXPLODER and _exploder_sac and is_instance_valid(_exploder_sac):
 		var pulse := 1.0 + 0.14 * sin(Time.get_ticks_msec() * 0.012)
+		var shk := _shock_blend
 		if _kit_parts.is_empty():
-			_exploder_sac.scale = Vector3.ONE * pulse
+			_exploder_sac.scale = Vector3.ONE * (pulse + shk * (0.06 + 0.08 * absf(sin(_shock_clock * 21.0))))
 		if _exploder_light and is_instance_valid(_exploder_light):
 			_exploder_light.light_energy = (0.6 + 0.35 * sin(Time.get_ticks_msec() * 0.012)) if not _kit_parts.is_empty() else (1.6 + 0.9 * sin(Time.get_ticks_msec() * 0.012))
+			_exploder_light.light_color = Color(1.0, 0.44, 0.08).lerp(Color(0.62, 0.88, 1.0), 0.65 * shk)
+			if shk > 0.01:
+				# Overcharged sac strobing faster and harder as the cumulative charge nears overload
+				var over := clampf(_shock_accum / 2.2, 0.0, 1.0)
+				var strobe := 1.0 if fposmod(_shock_clock * (9.0 + 26.0 * over), 1.0) < 0.45 else 0.2
+				_exploder_light.light_energy += shk * strobe * (1.2 + 2.4 * over)
 	var any_fx := false
 	if burn_timer > 0.0:
 		any_fx = true
@@ -2357,12 +3372,31 @@ func _tick_status_effects(delta: float) -> void:
 	if shock_timer > 0.0:
 		any_fx = true
 		shock_timer = maxf(0.0, shock_timer - delta)
+		_shock_accum += delta
 		_shock_tick += delta
-		if _shock_tick >= 0.45:
+		if _shock_tick >= 0.40:
 			_shock_tick = 0.0
-			apply_status_damage(12.0)
+			# Metal-armoured bodies conduct: Butcher steel, Siege boiler plate, Soldier webbing & plates
+			var sdmg := 20.0 if _is_shock_conductive() else 16.0
+			if variant == Variant.SIEGE_BRUTE and _back_tank_hp > 0.0 and not _tank_blown and _vent_timer <= 0.0:
+				# The current cooks the pressurised back tank (1.6x) and can rupture it into the steam-vent panic
+				_back_tank_hp -= sdmg * 1.6
+				if VFXManager.instance and _shock_vfx_slot(true, 60):
+					VFXManager.instance.spawn_parry_sparks(_tank_world_pos(), (-Vector3(sin(rotation.y), 0.0, cos(rotation.y)) + Vector3.UP).normalized())
+				if _back_tank_hp <= 0.0:
+					_rupture_tank()
+			apply_status_damage(sdmg)
 			if dead:
 				return
+		if variant == Variant.EXPLODER and not is_crawler and not _exploder_detonated and _shock_accum >= 2.2:
+			_shock_overload_exploder()
+			if dead:
+				return
+	else:
+		_shock_accum = maxf(0.0, _shock_accum - delta * 0.35)
+	_tick_shock_motion(delta)
+	if _shock_blend > 0.05:
+		any_fx = true
 	if bleed_timer > 0.0:
 		bleed_timer = maxf(0.0, bleed_timer - delta)
 		_bleed_tick += delta
@@ -2376,9 +3410,12 @@ func _tick_status_effects(delta: float) -> void:
 	if _status_light and is_instance_valid(_status_light):
 		_status_light.visible = any_fx and not dead
 		if any_fx and not dead:
-			if shock_timer > 0.0:
-				_status_light.light_color = Color(0.28, 0.78, 1.0)
-				_status_light.light_energy = 1.6 + 0.8 * sin(Time.get_ticks_msec() * 0.045)
+			if shock_timer > 0.0 or _shock_blend > 0.05:
+				# Erratic 35-55 Hz arc strobe (aliases against the frame rate into a crackling, never-regular flicker)
+				_status_light.light_color = Color(0.32, 0.84, 1.0)
+				var strobe := 1.0 if fposmod(_shock_clock * _shock_strobe_hz, 1.0) < 0.42 else 0.12
+				var flick := 0.6 + 0.4 * sin(_shock_clock * 151.0)
+				_status_light.light_energy = (0.35 + 2.9 * strobe * flick) * maxf(_shock_blend, 0.3)
 			else:
 				_status_light.light_color = Color(1.0, 0.40, 0.08)
 				_status_light.light_energy = (1.7 + 0.75 * sin(Time.get_ticks_msec() * 0.032)) * maxf(0.75, _burn_heat_level)
@@ -2679,6 +3716,9 @@ func _freeze_ragdoll_to_static() -> void:
 	_set_burn_fx_visible(false)
 	burn_timer = 0.0
 	_corpse_smolder_timer = 0.0
+	shock_timer = 0.0
+	_corpse_shock_timer = 0.0
+	_free_shock_fx()
 	if _exploder_attach and is_instance_valid(_exploder_attach):
 		_exploder_attach.queue_free()
 		_exploder_attach = null
@@ -3039,10 +4079,19 @@ func _physics_process(delta: float) -> void:
 					lean_x = 0.08 # down on one knee: the hips drop, the body stays over the planted boot
 				elif _vent_timer > 0.0:
 					lean_x = -0.18
+				elif shock_timer > 0.0 and parry_vulnerable <= 0.0:
+					# Electrocuted: per-variant seizure silhouette, rocked away from the bolt on the strike
+					lean_x = _shock_rig_lean() + clampf(_react_local.z * 0.14, -0.12, 0.12) * _shock_peak
 			if (_kneel_stun_timer > 0.0 or _vent_timer > 0.0) and anim_player and is_instance_valid(anim_player):
 				anim_player.speed_scale = lerpf(anim_player.speed_scale, 0.05, minf(1.0, delta * 12.0))
+			elif shock_timer > 0.0 and anim_player and is_instance_valid(anim_player):
+				# Muscles locked: the gait freezes under the convulsion (the Warden keeps grinding forward)
+				anim_player.speed_scale = lerpf(anim_player.speed_scale, 0.35 if is_boss else 0.10, minf(1.0, delta * 12.0))
+			var roll := clampf(-_react_local.x * 0.36, -0.36, 0.36)
+			if shock_timer > 0.0:
+				roll = roll * (0.35 + 0.65 * _shock_peak) + sin(_shock_clock * TAU * 9.0) * 0.03 * _shock_blend
 			rig_root.rotation.x = lerp(rig_root.rotation.x, lean_x, delta * 12.0)
-			rig_root.rotation.z = lerp(rig_root.rotation.z, clampf(-_react_local.x * 0.36, -0.36, 0.36), delta * 12.0)
+			rig_root.rotation.z = lerp(rig_root.rotation.z, roll, delta * 12.0)
 		move_and_slide()
 		_check_wall_slam()
 		if state_timer <= 0.0:
@@ -3161,7 +4210,7 @@ func _physics_process(delta: float) -> void:
 				return
 			if state_timer <= 0.0:
 				# Follow-up swipe with the other arm while the player is still in reach
-				if _combo_left > 0 and not is_crawler and dist <= _trigger_range + 0.35 and absf(dy_player) < 1.35 and has_attack_token:
+				if _combo_left > 0 and not is_crawler and dist <= _trigger_range + 0.35 and absf(dy_player) < 1.35 and has_attack_token and shock_timer <= 0.0:
 					_combo_left -= 1
 					state = State.WINDUP
 					state_timer = _windup_dur * 0.62
@@ -3180,7 +4229,7 @@ func _physics_process(delta: float) -> void:
 			var steer_yaw := atan2(steer_dir.x, steer_dir.z)
 			var has_los := _refresh_los(delta)
 
-			var shock_mult := 0.22 if shock_timer > 0.0 else 1.0
+			var shock_mult := _shock_move_mult() if shock_timer > 0.0 else 1.0
 			var enrage_mult := 1.32 if _enrage_timer > 0.0 else 1.0
 			var effective_speed := (1.15 if is_crawler else move_speed * (0.34 if crippled_side != 0 else 1.0) * enrage_mult) * shock_mult
 
@@ -3202,7 +4251,7 @@ func _physics_process(delta: float) -> void:
 			rotation.y = lerp_angle(rotation.y, desired_yaw if (dist < 4.0 or kiting) else steer_yaw, delta * 6.5)
 
 			if anim_player and not deterministic_pose:
-				anim_player.speed_scale = clampf(effective_speed / 2.15, 0.45, 1.85)
+				anim_player.speed_scale = clampf(effective_speed / 2.15, 0.12 if shock_timer > 0.0 else 0.45, 1.85)
 			# Runner approach telegraph snarl when closing inside 7.5m
 			if variant == Variant.RUNNER and not _runner_telegraphed and dist < 7.5 and has_los:
 				_runner_telegraphed = true
@@ -3256,7 +4305,7 @@ func _physics_process(delta: float) -> void:
 					_start_special("leap", 0.36)
 					return
 
-			var can_windup := dist <= _trigger_range and absf(dy_player) < 1.35 and attack_cd <= 0.0
+			var can_windup := dist <= _trigger_range and absf(dy_player) < 1.35 and attack_cd <= 0.0 and shock_timer <= 0.0
 			if can_windup and has_los and _request_token():
 				if variant == Variant.BRUISER and not is_crawler and _slam_cd <= 0.0 and randf() < 0.6:
 					_start_special("slam", 0.85)
@@ -3311,6 +4360,8 @@ func _physics_process(delta: float) -> void:
 		base_lean = 0.20
 	elif variant == Variant.SCREAMER:
 		base_lean = 0.02
+	if _shock_blend > 0.01 and not is_crawler:
+		base_lean = lerpf(base_lean, _shock_rig_lean(), _shock_blend)
 	rig_root.rotation.x = lerp(rig_root.rotation.x, 1.38 if is_crawler else base_lean, delta * (10.0 if is_crawler else 6.0))
 
 
@@ -3700,6 +4751,7 @@ func apply_shot(hits: Array, weapon_idx: int) -> Dictionary:
 
 	if health <= 0.0:
 		var was_on_fire := burn_timer > 0.05
+		var was_shocked := shock_timer > 0.05
 		dead = true
 		_drop_grab()
 		state = State.DEAD
@@ -3721,6 +4773,8 @@ func apply_shot(hits: Array, weapon_idx: int) -> Dictionary:
 			growl_player.volume_db = -1.5
 			growl_player.play()
 		_enter_ragdoll(hd_world, total_dmg, primary_zone, min_dist, weapon_idx)
+		if was_shocked:
+			_shock_death_finisher()
 		_register_corpse(self)
 		emit_signal("died", self, any_hs)
 		return {"headshot": any_hs, "killed": true, "corpse_hit": false, "dismembered": did_dismember, "zone": primary_zone, "armor_block": false}
@@ -3746,8 +4800,11 @@ func apply_shot(hits: Array, weapon_idx: int) -> Dictionary:
 		_drop_grab()
 		_release_token()
 		var heavy_break := weapon_idx == 3 or weapon_idx == 2 or weapon_idx == 9 or weapon_idx == 11
+		var shock_lock_left := state_timer if (shock_timer > 0.0 and state == State.STAGGER) else 0.0
 		state = State.TRIPPED if runner_tripped else State.STAGGER
 		state_timer = 0.65 if runner_tripped else (0.34 if any_hs else (0.42 if heavy_break else 0.24))
+		if not runner_tripped:
+			state_timer = maxf(state_timer, shock_lock_left) # a flinch never cuts an electrocution lock short
 
 	velocity += hd_world * ((3.0 if any_hs else 1.5) * _impulse_scale)
 	if pain_sfx_cd <= 0.0 and growl_player and not _pain_streams.is_empty():
@@ -4693,7 +5750,7 @@ func _start_special(kind: String, dur: float) -> void:
 			_play_tele(_sfx_siege_vent, 1.30, -1.0)
 			_play_voice(_growl_streams[0] if not _growl_streams.is_empty() else null, 0.50, 4.0)
 			if CombatDirector.instance:
-				CombatDirector.instance.show_slam_telegraph(_pound_point(), 3.4, dur)
+				CombatDirector.instance.show_slam_telegraph(_pound_point(), 3.4, dur, self, "siege_pound")
 		"scream":
 			_play_voice(_sfx_scream, randf_range(0.94, 1.04), 6.0)
 
@@ -4957,6 +6014,9 @@ func _tick_heavy_variant(delta: float) -> void:
 	if _kneel_stun_timer > 0.0:
 		_kneel_stun_timer = maxf(0.0, _kneel_stun_timer - delta)
 	var kneel_want := 1.0 if (_kneel_stun_timer > 0.0 and not dead) else 0.0
+	if variant == Variant.BUTCHER and not dead and not is_crawler and not is_boss and shock_timer > 0.0:
+		# Electrocuted Butcher: knees buckle into a brief partial stagger-kneel, then it fights back up
+		kneel_want = maxf(kneel_want, (0.55 if _shock_age < 0.95 else 0.22) * _shock_blend)
 	_kneel_amt = move_toward(_kneel_amt, kneel_want, delta * (7.0 if kneel_want > _kneel_amt else 2.6))
 	if _kneel_leg_accum > 0.0:
 		_kneel_leg_accum = maxf(0.0, _kneel_leg_accum - delta * 6.0)
@@ -4985,13 +6045,16 @@ func _tick_spitter_fx(delta: float) -> void:
 		var bxf: Transform3D = base[0]
 		var ctr: Vector3 = base[1]
 		var sc := 1.10 + 0.025 * sin(t * 2.6) + 0.45 * ce * (1.0 + 0.10 * sin(t * 26.0))
+		# Electrocuted: the throat goitre spasms in hard irregular pulses
+		sc += 0.16 * _shock_blend * absf(sin(_shock_clock * 17.0) * sin(_shock_clock * 5.3 + 0.7))
 		if str(pn) == "Spine2__DorsalSacs":
-			sc = 1.0 + 0.012 * sin(t * 2.2) + 0.035 * ce
+			sc = 1.0 + 0.012 * sin(t * 2.2) + 0.035 * ce + 0.03 * _shock_blend * absf(sin(_shock_clock * 13.0))
 		mi.transform = Transform3D(bxf.basis * Basis.from_scale(Vector3.ONE * sc), bxf.origin + bxf.basis * (ctr * (1.0 - sc)))
 	# Toxic neon-green glow ramps 0.15 -> 2.4 and pulses faster as the release nears (kept below the bloom clip so
 	# the swollen sac stays green and textured instead of burning out to a white bulb)
 	var pulse := 0.5 + 0.5 * sin(t * (3.0 + 20.0 * ce))
 	var e := lerpf(0.15 + 0.10 * pulse, 2.4 * (0.75 + 0.25 * pulse), ce)
+	e += _shock_blend * (0.5 + 0.9 * absf(sin(_shock_clock * 23.0)))
 	for m in _glow_mats:
 		if m:
 			m.emission_energy_multiplier = e
@@ -5166,6 +6229,8 @@ func _tick_siege_fx(delta: float) -> void:
 	elif not _tank_blown:
 		# Weak-spot breathing glow, hotter and faster as the tank takes damage
 		e = 0.22 + 0.12 * (0.5 + 0.5 * sin(t * (2.4 + 6.0 * dmg_k))) + 1.1 * dmg_k
+		# Current arcing through the boiler plate overloads the tank glow in hard flickers
+		e += 1.4 * _shock_blend * absf(sin(_shock_clock * 41.0))
 	for m in _glow_mats:
 		if m:
 			m.emission_energy_multiplier = e

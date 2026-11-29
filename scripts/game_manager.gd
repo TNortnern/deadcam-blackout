@@ -1202,6 +1202,7 @@ func _run_web_shader_warmup() -> void:
 		# Acid pool and glob materials compile here, behind the loading screen
 		combat.spawn_acid_pool(Vector3(-1.2, 0.05, 1.6), 1.2, 1.0)
 		combat.spawn_acid_glob(Vector3(-1.2, 1.4, 1.2), Vector3(-1.2, 0.05, 2.4))
+	_warm_grenade_and_shock_fx(warm_z)
 	if not warm_z.is_empty() and is_instance_valid(warm_z[2]):
 		warm_z[2].apply_shot([{"zone": "HEAD", "pos": warm_z[2].face_focus_position(), "dir": Vector3.FORWARD, "dmg": 400.0, "dist": 3.0}], 2)
 	_render_step.call("COMBAT VFX")
@@ -1241,6 +1242,8 @@ func _run_web_shader_warmup() -> void:
 
 	# Restore clean initial lobby state
 	clear_zombies()
+	if player and player.has_method("clear_grenade_fx_warmup"):
+		player.clear_grenade_fx_warmup()
 	if vfx:
 		vfx.clear_warmup_effects()
 	if world.moon_light:
@@ -1262,6 +1265,22 @@ func _run_web_shader_warmup() -> void:
 	await tree.process_frame
 	if hud and hud.loading_overlay:
 		hud.loading_overlay.visible = false
+
+
+## Grenade / Shock Grenade pipelines (frag ring + fireball + crater, electric_field.gdshader corona, EMP dome,
+## lightning ribbons, canister band) and the per-zombie electrocution body-arc material, compiled behind the
+## loading screen so the first Shock Grenade never hitches.
+func _warm_grenade_and_shock_fx(warm_z: Array[ZombieAI]) -> void:
+	if player == null or player.camera == null:
+		return
+	var fwd := -player.camera.global_transform.basis.z
+	fwd.y = 0.0
+	fwd = fwd.normalized() if fwd.length_squared() > 0.01 else Vector3.FORWARD
+	if player.has_method("warm_grenade_fx"):
+		player.warm_grenade_fx(player.global_position + fwd * 3.0)
+	for z in warm_z:
+		if is_instance_valid(z) and not z.dead:
+			z.set_shock_preview(0.3, 1.0)
 
 
 func _run_startup_warmup() -> void:
@@ -1323,6 +1342,7 @@ func _run_startup_warmup() -> void:
 		# Acid pool and glob materials compile here, behind the loading screen
 		combat.spawn_acid_pool(Vector3(-1.2, 0.05, 1.6), 1.2, 1.0)
 		combat.spawn_acid_glob(Vector3(-1.2, 1.4, 1.2), Vector3(-1.2, 0.05, 2.4))
+	_warm_grenade_and_shock_fx(warm_z)
 	await tree.process_frame
 	if not warm_z.is_empty() and is_instance_valid(warm_z[2]):
 		warm_z[2].apply_shot([{"zone": "HEAD", "pos": warm_z[2].face_focus_position(), "dir": Vector3.FORWARD, "dmg": 400.0, "dist": 3.0}], 2)
@@ -1332,6 +1352,8 @@ func _run_startup_warmup() -> void:
 		await tree.process_frame
 
 	clear_zombies()
+	if player and player.has_method("clear_grenade_fx_warmup"):
+		player.clear_grenade_fx_warmup()
 	if vfx:
 		vfx.clear_warmup_effects()
 	points = 600

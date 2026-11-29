@@ -149,7 +149,7 @@ func _ready() -> void:
 		rm.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		rm.visible = false
 		add_child(rm)
-		_rings.append({"node": rm, "mat": rmat, "active": false, "age": 0.0, "dur": 1.0})
+		_rings.append({"node": rm, "mat": rmat, "active": false, "age": 0.0, "dur": 1.0, "owner_id": 0, "owner_special": ""})
 
 	for _i in range(4):
 		var ap := AudioStreamPlayer3D.new()
@@ -232,8 +232,7 @@ func clear_all() -> void:
 		p["active"] = false
 		(p["node"] as Node3D).visible = false
 	for r in _rings:
-		r["active"] = false
-		(r["node"] as Node3D).visible = false
+		_end_ring(r)
 
 
 func _deactivate_glob(g: Dictionary) -> void:
@@ -276,8 +275,9 @@ func spawn_acid_glob(from: Vector3, target_pos: Vector3) -> void:
 		lt.visible = true
 
 
-func show_slam_telegraph(pos: Vector3, radius: float, dur: float) -> void:
-	# Pulsing floor ring that sweeps outward to its full radius exactly when the slam lands
+func show_slam_telegraph(pos: Vector3, radius: float, dur: float, src: Node = null, src_special: String = "") -> void:
+	# Pulsing floor ring that sweeps outward to its full radius exactly when the slam lands.
+	# With an owner, the ring is withdrawn the moment that attack stops (shock, parry, death, tank rupture).
 	var slot: Dictionary = {}
 	for r in _rings:
 		if not bool(r["active"]):
@@ -298,7 +298,33 @@ func show_slam_telegraph(pos: Vector3, radius: float, dur: float) -> void:
 	slot["active"] = true
 	slot["age"] = 0.0
 	slot["dur"] = maxf(dur, 0.1)
+	slot["owner_id"] = src.get_instance_id() if src != null else 0
+	slot["owner_special"] = src_special
 	(slot["mat"] as ShaderMaterial).set_shader_parameter("progress", 0.0)
+
+
+## Hides every floor warning ring `src` put down (its slam or pound was cancelled before landing).
+func cancel_slam_telegraph(src: Node) -> void:
+	if src == null:
+		return
+	for r in _rings:
+		if bool(r["active"]) and int(r.get("owner_id", 0)) == src.get_instance_id():
+			_end_ring(r)
+
+
+func _end_ring(r: Dictionary) -> void:
+	r["active"] = false
+	r["owner_id"] = 0
+	r["owner_special"] = ""
+	(r["node"] as Node3D).visible = false
+
+
+func active_slam_telegraphs(src: Node = null) -> int:
+	var n := 0
+	for r in _rings:
+		if bool(r["active"]) and (src == null or int(r.get("owner_id", 0)) == src.get_instance_id()):
+			n += 1
+	return n
 
 
 func _process(delta: float) -> void:
@@ -308,12 +334,18 @@ func _process(delta: float) -> void:
 		var age := float(r["age"]) + delta
 		r["age"] = age
 		var dur := float(r["dur"])
+		var oid := int(r.get("owner_id", 0))
+		if oid != 0 and age < dur - 0.06:
+			# The attack that put this ring down stopped before landing: never leave an orphan warning
+			var ow := instance_from_id(oid)
+			if ow == null or bool(ow.get("dead")) or (str(r.get("owner_special", "")) != "" and str(ow.get("_special")) != str(r["owner_special"])):
+				_end_ring(r)
+				continue
 		var sm := r["mat"] as ShaderMaterial
 		sm.set_shader_parameter("progress", clampf(age / dur, 0.0, 1.0))
 		sm.set_shader_parameter("pulse", 0.5 + 0.5 * sin(age * (10.0 + 16.0 * age / dur)))
 		if age >= dur + 0.12:
-			r["active"] = false
-			(r["node"] as Node3D).visible = false
+			_end_ring(r)
 
 
 func _physics_process(delta: float) -> void:

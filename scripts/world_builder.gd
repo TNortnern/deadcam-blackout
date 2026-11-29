@@ -1945,7 +1945,8 @@ func _snow_vnoise(p: Vector2) -> float:
 
 
 func _snow_height_at(wx: float, wz: float) -> float:
-	# Exact 1:1 mirror of snow_height_fast() in wet_snow_ground.gdshader
+	# CPU mirror of snow_height_fast() (shaders/snow_height.gdshaderinc). The drift hash runs on values in the
+	# thousands, so float64 here and float32 on the GPU disagree by ~0.1 m (up to ~0.5 m) on the drifts.
 	var edge := smoothstep(1.5, 5.2, absf(wx + 1.4 * sin(wz * 0.14)))
 	var drift := _snow_vnoise(Vector2(wx * 0.36, wz * 0.36)) * (0.18 + 0.50 * edge)
 	var track_x := wx + sin(wz * 0.29) * 0.67
