@@ -661,6 +661,8 @@ var _melee_combo_idx: int = 0
 var _melee_combo_reset: float = 0.0
 var _melee_hitstop_timer: float = 0.0
 var _melee_nodes: Dictionary = {} # melee_id -> Node3D
+var _melee_arm_left: Node3D = null # gloved left forearm for two-handed melee (see MELEE_LEFT_GRIP)
+var _melee_arm_left_id: String = ""
 var _melee_move: String = "slash_rl"
 var _melee_win0: float = 0.10 # seconds into the swing when the edge becomes live
 var _melee_win1: float = 0.24 # seconds into the swing when the edge stops being live
@@ -737,6 +739,17 @@ const MELEE_GRIP_FLIP := {
 	"fire_axe": [Vector3(-0.0003, 0.0, -0.0581), Vector3(0.0225, 1.0, 0.0193), PI + 0.21],
 	"machete": [Vector3(0.0001, 0.0, -0.0067), Vector3(0.0007, 1.0, 0.0202), PI + 0.05],
 	"crowbar": [Vector3(0.0018, 0.0, -0.0462), Vector3(-0.0418, 1.0, 0.0868), PI],
+}
+# Two-handed melee: rest transform of the cloned M16A2 gloved ArmLeft pivot (melee-holder space, Euler YXZ) that seats
+# the left palm on the lower haft ~10-13.5 cm below the right hand. Solved offline from the GLB geometry (haft axis +
+# handle radius at the grip vs the AR handguard grip) and screened over idle, guard, charge and every swing key pose:
+# the sleeve stays in the bottom edge of frame (<= 6.2% of screen) and never reaches the 0.03 m near plane.
+# knife / machete are absent on purpose: they stay one-handed.
+const MELEE_LEFT_GRIP := {
+	"fire_axe": [Vector3(-0.1487, -0.5055, 0.1701), Vector3(0.9443, -0.5938, 2.8013)],
+	"bat": [Vector3(-0.1441, -0.4427, 0.1933), Vector3(0.9091, -0.7254, 2.8265)],
+	"bat_spiked": [Vector3(-0.1411, -0.4238, 0.2318), Vector3(0.8192, -0.6178, 2.9331)],
+	"crowbar": [Vector3(-0.0501, -0.5422, 0.1514), Vector3(1.1329, -0.4813, -2.9825)],
 }
 # Weapons that bite edge-first when thrown: the side of the source mesh the edge is on (before the grip flip)
 const MELEE_BIT_EDGE := {"fire_axe": Vector3.BACK}
@@ -1116,7 +1129,14 @@ func _build_rig() -> void:
 	flashlight.shadow_normal_bias = 1.35 if is_compat else 0.45
 	flashlight.shadow_caster_mask = 1 | 8
 	flashlight.light_cull_mask = 0xFFFFD
-	flashlight.light_projector = load("res://assets/textures/flashlight_cookie.png")
+	# Tactical LED gobo (hot-spot + reflector ring + lens dust) on Desktop Forward+ only;
+	# WebGL2 / Compatibility keeps a plain projector-free spot for rock-solid stability.
+	flashlight.light_projector = null
+	if not is_compat and not OS.has_feature("web"):
+		var gobo_tex := load("res://assets/textures/flashlight_gobo.png") as Texture2D
+		if gobo_tex == null:
+			gobo_tex = load("res://assets/textures/flashlight_cookie.png") as Texture2D
+		flashlight.light_projector = gobo_tex
 	flashlight.position = Vector3(0.09, -0.07, -0.44)
 	camera.add_child(flashlight)
 
@@ -1470,6 +1490,136 @@ func _prep_viewmodel_node(n: Node) -> void:
 				n.set_surface_override_material(i, gun)
 	for c in n.get_children():
 		_prep_viewmodel_node(c)
+
+
+const _TAMED_METAL_SHADER_CODE := """
+shader_type spatial;
+render_mode blend_mix, depth_draw_opaque, %CULL%, diffuse_burley, specular_schlick_ggx;
+
+uniform vec4 albedo_color : source_color = vec4(1.0);
+uniform sampler2D albedo_tex : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform bool has_albedo_tex = false;
+uniform sampler2D rough_tex : hint_default_white, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform bool has_rough_tex = false;
+uniform vec4 rough_channel = vec4(0.0, 1.0, 0.0, 0.0);
+uniform sampler2D metal_tex : hint_default_white, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform bool has_metal_tex = false;
+uniform vec4 metal_channel = vec4(0.0, 0.0, 1.0, 0.0);
+uniform sampler2D normal_tex : hint_normal, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform bool has_normal_tex = false;
+uniform float normal_scale = 1.0;
+uniform sampler2D ao_tex : hint_default_white, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform bool has_ao_tex = false;
+uniform vec4 ao_channel = vec4(1.0, 0.0, 0.0, 0.0);
+uniform float ao_light_affect = 0.0;
+uniform float metallic = 0.0;
+uniform float roughness = 1.0;
+uniform float specular = 0.5;
+uniform vec2 uv_scale = vec2(1.0);
+uniform vec2 uv_offset = vec2(0.0);
+uniform float rough_floor = 0.28;
+uniform float albedo_peak = 0.62;
+
+void fragment() {
+	vec2 uv = UV * uv_scale + uv_offset;
+	vec3 alb = albedo_color.rgb;
+	if (has_albedo_tex) { alb *= texture(albedo_tex, uv).rgb; }
+	float metal = metallic;
+	if (has_metal_tex) { metal *= dot(texture(metal_tex, uv), metal_channel); }
+	float rough = roughness;
+	if (has_rough_tex) { rough *= dot(texture(rough_tex, uv), rough_channel); }
+	// Machined satin finish: no mirror-smooth texels, and the metal F0 peak is capped below flat white
+	rough = max(rough, rough_floor);
+	float lum = dot(alb, vec3(0.2126, 0.7152, 0.0722));
+	vec3 capped = alb * min(1.0, albedo_peak / max(lum, 1e-4));
+	ALBEDO = mix(alb, capped, clamp(metal, 0.0, 1.0));
+	METALLIC = metal;
+	ROUGHNESS = rough;
+	SPECULAR = specular;
+	if (has_normal_tex) {
+		NORMAL_MAP = texture(normal_tex, uv).rgb;
+		NORMAL_MAP_DEPTH = normal_scale;
+	}
+	if (has_ao_tex) {
+		AO = dot(texture(ao_tex, uv), ao_channel);
+		AO_LIGHT_AFFECT = ao_light_affect;
+	}
+}
+"""
+static var _tamed_metal_shader: Shader = null # cull_back variant
+static var _tamed_metal_shader_2s: Shader = null # cull_disabled variant (double-sided GLB materials)
+
+
+static func _tex_channel_vec(ch: int) -> Vector4:
+	match ch:
+		BaseMaterial3D.TEXTURE_CHANNEL_RED: return Vector4(1, 0, 0, 0)
+		BaseMaterial3D.TEXTURE_CHANNEL_GREEN: return Vector4(0, 1, 0, 0)
+		BaseMaterial3D.TEXTURE_CHANNEL_BLUE: return Vector4(0, 0, 1, 0)
+		BaseMaterial3D.TEXTURE_CHANNEL_ALPHA: return Vector4(0, 0, 0, 1)
+	return Vector4(0.3333, 0.3333, 0.3334, 0.0)
+
+
+## Raise the roughness floor and cap the metallic albedo peak on every surface of a weapon GLB.
+## Textured PBR surfaces move to an equivalent inline shader (StandardMaterial3D multiplies the
+## roughness map, so it cannot express a floor); untextured ones just get their factors clamped.
+func _tame_bright_metal_rig(root: Node, rough_floor: float, albedo_peak: float) -> void:
+	if _tamed_metal_shader == null:
+		_tamed_metal_shader = Shader.new()
+		_tamed_metal_shader.code = _TAMED_METAL_SHADER_CODE.replace("%CULL%", "cull_back")
+		_tamed_metal_shader_2s = Shader.new()
+		_tamed_metal_shader_2s.code = _TAMED_METAL_SHADER_CODE.replace("%CULL%", "cull_disabled")
+	for n in root.find_children("*", "MeshInstance3D", true, false):
+		var mi := n as MeshInstance3D
+		if mi.mesh == null:
+			continue
+		for s in mi.mesh.get_surface_count():
+			var src := mi.get_active_material(s) as StandardMaterial3D
+			if src == null:
+				continue
+			var textured := src.albedo_texture != null or src.roughness_texture != null or src.metallic_texture != null
+			var exotic := src.transparency != BaseMaterial3D.TRANSPARENCY_DISABLED or src.cull_mode == BaseMaterial3D.CULL_FRONT \
+				or src.uv1_triplanar or src.emission_enabled or src.shading_mode != BaseMaterial3D.SHADING_MODE_PER_PIXEL
+			if not textured or exotic:
+				var m := src.duplicate() as StandardMaterial3D
+				m.roughness = maxf(m.roughness, rough_floor) if m.roughness_texture == null else m.roughness
+				var c := m.albedo_color
+				var lum := 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+				if m.metallic > 0.3 and lum > albedo_peak:
+					var k := albedo_peak / lum
+					m.albedo_color = Color(c.r * k, c.g * k, c.b * k, c.a)
+				mi.set_surface_override_material(s, m)
+				continue
+			var sm := ShaderMaterial.new()
+			sm.shader = _tamed_metal_shader_2s if src.cull_mode == BaseMaterial3D.CULL_DISABLED else _tamed_metal_shader
+			sm.resource_name = src.resource_name
+			sm.set_shader_parameter("albedo_color", src.albedo_color)
+			sm.set_shader_parameter("has_albedo_tex", src.albedo_texture != null)
+			if src.albedo_texture: sm.set_shader_parameter("albedo_tex", src.albedo_texture)
+			sm.set_shader_parameter("has_rough_tex", src.roughness_texture != null)
+			if src.roughness_texture: sm.set_shader_parameter("rough_tex", src.roughness_texture)
+			sm.set_shader_parameter("rough_channel", _tex_channel_vec(src.roughness_texture_channel))
+			sm.set_shader_parameter("has_metal_tex", src.metallic_texture != null)
+			if src.metallic_texture: sm.set_shader_parameter("metal_tex", src.metallic_texture)
+			sm.set_shader_parameter("metal_channel", _tex_channel_vec(src.metallic_texture_channel))
+			var has_n := src.normal_enabled and src.normal_texture != null
+			sm.set_shader_parameter("has_normal_tex", has_n)
+			if has_n:
+				sm.set_shader_parameter("normal_tex", src.normal_texture)
+				sm.set_shader_parameter("normal_scale", src.normal_scale)
+			var has_ao := src.ao_enabled and src.ao_texture != null
+			sm.set_shader_parameter("has_ao_tex", has_ao)
+			if has_ao:
+				sm.set_shader_parameter("ao_tex", src.ao_texture)
+				sm.set_shader_parameter("ao_channel", _tex_channel_vec(src.ao_texture_channel))
+				sm.set_shader_parameter("ao_light_affect", src.ao_light_affect)
+			sm.set_shader_parameter("metallic", src.metallic)
+			sm.set_shader_parameter("roughness", src.roughness)
+			sm.set_shader_parameter("specular", src.metallic_specular)
+			sm.set_shader_parameter("uv_scale", Vector2(src.uv1_scale.x, src.uv1_scale.y))
+			sm.set_shader_parameter("uv_offset", Vector2(src.uv1_offset.x, src.uv1_offset.y))
+			sm.set_shader_parameter("rough_floor", rough_floor)
+			sm.set_shader_parameter("albedo_peak", albedo_peak)
+			mi.set_surface_override_material(s, sm)
 
 
 func _find_mesh_islands(verts: PackedVector3Array, indices: PackedInt32Array) -> Array:
@@ -1944,6 +2094,30 @@ func _build_melee_viewmodel_rig(holder: Node3D) -> void:
 		_melee_nodes[mid] = root_n
 
 
+## Shows the left forearm only while a two-handed melee weapon is the one in hand (also covers quick-melee,
+## which shows the knife, and throws, which swap the visible weapon) and seats it on that weapon's haft.
+## The arm rides the melee holder rigidly, so idle, heavy charge, RMB guard and every swing keep both hands on.
+func _sync_melee_left_grip() -> void:
+	if _melee_arm_left == null or not is_instance_valid(_melee_arm_left):
+		return
+	var held := ""
+	for k in _melee_nodes.keys():
+		var n := _melee_nodes[k] as Node3D
+		if n != null and is_instance_valid(n) and n.visible:
+			held = str(k)
+			break
+	var two_handed := MELEE_LEFT_GRIP.has(held)
+	if two_handed and held != _melee_arm_left_id:
+		var g: Array = MELEE_LEFT_GRIP[held]
+		_melee_arm_left.position = g[0]
+		_melee_arm_left.rotation = g[1]
+		_w_rest_pos[_melee_arm_left.get_instance_id()] = g[0]
+		_w_rest_rot[_melee_arm_left.get_instance_id()] = g[1]
+	_melee_arm_left_id = held if two_handed else ""
+	if _melee_arm_left.visible != two_handed:
+		_melee_arm_left.visible = two_handed
+
+
 func _make_vm_mat(col: Color, rough: float, metal: float = 0.0, spec: float = 0.45, emit := Color.BLACK, pbr_prefix := "") -> StandardMaterial3D:
 	var m := StandardMaterial3D.new()
 	m.albedo_color = col
@@ -2316,6 +2490,15 @@ func _build_single_weapon_rig(i: int) -> void:
 		_melee_tip_info.clear()
 		_build_melee_blood_overlays()
 		_clone_tactical_arms(1, holder, parts, Vector3.ZERO, Vector3.ZERO, Vector3(0.026, 0.040, 0.026), Vector3(0.32, 0.40, -0.04), false, true)
+		# Two-handed grip: clone the M16A2 gloved ArmLeft onto the haft (kept out of `parts` so firearm
+		# reload choreography that poses "arm_left" can never move or unhide it)
+		var left_tmp := {}
+		_clone_tactical_arms(1, holder, left_tmp, Vector3.ZERO, Vector3.ZERO, Vector3.ZERO, Vector3.ZERO, true, false)
+		if left_tmp.has("arm_left") and not (left_tmp["arm_left"] as Array).is_empty():
+			_melee_arm_left = left_tmp["arm_left"][0] as Node3D
+			_melee_arm_left.name = "MeleeArmLeftPivot"
+			_melee_arm_left.visible = false
+			_melee_arm_left_id = ""
 	elif glb_path != "":
 		if not _glb_cache.has(glb_path):
 			_glb_cache[glb_path] = load(glb_path)
@@ -2323,6 +2506,11 @@ func _build_single_weapon_rig(i: int) -> void:
 		if packed:
 			var inst := packed.instantiate()
 			_prep_viewmodel_node(inst)
+			# Bright metal rigs: satin-nickel .44 and M2 steel must gleam, not clip flat white in the beam
+			if glb_path.ends_with("weapon_magnum.glb"):
+				_tame_bright_metal_rig(inst, 0.28, 0.62)
+			elif bool(w.get("is_flamethrower", false)):
+				_tame_bright_metal_rig(inst, 0.36, 0.46)
 			if i <= 2:
 				_split_weapon_rig_meshes(inst, i)
 			holder.add_child(inst)
@@ -2614,9 +2802,10 @@ func _apply_deterministic_auto_iris() -> void:
 			flashlight.position = Vector3(-0.38, 0.25, -0.11)
 			flashlight.look_at(subject, Vector3.UP)
 			flashlight.light_color = Color(0.96, 0.96, 1.0)
-			flashlight.light_energy *= 1.45
+			# Close-up key: tighten smoothly inside 2.2 m so skin/cloth keep texture instead of clipping white
+			flashlight.light_energy *= 1.45 * lerpf(0.68, 1.0, smoothstep(0.6, 2.2, nearest))
 	else:
-		flashlight.light_energy = base_e
+		flashlight.light_energy = base_e * _close_surface_flash_scale(-1.0)
 
 	if game_manager and game_manager.hud and game_manager.hud.post_mat:
 		if nearest < 2.4:
@@ -2674,11 +2863,27 @@ func _update_flashlight_and_iris(delta: float) -> void:
 		if beam_hit:
 			var dist := orig.distance_to(beam_hit["position"])
 			if dist < 2.8:
-				hit_dim = lerpf(0.55, 1.0, smoothstep(0.65, 2.8, dist))
+				# Zombies get a deeper close-range cut than walls: pale cloth/skin is the first thing to clip
+				var hit_floor := 0.30 if beam_hit.get("collider") is ZombieAI else 0.44
+				hit_dim = lerpf(hit_floor, 1.0, smoothstep(0.55, 2.8, dist))
+	# Any live zombie filling the beam cone (not just the centre ray) inside 2.8 m also tightens the curve
+	if flashlight_on and game_manager and game_manager.zombies_root:
+		var zc_pos := camera.global_position
+		var zc_fwd := -camera.global_transform.basis.z
+		var zc_near := 99.0
+		for z in game_manager.zombies_root.get_children():
+			var zc := z as ZombieAI
+			if zc and not zc.dead:
+				var zv: Vector3 = (zc.global_position + Vector3(0.0, 1.3, 0.0)) - zc_pos
+				var zd := zv.length()
+				if zd < 2.8 and zd > 0.15 and zv.normalized().dot(zc_fwd) > 0.55:
+					zc_near = minf(zc_near, zd)
+		if zc_near < 2.8:
+			hit_dim = minf(hit_dim, lerpf(0.34, 1.0, smoothstep(0.6, 2.8, zc_near)))
 
 	_iris_wall_dim = lerpf(_iris_wall_dim, hit_dim, 1.0 - exp(-delta * 8.0))
 	if cam_attrs:
-		var exp_tgt := lerpf(0.84, 1.06, _iris_wall_dim)
+		var exp_tgt := lerpf(0.90, 1.06, _iris_wall_dim)
 		cam_attrs.exposure_multiplier = lerpf(cam_attrs.exposure_multiplier, exp_tgt, 1.0 - exp(-delta * 6.5))
 	if flashlight.position.distance_squared_to(Vector3(0.09, -0.07, -0.44)) > 1e-6:
 		flashlight.position = Vector3(0.09, -0.07, -0.44)
@@ -2736,6 +2941,27 @@ func _update_flashlight_and_iris(delta: float) -> void:
 
 func v_dot(v: Vector3, fwd: Vector3) -> float:
 	return v.normalized().dot(fwd) if v.length_squared() > 0.001 else 0.0
+
+
+## Close-range flashlight energy scale (1.0 beyond 2.8 m). Casts the beam centre ray when
+## `dist` < 0 so the deterministic capture path also tightens on walls/doors right in front.
+func _close_surface_flash_scale(dist: float) -> float:
+	var is_zombie := false
+	if dist < 0.0:
+		var space := get_world_3d().direct_space_state if is_inside_tree() else null
+		if space == null or camera == null:
+			return 1.0
+		var orig := camera.global_position
+		var q := PhysicsRayQueryParameters3D.create(orig, orig - camera.global_transform.basis.z * 2.8, 1 | 4)
+		q.exclude = [get_rid()]
+		var h := space.intersect_ray(q)
+		if h.is_empty():
+			return 1.0
+		dist = orig.distance_to(h["position"])
+		is_zombie = h.get("collider") is ZombieAI
+	if dist >= 2.8:
+		return 1.0
+	return lerpf(0.30 if is_zombie else 0.44, 1.0, smoothstep(0.55, 2.8, dist))
 
 
 func get_current_weapon_name() -> String:
@@ -2974,6 +3200,7 @@ func select_melee_weapon(m_id: String) -> void:
 	for k in _melee_nodes.keys():
 		if is_instance_valid(_melee_nodes[k]):
 			(_melee_nodes[k] as Node3D).visible = (str(k) == m_id)
+	_sync_melee_left_grip()
 	_sync_unlocked_from_loadout()
 
 
@@ -3753,6 +3980,7 @@ func _process(delta: float) -> void:
 	var vm_fast := _melee_timer > 0.0 or parry_flash > 0.05
 	weapon_pivot.position = weapon_pivot.position.lerp(target_pos + melee_p, 1.0 - exp(-delta * (28.0 if vm_fast else 18.0)))
 	weapon_pivot.rotation = weapon_pivot.rotation.lerp(target_rot + melee_r, 1.0 - exp(-delta * (26.0 if vm_fast else 16.0)))
+	_sync_melee_left_grip()
 
 	var ads_fov_val := float(w.get("ads_fov", 60.5))
 	if current_weapon == 7:
@@ -6561,6 +6789,9 @@ func _melee_wall_impact(wh: Dictionary, dir: Vector3, m: Dictionary) -> void:
 	var col = wh.get("collider")
 	if VFXManager.instance:
 		VFXManager.instance.spawn_surface_impact(wh["position"], wh["normal"], dir, col, 0)
+	# Destructible props (crates, doors, glass, ...) take the blow (contract with world_builder props)
+	if col != null and is_instance_valid(col) and (col as Object).has_method("take_prop_damage"):
+		col.take_prop_damage(float(m.get("damage", 65.0)) * _melee_power, wh["position"], dir, "melee")
 	var weight := 0.7 if _melee_is_gun_bash else float(m.get("weight", 1.0))
 	trauma = minf(1.0, trauma + 0.12 * weight)
 	hit_pitch_kick += 0.02 * weight
@@ -7551,6 +7782,10 @@ func _thrown_hit_world(wh: Dictionary, dir: Vector3) -> void:
 	var st := str(_thrown["state"])
 	if VFXManager.instance:
 		VFXManager.instance.spawn_surface_impact(pos, nrm, dir, wh.get("collider"), 0)
+	# Destructible props take the first in-flight impact only (later bounces/rest contacts do not re-damage)
+	var wcol = wh.get("collider")
+	if st == "flight" and wcol != null and is_instance_valid(wcol) and (wcol as Object).has_method("take_prop_damage"):
+		wcol.take_prop_damage(90.0, pos, dir, "melee")
 	var blunt := mid == "bat" or mid == "bat_spiked"
 	if not blunt:
 		# Edges and the crowbar's claw bite into walls, props and floors and stay there
@@ -7922,6 +8157,7 @@ func _detonate_grenade(g: Dictionary) -> void:
 			if d <= radius and absf(z.global_position.y - pos.y) <= 2.8 and _has_aoe_los(pos, z.global_position):
 				var falloff := clampf(1.0 - (d / radius) * 0.72, 0.28, 1.0)
 				var dir := (z.global_position + Vector3(0, 1.0, 0) - pos).normalized()
+				z.prime_blast_death(dir, falloff)
 				var res := z.apply_shot([{"zone": "CHEST", "pos": z.global_position + Vector3(0, 1.0, 0), "dir": dir, "dmg": 265.0 * falloff, "dist": d}], 2)
 				if not bool(res.get("corpse_hit", false)):
 					emit_signal("hit_confirmed", bool(res.get("headshot", false)), bool(res.get("killed", false)))
@@ -7932,8 +8168,10 @@ func _detonate_grenade(g: Dictionary) -> void:
 			var self_dmg := clampf(48.0 * (1.0 - dist_p / 4.5), 10.0, 48.0)
 			take_damage(self_dmg, pos)
 		_spawn_hazard_pool("frag_flash", pos, 0.35, 3.0)
+		_broadcast_blast(pos, radius)
 	elif g_type == "molotov":
 		_spawn_hazard_pool("fire", _project_to_floor(pos), 7.0, 3.6)
+		_broadcast_blast(pos, 3.6)
 	elif g_type == "shock":
 		_spawn_hazard_pool("shock", _project_to_floor(pos), 5.5, 4.8)
 
@@ -7992,6 +8230,15 @@ void fragment(){
 	ALPHA=mask*0.80*fade_alpha;
 	if(ALPHA<0.02)discard;
 }"""
+
+
+## Contract with world_builder (Agent B): destructible props and swinging lights react to explosions.
+func _broadcast_blast(pos: Vector3, radius: float) -> void:
+	var tree := get_tree()
+	if tree == null:
+		return
+	tree.call_group("destructible_props", "apply_blast", pos, radius, 160.0)
+	tree.call_group("swinging_lights", "apply_blast", pos, radius)
 
 
 static func _make_loop_stream(src: AudioStream) -> AudioStream:
@@ -8897,6 +9144,7 @@ func _detonate_rpg(pos: Vector3, base_dmg: float, blast_normal: Vector3 = Vector
 				dir = -camera.global_transform.basis.z
 			# RPG-7 shaped-charge warhead punches straight through chest armor on direct hits!
 			var armor_bypass := (1.0 / maxf(z._chest_armor_mult, 0.35)) if is_direct else 1.0
+			z.prime_blast_death(dir, falloff)
 			var res := z.apply_shot([{"zone": "CHEST", "pos": z.global_position + Vector3(0, 1.0, 0), "dir": dir, "dmg": base_dmg * falloff * armor_bypass, "dist": d_horiz}], 2)
 			if not bool(res.get("corpse_hit", false)):
 				emit_signal("hit_confirmed", bool(res.get("headshot", false)), bool(res.get("killed", false)))
@@ -8906,6 +9154,7 @@ func _detonate_rpg(pos: Vector3, base_dmg: float, blast_normal: Vector3 = Vector
 		take_damage(clampf(55.0 * (1.0 - dist_p / 5.0), 14.0, 55.0), pos)
 	_spawn_hazard_pool("frag_flash", pos, 0.45, 4.2)
 	_spawn_hazard_pool("fire", _project_to_floor(pos), 4.5, 2.8)
+	_broadcast_blast(pos, radius)
 
 
 func get_spread_now() -> float:
@@ -9195,6 +9444,17 @@ func fire_weapon(is_burst_shot: bool = false) -> bool:
 			continue
 
 		if not wall_hit.is_empty():
+			# Contract with world_builder (Agent B): destructible props take per-round damage, swinging lights get nudged
+			var wcol = wall_hit["collider"]
+			if wcol != null and is_instance_valid(wcol):
+				var w_dist := origin.distance_to(wall_hit["position"])
+				var bullet_dmg := dmg_per_hit * get_falloff_mult(current_weapon, w_dist)
+				if (wcol as Object).has_method("take_prop_damage"):
+					wcol.take_prop_damage(bullet_dmg, wall_hit["position"], dir, "bullet")
+				if (wcol as Object).has_method("apply_bullet_impulse"):
+					# Gentle by default; shotgun/rifle hits inside 5 m swing the fixture harder
+					var close_heavy := w_dist < 5.0 and (is_shotgun or pen_left_base > 0)
+					wcol.apply_bullet_impulse(wall_hit["position"], dir, clampf(bullet_dmg / 40.0, 0.2, 1.5) * (1.6 if close_heavy else 1.0))
 			if impact_fx_budget > 0:
 				impact_fx_budget -= 1
 				if VFXManager.instance:
@@ -9438,6 +9698,7 @@ func heal_full(reset_unlocks: bool = false) -> void:
 		for k in _melee_nodes.keys():
 			if is_instance_valid(_melee_nodes[k]):
 				(_melee_nodes[k] as Node3D).visible = (str(k) == "knife")
+		_sync_melee_left_grip()
 		_equip_weapon(0, true)
 	for i in range(WEAPONS.size()):
 		if reset_unlocks or not is_no_refill_weapon(i):

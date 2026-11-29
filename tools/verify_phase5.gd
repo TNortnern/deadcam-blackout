@@ -5,6 +5,8 @@ extends SceneTree
 ##   - riot visor armour, perk dispensaries and the objective tracker behave
 ##   - the navigation mesh links every spawn to every zone, and the sealed stair flights stay unreachable
 ##   - the starting staircase can be walked up and down without getting stuck or going airborne
+##   - shootable lamps kill their light, crates shatter, swinging fixtures react, corpses crumple onto the floor, and the
+##     Warden Juggernaut + 60 s extraction finale only ends in victory once the countdown is out and the Warden is dead
 ## Run on both renderers:  godot --path . --rendering-method <forward_plus|gl_compatibility> --script tools/verify_phase5.gd
 
 var gm: GameManager
@@ -273,6 +275,9 @@ func _run() -> void:
 
 	# --- 7. melee depth: stamina, guard / parry / counter, dropkick, head stomp, limb breaks, wall slam, throw ---
 	await _melee_depth(fails)
+
+	# --- 8. world life: shootable lamps / crates, swinging fixtures, ragdoll collapse, Warden boss + extraction ---
+	await _world_life(fails)
 
 	for f in fails:
 		print("PHASE5_FAIL: ", f)
@@ -546,6 +551,187 @@ func _melee_depth(fails: Array[String]) -> void:
 	p.pitch = 0.0
 	p.grab_immunity = 0.0
 	p.score_event.disconnect(on_score)
+
+
+## World life: shootable lamps and crates, swinging fixtures, ragdoll collapse, Warden boss + extraction finale.
+func _world_life(fails: Array[String]) -> void:
+	gm.clear_zombies()
+	await _phys(3)
+	_place_player(Vector3(0.0, 0.05, 4.0), 0.0)
+	var lamp: DestructibleProp = null
+	var crates: Array[DestructibleProp] = []
+	for n in get_nodes_in_group("destructible_props"):
+		var dp := n as DestructibleProp
+		if dp == null or dp.is_broken:
+			continue
+		if lamp == null and dp.prop_type == "lamp" and not dp.linked_lights.is_empty() and str(dp.name).begins_with("DeskLamp"):
+			lamp = dp
+		elif dp.prop_type == "crate" and str(dp.get_meta(&"surface", "")) == "wood":
+			crates.append(dp)
+	if lamp == null:
+		fails.append("world life: no shootable lobby desk lamp with a linked light")
+	else:
+		var l0: Light3D = lamp.linked_lights[0]
+		var e0 := l0.light_energy
+		lamp.take_prop_damage(6.0, lamp.center_global(), Vector3.FORWARD, "bullet")
+		var survived := not lamp.is_broken
+		lamp.take_prop_damage(60.0, lamp.center_global(), Vector3.FORWARD, "bullet")
+		await _phys(12)
+		var dark := lamp.is_broken and is_zero_approx(l0.light_energy) and not l0.visible
+		print("WORLD_LIFE lamp=", lamp.name, " energy_before=", snappedf(e0, 0.01), " partial_hit_survived=", survived, " broken=", lamp.is_broken, " light_off=", dark, " collision_layer=", lamp.collision_layer)
+		if e0 <= 0.0 or not survived or not dark or lamp.collision_layer != 0:
+			fails.append("world life: shooting the desk lamp did not kill its linked light")
+		lamp.reset_prop()
+		await _phys(2)
+		if lamp.is_broken or not l0.visible or absf(l0.light_energy - e0) > 0.01:
+			fails.append("world life: lamp reset did not restore its light")
+	if crates.size() < 2:
+		fails.append("world life: expected at least two breakable crates, found %d" % crates.size())
+	else:
+		var c_shot := crates[0]
+		var c_blast := crates[1]
+		c_shot.take_prop_damage(200.0, c_shot.center_global(), Vector3.FORWARD, "bullet")
+		c_blast.apply_blast(c_blast.center_global() + Vector3(0.8, 0.0, 0.0), 4.0, 160.0)
+		var far := crates[2] if crates.size() > 2 else null
+		var far_ok := true
+		if far:
+			far.apply_blast(far.center_global() + Vector3(30.0, 0.0, 0.0), 4.0, 160.0)
+			far_ok = not far.is_broken
+		await _phys(20)
+		var splinters := 0
+		for ch in c_shot.get_children():
+			if ch is RigidBody3D:
+				splinters += 1
+		print("WORLD_LIFE crate_shot_broken=", c_shot.is_broken, " splinters=", splinters, " crate_blast_broken=", c_blast.is_broken, " out_of_range_untouched=", far_ok)
+		if not c_shot.is_broken or splinters < 5:
+			fails.append("world life: crate did not shatter into splinters on take_prop_damage")
+		if not c_blast.is_broken:
+			fails.append("world life: crate did not shatter from apply_blast")
+		if not far_ok:
+			fails.append("world life: crate broke from a blast 30 m away")
+		c_shot.reset_prop()
+		c_blast.reset_prop()
+
+	# Swinging fixtures: the lobby chandelier takes the exact weapon-code calls
+	var chand: Node3D = null
+	for n in get_nodes_in_group("swinging_lights"):
+		if str(n.name) == "ChandelierPendulum":
+			chand = n
+	if chand == null:
+		fails.append("world life: lobby chandelier pendulum missing")
+	else:
+		chand.reset_swing()
+		var fx: Vector3 = chand.fixture_global()
+		p._broadcast_blast(fx + Vector3(1.2, -1.0, 0.0), 3.6)
+		await _phys(30)
+		var blast_ang: float = (chand.angle as Vector2).length()
+		chand.reset_swing()
+		var hb: Node = null
+		for ch in chand.get_children():
+			if ch is StaticBody3D and ch.has_method("apply_bullet_impulse"):
+				hb = ch
+		if hb:
+			hb.apply_bullet_impulse(fx, Vector3(0.0, 0.0, -1.0), 1.0)
+		await _phys(20)
+		var bullet_ang: float = (chand.angle as Vector2).length()
+		chand.reset_swing()
+		# Unconfirmed rounds: the path from 80 m back up to where the round stopped must pass the fixture
+		chand.apply_bullet_impulse(fx + Vector3(0.0, 0.0, -6.0), Vector3(0.0, 0.0, -1.0), 1.0)
+		await _phys(1)
+		var ray_hit: bool = (chand.ang_vel as Vector2).length() > 0.05
+		chand.reset_swing()
+		chand.apply_bullet_impulse(fx + Vector3(5.0, 0.0, -6.0), Vector3(0.0, 0.0, -1.0), 1.0)
+		await _phys(1)
+		var ray_miss: bool = (chand.ang_vel as Vector2).length() < 0.05
+		chand.reset_swing()
+		print("WORLD_LIFE chandelier blast_angle=", snappedf(blast_ang, 0.001), " hitbody_bullet_angle=", snappedf(bullet_ang, 0.001), " near_ray_kicks=", ray_hit, " far_ray_ignored=", ray_miss, " hitbody=", hb != null)
+		if blast_ang < 0.05:
+			fails.append("world life: grenade blast did not swing the chandelier")
+		if hb == null or bullet_ang < 0.02:
+			fails.append("world life: bullet on the chandelier hit body did not swing it")
+		if not ray_hit or not ray_miss:
+			fails.append("world life: chandelier ray proximity test wrong (hit %s, miss %s)" % [ray_hit, ray_miss])
+
+	# Snappy ragdoll: a headshot corpse crumples to the floor fast and never tunnels through it
+	for kind in ["headshot", "heavy_bat"]:
+		gm.clear_zombies()
+		await _phys(3)
+		_place_player(Vector3(0.0, 0.05, 4.0), 0.0)
+		var zr := _dummy(Vector3(0.0, 0.05, 2.2), 60.0)
+		await _phys(20)
+		if kind == "headshot":
+			zr.take_damage(500.0, zr.global_position + Vector3(0.0, 1.62, 0.0), Vector3(0.0, -0.05, -1.0).normalized(), "HEAD")
+		else:
+			zr.apply_melee({"zone": "CHEST", "pos": zr.global_position + Vector3(0.0, 1.2, 0.0), "dir": Vector3(0.0, 0.0, -1.0), "dmg": 500.0, "dist": 1.8},
+					{"class": "blunt", "heavy": true, "poise": 120.0, "kb": Vector3(0.0, 0.0, -7.6)})
+		var ys: Array[float] = []
+		var min_y := 99.0
+		var nan := false
+		for f in range(48):
+			await physics_frame
+			var hb2: PhysicalBone3D = zr._pb_hips
+			if hb2 and is_instance_valid(hb2):
+				var hp3 := hb2.global_position
+				if is_nan(hp3.x) or is_nan(hp3.y) or is_nan(hp3.z):
+					nan = true
+				min_y = minf(min_y, hp3.y)
+				if f == 0 or f == 14 or f == 26 or f == 41:
+					ys.append(snappedf(hp3.y, 0.01))
+		var end_y := ys[ys.size() - 1] if ys.size() == 4 else 99.0
+		print("WORLD_LIFE ragdoll ", kind, " dead=", zr.dead, " ragdoll=", zr._ragdoll_active, " pelvis_y@0/.25/.45/.70s=", ys, " min_y=", snappedf(min_y, 0.01), " nan=", nan)
+		if not zr.dead or not zr._ragdoll_active or ys.size() != 4:
+			fails.append("ragdoll: %s kill did not enter ragdoll" % kind)
+		elif nan:
+			fails.append("ragdoll: %s pelvis went NaN" % kind)
+		elif end_y > 0.45:
+			fails.append("ragdoll: %s pelvis still %.2f m up after 0.70 s" % [kind, end_y])
+		elif min_y < -0.05:
+			fails.append("ragdoll: %s pelvis tunnelled through the floor (%.2f)" % [kind, min_y])
+
+	# Warden Juggernaut + 60 s extraction finale
+	gm.clear_zombies()
+	await _phys(3)
+	_place_player(Vector3(0.0, 0.05, 4.0), 0.0)
+	var started := gm.start_extraction()
+	await _phys(6)
+	var w: ZombieAI = gm.warden
+	var w_ok := w != null and is_instance_valid(w) and w.is_boss and w.rig_root != null and absf(w.rig_root.scale.x - 1.30) < 0.01 and w.max_health >= 1000.0
+	var strobe_ok := w != null and is_instance_valid(w) and w._boss_strobe_mat != null
+	var t0 := gm.extraction_t
+	print("WORLD_LIFE extraction started=", started, " active=", gm.extraction_active, " t=", snappedf(t0, 0.01), " warden_ok=", w_ok, " strobe=", strobe_ok, " hp=", w.max_health if w else 0.0)
+	if not started or not gm.extraction_active or t0 < 55.0 or t0 > 60.0:
+		fails.append("extraction: start_extraction did not arm a 60 s countdown")
+	if not w_ok or not strobe_ok:
+		fails.append("extraction: Warden Juggernaut did not spawn as a 1.30x boss with its chest strobe")
+	if gm.start_extraction():
+		fails.append("extraction: a second start_extraction was accepted")
+	# Countdown runs out with the Warden alive: the chopper must wait
+	gm.extraction_t = 0.02
+	await _wait(6)
+	if gm.extraction_done or not gm.extraction_active:
+		fails.append("extraction: victory fired while the Warden was still alive")
+	var pts0 := gm.points
+	var guard := 0
+	while w and is_instance_valid(w) and not w.dead and guard < 40:
+		w.take_damage(4000.0, w.global_position + Vector3(0.0, 1.4, 0.0), Vector3.FORWARD, "CHEST")
+		guard += 1
+		await _phys(1)
+	gm.deterministic_mode = true # never write a best-run record from the test
+	await _wait(6)
+	var victory := gm.extraction_done and not gm.extraction_active and paused and gm.hud.victory_panel != null and gm.hud.victory_panel.visible
+	print("WORLD_LIFE extraction warden_dead=", w.dead if w else false, " hits=", guard, " victory=", victory, " bonus=", gm.points - pts0)
+	if not (w and w.dead):
+		fails.append("extraction: Warden could not be killed")
+	if not victory:
+		fails.append("extraction: victory did not trigger after the countdown with the Warden dead")
+	paused = false
+	gm.hud.victory_panel.visible = false
+	gm._reset_extraction()
+	gm.deterministic_mode = false
+	gm.clear_zombies()
+	await _phys(4)
+	if p.input_enabled == false:
+		p.input_enabled = true
 
 
 func _walk_line(start: Vector3, yaw: float, secs: float) -> Dictionary:

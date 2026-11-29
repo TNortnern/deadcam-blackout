@@ -16,7 +16,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 HIGH_QUALITY_PREFIXES = ("weapon_", "fp_")
-KEEP_LOSSLESS = {"flashlight_cookie.png"}  # light projector: block compression would band the falloff
+KEEP_LOSSLESS = {"flashlight_cookie.png", "flashlight_gobo.png"}  # light projector: block compression would band the falloff
 NORMAL_NAME = re.compile(r"(normal|_nor_|_nor\.|_nrm|_norm)", re.I)
 
 

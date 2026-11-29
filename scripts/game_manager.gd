@@ -560,8 +560,10 @@ func start_game() -> void:
 	Input.set_mouse_mode(Input.MOUSE_MODE_CAPTURED)
 	run_time = 0.0
 	points_earned = 0
+	if hud.victory_panel: hud.victory_panel.visible = false
 	_start_wave(1)
 	hud.show_toast("[I] LOADOUT    [G] GRENADE    [V] MELEE    [ESC] PAUSE", 6.0)
+	_maybe_play_boot()
 
 
 func start_game_daylight() -> void:
@@ -593,8 +595,10 @@ func start_game_daylight() -> void:
 	Input.set_mouse_mode(Input.MOUSE_MODE_CAPTURED)
 	run_time = 0.0
 	points_earned = 0
+	if hud.victory_panel: hud.victory_panel.visible = false
 	_start_wave(1)
 	hud.show_toast("WINTER DAYLIGHT — [F9] TOGGLES NIGHT", 5.0)
+	_maybe_play_boot()
 
 
 func restart_game() -> void:
@@ -613,6 +617,8 @@ func _unhandled_input(event: InputEvent) -> void:
 	if deterministic_mode:
 		return
 	if world == null or player == null or (hud != null and hud.loading_overlay != null and hud.loading_overlay.visible):
+		return
+	if hud != null and hud.victory_panel != null and hud.victory_panel.visible:
 		return
 	var any_overlay := _is_any_overlay_open()
 	var inv_open := (hud != null and hud.inventory_panel != null and hud.inventory_panel.visible)
@@ -686,6 +692,9 @@ func _start_wave(w: int) -> void:
 			sub = "%d HOSTILES" % zombies_to_spawn
 		hud.show_banner("WAVE %02d" % w, sub, Color(0.95, 0.30, 0.24), 3.4)
 		hud.play_ui("wave_start")
+	# Finale: wave 5 with the lights back on calls the evac chopper (and the Warden) automatically
+	if w == EXTRACTION_AUTO_WAVE and game_active and not deterministic_mode and power_restored and not extraction_active and not extraction_done:
+		call_deferred("start_extraction")
 
 
 func _pick_fair_spawn_point() -> Dictionary:
@@ -809,11 +818,14 @@ func add_points(delta_pts: int) -> void:
 
 
 func on_generator_activated() -> void:
-	if hud and game_active and not power_restored:
-		hud.show_banner("POWER RESTORED", "ARMORY BENCH ONLINE", Color(0.56, 0.90, 0.62), 3.0)
+	var first_restore := not power_restored
+	if hud and game_active and first_restore:
+		hud.show_banner("AUXILIARY POWER RESTORED", "BOILER & MORGUE ONLINE  ·  EXTRACTION RADIO ARMED", Color(0.56, 0.90, 0.62), 3.6)
 		hud.push_points(200, "GENERATOR")
 	power_restored = true
 	world.set_asylum_power(true)
+	if first_restore and game_active and not deterministic_mode:
+		_play_power_surge()
 	for inter: InteractableObject in world.interactables:
 		if is_instance_valid(inter) and inter.kind == InteractableObject.Kind.UPGRADE_BENCH:
 			inter.activated = true
@@ -884,6 +896,9 @@ func _on_zombie_died(z: ZombieAI, was_headshot: bool) -> void:
 
 func _on_player_died() -> void:
 	game_active = false
+	if extraction_active:
+		extraction_active = false
+		_stop_evac_fx()
 	Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
 	var new_best := wave > best_wave or (wave == best_wave and kills > best_kills)
 	if new_best and not deterministic_mode:
@@ -917,6 +932,18 @@ func _process(delta: float) -> void:
 			hud_ctx["objective"] = obj["text"]
 			if obj.has("pos"):
 				hud_ctx["objective_pos"] = obj["pos"]
+		if extraction_active:
+			hud_ctx["evac_t"] = maxf(0.0, extraction_t)
+			var w_alive := warden != null and is_instance_valid(warden) and not warden.dead
+			if w_alive:
+				hud_ctx["boss_frac"] = clampf(warden.health / maxf(warden.max_health, 1.0), 0.0, 1.0)
+			elif _warden_spawned:
+				hud_ctx["boss_frac"] = 0.0
+			hud_ctx["boss_name"] = WARDEN_NAME
+			if extraction_t <= 0.0 and w_alive:
+				hud_ctx["evac_msg"] = "EVAC ON STATION — ELIMINATE THE WARDEN"
+			elif _warden_spawned and not w_alive:
+				hud_ctx["evac_msg"] = "WARDEN DOWN — HOLD THE LZ FOR EVAC"
 	hud.update_hud(delta, player, wave, points, living_z + zombies_to_spawn, living_z, hud_ctx)
 	if hud.perf_label and hud.perf_label.visible and render_vp:
 		_perf_accum += delta
@@ -972,6 +999,10 @@ func _process(delta: float) -> void:
 	if _kill_chain_timer > 0.0:
 		_kill_chain_timer -= delta
 	_update_drops(delta)
+	if extraction_active:
+		_update_extraction(delta)
+		if not game_active:
+			return
 
 	var alive_cap := 4 if wave == 1 else (6 if wave == 2 else mini(11, 5 + wave))
 	if zombies_to_spawn > 0:
@@ -1378,6 +1409,8 @@ func _connect_hud() -> void:
 	hud.inventory_closed.connect(_close_all_overlays)
 	hud.dev_action.connect(_on_dev_action)
 	hud.dev_closed.connect(_close_all_overlays)
+	hud.continue_endless_requested.connect(continue_endless)
+	hud.new_run_requested.connect(restart_game)
 
 
 func _post_player_setup() -> void:
@@ -1390,6 +1423,8 @@ func _post_player_setup() -> void:
 	combat.name = "CombatDirector"
 	render_vp.add_child(combat)
 	combat.player = player
+	DestructibleProp.game_manager = self
+	_setup_world_audio()
 	ZombieAI.preload_kits()
 	_load_settings()
 	_apply_options()
@@ -1481,6 +1516,7 @@ func quit_to_title() -> void:
 	game_active = false
 	_reset_run_state()
 	hud.defeat_panel.visible = false
+	if hud.victory_panel: hud.victory_panel.visible = false
 	if hud.settings_panel: hud.settings_panel.visible = false
 	if hud.inventory_panel: hud.inventory_panel.visible = false
 	if hud.dev_panel: hud.dev_panel.visible = false
@@ -1529,6 +1565,10 @@ func _reset_run_state() -> void:
 	for inter: InteractableObject in world.interactables:
 		if is_instance_valid(inter) and inter.has_method("reset_state"):
 			inter.reset_state()
+	_reset_extraction()
+	if is_inside_tree():
+		get_tree().call_group("destructible_props", "reset_prop")
+		get_tree().call_group("swinging_lights", "reset_swing")
 
 
 func _on_score_event(kind: String, amount: int) -> void:
@@ -1618,6 +1658,10 @@ func get_objective() -> Dictionary:
 	# The next sensible thing to do, with a world position for the compass marker
 	if not game_active or world == null or player == null:
 		return {}
+	if extraction_active:
+		var lz := _find_interactable(InteractableObject.Kind.EXFIL_RADIO)
+		var hold_txt := "HOLD THE EXTRACTION ZONE  ·  EVAC T-%02d" % ceili(maxf(extraction_t, 0.0))
+		return {"text": hold_txt, "pos": lz.global_position} if lz else {"text": hold_txt}
 	if not power_restored:
 		var gen := _find_interactable(InteractableObject.Kind.GENERATOR)
 		if gen:
@@ -1640,6 +1684,10 @@ func get_objective() -> Dictionary:
 		var bench := _find_interactable(InteractableObject.Kind.UPGRADE_BENCH)
 		if bench:
 			return {"text": "UPGRADE A WEAPON AT THE ARMORY BENCH  (%d PTS)" % bench.cost, "pos": bench.global_position}
+	if wave >= InteractableObject.EXFIL_MIN_WAVE and not extraction_done:
+		var radio := _find_interactable(InteractableObject.Kind.EXFIL_RADIO)
+		if radio:
+			return {"text": "CALL EXTRACTION ON THE FIELD RADIO — COURTYARD LZ", "pos": radio.global_position}
 	return {"text": "HOLD OUT — SURVIVE THE WAVE"}
 
 
@@ -1671,16 +1719,22 @@ func _maybe_spawn_drop(z: ZombieAI) -> void:
 		kind = "ammo"
 	if kind == "":
 		return
+	_spawn_drop_at(kind, z.global_position)
+
+
+func _spawn_drop_at(kind: String, at_pos: Vector3) -> bool:
+	if _drops.size() >= MAX_DROPS or world == null:
+		return false
 	var glb_key := "medical_box" if kind == "medkit" else "ammo_box"
 	if not world.glbs.has(glb_key) or world.glbs[glb_key] == null:
-		return
-	var pos := z.global_position
+		return false
+	var pos := at_pos
 	var space := render_vp.world_3d.direct_space_state
 	if space:
 		var q := PhysicsRayQueryParameters3D.create(pos + Vector3(0, 1.2, 0), pos + Vector3(0, -4.0, 0), 1)
 		var res := space.intersect_ray(q)
 		if res.is_empty():
-			return
+			return false
 		pos = res["position"]
 	var node := Node3D.new()
 	var inst: Node3D = world.glbs[glb_key].instantiate()
@@ -1704,6 +1758,7 @@ func _maybe_spawn_drop(z: ZombieAI) -> void:
 	zombies_root.get_parent().add_child(node)
 	node.global_position = pos
 	_drops.append({"node": node, "kind": kind, "age": 0.0, "light": light})
+	return true
 
 
 func _update_drops(delta: float) -> void:
@@ -1773,3 +1828,235 @@ func _update_low_health_audio() -> void:
 func _format_time(t: float) -> String:
 	var s := int(t)
 	return "%d:%02d" % [int(s / 60.0), s % 60]
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# World events: bodycam boot cold-open, generator power surge, breakable-prop salvage
+# ---------------------------------------------------------------------------------------------------------------------
+
+const EXTRACTION_DURATION := 60.0
+const EXTRACTION_AUTO_WAVE := 5
+const CHOPPER_APPROACH_T := 25.0
+const WARDEN_NAME := "WARDEN JUGGERNAUT"
+const WARDEN_BONUS := 1000
+const EXTRACTION_BONUS := 1500
+
+var extraction_active: bool = false
+var extraction_done: bool = false
+var extraction_t: float = 0.0
+var warden: ZombieAI = null
+var _warden_spawned: bool = false
+var _warden_paid: bool = false
+var _chopper_close: bool = false
+var _sfx_world: AudioStreamPlayer = null
+var _sfx_sting: AudioStreamPlayer = null
+var _chopper_audio: AudioStreamPlayer = null
+var _stream_surge: AudioStream = null
+var _stream_horn: AudioStream = null
+
+
+func _setup_world_audio() -> void:
+	if _sfx_world != null:
+		return
+	_sfx_world = AudioStreamPlayer.new()
+	_sfx_world.name = "WorldEventSfx"
+	_sfx_world.volume_db = -3.0
+	add_child(_sfx_world)
+	_sfx_sting = AudioStreamPlayer.new()
+	_sfx_sting.name = "BossSting"
+	_sfx_sting.volume_db = -4.0
+	add_child(_sfx_sting)
+	_chopper_audio = AudioStreamPlayer.new()
+	_chopper_audio.name = "EvacChopper"
+	_chopper_audio.volume_db = -40.0
+	add_child(_chopper_audio)
+	if ResourceLoader.exists("res://assets/audio/power_surge.wav"):
+		_stream_surge = load("res://assets/audio/power_surge.wav")
+	if ResourceLoader.exists("res://assets/audio/boss_horn.wav"):
+		_stream_horn = load("res://assets/audio/boss_horn.wav")
+	if ResourceLoader.exists("res://assets/audio/evac_chopper.wav"):
+		var ch := load("res://assets/audio/evac_chopper.wav")
+		if ch is AudioStreamWAV:
+			ch.loop_mode = AudioStreamWAV.LOOP_FORWARD
+			ch.loop_begin = 0
+			ch.loop_end = int(round(ch.get_length() * float(ch.mix_rate)))
+		_chopper_audio.stream = ch
+
+
+func _maybe_play_boot() -> void:
+	# Diegetic bodycam boot. Never in automated runs: headless, deterministic captures, benchmarks, clean capture mode.
+	if hud == null or deterministic_mode or bench_mode:
+		return
+	if DisplayServer.get_name() == "headless":
+		return
+	if player and player.deterministic_camera:
+		return
+	hud.play_boot_sequence()
+
+
+func _play_power_surge() -> void:
+	if _sfx_world and _stream_surge:
+		_sfx_world.stream = _stream_surge
+		_sfx_world.play()
+	if hud:
+		hud.play_power_surge(1.2)
+	if world:
+		world.play_power_surge(1.2)
+	if player and is_instance_valid(player):
+		player.trauma = minf(1.0, player.trauma + 0.55)
+
+
+func on_prop_broken(prop: DestructibleProp, at_pos: Vector3) -> void:
+	# Smashed supply crates sometimes hold something worth having
+	if not game_active or prop == null or prop.prop_type != "crate" or player == null or player.dead:
+		return
+	if randf() >= prop.loot_chance:
+		return
+	var roll := randf()
+	var gave := false
+	if roll >= 0.5:
+		var kind := "medkit" if (roll >= 0.78 and player.health < player.max_health - 1.0) else "ammo"
+		gave = _spawn_drop_at(kind, at_pos)
+		if gave and hud:
+			hud.show_toast("SALVAGED %s FROM THE WRECKAGE" % ("A FIELD DRESSING" if kind == "medkit" else "AMMUNITION"))
+	if not gave:
+		add_points(50)
+		if hud:
+			hud.push_points(50, "SALVAGE")
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Warden Juggernaut boss + 60s extraction finale
+# ---------------------------------------------------------------------------------------------------------------------
+
+func start_extraction() -> bool:
+	if extraction_active or extraction_done or not game_active or player == null or player.dead:
+		return false
+	extraction_active = true
+	extraction_t = EXTRACTION_DURATION
+	_chopper_close = false
+	_warden_paid = false
+	if _sfx_sting and _stream_horn:
+		_sfx_sting.stream = _stream_horn
+		_sfx_sting.play()
+	if hud:
+		hud.show_banner("WARDEN JUGGERNAUT INBOUND", "HOLD EXTRACTION ZONE (60s)", Color(0.95, 0.30, 0.24), 4.2)
+	if _chopper_audio and _chopper_audio.stream:
+		_chopper_audio.volume_db = -34.0
+		_chopper_audio.play()
+	if world:
+		world.set_evac_flares(true)
+		for inter: InteractableObject in world.interactables:
+			if is_instance_valid(inter) and inter.kind == InteractableObject.Kind.EXFIL_RADIO:
+				inter.activated = true
+	_spawn_warden()
+	return true
+
+
+func _spawn_warden() -> void:
+	var pos := Vector3.ZERO
+	var yaw := 0.0
+	var pick := _pick_fair_spawn_point()
+	if pick.get("ok", false):
+		pos = pick["pos"]
+		yaw = float(pick.get("yaw", 0.0))
+	elif world and not world.spawn_points.is_empty():
+		pos = world.spawn_points[0]
+	else:
+		return
+	var z := spawn_zombie_at(pos, ZombieAI.Variant.BRUISER, yaw, true)
+	if z == null:
+		return
+	if z.has_method("make_boss_warden"):
+		z.make_boss_warden()
+	else:
+		# Fallback until the dedicated boss body ships: a heavily armoured riot bruiser
+		z.max_health *= 5.0
+		z.health = z.max_health
+		z.kill_points = 600
+	warden = z
+	_warden_spawned = true
+
+
+func _update_extraction(delta: float) -> void:
+	extraction_t = maxf(0.0, extraction_t - delta)
+	var w_alive := warden != null and is_instance_valid(warden) and not warden.dead
+	if _warden_spawned and not w_alive and not _warden_paid:
+		_warden_paid = true
+		add_points(WARDEN_BONUS)
+		if hud:
+			hud.push_points(WARDEN_BONUS, "WARDEN DOWN")
+			hud.show_banner("WARDEN JUGGERNAUT DOWN", "HOLD THE LZ — EVAC T-%02d" % ceili(extraction_t), Color(0.96, 0.76, 0.34), 3.0)
+	if extraction_t <= CHOPPER_APPROACH_T and not _chopper_close:
+		_chopper_close = true
+		if world:
+			world.set_evac_searchlight(true)
+		if hud:
+			hud.show_toast("EVAC CHOPPER ON APPROACH — SEARCHLIGHT ON THE LZ", 4.0)
+	if _chopper_audio and _chopper_audio.playing:
+		var want := -30.0
+		if extraction_t <= CHOPPER_APPROACH_T:
+			want = lerpf(-4.0, -22.0, clampf(extraction_t / CHOPPER_APPROACH_T, 0.0, 1.0))
+		_chopper_audio.volume_db = move_toward(_chopper_audio.volume_db, want, delta * 12.0)
+	if extraction_t <= 0.0 and not w_alive:
+		_complete_extraction()
+
+
+func _complete_extraction() -> void:
+	extraction_active = false
+	extraction_done = true
+	add_points(EXTRACTION_BONUS)
+	if hud:
+		hud.push_points(EXTRACTION_BONUS, "EXTRACTION")
+	var new_best := wave > best_wave or (wave == best_wave and kills > best_kills)
+	if new_best and not deterministic_mode:
+		best_wave = wave
+		best_kills = kills
+		_save_settings()
+	if player:
+		player.input_enabled = false
+		if player.has_method("cancel_bow_draw"):
+			player.cancel_bow_draw(true)
+	get_tree().paused = true
+	Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
+	if hud:
+		hud.show_victory({
+			"wave": wave, "kills": kills, "headshots": headshots,
+			"hs_pct": int(round(100.0 * float(headshots) / float(maxi(kills, 1)))),
+			"accuracy": int(round(100.0 * float(player.shots_hit) / float(maxi(player.shots_fired, 1)))),
+			"earned": points_earned, "time": _format_time(run_time),
+			"damage_taken": int(player.damage_taken_total), "new_best": new_best,
+		})
+
+
+func continue_endless() -> void:
+	if hud and hud.victory_panel:
+		hud.victory_panel.visible = false
+	_stop_evac_fx()
+	get_tree().paused = false
+	if game_active and player and not player.dead:
+		player.input_enabled = true
+		Input.set_mouse_mode(Input.MOUSE_MODE_CAPTURED)
+	if hud:
+		hud.show_banner("ENDLESS", "THE CHOPPER IS GONE — SURVIVE AS LONG AS YOU CAN", Color(0.95, 0.30, 0.24), 3.6)
+
+
+func _stop_evac_fx() -> void:
+	if _chopper_audio and _chopper_audio.playing:
+		_chopper_audio.stop()
+	if world:
+		world.set_evac_searchlight(false)
+		world.set_evac_flares(false)
+
+
+func _reset_extraction() -> void:
+	extraction_active = false
+	extraction_done = false
+	extraction_t = 0.0
+	warden = null
+	_warden_spawned = false
+	_warden_paid = false
+	_chopper_close = false
+	_stop_evac_fx()
+	if hud and hud.victory_panel:
+		hud.victory_panel.visible = false

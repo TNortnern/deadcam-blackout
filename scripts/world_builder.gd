@@ -52,6 +52,15 @@ var user_voxel_gi_enabled: bool = true
 var user_pom_level: float = 1.0
 var daylight_mode: bool = false
 var _pom_materials: Array[ShaderMaterial] = []
+# World-life pass: breakables, swinging fixtures, surge-reactive lights and the evac LZ
+var surge_lights: Array[Light3D] = []
+var _morgue_tube_lights: Array[OmniLight3D] = []
+var _furnace_lights: Array[Light3D] = []
+var evac_point: Vector3 = Vector3.ZERO
+var evac_searchlight: SpotLight3D = null
+var _evac_flare_lights: Array[Light3D] = []
+var _evac_flare_nodes: Array[Node3D] = []
+var _surge_base: Dictionary = {}
 
 const TUNNEL_DOOR := AABB(Vector3(-2.45, -0.30, -8.60), Vector3(4.90, 4.05, 0.95))
 const TUNNEL_EXIT := AABB(Vector3(-2.60, -0.40, -28.75), Vector3(5.20, 4.35, 1.05))
@@ -127,6 +136,7 @@ func build_world() -> void:
 	_build_occluders()
 	_build_interactables()
 	_build_polish_dressing()
+	_build_world_life()
 	_build_snow_particles()
 	_build_voxel_gi()
 	_optimize_lights_recursive(self)
@@ -166,6 +176,7 @@ func build_world_web_async(hud: BodycamHUD = null) -> void:
 	_build_occluders()
 	_build_interactables()
 	_build_polish_dressing()
+	_build_world_life()
 	_build_snow_particles()
 	_build_voxel_gi()
 	_optimize_lights_recursive(self)
@@ -1294,12 +1305,22 @@ func _build_asylum_lobby() -> void:
 		var lamp_idx := 0
 		for ang_f: float in [-0.36 * PI, 0.24 * PI]:
 			var lp := Vector3(cos(ang_f) * 1.80, 1.105, -sin(ang_f) * 1.80)
-			var lb := _add_mesh(desk, "lamp_base", lp, mats["wood_carved"], Vector3.ZERO, Vector3(1.05, 1.05, 1.05))
+			# Shootable desk lamp: the prop owns the shade, bulb and the room's real key light
+			var lamp_prop := DestructibleProp.new()
+			lamp_prop.name = "DeskLamp%d" % lamp_idx
+			lamp_prop.prop_type = "lamp"
+			lamp_prop.position = lp
+			lamp_prop.fx_center = Vector3(0.0, 0.42, 0.0)
+			_add_prop_collider(lamp_prop, Vector3(0.34, 0.56, 0.34), Vector3(0.0, 0.29, 0.0))
+			desk.add_child(lamp_prop)
+			var lb := _add_mesh(lamp_prop, "lamp_base", Vector3.ZERO, mats["wood_carved"], Vector3.ZERO, Vector3(1.05, 1.05, 1.05))
 			if lb:
 				lb.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-			var ls := _add_mesh(desk, "lamp_shade", lp, mats["lamp_shade"], Vector3.ZERO, Vector3(1.05, 1.05, 1.05))
+			var ls := _add_mesh(lamp_prop, "lamp_shade", Vector3.ZERO, mats["lamp_shade"], Vector3.ZERO, Vector3(1.05, 1.05, 1.05))
 			if ls:
 				ls.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+				lamp_prop.hide_on_break.append(ls)
+			_dress_lamp_bulb(lamp_prop, Vector3(0.0, 0.40, 0.0))
 			var lgt := OmniLight3D.new()
 			lgt.light_color = Color(1.0, 0.823, 0.61)
 			lgt.light_energy = 10.7
@@ -1312,14 +1333,16 @@ func _build_asylum_lobby() -> void:
 			lgt.shadow_enabled = (lamp_idx == 0)
 			lgt.light_bake_mode = Light3D.BAKE_STATIC
 			lgt.shadow_bias = 0.025
-			lgt.position = lp + Vector3(0, 0.44, 0)
-			desk.add_child(lgt)
+			lgt.position = Vector3(0, 0.44, 0)
+			lamp_prop.add_child(lgt)
+			lamp_prop.linked_lights.append(lgt)
 			lamp_idx += 1
 
 		_add_glb(desk, "registration_machine", Vector3(1.34, 1.14, 1.15), Vector3(0, 1.74, 0), Vector3.ONE)
 		_add_glb(desk, "books_set", Vector3(cos(-0.08 * PI) * 1.82, 1.11, -sin(-0.08 * PI) * 1.82), Vector3(0, 0.4, 0), Vector3(1.0, 1.0, 1.0))
 		_add_glb(desk, "binder_notebook", Vector3(cos(0.06 * PI) * 1.82, 1.11, -sin(0.06 * PI) * 1.82), Vector3(0, -0.35, 0), Vector3(1.1, 1.1, 1.1))
 		_add_glb(desk, "clipboard", Vector3(cos(-0.20 * PI) * 1.86, 1.11, -sin(-0.20 * PI) * 1.86), Vector3(0, 0.85, 0), Vector3(1.1, 1.1, 1.1))
+		_spawn_glass_bottle(desk, "medicine", Vector3(cos(0.15 * PI) * 1.84, 1.108, -sin(0.15 * PI) * 1.84))
 
 	_add_reflection_probe(g, Vector3(1.5, 3.2, -1.0), Vector3(22.0, 8.0, 18.0), true, 1.15)
 	_add_glb(g, "folding_wooden_stool", Vector3(2.63,0.32,-0.65), Vector3(1.27,0.64,0.60), Vector3.ONE * 1.55)
@@ -1332,7 +1355,7 @@ func _build_asylum_lobby() -> void:
 	_add_glb(g, "bark_debris", Vector3(3.45, 0.01, 0.55), Vector3(0, 2.4, 0), Vector3(1.3, 1.1, 1.3))
 
 	_add_glb(g, "folding_wooden_stool", Vector3(2.05, 0.24, -0.82), Vector3(1.48, 0.62, 0.18), Vector3(1.18, 1.18, 1.18))
-	_add_glb(g, "wooden_chair", Vector3(4.95, 0.0, -3.55), Vector3(0, -2.4, 0), Vector3(1.05, 1.05, 1.05))
+	_spawn_destructible(g, "crate", "wooden_chair", Vector3(4.95, 0.0, -3.55), Vector3(0, -2.4, 0), Vector3(1.05, 1.05, 1.05), Vector3(0.32, 0.97, 0.30), Vector3(0.0, 0.48, 0.0))
 	_add_glb(g, "wooden_chair", Vector3(-1.45, 0.28, -4.25), Vector3(1.52, 0.75, 0.12), Vector3(1.04, 1.04, 1.04))
 
 	_add_glb(g, "gothic_cabinet", Vector3(8.95, 0.0, -4.95), Vector3(0, -PI * 0.5, 0), Vector3(1.12, 1.12, 1.12), Vector3(1.4, 2.2, 0.7))
@@ -1344,14 +1367,13 @@ func _build_asylum_lobby() -> void:
 	_add_glb(g, "medical_box", Vector3(5.65, 0.0, 0.85), Vector3(0, 0.42, 0), Vector3(1.25, 1.25, 1.25))
 	_add_glb(g, "cardboard_box", Vector3(4.95, 0.0, 1.35), Vector3(0, -0.35, 0), Vector3(1.18, 1.18, 1.18))
 	_add_glb(g, "cardboard_box", Vector3(7.45, 0.0, -2.15), Vector3(0, 0.25, 0), Vector3(1.15, 1.15, 1.15))
-	_add_glb(g, "wooden_crate", Vector3(7.65, 0.0, 1.25), Vector3(0, 0.18, 0), Vector3(1.05, 1.05, 1.05))
+	_spawn_crate(g, Vector3(7.65, 0.0, 1.25), 0.18, 1.05)
 	_add_glb(g, "trashbag", Vector3(-2.85, 0.0, -5.85), Vector3(0, 0.8, 0), Vector3(1.15, 1.15, 1.15))
 	_add_glb(g, "trash_can", Vector3(5.85, 0.0, -4.45), Vector3(0, 0, 0), Vector3(1.1, 1.1, 1.1))
 	_add_glb(g, "vintage_crutches", Vector3(8.55, 0.0, 2.15), Vector3(0.22, -1.2, 0.08), Vector3(1.1, 1.1, 1.1))
-	_add_glb(g, "picture_frame", Vector3(9.88, 3.25, -5.55), Vector3(0, -PI * 0.5, 0.09), Vector3(1.45, 1.45, 1.45))
-	_add_glb(g, "picture_frame", Vector3(6.25, 3.35, -7.88), Vector3(0, 0, -0.06), Vector3(1.35, 1.35, 1.35))
+	_spawn_frame(g, Vector3(9.88, 3.25, -5.55), -PI * 0.5, 0.09, 1.45)
+	_spawn_frame(g, Vector3(6.25, 3.35, -7.88), 0.0, -0.06, 1.35)
 	_add_glb(g, "wooden_table", Vector3(6.8, 0.0, 4.9), Vector3(0, 0.08, 0), Vector3(1.25, 1.15, 1.25), Vector3(1.4, 0.8, 1.0))
-	_add_glb(g, "chandelier", Vector3(1.6, 5.15, -1.5), Vector3.ZERO, Vector3(1.35, 1.35, 1.35))
 	_add_glb(g, "hanging_industrial_lamp", Vector3(-2.4, 5.45, -3.5), Vector3.ZERO, Vector3(1.25, 1.25, 1.25))
 
 	var rng := RandomNumberGenerator.new()
@@ -2005,7 +2027,7 @@ func _build_snow_courtyard() -> void:
 	_add_box(g, lp1 + Vector3(-0.38, 3.40, 0), Vector3(1.18, 0.10, 0.96), mats["timber"], Vector3(0.28, 0, 0), false)
 	_add_box(g, lp1 + Vector3(-0.38, 3.40, 0), Vector3(1.18, 0.10, 0.96), mats["timber"], Vector3(-0.28, 0, 0), false)
 	_add_glb(g, "wooden_lantern", lp1 + Vector3(-0.62, 2.52, 0), Vector3.ZERO, Vector3(1.25, 1.25, 1.25))
-	_add_glb(g, "wooden_crate", lp1 + Vector3(-0.45, 0.0, 0.55), Vector3(0, 0.4, 0), Vector3(0.92, 0.92, 0.92))
+	_spawn_crate(g, lp1 + Vector3(-0.45, 0.0, 0.55), 0.4, 0.92)
 	var b1 := _add_box(g, lp1 + Vector3(-0.62, 2.74, 0), Vector3(0.14, 0.18, 0.14), mats["bulb_warm"], Vector3.ZERO, false)
 	if b1:
 		b1.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
@@ -2698,6 +2720,7 @@ func _build_boiler_wing() -> void:
 			fire_l.shadow_enabled = false
 			fire_l.position = Vector3(21.1, 1.3, bz)
 			g.add_child(fire_l)
+			_furnace_lights.append(fire_l)
 			_add_box(g, Vector3(24.5, 1.4, bz), Vector3(5.8, 2.8, 2.7), mats["metal"]).visible = false
 			_add_blocker(g, Vector3(26.9, 3.9, bz), Vector3(0.7, 2.6, 0.7), Vector3.ZERO, "metal")
 			continue
@@ -2729,6 +2752,7 @@ func _build_boiler_wing() -> void:
 		bl.shadow_enabled = false
 		bl.position = lp
 		g.add_child(bl)
+		surge_lights.append(bl)
 
 	# Activatable Choke-Point Flame Jet Trap (750 PTS, right inside Boiler Wing entrance!)
 	_spawn_trap(g, "BoilerFlameTrap", "flame", "BOILER FLAME JET TRAP", 750,
@@ -2828,6 +2852,7 @@ func _build_quarantine_morgue() -> void:
 		ml.shadow_enabled = false
 		ml.position = mspec[0]
 		g.add_child(ml)
+		_morgue_tube_lights.append(ml)
 
 	# 3rd Mystery Box inside Quarantine Ward!
 	_spawn_evidence_chest(g, "MysteryBoxMorgue", Vector3(-37.8, h_m + 0.18, -44.2), PI * 0.5)
@@ -3615,7 +3640,7 @@ func _build_polish_dressing() -> void:
 	# ---- Boiler wing: real fire-tube boilers, a medical station, cover ----
 	if boiler_group:
 		_spawn_perk(boiler_group, "PerkVitality", "vitality", "VITALITY SERUM", 1500, Vector3(29.9, 0.0, 1.5), -PI * 0.5)
-		_add_glb(boiler_group, "wooden_crate", Vector3(13.4, 0.0, -4.9), Vector3(0.0, 0.5, 0.0), Vector3(1.2, 1.2, 1.2), Vector3(1.0, 1.0, 1.0))
+		_spawn_crate(boiler_group, Vector3(13.4, 0.0, -4.9), 0.5, 1.2)
 		_add_glb(boiler_group, "military_crate", Vector3(28.6, 0.0, 1.9), Vector3(0.0, 1.2, 0.0), Vector3(1.15, 1.15, 1.15), Vector3(1.3, 0.95, 0.9))
 		_add_glb(boiler_group, "trash_can", Vector3(11.2, 0.0, 6.9), Vector3.ZERO, Vector3(1.1, 1.1, 1.1), Vector3(0.6, 0.9, 0.6))
 		_add_glb(boiler_group, "caged_sconce", Vector3(20.3, 3.3, 9.3), Vector3(0.0, PI, 0.0), Vector3(1.3, 1.3, 1.3))
@@ -3704,3 +3729,1487 @@ func build_navigation() -> void:
 	NavigationServer3D.map_set_cell_size(ZombieAI.nav_map, 0.25)
 	NavigationServer3D.map_set_cell_height(ZombieAI.nav_map, 0.25)
 	ZombieAI.nav_enabled = true
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# World-life pass: breakable clutter, swinging fixtures, seam trim, conduits, storytelling decals, wing atmosphere,
+# diegetic wayfinding and the courtyard evac LZ. Nothing here collides except breakables and the radio, and every
+# breakable sits against a wall or on furniture, away from doorways, stairs and spawn-to-zone routes.
+# ---------------------------------------------------------------------------------------------------------------------
+
+var _lathe_cache: Dictionary = {}
+var _glass_cache: Dictionary = {}
+var _trim_cache: Dictionary = {}
+var _blood_mats: Array[StandardMaterial3D] = []
+
+
+func _build_world_life() -> void:
+	DestructibleProp._ensure_shared()
+	_build_extra_breakables()
+	_build_swinging_lights()
+	_build_seam_trim()
+	_build_conduits_and_cables()
+	_build_story_decals()
+	_build_wing_atmosphere()
+	_build_wayfinding()
+	_build_evac_lz()
+
+
+func _light_spill_ok() -> bool:
+	# Accent spill lights stay off WebGL2 / compatibility so the 8-lights-per-object budget never drops a key room light
+	return not OS.has_feature("web") and not _is_compat_renderer()
+
+
+func _morgue_floor_h() -> float:
+	return maxf(_snow_height_at(-19.0, -48.5), maxf(_snow_height_at(-29.5, -48.5), maxf(_snow_height_at(-38.0, -54.0), _snow_height_at(-38.0, -42.0)))) + 0.34
+
+
+func _tag_dynamic(l: Light3D) -> Light3D:
+	# New accent lights never enter the baked VoxelGI data
+	l.set_meta("dynamic_light", true)
+	l.light_bake_mode = Light3D.BAKE_DISABLED
+	return l
+
+
+# ---- Shared materials ------------------------------------------------------------------------------------------------
+
+func _trim_mat(key: String) -> Material:
+	if _trim_cache.has(key):
+		return _trim_cache[key]
+	var m: Material = null
+	match key:
+		"wood_dark":
+			var w := (mats["wood_carved"] as StandardMaterial3D).duplicate() as StandardMaterial3D
+			w.albedo_color = Color(0.40, 0.34, 0.29)
+			w.uv1_triplanar = true
+			w.uv1_world_triplanar = true
+			w.uv1_scale = Vector3(1.4, 1.4, 1.4)
+			w.set_meta(&"surface", "wood")
+			m = w
+		"concrete_dark":
+			var c := (mats["concrete"] as ShaderMaterial).duplicate() as ShaderMaterial
+			c.set_shader_parameter("tint_color", Color(0.70, 0.69, 0.66))
+			c.set_meta(&"surface", "stone")
+			m = c
+		"steel":
+			var s := (mats["metal"] as StandardMaterial3D).duplicate() as StandardMaterial3D
+			s.albedo_color = Color(0.80, 0.82, 0.84)
+			s.metallic = 0.92
+			s.roughness = 0.30
+			s.uv1_triplanar = true
+			s.uv1_world_triplanar = true
+			s.uv1_scale = Vector3(2.0, 2.0, 2.0)
+			s.set_meta(&"surface", "metal")
+			m = s
+		"galvanized":
+			var gz := (mats["metal"] as StandardMaterial3D).duplicate() as StandardMaterial3D
+			gz.albedo_color = Color(0.66, 0.67, 0.66)
+			gz.metallic = 0.85
+			gz.roughness = 0.46
+			gz.set_meta(&"surface", "metal")
+			m = gz
+		"iron_dark":
+			var ir := (mats["metal"] as StandardMaterial3D).duplicate() as StandardMaterial3D
+			ir.albedo_color = Color(0.20, 0.19, 0.18)
+			ir.metallic = 0.8
+			ir.roughness = 0.55
+			ir.set_meta(&"surface", "metal")
+			m = ir
+		"enamel":
+			var en := (mats["metal"] as StandardMaterial3D).duplicate() as StandardMaterial3D
+			en.albedo_color = Color(0.86, 0.88, 0.85)
+			en.metallic = 0.25
+			en.roughness = 0.42
+			en.set_meta(&"surface", "metal")
+			m = en
+		"tile_green":
+			var t := (mats["tile"] as StandardMaterial3D).duplicate() as StandardMaterial3D
+			t.albedo_color = Color(0.58, 0.66, 0.62)
+			t.set_meta(&"surface", "tile")
+			m = t
+		"rubber":
+			var r := StandardMaterial3D.new()
+			r.albedo_color = Color(0.035, 0.034, 0.033)
+			r.roughness = 0.58
+			r.cull_mode = BaseMaterial3D.CULL_DISABLED
+			m = r
+		"charred":
+			var ch := StandardMaterial3D.new()
+			ch.albedo_color = Color(0.05, 0.045, 0.04)
+			ch.roughness = 0.92
+			ch.metallic = 0.35
+			m = ch
+		"powder_black":
+			var pb := (mats["metal"] as StandardMaterial3D).duplicate() as StandardMaterial3D
+			pb.albedo_color = Color(0.15, 0.15, 0.16)
+			pb.metallic = 0.45
+			pb.roughness = 0.5
+			m = pb
+	_trim_cache[key] = m
+	return m
+
+
+func _glass_material(kind: String) -> StandardMaterial3D:
+	if _glass_cache.has(kind):
+		return _glass_cache[kind]
+	var m := StandardMaterial3D.new()
+	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	m.cull_mode = BaseMaterial3D.CULL_DISABLED
+	m.metallic_specular = 0.9
+	m.roughness = 0.05
+	m.render_priority = 1
+	match kind:
+		"clear":
+			m.albedo_color = Color(0.86, 0.93, 0.92, 0.20)
+		"amber":
+			m.albedo_color = Color(0.52, 0.28, 0.07, 0.62)
+		"formalin":
+			m.albedo_color = Color(0.74, 0.64, 0.30, 0.55)
+			m.roughness = 0.12
+			m.render_priority = 0
+		"spirit":
+			m.albedo_color = Color(0.40, 0.19, 0.05, 0.78)
+			m.roughness = 0.1
+			m.render_priority = 0
+		"cork":
+			m.transparency = BaseMaterial3D.TRANSPARENCY_DISABLED
+			m.albedo_color = Color(0.42, 0.30, 0.19)
+			m.roughness = 0.9
+			m.metallic_specular = 0.3
+			m.render_priority = 0
+		"lid":
+			m.transparency = BaseMaterial3D.TRANSPARENCY_DISABLED
+			m.albedo_color = Color(0.32, 0.32, 0.33)
+			m.metallic = 0.85
+			m.roughness = 0.45
+			m.render_priority = 0
+	_glass_cache[kind] = m
+	return m
+
+
+# ---- Geometry helpers --------------------------------------------------------------------------------------------------
+
+func _lathe_mesh(profile: PackedVector2Array, segs := 20) -> ArrayMesh:
+	# Surface of revolution from an (radius, height) profile, outward normals, clockwise front faces
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var np := profile.size()
+	for i in range(np - 1):
+		var a := profile[i]
+		var b := profile[i + 1]
+		var d := b - a
+		if d.length_squared() < 0.0000001:
+			continue
+		var n2 := Vector2(d.y, -d.x).normalized()
+		for s in range(segs):
+			var t0 := TAU * float(s) / float(segs)
+			var t1 := TAU * float(s + 1) / float(segs)
+			var c0 := Vector2(cos(t0), sin(t0))
+			var c1 := Vector2(cos(t1), sin(t1))
+			var p00 := Vector3(c0.x * a.x, a.y, c0.y * a.x)
+			var p01 := Vector3(c1.x * a.x, a.y, c1.y * a.x)
+			var p10 := Vector3(c0.x * b.x, b.y, c0.y * b.x)
+			var p11 := Vector3(c1.x * b.x, b.y, c1.y * b.x)
+			var n0 := Vector3(c0.x * n2.x, n2.y, c0.y * n2.x)
+			var n1 := Vector3(c1.x * n2.x, n2.y, c1.y * n2.x)
+			var u0 := float(s) / float(segs)
+			var u1 := float(s + 1) / float(segs)
+			var v0 := float(i) / float(np - 1)
+			var v1 := float(i + 1) / float(np - 1)
+			for vtx in [[p00, n0, Vector2(u0, v0)], [p01, n1, Vector2(u1, v0)], [p11, n1, Vector2(u1, v1)],
+					[p00, n0, Vector2(u0, v0)], [p11, n1, Vector2(u1, v1)], [p10, n0, Vector2(u0, v1)]]:
+				st.set_normal(vtx[1])
+				st.set_uv(vtx[2])
+				st.add_vertex(vtx[0])
+	return st.commit()
+
+
+func _tube_mesh(points: PackedVector3Array, r: float, sides := 6) -> ArrayMesh:
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var rings: Array = []
+	for i in range(points.size()):
+		var tng: Vector3
+		if i == 0:
+			tng = points[1] - points[0]
+		elif i == points.size() - 1:
+			tng = points[i] - points[i - 1]
+		else:
+			tng = points[i + 1] - points[i - 1]
+		tng = tng.normalized()
+		var side := tng.cross(Vector3.UP)
+		if side.length_squared() < 0.0001:
+			side = tng.cross(Vector3.RIGHT)
+		side = side.normalized()
+		var up := side.cross(tng).normalized()
+		var ring: Array = []
+		for k in range(sides):
+			var a := TAU * float(k) / float(sides)
+			var nrm := (side * cos(a) + up * sin(a))
+			ring.append([points[i] + nrm * r, nrm])
+		rings.append(ring)
+	for i in range(rings.size() - 1):
+		for k in range(sides):
+			var k2 := (k + 1) % sides
+			var q00: Array = rings[i][k]
+			var q01: Array = rings[i][k2]
+			var q10: Array = rings[i + 1][k]
+			var q11: Array = rings[i + 1][k2]
+			for vtx in [q00, q10, q11, q00, q11, q01]:
+				st.set_normal(vtx[1])
+				st.add_vertex(vtx[0])
+	return st.commit()
+
+
+func _orient_y_to(dir: Vector3) -> Basis:
+	var d := dir.normalized()
+	if d.is_equal_approx(Vector3.UP):
+		return Basis.IDENTITY
+	if d.is_equal_approx(Vector3.DOWN):
+		return Basis(Vector3.RIGHT, PI)
+	return Basis(Quaternion(Vector3.UP, d))
+
+
+func _cyl(parent: Node3D, pos: Vector3, r: float, h: float, mat: Material, bas := Basis.IDENTITY, segs := 10) -> MeshInstance3D:
+	var mi := MeshInstance3D.new()
+	var cm := CylinderMesh.new()
+	cm.top_radius = r
+	cm.bottom_radius = r
+	cm.height = h
+	cm.radial_segments = segs
+	cm.rings = 1
+	mi.mesh = cm
+	mi.material_override = mat
+	mi.transform = Transform3D(bas, pos)
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	parent.add_child(mi)
+	return mi
+
+
+func _trim(parent: Node3D, pos: Vector3, size: Vector3, mat: Material, rot := Vector3.ZERO) -> MeshInstance3D:
+	var mi := _add_box(parent, pos, size, mat, rot, false)
+	if mi:
+		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		mi.visibility_range_end = 42.0
+		mi.visibility_range_end_margin = 6.0
+		mi.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
+	return mi
+
+
+# ---- Breakables ---------------------------------------------------------------------------------------------------------
+
+func _add_prop_collider(prop: CollisionObject3D, size: Vector3, offset: Vector3) -> void:
+	var cs := CollisionShape3D.new()
+	var bs := BoxShape3D.new()
+	bs.size = size
+	cs.shape = bs
+	cs.position = offset
+	prop.add_child(cs)
+
+
+func _strip_glb_collision(n: Node) -> void:
+	if n == null:
+		return
+	for c in n.find_children("*", "CollisionObject3D", true, false):
+		(c as CollisionObject3D).collision_layer = 0
+		(c as CollisionObject3D).collision_mask = 0
+
+
+func _spawn_destructible(parent: Node3D, type: String, glb_key: String, pos: Vector3, rot: Vector3, scl: Vector3,
+		col_size: Vector3, col_offset: Vector3) -> DestructibleProp:
+	if parent == null or not _has_prop(glb_key):
+		return null
+	var p := DestructibleProp.new()
+	p.name = "Breakable_%s_%d" % [glb_key, get_tree().get_nodes_in_group("destructible_props").size() if is_inside_tree() else 0]
+	p.prop_type = type
+	p.position = pos
+	p.rotation = rot
+	p.fx_center = col_offset
+	_add_prop_collider(p, col_size, col_offset)
+	var vis := _add_glb(p, glb_key, Vector3.ZERO, Vector3.ZERO, scl)
+	_strip_glb_collision(vis)
+	p.visual = vis
+	parent.add_child(p)
+	return p
+
+
+func _spawn_crate(parent: Node3D, pos: Vector3, yaw: float, scl: float) -> DestructibleProp:
+	return _spawn_destructible(parent, "crate", "wooden_crate", pos, Vector3(0.0, yaw, 0.0), Vector3.ONE * scl,
+		Vector3(0.83, 0.35, 0.41) * scl, Vector3(0.0, 0.17 * scl, 0.008 * scl))
+
+
+func _spawn_frame(parent: Node3D, pos: Vector3, yaw: float, tilt: float, scl: float) -> DestructibleProp:
+	if parent == null or not _has_prop("picture_frame"):
+		return null
+	var p := DestructibleProp.new()
+	p.prop_type = "frame"
+	p.position = pos
+	p.rotation.y = yaw
+	p.fx_center = Vector3.ZERO
+	p.frame_size = Vector3(1.104 * scl, 0.85 * scl, 0.05)
+	p.wall_normal = Vector3.BACK
+	_add_prop_collider(p, Vector3(1.104 * scl, 0.85 * scl, 0.07), Vector3.ZERO)
+	var vis := _add_glb(p, "picture_frame", Vector3.ZERO, Vector3(0.0, 0.0, tilt), Vector3.ONE * scl)
+	_strip_glb_collision(vis)
+	p.visual = vis
+	parent.add_child(p)
+	return p
+
+
+func _dress_lamp_bulb(prop: DestructibleProp, pos: Vector3) -> void:
+	var bulb := MeshInstance3D.new()
+	var sm := SphereMesh.new()
+	sm.radius = 0.026
+	sm.height = 0.052
+	sm.radial_segments = 12
+	sm.rings = 6
+	bulb.mesh = sm
+	var bm := (mats["bulb_warm"] as StandardMaterial3D).duplicate() as StandardMaterial3D
+	bulb.material_override = bm
+	bulb.position = pos
+	bulb.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	prop.add_child(bulb)
+	prop.hide_on_break.append(bulb)
+	prop.glow_mats.append(bm)
+	var sock := _cyl(prop, pos + Vector3(0.0, -0.006, 0.0), 0.017, 0.032, _trim_mat("charred"))
+	sock.visible = false
+	prop.reveal_on_break.append(sock)
+
+
+func _glass_profiles(style: String) -> Dictionary:
+	if _lathe_cache.has(style):
+		return _lathe_cache[style]
+	var out := {}
+	match style:
+		"jar":
+			out["glass"] = _lathe_mesh(PackedVector2Array([Vector2(0.0, 0.0), Vector2(0.056, 0.0), Vector2(0.061, 0.008), Vector2(0.062, 0.16),
+				Vector2(0.058, 0.185), Vector2(0.047, 0.198), Vector2(0.046, 0.215), Vector2(0.050, 0.222), Vector2(0.050, 0.229), Vector2(0.044, 0.231)]), 22)
+			out["liquid"] = _lathe_mesh(PackedVector2Array([Vector2(0.0, 0.006), Vector2(0.054, 0.006), Vector2(0.057, 0.012), Vector2(0.057, 0.135), Vector2(0.0, 0.135)]), 18)
+			out["cap"] = _lathe_mesh(PackedVector2Array([Vector2(0.0, 0.226), Vector2(0.052, 0.226), Vector2(0.053, 0.246), Vector2(0.0, 0.248)]), 22)
+			out["cap_mat"] = "lid"
+			out["glass_mat"] = "clear"
+			out["liquid_mat"] = "formalin"
+			out["h"] = 0.248
+			out["r"] = 0.062
+		_:
+			out["glass"] = _lathe_mesh(PackedVector2Array([Vector2(0.0, 0.0), Vector2(0.032, 0.0), Vector2(0.035, 0.006), Vector2(0.035, 0.13),
+				Vector2(0.031, 0.152), Vector2(0.016, 0.172), Vector2(0.0125, 0.178), Vector2(0.0125, 0.205), Vector2(0.0145, 0.207), Vector2(0.0145, 0.215), Vector2(0.011, 0.217)]), 18)
+			out["liquid"] = _lathe_mesh(PackedVector2Array([Vector2(0.0, 0.005), Vector2(0.031, 0.005), Vector2(0.032, 0.01), Vector2(0.032, 0.085), Vector2(0.0, 0.085)]), 14)
+			out["cap"] = _lathe_mesh(PackedVector2Array([Vector2(0.0, 0.212), Vector2(0.0128, 0.212), Vector2(0.0128, 0.229), Vector2(0.0, 0.230)]), 12)
+			out["cap_mat"] = "cork"
+			out["glass_mat"] = "amber"
+			out["liquid_mat"] = "spirit"
+			out["h"] = 0.23
+			out["r"] = 0.035
+	_lathe_cache[style] = out
+	return out
+
+
+func _spawn_glass_bottle(parent: Node3D, style: String, pos: Vector3) -> DestructibleProp:
+	if parent == null:
+		return null
+	var key := "jar" if style == "jar" else "bottle"
+	var prof := _glass_profiles(key)
+	var scl := 1.38 if style == "whiskey" else 1.0
+	var h := float(prof["h"]) * scl
+	var r := float(prof["r"]) * scl
+	var p := DestructibleProp.new()
+	p.prop_type = "bottle"
+	p.position = pos
+	p.rotation.y = randf() * TAU
+	p.fx_center = Vector3(0.0, h * 0.5, 0.0)
+	p.liquid_tint = Color(0.70, 0.62, 0.30, 0.55) if key == "jar" else Color(0.45, 0.22, 0.06, 0.5)
+	_add_prop_collider(p, Vector3(r * 2.2, h, r * 2.2), Vector3(0.0, h * 0.5, 0.0))
+	var vis := Node3D.new()
+	vis.scale = Vector3.ONE * scl
+	p.add_child(vis)
+	for part in [["liquid", str(prof["liquid_mat"])], ["glass", str(prof["glass_mat"])], ["cap", str(prof["cap_mat"])]]:
+		var mi := MeshInstance3D.new()
+		mi.mesh = prof[part[0]]
+		mi.material_override = _glass_material(part[1])
+		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		mi.visibility_range_end = 26.0
+		vis.add_child(mi)
+	p.visual = vis
+	parent.add_child(p)
+	return p
+
+
+func _spawn_oil_lamp(parent: Node3D, pos: Vector3) -> DestructibleProp:
+	# Brass hurricane lantern (already-loaded "lantern" GLB): glass chimney + wick flame, feeds a small warm light
+	if parent == null or not _has_prop("lantern"):
+		return null
+	var p := DestructibleProp.new()
+	p.prop_type = "lamp"
+	p.position = pos
+	p.rotation.y = 0.6
+	p.fx_center = Vector3(0.0, 0.16, 0.0)
+	_add_prop_collider(p, Vector3(0.20, 0.46, 0.17), Vector3(0.0, 0.23, 0.0))
+	var vis := _add_glb(p, "lantern", Vector3.ZERO)
+	_strip_glb_collision(vis)
+	p.visual = vis
+	if vis:
+		var glass := _find_named(vis, "Lantern_01_glass")
+		if glass:
+			p.hide_on_break.append(glass)
+	var flame_mat := StandardMaterial3D.new()
+	flame_mat.albedo_color = Color(1.0, 0.72, 0.32)
+	flame_mat.emission_enabled = true
+	flame_mat.emission = Color(1.0, 0.60, 0.22)
+	flame_mat.emission_energy_multiplier = 4.0
+	var flame := MeshInstance3D.new()
+	var fsm := SphereMesh.new()
+	fsm.radius = 0.5
+	fsm.height = 1.0
+	fsm.radial_segments = 10
+	fsm.rings = 5
+	flame.mesh = fsm
+	flame.material_override = flame_mat
+	# Wick flame inside the chimney (glass spans y 0.094..0.198)
+	flame.transform = Transform3D(Basis.from_scale(Vector3(0.011, 0.026, 0.011)), Vector3(0.0, 0.135, 0.0))
+	flame.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	p.add_child(flame)
+	p.hide_on_break.append(flame)
+	p.glow_mats.append(flame_mat)
+	var fl := DestructibleProp.Flicker.new()
+	fl.amount = 0.22
+	fl.speed = 11.0
+	fl.mats.append(flame_mat)
+	if _light_spill_ok():
+		var l := OmniLight3D.new()
+		l.light_color = Color(1.0, 0.70, 0.38)
+		l.light_energy = 0.9
+		l.omni_range = 4.2
+		l.shadow_enabled = false
+		l.position = Vector3(0.0, 0.18, 0.0)
+		_tag_dynamic(l)
+		p.add_child(l)
+		p.linked_lights.append(l)
+		fl.lights.append(l)
+	p.add_child(fl)
+	parent.add_child(p)
+	return p
+
+
+func _build_extra_breakables() -> void:
+	if lobby_group:
+		_spawn_crate(lobby_group, Vector3(9.15, 0.0, 7.35), 0.12, 1.05)
+	if courtyard_group:
+		_spawn_crate(courtyard_group, Vector3(5.6, _snow_height_at(5.6, -28.95), -28.95), -0.18, 1.0)
+		_spawn_crate(courtyard_group, Vector3(-5.9, _snow_height_at(-5.9, -28.95), -28.95), 0.22, 0.95)
+	if boiler_group:
+		_spawn_crate(boiler_group, Vector3(11.05, 0.0, -5.72), 1.35, 1.1)
+		# Wine barrel lid top sits at 0.845 * 1.1 = 0.93 m
+		_spawn_glass_bottle(boiler_group, "whiskey", Vector3(18.34, 0.93, 7.06))
+		_spawn_oil_lamp(boiler_group, Vector3(18.62, 0.93, 7.34))
+	if sawmill_group:
+		_spawn_crate(sawmill_group, Vector3(9.75, _snow_height_at(9.75, -98.1), -98.1), 0.6, 1.1)
+		_spawn_crate(sawmill_group, Vector3(11.25, _snow_height_at(11.25, -87.3), -87.3), PI * 0.5, 1.05)
+	if morgue_group:
+		var h_m := _morgue_floor_h()
+		# Morgue table top: placed at h_m + 0.03, modelled top at 1.011 m
+		var top := h_m + 0.03 + 1.0
+		_spawn_glass_bottle(morgue_group, "jar", Vector3(-36.08, top, -52.36))
+		_spawn_glass_bottle(morgue_group, "jar", Vector3(-35.88, top, -52.08))
+		_spawn_glass_bottle(morgue_group, "jar", Vector3(-26.52, top, -52.30))
+		_spawn_frame(morgue_group, Vector3(-25.5, h_m + 1.95, -40.625), PI, 0.03, 1.1)
+
+
+# ---- Swinging fixtures ------------------------------------------------------------------------------------------------
+
+func _build_swinging_lights() -> void:
+	# Lobby chandelier on a chain from the ceiling rose (y = 7.0); the asylum power light swings with it
+	if lobby_group and _has_prop("chandelier"):
+		var anchor := Vector3(1.6, 7.0, -1.5)
+		_cyl(lobby_group, anchor + Vector3(0.0, -0.03, 0.0), 0.11, 0.06, _trim_mat("iron_dark"), Basis.IDENTITY, 16)
+		var piv := DestructibleProp.SwingingLight.new()
+		piv.name = "ChandelierPendulum"
+		piv.position = anchor
+		piv.length = 2.45
+		piv.hit_radius = 0.8
+		lobby_group.add_child(piv)
+		_cyl(piv, Vector3(0.0, -0.925, 0.0), 0.011, 1.85, _trim_mat("iron_dark"), Basis.IDENTITY, 8)
+		_add_glb(piv, "chandelier", Vector3(0.0, -1.85, 0.0), Vector3.ZERO, Vector3(1.35, 1.35, 1.35))
+		# Chandelier spans ~1.45 m wide and 1.55 m tall below its hook; bottom stays ~3.6 m above the floor
+		piv.add_hit_body(Vector3(1.3, 1.25, 1.3), Vector3(0.0, -2.55, 0.0))
+		for l in asylum_power_lights:
+			if is_instance_valid(l) and l.global_position.distance_to(Vector3(1.6, 4.9, -1.5)) < 0.4:
+				l.reparent(piv, true)
+	# Morgue surgical lamp over the centre exam table
+	if morgue_group and _has_prop("hanging_industrial_lamp"):
+		var h_m := _morgue_floor_h()
+		var piv2 := DestructibleProp.SwingingLight.new()
+		piv2.name = "SurgicalLampPendulum"
+		piv2.position = Vector3(-31.5, h_m + 4.18, -51.5)
+		piv2.length = 1.15
+		piv2.hit_radius = 0.45
+		morgue_group.add_child(piv2)
+		var lamp := _add_glb(piv2, "hanging_industrial_lamp", Vector3.ZERO, Vector3.ZERO, Vector3.ONE * 0.9)
+		piv2.add_hit_body(Vector3(0.48, 0.34, 0.48), Vector3(0.0, -1.06, 0.0))
+		if lamp:
+			var lens := StandardMaterial3D.new()
+			lens.albedo_color = Color(0.88, 0.95, 1.0, 0.85)
+			lens.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+			lens.roughness = 0.2
+			lens.emission_enabled = true
+			lens.emission = Color(0.84, 0.94, 1.0)
+			lens.emission_energy_multiplier = 2.4
+			for mn in lamp.find_children("*", "MeshInstance3D", true, false):
+				var mi := mn as MeshInstance3D
+				if mi.mesh == null:
+					continue
+				for si in range(mi.mesh.get_surface_count()):
+					var sm := mi.mesh.surface_get_material(si)
+					if sm and "glass" in str(sm.resource_name).to_lower():
+						mi.set_surface_override_material(si, lens)
+		if _light_spill_ok():
+			var sp := SpotLight3D.new()
+			sp.name = "SurgicalBeam"
+			sp.light_color = Color(0.86, 0.95, 1.0)
+			sp.light_energy = 7.5
+			sp.spot_range = 5.6
+			sp.spot_angle = 34.0
+			sp.spot_attenuation = 0.9
+			sp.light_volumetric_fog_energy = 0.8
+			sp.set_meta("keep_vol_fog", true)
+			sp.shadow_enabled = true
+			sp.position = Vector3(0.0, -1.08, 0.0)
+			sp.rotation = Vector3(-PI * 0.5, 0.0, 0.0)
+			_tag_dynamic(sp)
+			piv2.add_child(sp)
+
+
+# ---- Architectural trim -----------------------------------------------------------------------------------------------
+
+func _build_seam_trim() -> void:
+	var wood := _trim_mat("wood_dark")
+	if lobby_group:
+		var g := lobby_group
+		# Baseboards (0.16 m) where no oak dado already meets the floor
+		_trim(g, Vector3(-9.962, 0.08, 0.0), Vector3(0.026, 0.16, 15.9), wood)
+		_trim(g, Vector3(-6.13, 0.08, -7.937), Vector3(7.68, 0.16, 0.026), wood)
+		_trim(g, Vector3(-0.05, 0.08, 7.797), Vector3(19.8, 0.16, 0.026), wood)
+		_trim(g, Vector3(9.797, 0.08, -3.04), Vector3(0.026, 0.16, 9.72), wood)
+		_trim(g, Vector3(9.797, 0.08, 6.29), Vector3(0.026, 0.16, 3.22), wood)
+		# Crown: a 45-degree cove block buried in the wall/ceiling corner plus a flat fascia under it
+		var cove := 0.17
+		_trim(g, Vector3(0.0, 7.0, 7.975), Vector3(19.95, cove, cove), wood, Vector3(PI * 0.25, 0.0, 0.0))
+		_trim(g, Vector3(0.0, 6.86, 7.962), Vector3(19.95, 0.09, 0.026), wood)
+		_trim(g, Vector3(9.95, 7.0, 0.0), Vector3(cove, cove, 15.95), wood, Vector3(0.0, 0.0, PI * 0.25))
+		_trim(g, Vector3(9.937, 6.86, 0.0), Vector3(0.026, 0.09, 15.95), wood)
+		_trim(g, Vector3(3.15, 7.0, -7.95), Vector3(13.6, cove, cove), wood, Vector3(PI * 0.25, 0.0, 0.0))
+		_trim(g, Vector3(3.15, 6.86, -7.937), Vector3(13.6, 0.09, 0.026), wood)
+		_trim(g, Vector3(-9.975, 7.0, 5.29), Vector3(cove, cove, 5.37), wood, Vector3(0.0, 0.0, PI * 0.25))
+	if boiler_group:
+		var cm := _trim_mat("concrete_dark")
+		_trim(boiler_group, Vector3(20.25, 0.10, -6.30), Vector3(19.8, 0.20, 0.10), cm)
+		_trim(boiler_group, Vector3(20.25, 0.10, 9.30), Vector3(19.8, 0.20, 0.10), cm)
+		_trim(boiler_group, Vector3(30.10, 0.10, 1.5), Vector3(0.10, 0.20, 15.7), cm)
+		_trim(boiler_group, Vector3(10.40, 0.10, -2.25), Vector3(0.10, 0.20, 8.2), cm)
+		_trim(boiler_group, Vector3(10.40, 0.10, 7.0), Vector3(0.10, 0.20, 4.7), cm)
+	if tunnel_group:
+		var cm2 := _trim_mat("concrete_dark")
+		for sx: float in [-2.10, 2.10]:
+			_trim(tunnel_group, Vector3(sx, 0.09, -18.0), Vector3(0.10, 0.18, 20.0), cm2)
+	if morgue_group:
+		var h_m := _morgue_floor_h()
+		var tile := _trim_mat("tile_green")
+		var steel := _trim_mat("steel")
+		var fy := h_m + 0.03
+		# Tiled wainscot to dado height with a brushed stainless rail on top
+		var runs := [
+			[Vector3(-29.5, 0.0, -40.61), Vector3(21.8, 0.0, 0.02)],
+			[Vector3(-29.5, 0.0, -56.39), Vector3(21.8, 0.0, 0.02)],
+			[Vector3(-40.39, 0.0, -48.5), Vector3(0.02, 0.0, 15.8)],
+			[Vector3(-18.61, 0.0, -53.3), Vector3(0.02, 0.0, 6.2)],
+			[Vector3(-18.61, 0.0, -43.7), Vector3(0.02, 0.0, 6.2)],
+		]
+		for run in runs:
+			var c: Vector3 = run[0]
+			var sz: Vector3 = run[1]
+			_trim(morgue_group, Vector3(c.x, fy + 0.5, c.z), Vector3(sz.x, 1.0, sz.z), tile)
+			var rail := Vector3(maxf(sz.x, 0.035), 0.06, maxf(sz.z, 0.035))
+			var off := Vector3(0.0, 0.0, 0.0)
+			if sz.x < 0.1:
+				off.x = 0.012 * signf(-29.5 - c.x)
+			else:
+				off.z = 0.012 * signf(-48.5 - c.z)
+			_trim(morgue_group, Vector3(c.x, fy + 1.03, c.z) + off, rail, steel)
+
+
+# ---- Conduits and cables ----------------------------------------------------------------------------------------------
+
+func _conduit(parent: Node3D, a: Vector3, b: Vector3, r := 0.028) -> void:
+	var d := b - a
+	var L := d.length()
+	if L < 0.01:
+		return
+	var gm := _trim_mat("galvanized")
+	var mi := _cyl(parent, (a + b) * 0.5, r, L, gm, _orient_y_to(d), 10)
+	mi.visibility_range_end = 40.0
+	# Compression couplings every ~3 m
+	var n := int(L / 3.0)
+	for k in range(1, n + 1):
+		var p := a + d * (float(k) / float(n + 1))
+		_cyl(parent, p, r * 1.3, 0.05, gm, _orient_y_to(d), 10)
+
+
+func _jbox(parent: Node3D, pos: Vector3, yaw: float, size := Vector3(0.22, 0.22, 0.10)) -> void:
+	var root := Node3D.new()
+	root.position = pos
+	root.rotation.y = yaw
+	parent.add_child(root)
+	_trim(root, Vector3.ZERO, size, _trim_mat("galvanized"))
+	_trim(root, Vector3(0.0, 0.0, size.z * 0.5 + 0.004), Vector3(size.x * 0.9, size.y * 0.9, 0.008), _trim_mat("iron_dark"))
+
+
+func _sag_cable(parent: Node3D, a: Vector3, b: Vector3, sag: float, r := 0.009) -> void:
+	var pts := PackedVector3Array()
+	var segs := 16
+	for i in range(segs + 1):
+		var t := float(i) / float(segs)
+		pts.append(a.lerp(b, t) - Vector3(0.0, sag * 4.0 * t * (1.0 - t), 0.0))
+	var mi := MeshInstance3D.new()
+	mi.mesh = _tube_mesh(pts, r, 6)
+	mi.material_override = _trim_mat("rubber")
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	mi.visibility_range_end = 36.0
+	parent.add_child(mi)
+
+
+func _build_conduits_and_cables() -> void:
+	if lobby_group:
+		var g := lobby_group
+		# East run rides the pilaster faces (x = 9.69) just under the beam ends; north run lies on the wall face (z = -7.95)
+		_conduit(g, Vector3(9.661, 6.62, 7.95), Vector3(9.661, 6.62, -7.92))
+		_conduit(g, Vector3(9.661, 6.62, -7.92), Vector3(-2.60, 6.62, -7.92))
+		_conduit(g, Vector3(-2.60, 6.62, -7.92), Vector3(-2.60, 4.12, -7.92))
+		_jbox(g, Vector3(-2.60, 4.00, -7.90), 0.0)
+		_conduit(g, Vector3(-2.48, 4.00, -7.92), Vector3(-1.12, 4.00, -7.92))
+		# Elbow back into the masonry above the arch
+		_conduit(g, Vector3(-1.12, 4.00, -7.92), Vector3(-1.12, 4.00, -8.04))
+		_jbox(g, Vector3(9.645, 6.62, 5.5), -PI * 0.5, Vector3(0.18, 0.18, 0.09))
+		_sag_cable(g, Vector3(8.0, 6.66, -4.5), Vector3(3.5, 6.66, 0.0), 0.42)
+		_sag_cable(g, Vector3(9.64, 6.60, 2.2), Vector3(6.2, 6.66, 4.5), 0.30)
+		_sag_cable(g, Vector3(-2.58, 5.6, -7.92), Vector3(-1.2, 6.66, -4.5), 0.55)
+	if tunnel_group:
+		var t := tunnel_group
+		# Run hugs the east haunch inside the rib radius (r < 2.04 m) so it never clips the brick ribs
+		var c_in := Vector3(0.95, 2.85, 0.0)
+		var axis := Vector2(0.0, 1.15)
+		var radial := (Vector2(c_in.x, c_in.y) - axis).normalized()
+		var vault_pt := axis + radial * 2.30
+		var vault := Vector3(vault_pt.x, vault_pt.y, 0.0)
+		for seg in [[-8.62, -17.70], [-19.90, -27.90]]:
+			var z0: float = seg[0]
+			var z1: float = seg[1]
+			_conduit(t, Vector3(c_in.x, c_in.y, z0), Vector3(c_in.x, c_in.y, z1))
+			# Both ends elbow up and disappear into the brick
+			for ze: float in [z0, z1]:
+				_conduit(t, Vector3(c_in.x, c_in.y, ze), Vector3(vault.x, vault.y, ze))
+		_jbox(t, Vector3(c_in.x, c_in.y, -17.80), 0.0, Vector3(0.20, 0.20, 0.12))
+		for bz: float in [-12.0, -16.4, -21.0, -24.6]:
+			# Threaded-rod hangers from the conduit up to the vault
+			_cyl(t, (Vector3(c_in.x, c_in.y, bz) + Vector3(vault.x, vault.y, bz)) * 0.5, 0.006,
+				Vector3(c_in.x, c_in.y, 0.0).distance_to(vault), _trim_mat("iron_dark"), _orient_y_to(Vector3(radial.x, radial.y, 0.0)), 6)
+		_sag_cable(t, Vector3(0.95, 2.85, -26.2), Vector3(0.04, 3.0, -26.2), 0.12, 0.007)
+	if boiler_group:
+		var b := boiler_group
+		_conduit(b, Vector3(10.36, 4.55, -6.32), Vector3(30.14, 4.55, -6.32))
+		_jbox(b, Vector3(14.0, 4.55, -6.30), 0.0)
+		_jbox(b, Vector3(29.6, 4.55, -6.30), 0.0)
+		_conduit(b, Vector3(24.0, 4.55, -6.32), Vector3(24.0, 1.95, -6.32))
+		# Breaker panel the conduit feeds
+		_trim(b, Vector3(24.0, 1.55, -6.28), Vector3(0.55, 0.75, 0.14), _trim_mat("galvanized"))
+		_trim(b, Vector3(24.0, 1.55, -6.205), Vector3(0.50, 0.70, 0.012), _trim_mat("powder_black"))
+		_trim(b, Vector3(24.18, 1.55, -6.19), Vector3(0.03, 0.12, 0.03), _trim_mat("iron_dark"))
+		_sag_cable(b, Vector3(14.0, 4.76, -4.0), Vector3(19.0, 4.76, -1.0), 0.45)
+		_sag_cable(b, Vector3(19.0, 4.76, 3.0), Vector3(24.0, 4.76, 6.5), 0.35)
+	if morgue_group:
+		var h_m := _morgue_floor_h()
+		var m := morgue_group
+		_conduit(m, Vector3(-40.38, h_m + 3.9, -40.63), Vector3(-18.62, h_m + 3.9, -40.63))
+		_jbox(m, Vector3(-29.5, h_m + 3.9, -40.65), PI)
+		_jbox(m, Vector3(-35.0, h_m + 3.9, -40.65), PI)
+		_sag_cable(m, Vector3(-35.0, h_m + 3.95, -40.72), Vector3(-35.0, h_m + 4.12, -48.3), 0.35)
+		_sag_cable(m, Vector3(-29.5, h_m + 3.95, -40.72), Vector3(-30.25, h_m + 4.12, -48.3), 0.30)
+
+
+# ---- Storytelling decals ----------------------------------------------------------------------------------------------
+
+func _get_blood_mats() -> Array[StandardMaterial3D]:
+	if not _blood_mats.is_empty():
+		return _blood_mats
+	var tex: Texture2D = load("res://assets/textures/blood_decal.png") if ResourceLoader.exists("res://assets/textures/blood_decal.png") else null
+	var nrm: Texture2D = load("res://assets/textures/blood_decal_normal.png") if ResourceLoader.exists("res://assets/textures/blood_decal_normal.png") else null
+	for a: float in [0.62, 0.74, 0.86]:
+		var m := StandardMaterial3D.new()
+		m.albedo_texture = tex
+		m.albedo_color = Color(0.30, 0.035, 0.03, a)
+		m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		m.roughness = 0.62
+		if nrm:
+			m.normal_enabled = true
+			m.normal_texture = nrm
+			m.normal_scale = 0.5
+		_blood_mats.append(m)
+	return _blood_mats
+
+
+func _floor_quad(parent: Node3D, pos: Vector3, size: Vector2, yaw: float, mat: Material, vis_end := 30.0) -> MeshInstance3D:
+	var mi := MeshInstance3D.new()
+	var pm := PlaneMesh.new()
+	pm.size = size
+	mi.mesh = pm
+	mi.material_override = mat
+	mi.position = pos
+	mi.rotation.y = yaw
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	mi.visibility_range_end = vis_end
+	mi.visibility_range_end_margin = 5.0
+	mi.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
+	parent.add_child(mi)
+	return mi
+
+
+func _blood_trail(parent: Node3D, pts: Array, rng: RandomNumberGenerator) -> void:
+	# Smeared drag marks: overlapping stretched blood quads, batched into one MultiMesh per alpha variant (3 draws)
+	var bm := _get_blood_mats()
+	var buckets: Array = [[], [], []]
+	for i in range(pts.size() - 1):
+		var a: Vector3 = pts[i]
+		var b: Vector3 = pts[i + 1]
+		var d := b - a
+		d.y = 0.0
+		var L := d.length()
+		if L < 0.05:
+			continue
+		var yaw := atan2(d.x, d.z)
+		var n := maxi(1, int(ceil(L / 0.65)))
+		for k in range(n):
+			var t := (float(k) + rng.randf_range(0.2, 0.8)) / float(n)
+			var c := a.lerp(b, t)
+			var side := Vector3(cos(yaw), 0.0, -sin(yaw)) * rng.randf_range(-0.08, 0.08)
+			var sz := Vector2(rng.randf_range(0.30, 0.52), rng.randf_range(0.85, 1.25))
+			var bas := Basis(Vector3.UP, yaw + rng.randf_range(-0.14, 0.14)).scaled(Vector3(sz.x, 1.0, sz.y))
+			(buckets[rng.randi() % 3] as Array).append(Transform3D(bas, c + side + Vector3(0.0, 0.0005 * float(k % 3), 0.0)))
+	var quad := PlaneMesh.new()
+	quad.size = Vector2.ONE
+	for bi in range(3):
+		var xs: Array = buckets[bi]
+		if xs.is_empty():
+			continue
+		var mm := MultiMesh.new()
+		mm.transform_format = MultiMesh.TRANSFORM_3D
+		mm.mesh = quad
+		mm.instance_count = xs.size()
+		for j in range(xs.size()):
+			mm.set_instance_transform(j, xs[j])
+		var mmi := MultiMeshInstance3D.new()
+		mmi.multimesh = mm
+		mmi.material_override = bm[bi]
+		mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		mmi.visibility_range_end = 30.0
+		mmi.visibility_range_end_margin = 5.0
+		mmi.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
+		parent.add_child(mmi)
+
+
+func _wall_quad(parent: Node3D, pos: Vector3, size: Vector2, yaw: float, tex_name: String, tint: Color) -> void:
+	var p := "res://assets/textures/%s" % tex_name
+	if not ResourceLoader.exists(p):
+		return
+	var mi := MeshInstance3D.new()
+	var qm := QuadMesh.new()
+	qm.size = size
+	mi.mesh = qm
+	var m := StandardMaterial3D.new()
+	m.albedo_texture = load(p)
+	m.albedo_color = tint
+	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	m.roughness = 0.9
+	mi.material_override = m
+	mi.position = pos
+	mi.rotation.y = yaw
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	mi.visibility_range_end = 34.0
+	parent.add_child(mi)
+
+
+func _scatter_glass(parent: Node3D, center: Vector3, radius: float, count: int, rng: RandomNumberGenerator) -> void:
+	if DestructibleProp._shard_mesh == null:
+		return
+	var mm := MultiMesh.new()
+	mm.transform_format = MultiMesh.TRANSFORM_3D
+	mm.mesh = DestructibleProp._shard_mesh
+	mm.instance_count = count
+	for i in range(count):
+		var a := rng.randf() * TAU
+		var r := sqrt(rng.randf()) * radius
+		var s := rng.randf_range(0.7, 2.2)
+		var bb := Basis(Vector3.UP, rng.randf() * TAU).scaled(Vector3(s, 1.0, s * rng.randf_range(0.6, 1.5)))
+		mm.set_instance_transform(i, Transform3D(bb, Vector3(cos(a) * r, 0.0, sin(a) * r)))
+	var mmi := MultiMeshInstance3D.new()
+	mmi.multimesh = mm
+	mmi.position = center
+	mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	mmi.visibility_range_end = 20.0
+	parent.add_child(mmi)
+
+
+func _build_story_decals() -> void:
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 6131
+	if lobby_group:
+		var g := lobby_group
+		# The salvaged herringbone blocks stand up to 0.019 m proud of the slab: decals sit just above their tops
+		var y := 0.021
+		# Drag trail out of the lobby into the boiler wing, and a second one toward the tunnel and the morgue beyond
+		_blood_trail(g, [Vector3(0.4, y, 0.2), Vector3(2.6, y, 3.6), Vector3(6.0, y, 3.8), Vector3(9.6, y, 3.3), Vector3(12.6, y, 3.1)], rng)
+		_blood_trail(g, [Vector3(0.4, y, 0.2), Vector3(0.6, y, -3.0), Vector3(0.2, y, -6.0), Vector3(0.05, y, -7.9)], rng)
+		var bm := _get_blood_mats()
+		_floor_quad(g, Vector3(0.3, y + 0.001, 0.25), Vector2(1.15, 1.0), 0.6, bm[2])
+		_floor_quad(g, Vector3(0.75, y + 0.002, -0.1), Vector2(0.6, 0.5), 2.1, bm[1])
+		_wall_quad(g, Vector3(-5.6, 4.4, -7.935), Vector2(1.5, 3.8), 0.0, "seeping_plaster.png", Color(0.70, 0.66, 0.58, 0.62))
+		_scatter_glass(g, Vector3(9.45, y, -3.4), 0.5, 18, rng)
+		_scatter_glass(g, Vector3(9.40, y, 0.25), 0.45, 14, rng)
+		_add_glb(g, "plaster_fall", Vector3(9.35, -0.03, -7.35), Vector3(0.0, 0.7, 0.0), Vector3(0.45, 0.25, 0.5))
+	if tunnel_group:
+		_blood_trail(tunnel_group, [Vector3(0.05, 0.035, -8.6), Vector3(0.25, 0.035, -11.5), Vector3(-0.1, 0.035, -13.2)], rng)
+	if boiler_group:
+		var b := boiler_group
+		_wall_quad(b, Vector3(21.0, 2.9, -6.335), Vector2(1.3, 3.0), 0.0, "seeping_plaster.png", Color(0.62, 0.58, 0.50, 0.55))
+		_wall_quad(b, Vector3(14.5, 2.9, 9.335), Vector2(1.2, 3.0), PI, "seeping_plaster.png", Color(0.62, 0.58, 0.50, 0.5))
+		if ResourceLoader.exists("res://assets/textures/smoke_puff.png"):
+			var scorch := StandardMaterial3D.new()
+			scorch.albedo_texture = load("res://assets/textures/smoke_puff.png")
+			scorch.albedo_color = Color(0.03, 0.025, 0.02, 0.72)
+			scorch.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+			scorch.roughness = 0.95
+			for bz: float in [-2.8, 5.8]:
+				_floor_quad(b, Vector3(20.9, 0.006, bz), Vector2(1.7, 1.4), 0.3, scorch)
+		_add_glb(b, "plaster_fall", Vector3(29.6, -0.02, -5.85), Vector3(0.0, 1.9, 0.0), Vector3(0.42, 0.22, 0.45))
+		_add_glb(b, "plaster_fall", Vector3(29.6, -0.02, 8.85), Vector3(0.0, 0.4, 0.0), Vector3(0.38, 0.2, 0.42))
+	if morgue_group:
+		var h_m := _morgue_floor_h()
+		var m := morgue_group
+		var fy := h_m + 0.035
+		_blood_trail(m, [Vector3(-18.9, fy, -48.3), Vector3(-21.5, fy, -48.9), Vector3(-24.5, fy, -50.1), Vector3(-26.0, fy, -50.9)], rng)
+		_wall_quad(m, Vector3(-18.625, h_m + 2.3, -54.5), Vector2(1.4, 3.6), -PI * 0.5, "seeping_plaster.png", Color(0.62, 0.66, 0.60, 0.55))
+		_wall_quad(m, Vector3(-39.0, h_m + 2.4, -56.375), Vector2(1.0, 3.4), 0.0, "seeping_plaster.png", Color(0.62, 0.66, 0.60, 0.5))
+		_add_glb(m, "plaster_fall", Vector3(-40.0, h_m + 0.0, -55.95), Vector3(0.0, 2.6, 0.0), Vector3(0.4, 0.2, 0.4))
+		_add_glb(m, "plaster_fall", Vector3(-19.2, h_m + 0.0, -41.05), Vector3(0.0, 0.9, 0.0), Vector3(0.36, 0.18, 0.36))
+		_scatter_glass(m, Vector3(-30.25, h_m + 0.034, -48.5), 0.55, 16, rng)
+
+
+# ---- Wing atmosphere ---------------------------------------------------------------------------------------------------
+
+func _spawn_fluoro_fixture(parent: Node3D, pos: Vector3, light: Light3D, ceil_y: float, lit := true) -> DestructibleProp:
+	var p := DestructibleProp.new()
+	p.prop_type = "lamp"
+	p.flicker = true
+	p.position = pos
+	p.fx_center = Vector3(0.0, -0.04, 0.0)
+	_add_prop_collider(p, Vector3(1.32, 0.12, 0.30), Vector3(0.0, -0.01, 0.0))
+	var housing := _trim_mat("enamel")
+	_trim(p, Vector3.ZERO, Vector3(1.28, 0.06, 0.20), housing)
+	for ex: float in [-0.655, 0.655]:
+		_trim(p, Vector3(ex, -0.012, 0.0), Vector3(0.03, 0.085, 0.21), _trim_mat("iron_dark"))
+	var tube := StandardMaterial3D.new()
+	tube.albedo_color = Color(0.86, 1.0, 0.95)
+	tube.emission_enabled = true
+	tube.emission = Color(0.60, 1.0, 0.86)
+	tube.emission_energy_multiplier = 2.6 if lit else 0.9
+	tube.roughness = 0.3
+	p.glow_mats.append(tube)
+	var dead := _glass_material("clear")
+	for zt: float in [-0.05, 0.05]:
+		var tmi := _cyl(p, Vector3(0.0, -0.046, zt), 0.0155, 1.24, tube, Basis(Vector3.FORWARD, PI * 0.5), 10)
+		p.hide_on_break.append(tmi)
+		for sx: float in [-0.585, 0.585]:
+			var stub := _cyl(p, Vector3(sx, -0.046, zt), 0.0155, 0.07, dead, Basis(Vector3.FORWARD, PI * 0.5), 8)
+			stub.visible = false
+			p.reveal_on_break.append(stub)
+	var rod_h := maxf(0.05, ceil_y - pos.y - 0.03)
+	for rx: float in [-0.5, 0.5]:
+		_cyl(p, Vector3(rx, 0.03 + rod_h * 0.5, 0.0), 0.005, rod_h, _trim_mat("iron_dark"), Basis.IDENTITY, 6)
+	if light:
+		p.linked_lights.append(light)
+	parent.add_child(p)
+	return p
+
+
+func _build_wing_atmosphere() -> void:
+	if morgue_group:
+		var h_m := _morgue_floor_h()
+		var ceil_y := h_m + 4.18
+		var l_a: Light3D = _morgue_tube_lights[1] if _morgue_tube_lights.size() > 1 else null
+		var l_b: Light3D = _morgue_tube_lights[2] if _morgue_tube_lights.size() > 2 else null
+		_spawn_fluoro_fixture(morgue_group, Vector3(-25.5, h_m + 3.86, -48.5), l_a, ceil_y)
+		_spawn_fluoro_fixture(morgue_group, Vector3(-30.25, h_m + 3.86, -48.5), null, ceil_y, false)
+		_spawn_fluoro_fixture(morgue_group, Vector3(-35.0, h_m + 3.86, -48.5), l_b, ceil_y)
+		# PVC quarantine strip curtain just inside the threshold (no collision: bodies push the strips aside)
+		var cur := DestructibleProp.StripCurtain.new()
+		cur.name = "QuarantineStripCurtain"
+		cur.position = Vector3(-18.78, h_m + 3.06, -48.5)
+		cur.rotation.y = PI * 0.5
+		cur.strip_height = 2.92
+		morgue_group.add_child(cur)
+		_trim(cur, Vector3(0.0, 0.03, 0.0), Vector3(3.5, 0.05, 0.06), _trim_mat("steel"))
+		var pvc := StandardMaterial3D.new()
+		pvc.albedo_color = Color(0.80, 0.90, 0.86, 0.30)
+		pvc.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		pvc.cull_mode = BaseMaterial3D.CULL_DISABLED
+		pvc.roughness = 0.2
+		pvc.metallic_specular = 0.7
+		var strip_mesh := QuadMesh.new()
+		strip_mesh.size = Vector2(0.36, cur.strip_height)
+		strip_mesh.center_offset = Vector3(0.0, -cur.strip_height * 0.5, 0.0)
+		for k in range(10):
+			var sp := Node3D.new()
+			sp.position = Vector3(-1.53 + float(k) * 0.34, 0.0, 0.012 * (1.0 if k % 2 == 0 else -1.0))
+			sp.rotation.y = randf_range(-0.05, 0.05)
+			cur.add_child(sp)
+			var smi := MeshInstance3D.new()
+			smi.mesh = strip_mesh
+			smi.material_override = pvc
+			smi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			sp.add_child(smi)
+			cur.strips.append(sp)
+		cur.finalize()
+	if boiler_group:
+		# Furnace mouths breathe: light flicker + a warm glow pooled on the floor in front of each firebox
+		if not _furnace_lights.is_empty():
+			var fl := DestructibleProp.Flicker.new()
+			fl.amount = 0.32
+			fl.speed = 7.0
+			for l in _furnace_lights:
+				fl.lights.append(l)
+			boiler_group.add_child(fl)
+		var puff: Texture2D = load("res://assets/textures/smoke_puff.png") if ResourceLoader.exists("res://assets/textures/smoke_puff.png") else null
+		if puff:
+			var glow := StandardMaterial3D.new()
+			glow.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+			glow.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+			glow.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+			glow.albedo_texture = puff
+			glow.albedo_color = Color(1.0, 0.40, 0.12, 0.42)
+			for bz: float in [-2.8, 5.8]:
+				_floor_quad(boiler_group, Vector3(21.25, 0.009, bz), Vector2(1.5, 1.15), 0.0, glow, 32.0)
+			for spot in [Vector3(23.6, 3.2, -2.45), Vector3(23.6, 3.2, 6.15), Vector3(22.6, 0.05, 1.5)]:
+				_spawn_steam(boiler_group, spot, puff)
+
+
+func _spawn_steam(parent: Node3D, pos: Vector3, puff: Texture2D) -> void:
+	var web := OS.has_feature("web")
+	var p := GPUParticles3D.new()
+	p.amount = 5 if web else 12
+	p.lifetime = 3.4
+	p.preprocess = 0.0 if web else 2.0
+	p.visibility_aabb = AABB(Vector3(-2.0, -0.5, -2.0), Vector3(4.0, 5.0, 4.0))
+	p.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	p.position = pos
+	var pm := ParticleProcessMaterial.new()
+	pm.direction = Vector3(0.0, 1.0, 0.0)
+	pm.spread = 14.0
+	pm.initial_velocity_min = 0.25
+	pm.initial_velocity_max = 0.55
+	pm.gravity = Vector3(0.05, 0.12, 0.0)
+	pm.damping_min = 0.05
+	pm.damping_max = 0.15
+	pm.scale_min = 0.6
+	pm.scale_max = 1.1
+	var sc := Curve.new()
+	sc.add_point(Vector2(0.0, 0.35))
+	sc.add_point(Vector2(1.0, 1.6))
+	var sct := CurveTexture.new()
+	sct.curve = sc
+	pm.scale_curve = sct
+	var gr := Gradient.new()
+	gr.set_color(0, Color(1.0, 1.0, 1.0, 0.0))
+	gr.set_color(1, Color(1.0, 1.0, 1.0, 0.0))
+	gr.add_point(0.25, Color(1.0, 1.0, 1.0, 0.22))
+	gr.add_point(0.6, Color(1.0, 1.0, 1.0, 0.12))
+	var grt := GradientTexture1D.new()
+	grt.gradient = gr
+	pm.color_ramp = grt
+	p.process_material = pm
+	var qm := QuadMesh.new()
+	qm.size = Vector2(0.7, 0.7)
+	var m := StandardMaterial3D.new()
+	m.billboard_mode = BaseMaterial3D.BILLBOARD_PARTICLES
+	m.albedo_texture = puff
+	m.albedo_color = Color(0.84, 0.84, 0.82, 1.0)
+	m.vertex_color_use_as_albedo = true
+	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	m.roughness = 1.0
+	if not web and not _is_compat_renderer():
+		m.proximity_fade_enabled = true
+		m.proximity_fade_distance = 0.4
+	qm.material = m
+	p.draw_pass_1 = qm
+	parent.add_child(p)
+
+
+# ---- Diegetic wayfinding -----------------------------------------------------------------------------------------------
+
+func _img_tex(img: Image) -> ImageTexture:
+	img.generate_mipmaps()
+	return ImageTexture.create_from_image(img)
+
+
+func _tex_hazard() -> ImageTexture:
+	var w := 256
+	var h := 32
+	var img := Image.create_empty(w, h, false, Image.FORMAT_RGBA8)
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 77
+	var yellow := Color(0.80, 0.60, 0.10)
+	var black := Color(0.06, 0.06, 0.055)
+	for y in range(h):
+		for x in range(w):
+			var stripe := int(floor(float(x + y) / 16.0)) % 2 == 0
+			var c := yellow if stripe else black
+			var grime := 0.80 + 0.12 * sin(float(x) * 0.11 + float(y) * 0.4) * sin(float(x) * 0.031) + rng.randf() * 0.08
+			if rng.randf() < 0.015:
+				grime *= 0.55
+			img.set_pixel(x, y, Color(c.r * grime, c.g * grime, c.b * grime, 1.0))
+	return _img_tex(img)
+
+
+func _tex_biohazard() -> ImageTexture:
+	var w := 256
+	var h := 80
+	var img := Image.create_empty(w, h, false, Image.FORMAT_RGBA8)
+	var C := Vector2(42.0, 40.0)
+	var R := 30.0
+	var ink := Color(0.03, 0.08, 0.06)
+	for y in range(h):
+		for x in range(w):
+			var uv := Vector2(float(x) / float(w), float(y) / float(h))
+			var vig := 1.0 - 0.35 * Vector2(uv.x - 0.5, (uv.y - 0.5) * 0.6).length()
+			var c := Color(0.36, 0.96, 0.80) * vig
+			var p := Vector2(float(x), float(y))
+			var on := false
+			for k in range(3):
+				var a := -PI * 0.5 + float(k) * TAU / 3.0
+				var dir := Vector2(cos(a), sin(a))
+				var outer := p.distance_to(C + dir * R * 0.42) < R * 0.50
+				var inner := p.distance_to(C + dir * R * 0.60) < R * 0.33
+				if outer and not inner:
+					on = true
+			var dc := p.distance_to(C)
+			if dc > R * 0.20 and dc < R * 0.30:
+				on = true
+			if dc < R * 0.12:
+				on = false
+			if x < 3 or y < 3 or x > w - 4 or y > h - 4:
+				on = true
+			img.set_pixel(x, y, ink if on else Color(c.r, c.g, c.b, 1.0))
+	return _img_tex(img)
+
+
+func _tex_exit_panel(arrow: String) -> ImageTexture:
+	var w := 256
+	var h := 80
+	var img := Image.create_empty(w, h, false, Image.FORMAT_RGBA8)
+	var bg := Color(0.035, 0.022, 0.02)
+	var red := Color(1.0, 0.10, 0.06)
+	img.fill(bg)
+	for y in range(h):
+		for x in range(w):
+			var border := (x >= 4 and x <= 6) or (x >= w - 7 and x <= w - 5) or (y >= 4 and y <= 6) or (y >= h - 7 and y <= h - 5)
+			var inside := x >= 4 and x <= w - 5 and y >= 4 and y <= h - 5
+			var on := border and inside
+			var fx := float(x)
+			var fy := float(y)
+			match arrow:
+				"right":
+					if fx >= 198.0 and fx <= 228.0 and absf(fy - 40.0) <= 6.0:
+						on = true
+					if fx >= 222.0 and fx <= 246.0 and absf(fy - 40.0) <= (246.0 - fx) * 0.95:
+						on = true
+				"left":
+					if fx >= 28.0 and fx <= 58.0 and absf(fy - 40.0) <= 6.0:
+						on = true
+					if fx >= 10.0 and fx <= 34.0 and absf(fy - 40.0) <= (fx - 10.0) * 0.95:
+						on = true
+				"up":
+					if absf(fx - 222.0) <= 6.0 and fy >= 34.0 and fy <= 68.0:
+						on = true
+					if fy >= 12.0 and fy <= 38.0 and absf(fx - 222.0) <= (fy - 12.0) * 0.95:
+						on = true
+				"down":
+					if absf(fx - 222.0) <= 6.0 and fy >= 12.0 and fy <= 46.0:
+						on = true
+					if fy >= 42.0 and fy <= 68.0 and absf(fx - 222.0) <= (68.0 - fy) * 0.95:
+						on = true
+			if on:
+				img.set_pixel(x, y, red)
+	return _img_tex(img)
+
+
+func _sign_label(parent: Node3D, text: String, pos: Vector3, width_m: float, max_px: float, col: Color, font_px := 48) -> Label3D:
+	var lb := Label3D.new()
+	lb.text = text
+	lb.font_size = font_px
+	lb.pixel_size = minf(max_px, width_m / maxf(float(text.length()) * float(font_px) * 0.58, 1.0))
+	lb.modulate = col
+	lb.outline_size = 0
+	lb.position = pos
+	lb.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	lb.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	lb.shaded = false
+	lb.double_sided = false
+	lb.render_priority = 2
+	parent.add_child(lb)
+	return lb
+
+
+func _spawn_exit_sign(parent: Node3D, pos: Vector3, yaw: float, title: String, sub: String, arrow: String) -> void:
+	if parent == null:
+		return
+	var root := Node3D.new()
+	root.name = "ExitSign_%s" % title.replace(" ", "_")
+	root.position = pos
+	root.rotation.y = yaw
+	parent.add_child(root)
+	_trim(root, Vector3.ZERO, Vector3(0.66, 0.24, 0.07), _trim_mat("powder_black"))
+	var face := MeshInstance3D.new()
+	var qm := QuadMesh.new()
+	qm.size = Vector2(0.62, 0.20)
+	face.mesh = qm
+	var tex := _tex_exit_panel(arrow)
+	var fm := StandardMaterial3D.new()
+	fm.albedo_texture = tex
+	fm.emission_enabled = true
+	fm.emission_texture = tex
+	# Multiply, not the default Add: (white + tex) would blow the whole panel out to a white box
+	fm.emission_operator = BaseMaterial3D.EMISSION_OP_MULTIPLY
+	fm.emission = Color(1.0, 1.0, 1.0)
+	fm.emission_energy_multiplier = 2.4
+	fm.roughness = 0.3
+	face.material_override = fm
+	face.position = Vector3(0.0, 0.0, 0.0355)
+	face.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	root.add_child(face)
+	var tx := -0.065 if arrow != "left" else 0.065
+	var glow_red := Color(2.4, 0.30, 0.22)
+	_sign_label(root, title, Vector3(tx, 0.022 if sub != "" else 0.0, 0.037), 0.44, 0.0022, glow_red)
+	if sub != "":
+		_sign_label(root, sub, Vector3(tx, -0.058, 0.037), 0.44, 0.0009, Color(1.6, 0.24, 0.18), 32)
+	if _light_spill_ok():
+		var l := OmniLight3D.new()
+		l.light_color = Color(1.0, 0.12, 0.08)
+		l.light_energy = 0.35
+		l.light_specular = 0.0 # a wash on the wall, never a hot dot on the sign's own glossy face
+		l.omni_range = 1.8
+		l.shadow_enabled = false
+		l.position = Vector3(0.0, 0.0, 0.25)
+		_tag_dynamic(l)
+		root.add_child(l)
+		surge_lights.append(l)
+
+
+func _build_wayfinding() -> void:
+	# Amber hazard bulkhead over the Boiler Wing doorway (lobby face)
+	if lobby_group:
+		var bk := Node3D.new()
+		bk.name = "BoilerBulkheadLight"
+		bk.position = Vector3(9.95, 3.98, 3.25)
+		bk.rotation.y = -PI * 0.5
+		lobby_group.add_child(bk)
+		_cyl(bk, Vector3(0.0, 0.0, 0.02), 0.12, 0.04, _trim_mat("iron_dark"), Basis(Vector3.RIGHT, PI * 0.5), 18)
+		var dome := MeshInstance3D.new()
+		var dm := SphereMesh.new()
+		dm.radius = 0.085
+		dm.height = 0.085
+		dm.is_hemisphere = true
+		dm.radial_segments = 18
+		dm.rings = 6
+		dome.mesh = dm
+		var amber := StandardMaterial3D.new()
+		amber.albedo_color = Color(1.0, 0.62, 0.16, 0.9)
+		amber.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		amber.emission_enabled = true
+		amber.emission = Color(1.0, 0.52, 0.08)
+		amber.emission_energy_multiplier = 3.0
+		amber.roughness = 0.25
+		dome.material_override = amber
+		dome.transform = Transform3D(Basis(Vector3.RIGHT, PI * 0.5).scaled(Vector3(1.0, 1.0, 1.0)), Vector3(0.0, 0.0, 0.04))
+		dome.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		bk.add_child(dome)
+		_trim(bk, Vector3(0.0, 0.0, 0.10), Vector3(0.20, 0.012, 0.012), _trim_mat("iron_dark"))
+		_trim(bk, Vector3(0.0, 0.0, 0.10), Vector3(0.012, 0.20, 0.012), _trim_mat("iron_dark"))
+		if _light_spill_ok():
+			var al := OmniLight3D.new()
+			al.light_color = Color(1.0, 0.58, 0.16)
+			al.light_energy = 1.1
+			al.omni_range = 3.6
+			al.shadow_enabled = false
+			al.position = Vector3(0.0, -0.05, 0.3)
+			_tag_dynamic(al)
+			bk.add_child(al)
+			surge_lights.append(al)
+		# Worn hazard chevrons on the door header beam
+		var hz := MeshInstance3D.new()
+		var hq := QuadMesh.new()
+		hq.size = Vector2(2.62, 0.20)
+		hz.mesh = hq
+		var hm := StandardMaterial3D.new()
+		hm.albedo_texture = _tex_hazard()
+		hm.roughness = 0.8
+		hz.material_override = hm
+		hz.position = Vector3(9.783, 3.42, 3.25)
+		hz.rotation.y = -PI * 0.5
+		hz.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		lobby_group.add_child(hz)
+		# Red exit signage: lobby -> tunnel -> courtyard / evac LZ, plus the generator
+		_spawn_exit_sign(lobby_group, Vector3(-0.6, 4.2, -7.915), 0.0, "EMERGENCY EXIT", "TUNNEL - COURTYARD - EVAC LZ", "up")
+		_spawn_exit_sign(lobby_group, Vector3(-3.2, 2.55, -7.915), 0.0, "AUX GENERATOR", "RESTORE POWER", "down")
+	if tunnel_group:
+		_spawn_exit_sign(tunnel_group, Vector3(-2.115, 1.02, -23.8), PI * 0.5, "EXIT", "COURTYARD", "right")
+	if courtyard_group:
+		_spawn_exit_sign(courtyard_group, Vector3(7.0, 1.95, -44.065), 0.0, "EVAC LZ", "SAWMILL FENCE", "up")
+	# Cold biohazard lightbox over the Quarantine Morgue entrance (courtyard face)
+	if morgue_group:
+		var h_m := _morgue_floor_h()
+		var bx := Node3D.new()
+		bx.name = "BiohazardLightbox"
+		bx.position = Vector3(-18.15, h_m + 3.62, -48.5)
+		bx.rotation.y = PI * 0.5
+		morgue_group.add_child(bx)
+		_trim(bx, Vector3.ZERO, Vector3(1.36, 0.46, 0.10), _trim_mat("powder_black"))
+		var face := MeshInstance3D.new()
+		var fq := QuadMesh.new()
+		fq.size = Vector2(1.28, 0.40)
+		face.mesh = fq
+		var tex := _tex_biohazard()
+		var fm := StandardMaterial3D.new()
+		fm.albedo_texture = tex
+		fm.emission_enabled = true
+		fm.emission_texture = tex
+		fm.emission_operator = BaseMaterial3D.EMISSION_OP_MULTIPLY
+		fm.emission = Color(1.0, 1.0, 1.0)
+		fm.emission_energy_multiplier = 1.1
+		fm.roughness = 0.35
+		face.material_override = fm
+		face.position = Vector3(0.0, 0.0, 0.0505)
+		face.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		bx.add_child(face)
+		var ink := Color(0.02, 0.05, 0.04)
+		_sign_label(bx, "QUARANTINE", Vector3(0.16, 0.05, 0.052), 0.74, 0.0026, ink, 64)
+		_sign_label(bx, "MORGUE  -  BIOHAZARD", Vector3(0.16, -0.10, 0.052), 0.70, 0.0012, ink, 32)
+		if _light_spill_ok():
+			var cl := OmniLight3D.new()
+			cl.light_color = Color(0.36, 1.0, 0.80)
+			cl.light_energy = 1.0
+			cl.omni_range = 3.2
+			cl.shadow_enabled = false
+			cl.position = Vector3(0.0, -0.1, 0.4)
+			_tag_dynamic(cl)
+			bx.add_child(cl)
+			surge_lights.append(cl)
+
+
+# ---- Evac LZ: field radio, flares and the chopper searchlight -------------------------------------------------------------
+
+func _build_evac_lz() -> void:
+	var g := courtyard_group if courtyard_group != null else self
+	var c := Vector3(14.5, 0.0, -61.5)
+	c.y = _snow_height_at(c.x, c.z)
+	evac_point = c
+	# Field radio on a military case (0 PTS interactable)
+	var rp := Vector3(15.6, 0.0, -62.4)
+	rp.y = _snow_height_at(rp.x, rp.z)
+	var radio := InteractableObject.new()
+	radio.name = "ExfilRadio"
+	radio.kind = InteractableObject.Kind.EXFIL_RADIO
+	radio.cost = 0
+	radio.collision_layer = 16 | 1
+	radio.position = rp
+	radio.rotation.y = -0.55
+	g.add_child(radio)
+	var rcol := CollisionShape3D.new()
+	var rsh := BoxShape3D.new()
+	rsh.size = Vector3(1.0, 0.7, 0.55)
+	rcol.shape = rsh
+	rcol.position = Vector3(0.0, 0.35, 0.0)
+	radio.add_child(rcol)
+	var base := _add_glb(radio, "military_crate", Vector3.ZERO, Vector3.ZERO, Vector3.ONE * 1.3)
+	_strip_glb_collision(base)
+	var case_top := 0.19 * 1.3
+	var set_box := _add_glb(radio, "ammo_box", Vector3(-0.32, case_top, 0.12), Vector3(0.0, PI * 0.5, 0.0), Vector3(1.25, 1.25, 1.25))
+	_strip_glb_collision(set_box)
+	var set_top := case_top + 0.22 * 1.25
+	_cyl(radio, Vector3(-0.42, set_top + 0.78, 0.12), 0.0045, 1.56, _trim_mat("iron_dark"), Basis(Vector3.FORWARD, 0.08), 6)
+	var lamp := MeshInstance3D.new()
+	var lsm := SphereMesh.new()
+	lsm.radius = 0.016
+	lsm.height = 0.032
+	lamp.mesh = lsm
+	var lmat := StandardMaterial3D.new()
+	lmat.albedo_color = Color(1.0, 0.3, 0.2)
+	lmat.emission_enabled = true
+	lmat.emission = Color(1.0, 0.18, 0.1)
+	lmat.emission_energy_multiplier = 0.5
+	lamp.material_override = lmat
+	lamp.position = Vector3(-0.22, set_top + 0.01, 0.12)
+	radio.add_child(lamp)
+	radio.lamp_mat = lmat
+	var gl := OmniLight3D.new()
+	gl.light_color = Color(1.0, 0.18, 0.10)
+	gl.light_energy = 0.18
+	gl.omni_range = 2.4 if _light_spill_ok() else 1.6
+	gl.shadow_enabled = false
+	gl.light_volumetric_fog_energy = 0.0
+	gl.position = Vector3(-0.22, set_top + 0.18, 0.12)
+	_tag_dynamic(gl)
+	radio.add_child(gl)
+	radio.glow_light = gl
+	interactables.append(radio)
+	# Road flares ringing the LZ, lit when extraction is called
+	var flare_mat := StandardMaterial3D.new()
+	flare_mat.albedo_color = Color(0.62, 0.08, 0.06)
+	flare_mat.roughness = 0.75
+	var tip_mat := StandardMaterial3D.new()
+	tip_mat.albedo_color = Color(1.0, 0.35, 0.25)
+	tip_mat.emission_enabled = true
+	tip_mat.emission = Color(1.0, 0.16, 0.08)
+	tip_mat.emission_energy_multiplier = 6.0
+	var flick := DestructibleProp.Flicker.new()
+	flick.amount = 0.45
+	flick.speed = 17.0
+	flick.mats.append(tip_mat)
+	for k in range(4):
+		var a := PI * 0.25 + float(k) * PI * 0.5
+		var fp := c + Vector3(cos(a) * 3.2, 0.0, sin(a) * 3.2)
+		fp.y = _snow_height_at(fp.x, fp.z) + 0.02
+		var fr := Node3D.new()
+		fr.position = fp
+		fr.rotation.y = a + 0.6
+		fr.visible = false
+		g.add_child(fr)
+		_cyl(fr, Vector3(0.0, 0.0, 0.0), 0.018, 0.22, flare_mat, Basis(Vector3.FORWARD, PI * 0.5), 8)
+		var tip := MeshInstance3D.new()
+		var tsm := SphereMesh.new()
+		tsm.radius = 0.024
+		tsm.height = 0.048
+		tip.mesh = tsm
+		tip.material_override = tip_mat
+		tip.position = Vector3(0.12, 0.0, 0.0)
+		fr.add_child(tip)
+		_evac_flare_nodes.append(fr)
+	var fl := OmniLight3D.new()
+	fl.light_color = Color(1.0, 0.16, 0.08)
+	fl.light_energy = 2.2
+	fl.omni_range = 7.5
+	fl.shadow_enabled = false
+	fl.position = c + Vector3(0.0, 0.7, 0.0)
+	fl.visible = false
+	_tag_dynamic(fl)
+	g.add_child(fl)
+	_evac_flare_lights.append(fl)
+	flick.lights.append(fl)
+	g.add_child(flick)
+	# Chopper searchlight: hovers ~16 m up and wanders over the LZ
+	var sweep := DestructibleProp.LazySweep.new()
+	sweep.name = "EvacSearchlight"
+	sweep.position = c + Vector3(0.0, 16.0, 0.0)
+	sweep.visible = false
+	g.add_child(sweep)
+	var sl := SpotLight3D.new()
+	sl.light_color = Color(0.92, 0.96, 1.0)
+	sl.light_energy = 30.0
+	sl.spot_range = 26.0
+	sl.spot_angle = 14.0
+	sl.spot_attenuation = 0.6
+	sl.light_volumetric_fog_energy = 2.0
+	sl.set_meta("keep_vol_fog", true)
+	sl.shadow_enabled = false
+	sl.rotation = Vector3(-PI * 0.5, 0.0, 0.0)
+	_tag_dynamic(sl)
+	sweep.add_child(sl)
+	evac_searchlight = sl
+	# Faint additive beam cone so the shaft reads even without volumetric fog (web / compatibility)
+	var cone := MeshInstance3D.new()
+	var cm := CylinderMesh.new()
+	cm.top_radius = 0.25
+	cm.bottom_radius = 3.6
+	cm.height = 15.5
+	cm.radial_segments = 20
+	cm.cap_top = false
+	cm.cap_bottom = false
+	cone.mesh = cm
+	var bm := StandardMaterial3D.new()
+	bm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	bm.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	bm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	bm.cull_mode = BaseMaterial3D.CULL_DISABLED
+	bm.albedo_color = Color(0.70, 0.78, 0.90, 0.06 if (OS.has_feature("web") or _is_compat_renderer()) else 0.025)
+	cone.material_override = bm
+	cone.position = Vector3(0.0, -7.8, 0.0)
+	cone.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	sweep.add_child(cone)
+
+
+func set_evac_searchlight(on: bool) -> void:
+	if evac_searchlight and is_instance_valid(evac_searchlight):
+		var root := evac_searchlight.get_parent() as Node3D
+		if root:
+			root.visible = on
+
+
+func set_evac_flares(on: bool) -> void:
+	for n in _evac_flare_nodes:
+		if is_instance_valid(n):
+			n.visible = on
+	for l in _evac_flare_lights:
+		if is_instance_valid(l):
+			l.visible = on
+
+
+# ---- Generator power surge ---------------------------------------------------------------------------------------------
+
+func play_power_surge(dur := 1.2) -> void:
+	var lights: Array[Light3D] = []
+	for l in surge_lights:
+		if is_instance_valid(l):
+			lights.append(l)
+	for l in asylum_power_lights:
+		if is_instance_valid(l) and not (l in lights):
+			lights.append(l)
+	_surge_base.clear()
+	for l in lights:
+		_surge_base[l.get_instance_id()] = l.light_energy
+	if is_inside_tree():
+		get_tree().call_group("destructible_props", "surge_flicker", dur * 0.85)
+		for n in get_tree().get_nodes_in_group("swinging_lights"):
+			if n.has_method("fixture_global") and n.has_method("apply_blast"):
+				n.apply_blast(n.fixture_global() + Vector3(0.7, 0.0, 0.4), 2.0)
+	var tw := create_tween()
+	tw.tween_method(_surge_step.bind(lights), 0.0, 1.0, dur)
+	tw.tween_callback(_surge_restore.bind(lights))
+
+
+func _surge_restore(lights: Array[Light3D]) -> void:
+	for l in lights:
+		if is_instance_valid(l) and _surge_base.has(l.get_instance_id()):
+			l.light_energy = float(_surge_base[l.get_instance_id()])
+
+
+func _surge_step(u: float, lights: Array[Light3D]) -> void:
+	for i in range(lights.size()):
+		var l := lights[i]
+		if not is_instance_valid(l):
+			continue
+		var base := float(_surge_base.get(l.get_instance_id(), l.light_energy))
+		var k := 1.0
+		if u < 0.08:
+			k = 0.0
+		elif u < 0.72:
+			var ph := fmod(u * 23.0 + float(i) * 0.37, 1.0)
+			k = (1.35 if ph < 0.55 else 0.08) * lerpf(0.7, 1.0, u)
+		else:
+			k = lerpf(1.25, 1.0, (u - 0.72) / 0.28)
+		l.light_energy = base * k

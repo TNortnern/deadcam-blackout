@@ -275,6 +275,25 @@ signal inventory_action(action: String, arg: Variant)
 signal inventory_closed
 signal dev_action(action: String, arg: Variant)
 signal dev_closed
+signal continue_endless_requested
+signal new_run_requested
+
+# Victory / extraction finale
+var victory_panel: Control
+var _victory_grid: GridContainer
+var _victory_tag: Label
+var _boss_frac: float = -1.0
+var _boss_ghost: float = 1.0
+var _boss_name: String = ""
+var _evac_t: float = -1.0
+var _evac_msg: String = ""
+# Bodycam boot cold-open and generator surge flash
+const BOOT_DUR := 2.2
+const BOOT_LINE := "DEADCAM MK-IV // UNIT-04 // SIGNAL LOCKED // BLACKWOOD ASYLUM"
+var _boot_t: float = -1.0
+var _surge_t: float = -1.0
+var _surge_dur: float = 1.2
+var _fx_was_active: bool = false
 
 
 func _ready() -> void:
@@ -375,6 +394,7 @@ func _ready() -> void:
 
 	_build_title_overlay()
 	_build_defeat_overlay()
+	_build_victory_overlay()
 	_build_settings_overlay()
 	_build_loading_overlay()
 	_set_gameplay_layers_visible(false)
@@ -1207,6 +1227,97 @@ func show_defeat(stats: Dictionary) -> void:
 	_set_gameplay_layers_visible(false)
 
 
+func _build_victory_overlay() -> void:
+	victory_panel = ColorRect.new()
+	victory_panel.set_anchors_preset(Control.PRESET_FULL_RECT)
+	(victory_panel as ColorRect).color = Color(0.008, 0.024, 0.018, 0.84)
+	victory_panel.visible = false
+
+	var vb := VBoxContainer.new()
+	vb.set_anchors_preset(Control.PRESET_CENTER)
+	vb.offset_left = -310
+	vb.offset_top = -240
+	vb.offset_right = 310
+	vb.offset_bottom = 240
+	vb.alignment = BoxContainer.ALIGNMENT_CENTER
+	vb.add_theme_constant_override("separation", 10)
+
+	vb.add_child(_label("BODYCAM-04  //  EXFIL CONFIRMED  //  FEED ARCHIVED", 12, Color(0.56, 0.90, 0.62, 0.9)))
+	vb.add_child(_label("EXTRACTION COMPLETE", 44, COL_GREEN, true))
+	vb.add_child(_label("SURVIVED BLACKWOOD", 18, COL_TEXT, true))
+	_victory_tag = _label("", 14, COL_AMBER, true)
+	vb.add_child(_victory_tag)
+	vb.add_child(_rule())
+	_victory_grid = GridContainer.new()
+	_victory_grid.columns = 4
+	_victory_grid.add_theme_constant_override("h_separation", 26)
+	_victory_grid.add_theme_constant_override("v_separation", 8)
+	vb.add_child(_victory_grid)
+	vb.add_child(_rule())
+
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 8)
+	var cont := Button.new()
+	cont.text = "[CONTINUE ENDLESS]"
+	cont.custom_minimum_size = Vector2(250, 46)
+	_style_button(cont, true, 16)
+	cont.pressed.connect(func(): emit_signal("continue_endless_requested"))
+	row.add_child(cont)
+	var nr := Button.new()
+	nr.text = "[NEW RUN]"
+	nr.custom_minimum_size = Vector2(180, 46)
+	_style_button(nr)
+	nr.pressed.connect(func(): emit_signal("new_run_requested"))
+	row.add_child(nr)
+	vb.add_child(row)
+
+	victory_panel.add_child(vb)
+	add_child(victory_panel)
+
+
+func show_victory(stats: Dictionary) -> void:
+	for ch in _victory_grid.get_children():
+		ch.queue_free()
+	var rows := [
+		["WAVE REACHED", "%02d" % int(stats.get("wave", 1))],
+		["TIME SURVIVED", str(stats.get("time", "0:00"))],
+		["KILLS", str(int(stats.get("kills", 0)))],
+		["HEADSHOTS", "%d  (%d%%)" % [int(stats.get("headshots", 0)), int(stats.get("hs_pct", 0))]],
+		["ACCURACY", "%d%%" % int(stats.get("accuracy", 0))],
+		["POINTS EARNED", str(int(stats.get("earned", 0)))],
+		["DAMAGE TAKEN", str(int(stats.get("damage_taken", 0)))],
+		["WARDEN", "ELIMINATED"],
+	]
+	for r in rows:
+		var k := _label(str(r[0]), 11, COL_DIM, true)
+		k.custom_minimum_size = Vector2(120, 0)
+		_victory_grid.add_child(k)
+		var v := _label(str(r[1]), 17, COL_TEXT, true)
+		v.custom_minimum_size = Vector2(130, 0)
+		_victory_grid.add_child(v)
+	_victory_tag.text = "NEW BEST RUN" if bool(stats.get("new_best", false)) else ""
+	_boss_frac = -1.0
+	_evac_t = -1.0
+	victory_panel.visible = true
+	_set_gameplay_layers_visible(false)
+
+
+func play_boot_sequence() -> void:
+	## Non-blocking 2.2s diegetic camera boot drawn over the live HUD; the player can already move.
+	if _clean_capture:
+		return
+	_boot_t = 0.0
+	if _banners:
+		_banners.queue_redraw()
+
+
+func play_power_surge(dur := 1.2) -> void:
+	if _clean_capture:
+		return
+	_surge_t = 0.0
+	_surge_dur = maxf(dur, 0.2)
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # Runtime API
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1220,6 +1331,11 @@ func set_capture_mode(clean: bool) -> void:
 	_clean_capture = clean
 	title_panel.visible = false
 	defeat_panel.visible = false
+	if victory_panel:
+		victory_panel.visible = false
+	if clean:
+		_boot_t = -1.0
+		_surge_t = -1.0
 	if settings_panel:
 		settings_panel.visible = false
 	if inventory_panel:
@@ -1289,7 +1405,7 @@ func push_points(amount: int, label: String = "") -> void:
 
 
 func is_any_menu_open() -> bool:
-	return title_panel.visible or defeat_panel.visible or settings_panel.visible or inventory_panel.visible or dev_panel.visible
+	return title_panel.visible or defeat_panel.visible or settings_panel.visible or inventory_panel.visible or dev_panel.visible or (victory_panel != null and victory_panel.visible)
 
 
 func update_hud(delta: float, player: PlayerBodycam, wave: int, points: int, zombies_left: int, active_zombies: int = -1, ctx: Dictionary = {}) -> void:
@@ -1301,7 +1417,18 @@ func update_hud(delta: float, player: PlayerBodycam, wave: int, points: int, zom
 	var low_hp: float = clamp((45.0 - player.health) / 45.0, 0.0, 1.0) * 0.65
 	var is_paused_now := get_tree().paused
 	post_mat.set_shader_parameter("damage_vignette", clamp(max(low_hp, player.damage_flash), 0.0, 1.0))
-	post_mat.set_shader_parameter("glitch_amount", 0.0 if is_paused_now else (0.75 if player.dead else player.hit_glitch))
+	var glitch: float = 0.0 if is_paused_now else (0.75 if player.dead else player.hit_glitch)
+	if _surge_t >= 0.0 and not is_paused_now:
+		_surge_t += delta
+		if _surge_t >= _surge_dur:
+			_surge_t = -1.0
+		else:
+			# Breaker slam: a hard tear at the start, then crackling stutters as the bus settles
+			var su := _surge_t / _surge_dur
+			glitch = maxf(glitch, (0.85 * (1.0 - su) if su < 0.18 else 0.35 * (1.0 - su) * absf(sin(_surge_t * 41.0))))
+	if _boot_t >= 0.0 and _boot_t < 0.5:
+		glitch = maxf(glitch, 0.6 * (1.0 - _boot_t / 0.5))
+	post_mat.set_shader_parameter("glitch_amount", glitch)
 	post_mat.set_shader_parameter("yaw_vel", player.yaw_vel)
 	post_mat.set_shader_parameter("hit_ca_boost", player.hit_ca_boost)
 	post_mat.set_shader_parameter("hit_dir_screen", player.hit_dir_screen)
@@ -1311,11 +1438,26 @@ func update_hud(delta: float, player: PlayerBodycam, wave: int, points: int, zom
 		scope_overlay.update_scope(sa, ir, Vector2.ZERO)
 		post_mat.set_shader_parameter("fisheye_strength", lerpf(float(ctx.get("fisheye", 0.212)), 0.035, sa))
 
-	var in_run := not _clean_capture and not title_panel.visible and not defeat_panel.visible and not (loading_overlay and loading_overlay.visible)
+	var in_run := not _clean_capture and not title_panel.visible and not defeat_panel.visible and not (loading_overlay and loading_overlay.visible) and not (victory_panel and victory_panel.visible)
 	if _panels.visible != in_run:
 		_set_gameplay_layers_visible(in_run)
 	if not in_run:
 		return
+
+	# --- boot cold-open, boss & evac finale state ---
+	if _boot_t >= 0.0:
+		_boot_t += delta
+		if _boot_t > BOOT_DUR:
+			_boot_t = -1.0
+	_evac_t = float(ctx.get("evac_t", -1.0))
+	_evac_msg = str(ctx.get("evac_msg", ""))
+	_boss_name = str(ctx.get("boss_name", ""))
+	var bf := float(ctx.get("boss_frac", -1.0))
+	if bf >= 0.0 and _boss_frac < 0.0:
+		_boss_ghost = bf
+	_boss_frac = bf
+	if _boss_frac >= 0.0:
+		_boss_ghost = maxf(_boss_frac, _boss_ghost - delta * 0.35) if _boss_ghost > _boss_frac else _boss_frac
 
 	# --- recorder stamp, once a second ---
 	_rec_accum += delta
@@ -1465,8 +1607,10 @@ func update_hud(delta: float, player: PlayerBodycam, wave: int, points: int, zom
 		any_toast = true
 	while not _toasts.is_empty() and float(_toasts[_toasts.size() - 1]["age"]) > float(_toasts[_toasts.size() - 1]["dur"]):
 		_toasts.pop_back()
-	if banner_active or any_toast:
+	var fx_active := _boot_t >= 0.0 or _surge_t >= 0.0 or _evac_t >= 0.0 or _boss_frac >= 0.0
+	if banner_active or any_toast or fx_active or _fx_was_active:
 		_banners.queue_redraw()
+	_fx_was_active = fx_active
 
 	stats_label.text = "[%s] %s  %s  •  HP %d%%  •  PTS %d  •  HOSTILES %d" % [
 		player.get_slot_key_for_weapon(cw), _w_name, "MELEE" if _is_melee else ("%02d / %03d" % [_mag, _reserve]), int(_hp), points, zombies_left
@@ -1879,3 +2023,110 @@ func _draw_banners(ci: CanvasItem) -> void:
 		_txt(ci, _font_b, Vector2(cx - 500.0, by), _banner_title, 46, Color(_banner_col, al2), HORIZONTAL_ALIGNMENT_CENTER, 1000.0)
 		if _banner_sub != "":
 			_txt(ci, _font_b, Vector2(cx - 500.0, by + 38.0), _banner_sub, 14, Color(COL_TEXT, al2 * (0.6 + 0.4 * u)), HORIZONTAL_ALIGNMENT_CENTER, 1000.0)
+	# ---- Finale: boss health + evac countdown ----
+	if _boss_frac >= 0.0 or _evac_t >= 0.0:
+		_draw_finale(ci, sz)
+	# ---- Generator surge flash ----
+	if _surge_t >= 0.0:
+		var su := clampf(_surge_t / _surge_dur, 0.0, 1.0)
+		var fl := (1.0 - su / 0.12) if su < 0.12 else (0.22 * (1.0 - su) * absf(sin(_surge_t * 37.0)))
+		if fl > 0.003:
+			ci.draw_rect(Rect2(Vector2.ZERO, sz), Color(0.86, 0.92, 1.0, clampf(fl, 0.0, 1.0) * 0.55), true)
+	# ---- Bodycam boot cold-open (drawn last: over everything) ----
+	if _boot_t >= 0.0:
+		_draw_boot(ci, sz)
+
+
+func _draw_finale(ci: CanvasItem, sz: Vector2) -> void:
+	var cx := sz.x * 0.5
+	var bw := minf(460.0, sz.x * 0.44)
+	var bx := cx - bw * 0.5
+	var by := 162.0
+	var t_now := float(Time.get_ticks_msec()) * 0.001
+	if _boss_frac >= 0.0:
+		var name_s := _boss_name if _boss_name != "" else "WARDEN JUGGERNAUT"
+		_txt(ci, _font_b, Vector2(bx, by - 8.0), name_s, 13, Color(0.96, 0.36, 0.28, 0.95))
+		var pct_s := "%d%%" % int(ceil(_boss_frac * 100.0)) if _boss_frac > 0.0 else "DOWN"
+		_txt(ci, _font_b, Vector2(bx, by - 8.0), pct_s, 12, Color(COL_TEXT, 0.82), HORIZONTAL_ALIGNMENT_RIGHT, bw)
+		ci.draw_rect(Rect2(bx - 1.0, by - 1.0, bw + 2.0, 8.0), Color(0.0, 0.0, 0.0, 0.62), true)
+		ci.draw_rect(Rect2(bx, by, bw * clampf(_boss_ghost, 0.0, 1.0), 6.0), Color(0.96, 0.76, 0.34, 0.55), true)
+		ci.draw_rect(Rect2(bx, by, bw * clampf(_boss_frac, 0.0, 1.0), 6.0), Color(0.86, 0.16, 0.12, 0.95), true)
+		for k in range(1, 10):
+			var tx := bx + bw * float(k) / 10.0
+			ci.draw_line(Vector2(tx, by), Vector2(tx, by + 6.0), Color(0.0, 0.0, 0.0, 0.45), 1.0)
+		ci.draw_rect(Rect2(bx - 1.0, by - 1.0, bw + 2.0, 8.0), Color(0.62, 0.20, 0.16, 0.7), false, 1.0)
+	if _evac_t >= 0.0:
+		var ey := by + 30.0
+		var secs := int(ceil(_evac_t))
+		var urgent := _evac_t <= 10.0 and _evac_t > 0.0
+		var pulse := 0.65 + 0.35 * absf(sin(t_now * 6.0)) if urgent else 1.0
+		var col := (COL_RED if urgent else COL_AMBER)
+		var evac_s := "EVAC  T-%02d:%02d" % [int(secs / 60.0), secs % 60]
+		var ew := _tw(_font_c, evac_s, 20)
+		ci.draw_rect(Rect2(cx - ew * 0.5 - 12.0, ey - 19.0, ew + 24.0, 26.0), Color(0.02, 0.025, 0.03, 0.6), true)
+		ci.draw_rect(Rect2(cx - ew * 0.5 - 12.0, ey - 19.0, 2.0, 26.0), Color(col, 0.9), true)
+		_txt(ci, _font_c, Vector2(cx - ew * 0.5, ey), evac_s, 20, Color(col, pulse))
+		if _evac_msg != "":
+			_txt(ci, _font_b, Vector2(cx - 400.0, ey + 20.0), _evac_msg, 12, Color(COL_TEXT, 0.85), HORIZONTAL_ALIGNMENT_CENTER, 800.0)
+
+
+func _draw_boot(ci: CanvasItem, sz: Vector2) -> void:
+	var t := _boot_t
+	var w := sz.x
+	var h := sz.y
+	# Sensor black that lifts quickly so the player sees the room by ~0.6s while the overlay text finishes
+	var black := 1.0 - smoothstep(0.30, 1.05, t)
+	if black > 0.002:
+		ci.draw_rect(Rect2(Vector2.ZERO, sz), Color(0.0, 0.0, 0.0, black), true)
+	# CRT-style power-on bar: a bright line that opens vertically
+	if t < 0.42:
+		var open := clampf(t / 0.32, 0.0, 1.0)
+		var bar_h := lerpf(2.0, h, open * open)
+		var bar_a := (1.0 - open) * 0.65 + 0.08
+		ci.draw_rect(Rect2(0.0, h * 0.5 - bar_h * 0.5, w, bar_h), Color(0.80, 0.90, 0.86, bar_a * (0.35 if open > 0.15 else 1.0)), true)
+	var text_a := clampf(t / 0.12, 0.0, 1.0) * (1.0 - smoothstep(1.55, BOOT_DUR, t))
+	if text_a <= 0.003:
+		return
+	var green := Color(0.62, 0.96, 0.70, text_a)
+	var dim := Color(0.62, 0.70, 0.66, text_a * 0.85)
+	var x0 := MARGIN + 12.0
+	var y0 := h * 0.36
+	# Viewfinder corner brackets
+	var m := 26.0
+	var L := 46.0
+	var bc := Color(0.86, 0.92, 0.88, text_a * 0.75)
+	for corner in [Vector2(m, m), Vector2(w - m, m), Vector2(m, h - m), Vector2(w - m, h - m)]:
+		var sx := 1.0 if corner.x < w * 0.5 else -1.0
+		var sy := 1.0 if corner.y < h * 0.5 else -1.0
+		ci.draw_line(corner, corner + Vector2(L * sx, 0.0), bc, 2.0)
+		ci.draw_line(corner, corner + Vector2(0.0, L * sy), bc, 2.0)
+	# Typed header line
+	var typed := clampf((t - 0.10) / 0.70, 0.0, 1.0)
+	var head := BOOT_LINE.substr(0, int(round(float(BOOT_LINE.length()) * typed)))
+	var caret := "_" if fmod(t, 0.24) < 0.12 and typed < 1.0 else ""
+	_txt(ci, _font_b, Vector2(x0, y0), head + caret, 20, green)
+	# Diagnostics that tick in under it
+	var diags := [
+		["SENSOR  1/2.8\" CMOS", "OK"],
+		["IR-CUT FILTER", "NIGHT"],
+		["STORAGE  64GB", "REC"],
+		["EVIDENCE CHAIN  SHA-256", "SEALED"],
+		["UPLINK  LTE-B14", "3 BARS"],
+	]
+	for i in range(diags.size()):
+		var t_in := 0.35 + float(i) * 0.12
+		if t < t_in:
+			break
+		var a := clampf((t - t_in) / 0.1, 0.0, 1.0)
+		var row_y := y0 + 30.0 + float(i) * 19.0
+		_txt(ci, _font, Vector2(x0, row_y), str(diags[i][0]), 13, Color(dim, dim.a * a))
+		_txt(ci, _font_b, Vector2(x0 + 250.0, row_y), str(diags[i][1]), 13, Color(green, green.a * a))
+	# Progress bar + blinking REC dot
+	var prog := clampf((t - 0.25) / 0.95, 0.0, 1.0)
+	var py := y0 + 30.0 + 5.0 * 19.0 + 8.0
+	ci.draw_rect(Rect2(x0, py, 320.0, 4.0), Color(0.0, 0.0, 0.0, 0.55 * text_a), true)
+	ci.draw_rect(Rect2(x0, py, 320.0 * prog, 4.0), green, true)
+	_txt(ci, _font_b, Vector2(x0 + 330.0, py + 6.0), "SIGNAL LOCKED" if prog >= 1.0 else "%d%%" % int(prog * 100.0), 12, green)
+	if fmod(t, 0.6) < 0.36:
+		ci.draw_circle(Vector2(w - MARGIN - 70.0, MARGIN + 46.0), 6.0, Color(1.0, 0.18, 0.12, text_a))
+		_txt(ci, _font_b, Vector2(w - MARGIN - 58.0, MARGIN + 51.0), "REC", 14, Color(1.0, 0.86, 0.84, text_a))

@@ -291,6 +291,24 @@ var _pb_l_leg: PhysicalBone3D = null
 var _pb_r_leg: PhysicalBone3D = null
 var _pending_impulse_frames: int = 0
 var _pending_impulses: Dictionary = {}
+# Death-cause hint for the ragdoll hurl: "" (plain shot), "heavy_melee", "dropkick" or "blast".
+# Set just before the lethal apply_shot() by apply_melee() / prime_blast_death(), cleared afterwards.
+var _death_hurl_kind: String = ""
+var _death_hurl: Vector3 = Vector3.ZERO
+var _death_hurl_msec: int = -100000
+var _ragdoll_vel_cap: float = 7.2
+var _ragdoll_settle_damped: bool = false
+# Muscle-tone loss right after death (see _tick_ragdoll_slump): seconds left, extra pull in g, knee-buckle push
+var _slump_t: float = 0.0
+var _slump_g: float = 0.0
+var _slump_knee: float = 0.0
+const RAGDOLL_GRAVITY_SCALE := 2.0
+
+# Warden Juggernaut boss (see make_boss_warden)
+var is_boss: bool = false
+var _boss_beacon: OmniLight3D = null
+var _boss_strobe_mat: StandardMaterial3D = null
+var _boss_pulse_t: float = 0.0
 
 var rig_root: Node3D
 var model_inst: Node3D
@@ -330,6 +348,15 @@ signal died(zombie: ZombieAI, was_headshot: bool)
 
 const MAX_CORPSES := 10
 const MAX_ACTIVE_RAGDOLLS := 4
+# Pale cloth (ex 0.58/0.56/0.52, 0.52/0.50/0.46, 0.62/0.66/0.58) scaled ~0.68x (coat ~0.85x) toward
+# grimy grey-khaki; the low wet term keeps the gear shader's cloth roughness >= 0.81 / specular <= 0.12.
+const PALE_CLOTH_TINT_PATIENT := Color(0.40, 0.38, 0.335)
+const PALE_CLOTH_TINT_RUNNER := Color(0.36, 0.34, 0.30)
+const PALE_CLOTH_TINT_COAT := Color(0.53, 0.545, 0.47)
+const PALE_CLOTH_WET := 0.30
+const GEAR_SHADER_PATH := "res://shaders/zombie_tactical_gear.gdshader"
+const RAGS_ALBEDO_PATH := "res://assets/textures/zombie_cloth_albedo.jpg"
+const SODDEN_COAT_ALBEDO_PATH := "res://assets/textures/torn_field_canvas.jpg"
 const BAKED_PATHS := {
 	Variant.TACTICAL_SOLDIER: "res://assets/baked/zombie_tactical.scn",
 	Variant.ASYLUM_PATIENT: "res://assets/baked/zombie_patient.scn",
@@ -897,8 +924,10 @@ static func _upgrade_zombie_material(mat: Material, zv: int = Variant.TACTICAL_S
 			gm.set_shader_parameter("uv_scale", Vector2.ONE)
 			gm.set_shader_parameter("uv_offset", Vector2.ZERO)
 			gm.set_shader_parameter("albedo_gamma", 0.88)
-			gm.set_shader_parameter("fabric_tint", Color(0.62, 0.66, 0.58))
+			gm.set_shader_parameter("fabric_tint", PALE_CLOTH_TINT_COAT)
 			gm.set_shader_parameter("blood_stain_strength", 0.72)
+			gm.set_shader_parameter("wet_rain_strength", PALE_CLOTH_WET)
+			gm.set_meta("pale_cloth_tuned", true)
 		elif "leozombierags" in id:
 			gm.set_shader_parameter("albedo_tex", load("res://assets/textures/zombie_cloth_albedo.jpg"))
 			gm.set_shader_parameter("normal_tex", src.normal_texture if src.normal_texture else load("res://assets/textures/tactical_cloth_normal.jpg"))
@@ -907,12 +936,16 @@ static func _upgrade_zombie_material(mat: Material, zv: int = Variant.TACTICAL_S
 			gm.set_shader_parameter("uv_scale", Vector2(2.2, 2.2))
 			gm.set_shader_parameter("uv_offset", Vector2.ZERO)
 			gm.set_shader_parameter("albedo_gamma", 0.90)
+			# Pale hospital/asylum trousers & coats: ~0.68x grimy sweat-stained off-white/khaki and a
+			# low wet term (cloth roughness >= 0.81, specular <= 0.12) so the co-axial beam never clips them white.
 			if zv == Variant.ASYLUM_PATIENT:
-				gm.set_shader_parameter("fabric_tint", Color(0.58, 0.56, 0.52))
+				gm.set_shader_parameter("fabric_tint", PALE_CLOTH_TINT_PATIENT)
 				gm.set_shader_parameter("blood_stain_strength", 0.88)
 			else:
-				gm.set_shader_parameter("fabric_tint", Color(0.52, 0.50, 0.46))
+				gm.set_shader_parameter("fabric_tint", PALE_CLOTH_TINT_RUNNER)
 				gm.set_shader_parameter("blood_stain_strength", 0.78)
+			gm.set_shader_parameter("wet_rain_strength", PALE_CLOTH_WET)
+			gm.set_meta("pale_cloth_tuned", true)
 		else:
 			gm.set_shader_parameter("albedo_tex", src.albedo_texture if src.albedo_texture else load("res://assets/textures/tactical_cloth_normal.jpg"))
 			gm.set_shader_parameter("normal_tex", src.normal_texture if src.normal_texture else load("res://assets/textures/tactical_cloth_normal.jpg"))
@@ -982,6 +1015,34 @@ static func _upgrade_zombie_material(mat: Material, zv: int = Variant.TACTICAL_S
 		m.metallic = 0.0
 		m.metallic_specular = 0.14
 	return m
+
+
+## Baked zombie scenes (assets/baked/*.scn) carry the cloth ShaderMaterials saved at bake time, so
+## re-apply the pale-cloth tuning to them at spawn. Materials are shared through the PackedScene
+## cache, so each one is tuned once (meta flag) and later spawns skip it.
+static func _retune_baked_pale_cloth(root: Node, zv: int) -> void:
+	if root == null:
+		return
+	for n in root.find_children("*", "MeshInstance3D", true, false):
+		var mi := n as MeshInstance3D
+		if mi.mesh == null:
+			continue
+		for s in mi.mesh.get_surface_count():
+			var sm := mi.get_surface_override_material(s) as ShaderMaterial
+			if sm == null:
+				sm = mi.mesh.surface_get_material(s) as ShaderMaterial
+			if sm == null or sm.has_meta("pale_cloth_tuned") or sm.shader == null or sm.shader.resource_path != GEAR_SHADER_PATH:
+				continue
+			var alb := sm.get_shader_parameter("albedo_tex") as Texture2D
+			var alb_path := alb.resource_path if alb else ""
+			if alb_path == RAGS_ALBEDO_PATH:
+				sm.set_shader_parameter("fabric_tint", PALE_CLOTH_TINT_PATIENT if zv == Variant.ASYLUM_PATIENT else PALE_CLOTH_TINT_RUNNER)
+			elif alb_path == SODDEN_COAT_ALBEDO_PATH:
+				sm.set_shader_parameter("fabric_tint", PALE_CLOTH_TINT_COAT)
+			else:
+				continue
+			sm.set_shader_parameter("wet_rain_strength", PALE_CLOTH_WET)
+			sm.set_meta("pale_cloth_tuned", true)
 
 
 static func _bake_unit_mesh(src: Mesh, scl: float, zv: int, to_sk: Transform3D) -> ArrayMesh:
@@ -1056,6 +1117,10 @@ func _build_body() -> void:
 		model_inst = packed.instantiate()
 		if not used_baked:
 			_strip_junk_nodes(model_inst)
+		else:
+			# The patient scene is shared by Exploder/Spitter/Screamer and was baked as ASYLUM_PATIENT
+			var baked_zv: int = Variant.ASYLUM_PATIENT if "patient" in str(BAKED_PATHS[variant]) else variant
+			_retune_baked_pale_cloth(model_inst, baked_zv)
 		rig_root.add_child(model_inst)
 
 		anim_player = _find_node_of_type(model_inst, "AnimationPlayer") as AnimationPlayer
@@ -1964,6 +2029,7 @@ func _detonate_exploder(was_headshot: bool) -> void:
 			if clear:
 				var falloff := clampf(1.0 - (d / radius) * 0.65, 0.35, 1.0)
 				var bdir := (oz.global_position + Vector3(0, 1.0, 0) - pos).normalized()
+				oz.prime_blast_death(bdir, falloff)
 				var res := oz.apply_shot([{"zone": "CHEST", "pos": oz.global_position + Vector3(0, 1.0, 0), "dir": bdir, "dmg": 185.0 * falloff, "dist": d}], 2)
 				if bool(res.get("killed", false)) and target and is_instance_valid(target) and target.has_signal("hit_confirmed"):
 					target.emit_signal("hit_confirmed", false, true)
@@ -2280,6 +2346,13 @@ func _add_pbone(sim: PhysicalBoneSimulator3D, b_idx: int, end_idx: int, radius: 
 	pb.collision_layer = 32
 	pb.collision_mask = 1
 	pb.can_sleep = true
+	# Heavy, limp collapse: ~2x gravity and near-zero air damping so the body hits the floor in
+	# ~0.35-0.55 s instead of floating down; damping is raised again on landing (see _damp_settling_ragdoll).
+	pb.gravity_scale = RAGDOLL_GRAVITY_SCALE
+	pb.linear_damp_mode = PhysicalBone3D.DAMP_MODE_REPLACE
+	pb.linear_damp = 0.02
+	pb.angular_damp_mode = PhysicalBone3D.DAMP_MODE_REPLACE
+	pb.angular_damp = 0.08
 
 	var b_g := skeleton.get_bone_global_pose(b_idx)
 	var b_pos := b_g.origin
@@ -2310,7 +2383,8 @@ func _add_pbone(sim: PhysicalBoneSimulator3D, b_idx: int, end_idx: int, radius: 
 	elif is_hinge:
 		# Permissive cone constraint avoids arbitrary GLB bone-roll axis locking on knees/elbows under Jolt
 		pb.joint_type = PhysicalBone3D.JOINT_TYPE_CONE
-		pb.set("joint_constraints/swing_span", 1.15)
+		# Slightly wider than before (1.15) so knees/elbows can fold into a heap instead of locking the body upright
+		pb.set("joint_constraints/swing_span", 1.35)
 		pb.set("joint_constraints/twist_span", 0.20)
 		pb.set("joint_constraints/bias", 0.3)
 		pb.set("joint_constraints/relaxation", 1.0)
@@ -2401,6 +2475,10 @@ func _freeze_ragdoll_to_static() -> void:
 	anim_player = null
 	if _status_light and is_instance_valid(_status_light):
 		_status_light.visible = false
+	if _boss_beacon and is_instance_valid(_boss_beacon):
+		_boss_beacon.visible = false
+	if _boss_strobe_mat:
+		_boss_strobe_mat.emission_energy_multiplier = 0.12
 	_set_burn_fx_visible(false)
 	burn_timer = 0.0
 	_corpse_smolder_timer = 0.0
@@ -2476,31 +2554,136 @@ func _enter_ragdoll(shot_dir: Vector3, _total_dmg: float, primary_zone: String, 
 	var is_close_shotgun := ((weapon_idx == 2 or weapon_idx == 9 or weapon_idx == 11) and hit_dist < 5.8)
 	var dist_att := clampf(1.25 - hit_dist * 0.11, 0.45, 1.25)
 
+	# A hint primed by a non-lethal hit must not leak into a later, unrelated kill
+	var hurl_kind := _death_hurl_kind if (Time.get_ticks_msec() - _death_hurl_msec) <= 80 else ""
+	var hurl := _death_hurl
+	_death_hurl_kind = ""
+	_death_hurl = Vector3.ZERO
+	_ragdoll_settle_damped = false
+	_ragdoll_vel_cap = 7.2
+	var imp_k := clampf(_impulse_scale, 0.25, 1.35)
+	var down := Vector3.DOWN
+	_slump_t = 0.0
+	_slump_g = 0.0
+	_slump_knee = 0.0
+
 	if is_close_shotgun:
-		var blast := 48.0 * dist_att * _chest_armor_mult
-		if _pb_spine2: _pending_impulses[_pb_spine2] = sd_horiz * blast + Vector3(0.0, 2.8 * dist_att, 0.0)
-		if _pb_hips: _pending_impulses[_pb_hips] = sd_horiz * (blast * 0.45) + Vector3(0.0, 1.2, 0.0)
-		if _pb_head: _pending_impulses[_pb_head] = sd * (16.0 * dist_att) + Vector3(0.0, 1.5, 0.0)
+		_slump_t = 0.36; _slump_g = 3.0; _slump_knee = 0.75
+		# Point-blank buckshot: violent backward torso/pelvis throw
+		var blast := 64.0 * dist_att * _chest_armor_mult * imp_k
+		_add_pending(_pb_spine2, sd_horiz * blast + Vector3(0.0, 3.2 * dist_att, 0.0))
+		_add_pending(_pb_hips, sd_horiz * (blast * 0.55) + Vector3(0.0, 1.4, 0.0))
+		_add_pending(_pb_head, sd * (14.0 * dist_att) + Vector3(0.0, 1.2, 0.0))
+		_ragdoll_vel_cap = 8.5
 	elif primary_zone == "HEAD":
-		if _pb_head: _pending_impulses[_pb_head] = sd * 18.0 + Vector3(0.0, 3.0, 0.0)
-		if _pb_spine2: _pending_impulses[_pb_spine2] = sd_horiz * 16.0 - Vector3(0.0, 6.0, 0.0)
-		if _pb_hips: _pending_impulses[_pb_hips] = Vector3(0.0, -18.0, 0.0)
+		_slump_t = 0.58; _slump_g = 4.4; _slump_knee = 1.35
+		# Headshot = instant loss of muscle tone: knees buckle toward the shooter, pelvis drops straight
+		# down, torso slumps and the head snaps back crisply along the shot line -> drops into a heap.
+		_add_pending(_pb_head, sd * 15.0 + Vector3(0.0, 2.2, 0.0))
+		_add_pending(_pb_spine2, sd_horiz * 9.0 + down * 14.0)
+		_add_pending(_pb_hips, down * 30.0 - sd_horiz * 3.0)
+		_add_pending(_pb_l_leg, -sd_horiz * 7.0 + down * 6.0)
+		_add_pending(_pb_r_leg, -sd_horiz * 7.0 + down * 6.0)
 	elif primary_zone == "ARM_L" and _pb_l_arm:
-		_pending_impulses[_pb_l_arm] = sd * 24.0
-		if _pb_spine2: _pending_impulses[_pb_spine2] = sd_horiz * 32.0 * _impulse_scale
+		_slump_t = 0.48; _slump_g = 3.6; _slump_knee = 0.9
+		_add_pending(_pb_l_arm, sd * 24.0)
+		_add_pending(_pb_spine2, sd_horiz * 32.0 * imp_k + down * 4.0)
+		_add_pending(_pb_hips, down * 10.0)
 	elif primary_zone == "ARM_R" and _pb_r_arm:
-		_pending_impulses[_pb_r_arm] = sd * 24.0
-		if _pb_spine2: _pending_impulses[_pb_spine2] = sd_horiz * 32.0 * _impulse_scale
+		_slump_t = 0.48; _slump_g = 3.6; _slump_knee = 0.9
+		_add_pending(_pb_r_arm, sd * 24.0)
+		_add_pending(_pb_spine2, sd_horiz * 32.0 * imp_k + down * 4.0)
+		_add_pending(_pb_hips, down * 10.0)
 	elif primary_zone == "LEG_L" and _pb_l_leg:
-		_pending_impulses[_pb_l_leg] = sd * 26.0
-		if _pb_hips: _pending_impulses[_pb_hips] = sd_horiz * 24.0 - Vector3(0.0, 10.0, 0.0)
+		_slump_t = 0.45; _slump_g = 4.0; _slump_knee = 1.05
+		_add_pending(_pb_l_leg, sd * 26.0)
+		_add_pending(_pb_hips, sd_horiz * 24.0 - Vector3(0.0, 14.0, 0.0))
 	elif primary_zone == "LEG_R" and _pb_r_leg:
-		_pending_impulses[_pb_r_leg] = sd * 26.0
-		if _pb_hips: _pending_impulses[_pb_hips] = sd_horiz * 24.0 - Vector3(0.0, 10.0, 0.0)
+		_slump_t = 0.45; _slump_g = 4.0; _slump_knee = 1.05
+		_add_pending(_pb_r_leg, sd * 26.0)
+		_add_pending(_pb_hips, sd_horiz * 24.0 - Vector3(0.0, 14.0, 0.0))
 	else:
-		if _pb_spine2: _pending_impulses[_pb_spine2] = sd_horiz * (48.0 * _impulse_scale) + Vector3(0.0, 6.0, 0.0)
-		if _pb_hips: _pending_impulses[_pb_hips] = sd_horiz * (24.0 * _impulse_scale)
+		_slump_t = 0.48; _slump_g = 3.6; _slump_knee = 0.9
+		_add_pending(_pb_spine2, sd_horiz * (48.0 * imp_k) + Vector3(0.0, 2.0, 0.0))
+		_add_pending(_pb_hips, sd_horiz * (24.0 * imp_k) + down * 8.0)
+
+	# Cause-specific hurls stack on top of the locational reaction
+	var hurl_h := Vector3(hurl.x, 0.0, hurl.z)
+	var hurl_dir := hurl_h.normalized() if hurl_h.length_squared() > 0.0001 else sd_horiz
+	match hurl_kind:
+		"blast":
+			# Grenade / RPG / exploder: whole body thrown away from the blast and off its feet
+			_slump_t = 0.0 # let the blast carry the body through the air
+			var f := clampf(hurl.length(), 0.25, 1.0) * imp_k
+			_add_pending(_pb_spine2, hurl_dir * (96.0 * f) + Vector3(0.0, 20.0 * f, 0.0))
+			_add_pending(_pb_hips, hurl_dir * (72.0 * f) + Vector3(0.0, 16.0 * f, 0.0))
+			_add_pending(_pb_head, hurl_dir * (9.0 * f) + Vector3(0.0, 2.5 * f, 0.0))
+			_add_pending(_pb_l_leg, hurl_dir * (14.0 * f) + Vector3(0.0, 4.0 * f, 0.0))
+			_add_pending(_pb_r_leg, hurl_dir * (14.0 * f) + Vector3(0.0, 4.0 * f, 0.0))
+			_ragdoll_vel_cap = 8.5
+		"dropkick":
+			# Two-footed kick to the chest: torso folds backward hard, feet swept forward
+			_add_pending(_pb_spine2, hurl_dir * (74.0 * imp_k) + Vector3(0.0, 4.0, 0.0))
+			_add_pending(_pb_hips, hurl_dir * (40.0 * imp_k))
+			_add_pending(_pb_head, hurl_dir * (8.0 * imp_k))
+			_add_pending(_pb_l_leg, -hurl_dir * (5.0 * imp_k))
+			_add_pending(_pb_r_leg, -hurl_dir * (5.0 * imp_k))
+			_ragdoll_vel_cap = 8.5
+		"heavy_melee":
+			# Bat / axe / crowbar: follow the swing line (sideways on horizontal arcs) with the club's weight
+			var kb_len := clampf(hurl.length(), 4.0, 12.0)
+			var swing := sd_horiz.lerp(hurl_dir, 0.5).normalized() if sd_horiz.length_squared() > 0.01 else hurl_dir
+			_add_pending(_pb_spine2, swing * ((26.0 + 4.2 * kb_len) * imp_k) + Vector3(0.0, 1.5, 0.0))
+			_add_pending(_pb_hips, swing * ((12.0 + 2.0 * kb_len) * imp_k))
+			_add_pending(_pb_head, sd * (6.0 * imp_k))
+			_ragdoll_vel_cap = 8.0
 	_pending_impulse_frames = 1
+
+
+func _add_pending(pb: PhysicalBone3D, imp: Vector3) -> void:
+	if pb == null:
+		return
+	_pending_impulses[pb] = (_pending_impulses[pb] as Vector3) + imp if _pending_impulses.has(pb) else imp
+
+
+## Called by explosives just before their lethal apply_shot(): `dir` points away from the blast,
+## `strength` 0..1 is the falloff. Only consumed if this hit kills (ragdoll entry).
+func prime_blast_death(dir: Vector3, strength: float) -> void:
+	if dead:
+		return
+	_death_hurl_kind = "blast"
+	var d := dir.normalized() if dir.length_squared() > 0.0001 else -global_transform.basis.z
+	_death_hurl = d * clampf(strength, 0.25, 1.0)
+	_death_hurl_msec = Time.get_ticks_msec()
+
+
+func _tick_ragdoll_slump(delta: float) -> void:
+	# Loss of muscle tone: the legs stop holding the body up. Pull pelvis + chest down beyond gravity and push the
+	# thighs forward so the knees fold instead of propping the corpse upright like a stiff mannequin.
+	_slump_t -= delta
+	if death_landed:
+		_slump_t = 0.0 # pelvis is down: never keep pressing the heap into the floor
+		return
+	var g := 9.8 * _slump_g * delta
+	var fwd := global_transform.basis.z
+	fwd = Vector3(fwd.x, 0.0, fwd.z)
+	fwd = fwd.normalized() if fwd.length_squared() > 0.01 else Vector3.FORWARD
+	for pb in [_pb_hips, _pb_spine2]:
+		if is_instance_valid(pb):
+			(pb as PhysicalBone3D).apply_central_impulse(Vector3.DOWN * (g * (pb as PhysicalBone3D).mass))
+	for pb in [_pb_l_leg, _pb_r_leg]:
+		if is_instance_valid(pb):
+			(pb as PhysicalBone3D).apply_central_impulse((fwd * _slump_knee + Vector3.DOWN * 0.3) * (g * (pb as PhysicalBone3D).mass))
+
+
+func _damp_settling_ragdoll() -> void:
+	# Once the pelvis is on the floor, bleed off energy so the heap settles without jitter or Jolt drift
+	_ragdoll_settle_damped = true
+	for entry in _pb_entries:
+		var pb := entry["pb"] as PhysicalBone3D
+		if is_instance_valid(pb):
+			pb.linear_damp = 0.8
+			pb.angular_damp = 1.8
 
 
 func _physics_process(delta: float) -> void:
@@ -2541,6 +2724,8 @@ func _physics_process(delta: float) -> void:
 		if state != State.STAGGER:
 			parry_vulnerable = 0.0
 	_tick_status_effects(delta)
+	if is_boss:
+		_tick_boss_beacon(delta)
 
 	if dead:
 		dead_age += delta
@@ -2554,11 +2739,17 @@ func _physics_process(delta: float) -> void:
 						if is_instance_valid(pb):
 							pb.apply_central_impulse(_pending_impulses[pb_key])
 					_pending_impulses.clear()
+			if _slump_t > 0.0:
+				_tick_ragdoll_slump(delta)
 			if _ragdoll_age < 0.28:
+				# Anti-tunnel / anti-constraint-explosion clamp (7.2 m/s, 8.0-8.5 for hurls: < one capsule per tick)
+				var cap_sq := _ragdoll_vel_cap * _ragdoll_vel_cap
 				for entry in _pb_entries:
 					var pb_c := entry["pb"] as PhysicalBone3D
-					if is_instance_valid(pb_c) and pb_c.linear_velocity.length_squared() > 23.04:
-						pb_c.linear_velocity = pb_c.linear_velocity.limit_length(4.8)
+					if is_instance_valid(pb_c) and pb_c.linear_velocity.length_squared() > cap_sq:
+						pb_c.linear_velocity = pb_c.linear_velocity.limit_length(_ragdoll_vel_cap)
+			if death_landed and not _ragdoll_settle_damped and _ragdoll_age > 0.45:
+				_damp_settling_ragdoll()
 
 			_sync_bones_from_jolt()
 			if is_instance_valid(_pb_hips) and skeleton:
@@ -2589,7 +2780,7 @@ func _physics_process(delta: float) -> void:
 			for check_pb in [_pb_hips, _pb_spine2, _pb_head, _pb_l_leg, _pb_r_leg]:
 				if is_instance_valid(check_pb):
 					max_vel = maxf(max_vel, (check_pb as PhysicalBone3D).linear_velocity.length())
-			if max_vel < 0.22 and death_landed and _ragdoll_age > 1.10:
+			if max_vel < 0.22 and death_landed and _ragdoll_age > 0.85:
 				_ragdoll_settle_timer += delta
 			else:
 				_ragdoll_settle_timer = 0.0
@@ -3342,7 +3533,191 @@ static func preload_kits() -> void:
 
 
 func variant_label() -> String:
+	if is_boss:
+		return "WARDEN JUGGERNAUT"
 	return str(VARIANT_LABELS.get(variant, "INFECTED"))
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Warden Juggernaut boss
+# ---------------------------------------------------------------------------------------------------------------------
+
+## Strobe mount on the upper-left chest strap: offsets (metres, rest-pose skeleton space) from the spine2 joint.
+const BOSS_STROBE_UP := 0.13
+const BOSS_STROBE_SIDE := 0.11
+const BOSS_STROBE_SINK := 0.004 # how far the strobe base presses into the strap so it never floats
+
+## Turns this zombie into the Warden Juggernaut. Safe to call before or after the node enters the tree:
+## if the body is not built yet the call re-runs once _ready() has finished.
+func make_boss_warden() -> void:
+	is_boss = true
+	if rig_root == null:
+		if not ready.is_connected(make_boss_warden):
+			ready.connect(make_boss_warden, CONNECT_ONE_SHOT)
+		return
+	rig_root.scale = Vector3.ONE * 1.30 # uniform: ragdoll bodies cannot take a non-uniform scale
+	max_health = 1650.0
+	health = 1650.0
+	_helmet_hp = 260.0
+	kill_points = 500
+	_impulse_scale = 0.25
+	_build_boss_beacon()
+
+
+func _build_boss_beacon() -> void:
+	if _boss_strobe_mat != null or skeleton == null or spine2_bone < 0:
+		return
+	var mount_sk := _boss_strobe_mount_rest()
+	var ba := BoneAttachment3D.new()
+	ba.name = "WardenStrobe"
+	ba.bone_name = skeleton.get_bone_name(spine2_bone)
+	skeleton.add_child(ba)
+	var root := Node3D.new()
+	root.name = "StrobeMount"
+	root.transform = skeleton.get_bone_global_rest(spine2_bone).affine_inverse() * mount_sk
+	ba.add_child(root)
+
+	# Housing: textured dark polymer/gunmetal body (+Y points out of the chest), seated on a strap clip
+	var housing_mat := StandardMaterial3D.new()
+	housing_mat.albedo_color = Color(0.20, 0.21, 0.21)
+	housing_mat.roughness = 0.62
+	housing_mat.metallic = 0.25
+	for pair in [["albedo_texture", "res://assets/textures/metal_tactical_albedo.jpg"],
+			["normal_texture", "res://assets/textures/metal_tactical_normal.jpg"],
+			["roughness_texture", "res://assets/textures/metal_tactical_rough.jpg"],
+			["ao_texture", "res://assets/textures/metal_tactical_ao.jpg"]]:
+		if ResourceLoader.exists(pair[1]):
+			housing_mat.set(pair[0], load(pair[1]))
+	housing_mat.normal_enabled = housing_mat.normal_texture != null
+	housing_mat.ao_enabled = housing_mat.ao_texture != null
+	housing_mat.uv1_scale = Vector3(0.35, 0.35, 0.35)
+
+	var clip := MeshInstance3D.new()
+	var clip_m := BoxMesh.new()
+	clip_m.size = Vector3(0.034, 0.006, 0.052)
+	clip_m.material = housing_mat
+	clip.mesh = clip_m
+	clip.position = Vector3(0.0, 0.003, 0.0)
+	root.add_child(clip)
+
+	var body := MeshInstance3D.new()
+	var body_m := CylinderMesh.new()
+	body_m.top_radius = 0.019
+	body_m.bottom_radius = 0.021
+	body_m.height = 0.026
+	body_m.radial_segments = 24
+	body_m.rings = 2
+	body_m.material = housing_mat
+	body.mesh = body_m
+	body.position = Vector3(0.0, 0.006 + 0.013, 0.0)
+	root.add_child(body)
+
+	# Crimson dome lens (emissive, strobed in _tick_boss_beacon)
+	_boss_strobe_mat = StandardMaterial3D.new()
+	_boss_strobe_mat.albedo_color = Color(0.55, 0.03, 0.02)
+	_boss_strobe_mat.roughness = 0.18
+	_boss_strobe_mat.metallic_specular = 0.6
+	_boss_strobe_mat.emission_enabled = true
+	_boss_strobe_mat.emission = Color(1.0, 0.06, 0.04)
+	_boss_strobe_mat.emission_energy_multiplier = 0.6
+	var lens := MeshInstance3D.new()
+	var lens_m := SphereMesh.new()
+	lens_m.radius = 0.0175
+	lens_m.height = 0.0175
+	lens_m.is_hemisphere = true
+	lens_m.radial_segments = 24
+	lens_m.rings = 8
+	lens_m.material = _boss_strobe_mat
+	lens.mesh = lens_m
+	lens.position = Vector3(0.0, 0.006 + 0.026, 0.0)
+	lens.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	root.add_child(lens)
+	for mi in [clip, body, lens]:
+		(mi as MeshInstance3D).layers = 8
+
+	# Desktop only: real crimson light spill from the strobe (WebGL2 keeps the emissive lens only)
+	if not OS.has_feature("web"):
+		_boss_beacon = OmniLight3D.new()
+		_boss_beacon.name = "WardenBeacon"
+		_boss_beacon.light_color = Color(1.0, 0.07, 0.05)
+		_boss_beacon.light_energy = 0.4
+		_boss_beacon.omni_range = 4.2
+		_boss_beacon.omni_attenuation = 1.6
+		_boss_beacon.shadow_enabled = false
+		_boss_beacon.light_cull_mask = 0xFFFFD
+		_boss_beacon.light_volumetric_fog_energy = 0.35
+		_boss_beacon.position = Vector3(0.0, 0.07, 0.0)
+		root.add_child(_boss_beacon)
+
+
+## Rest-pose skeleton-space transform for the strobe base: anchored above/left of spine2 and pushed
+## out along the character's forward axis to the outermost body/kit surface found there (+Y = outward).
+func _boss_strobe_mount_rest() -> Transform3D:
+	var fwd := Vector3(0.0, 0.0, 1.0)
+	var up := Vector3.UP
+	if rig_root:
+		var inv := _accum_local_to(skeleton, rig_root).basis.inverse()
+		fwd = (inv * Vector3(0.0, 0.0, 1.0)).normalized()
+		up = (inv * Vector3.UP).normalized()
+	var side := up.cross(fwd).normalized()
+	var anchor := skeleton.get_bone_global_rest(spine2_bone).origin + up * BOSS_STROBE_UP + side * BOSS_STROBE_SIDE
+	var depth := -INF
+	for mn in skeleton.find_children("*", "MeshInstance3D", true, false):
+		var mi := mn as MeshInstance3D
+		if not (mi.mesh is ArrayMesh) or mi.mesh.get_surface_count() == 0:
+			continue
+		var xf := _rest_xf_in_skeleton(mi)
+		var aabb := xf * mi.mesh.get_aabb()
+		if aabb.grow(0.03).intersects_segment(anchor - fwd * 0.10, anchor + fwd * 0.45) == null:
+			continue
+		for s in mi.mesh.get_surface_count():
+			var verts: PackedVector3Array = mi.mesh.surface_get_arrays(s)[Mesh.ARRAY_VERTEX]
+			for v in verts:
+				var rel := xf * v - anchor
+				var along := rel.dot(fwd)
+				if along > depth and (rel - fwd * along).length_squared() < 0.0009:
+					depth = along
+	if depth == -INF or depth > 0.40:
+		depth = 0.14
+	var origin := anchor + fwd * (depth - BOSS_STROBE_SINK)
+	var y_ax := fwd
+	var x_ax := side
+	var z_ax := x_ax.cross(y_ax).normalized()
+	return Transform3D(Basis(x_ax, y_ax, z_ax), origin)
+
+
+func _rest_xf_in_skeleton(mi: Node3D) -> Transform3D:
+	# Kit parts ride BoneAttachment3Ds (rigid in bone space); everything else is authored in skeleton rest space.
+	var cur: Node = mi.get_parent()
+	while cur != null and cur != skeleton:
+		if cur is BoneAttachment3D:
+			var ba := cur as BoneAttachment3D
+			var b := skeleton.find_bone(ba.bone_name)
+			if b >= 0:
+				return skeleton.get_bone_global_rest(b) * _accum_local_to(mi, ba)
+		cur = cur.get_parent()
+	return _accum_local_to(mi, skeleton)
+
+
+func _tick_boss_beacon(delta: float) -> void:
+	if _boss_strobe_mat == null:
+		return
+	_boss_pulse_t += delta
+	# Double-flash tactical strobe every 1.1 s over a slow crimson breathing glow
+	var cyc := fmod(_boss_pulse_t, 1.1)
+	var flash := 0.0
+	if cyc < 0.07:
+		flash = 1.0
+	elif cyc > 0.16 and cyc < 0.23:
+		flash = 0.85
+	var breath := 0.5 + 0.5 * sin(_boss_pulse_t * 2.4)
+	var fade := 1.0
+	if dead:
+		fade = clampf(1.0 - dead_age / 1.2, 0.0, 1.0)
+	_boss_strobe_mat.emission_energy_multiplier = (0.5 + 0.6 * breath + 7.5 * flash) * maxf(fade, 0.12)
+	if _boss_beacon and is_instance_valid(_boss_beacon):
+		_boss_beacon.light_energy = (0.25 + 0.35 * breath + 3.4 * flash) * fade
+		_boss_beacon.visible = fade > 0.01
 
 
 func _bone_for_kit_key(key: String) -> int:
@@ -3659,7 +4034,19 @@ func apply_melee(hit: Dictionary, opts: Dictionary) -> Dictionary:
 	var hp_before := health
 	var was_full := health >= max_health - 0.5
 	var dism_before := dismembered.duplicate()
+	# Prime the death hurl: dropkicks and full-weight club/axe/bar blows throw the corpse along the blow
+	var kb_hint: Vector3 = opts.get("kb", Vector3.ZERO)
+	var m_cls := str(opts.get("class", "blade"))
+	if is_shove and kb_hint.length() >= 10.0:
+		_death_hurl_kind = "dropkick"
+	elif not is_shove and not bool(opts.get("gun_bash", false)) and (bool(opts.get("heavy", false)) or m_cls == "axe" or m_cls == "blunt" or m_cls == "bar"):
+		_death_hurl_kind = "heavy_melee"
+	else:
+		_death_hurl_kind = ""
+	_death_hurl = kb_hint
+	_death_hurl_msec = Time.get_ticks_msec()
 	var res := apply_shot([hit], 3)
+	_death_hurl_kind = ""
 	var kb: Vector3 = opts.get("kb", Vector3.ZERO)
 	var events: Array = []
 	var reaction := ""

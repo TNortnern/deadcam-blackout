@@ -1,7 +1,8 @@
 extends StaticBody3D
 class_name InteractableObject
 
-enum Kind { GENERATOR, MYSTERY_BOX, BARRICADE, MELEE_PICKUP, BREACH_GATE, UPGRADE_BENCH, AMMO_CRATE, WALL_BUY, TRAP, PERK }
+enum Kind { GENERATOR, MYSTERY_BOX, BARRICADE, MELEE_PICKUP, BREACH_GATE, UPGRADE_BENCH, AMMO_CRATE, WALL_BUY, TRAP, PERK, EXFIL_RADIO }
+const EXFIL_MIN_WAVE := 3
 enum BoxState { IDLE, CYCLING, READY_CLAIM, CLOSING }
 enum TrapState { READY, ACTIVE, COOLDOWN }
 
@@ -85,7 +86,7 @@ func _ready() -> void:
 		_sfx_cycle = load("res://assets/audio/reload_shell_in.wav")
 	if _sfx_reveal == null and ResourceLoader.exists("res://assets/audio/reload_mag_in.wav"):
 		_sfx_reveal = load("res://assets/audio/reload_mag_in.wav")
-	if kind == Kind.MYSTERY_BOX or kind == Kind.UPGRADE_BENCH or kind == Kind.BREACH_GATE or kind == Kind.WALL_BUY or kind == Kind.TRAP or kind == Kind.PERK:
+	if kind == Kind.MYSTERY_BOX or kind == Kind.UPGRADE_BENCH or kind == Kind.BREACH_GATE or kind == Kind.WALL_BUY or kind == Kind.TRAP or kind == Kind.PERK or kind == Kind.EXFIL_RADIO:
 		_box_audio = AudioStreamPlayer3D.new()
 		_box_audio.unit_size = 5.0
 		_box_audio.max_distance = 22.0
@@ -120,6 +121,8 @@ func _process(delta: float) -> void:
 		glow_light.light_energy = (2.2 + pulse) if activated else 0.25
 	elif kind == Kind.TRAP:
 		_update_trap(delta)
+	elif kind == Kind.EXFIL_RADIO:
+		_update_exfil_radio()
 	elif kind == Kind.PERK:
 		# Lamp: red while unpowered, pulsing green when ready, steady amber once taken
 		var col := Color(1.0, 0.22, 0.12)
@@ -190,6 +193,58 @@ func _update_trap(delta: float) -> void:
 		if glow_light and is_instance_valid(glow_light):
 			glow_light.light_color = Color(0.28, 0.96, 0.42)
 			glow_light.light_energy = 1.15 + 0.2 * sin(Time.get_ticks_msec() * 0.004)
+
+
+func _exfil_state(game_manager: Node) -> String:
+	# "active" / "done" / "no_power" / "early" / "ready"
+	if game_manager == null:
+		return "ready"
+	if bool(game_manager.get("extraction_active")):
+		return "active"
+	if bool(game_manager.get("extraction_done")):
+		return "done"
+	if not bool(game_manager.get("power_restored")):
+		return "no_power"
+	if int(game_manager.get("wave")) < EXFIL_MIN_WAVE:
+		return "early"
+	return "ready"
+
+
+func _resolve_gm(player: Node) -> Node:
+	if player != null:
+		var g = player.get("game_manager")
+		if g is Node:
+			return g
+	return DestructibleProp.game_manager
+
+
+func _update_exfil_radio() -> void:
+	# Radio status lamp: dead red without power, slow amber pulse once it can be keyed, rapid red strobe during evac
+	if glow_light == null or not is_instance_valid(glow_light):
+		return
+	var gm: Node = DestructibleProp.game_manager
+	var st := _exfil_state(gm)
+	var ms := float(Time.get_ticks_msec()) * 0.001
+	var col := Color(1.0, 0.18, 0.10)
+	var e := 0.18
+	match st:
+		"ready":
+			col = Color(1.0, 0.66, 0.22)
+			e = 0.55 + 0.35 * sin(ms * 3.2)
+		"early":
+			col = Color(1.0, 0.42, 0.14)
+			e = 0.30
+		"active":
+			col = Color(1.0, 0.12, 0.08)
+			e = 1.4 if fmod(ms, 0.5) < 0.25 else 0.25
+		"done":
+			col = Color(0.35, 1.0, 0.45)
+			e = 0.5
+	glow_light.light_color = col
+	glow_light.light_energy = e
+	if lamp_mat:
+		lamp_mat.emission = col
+		lamp_mat.emission_energy_multiplier = e * 2.4
 
 
 func _apply_trap_damage_tick() -> void:
@@ -567,6 +622,17 @@ func get_prompt(player_points: int, player: Node = null) -> String:
 			if player_points < cost:
 				return "[E] ACTIVATE %s (%d PTS NEEDED)" % [trap_label, cost]
 			return "[E] ACTIVATE %s (%d PTS)" % [trap_label, cost]
+		Kind.EXFIL_RADIO:
+			match _exfil_state(_resolve_gm(player)):
+				"active":
+					return "EXTRACTION IN PROGRESS — HOLD THE LZ"
+				"done":
+					return "EVAC COMPLETE — CHANNEL CLOSED"
+				"no_power":
+					return "EXTRACTION RADIO [RESTORE ASYLUM POWER FIRST]"
+				"early":
+					return "EXTRACTION RADIO [SURVIVE TO WAVE %d]" % EXFIL_MIN_WAVE
+			return "[E] CALL EXTRACTION ON FIELD RADIO (0 PTS)"
 	return prompt_text
 
 
@@ -606,6 +672,9 @@ func get_prompt_detail(player: Node = null) -> String:
 		Kind.BARRICADE:
 			if plank_count < max_planks:
 				return "+25 PTS PER PLANK"
+		Kind.EXFIL_RADIO:
+			if _exfil_state(_resolve_gm(player)) == "ready":
+				return "SUMMONS THE EVAC CHOPPER  ·  HOLD THE LZ FOR 60s  ·  A WARDEN JUGGERNAUT WILL COME"
 	return ""
 
 
@@ -892,6 +961,22 @@ func interact(game_manager: Node, player: Node) -> String:
 				glow_light.light_energy = 2.0
 			_play_spatial(_sfx_latch, 1.25)
 			return "ACTIVATED %s (%ds) — CLEAR THE KILL ZONE!" % [trap_label, int(trap_duration)]
+		Kind.EXFIL_RADIO:
+			match _exfil_state(game_manager):
+				"active":
+					return "Extraction already inbound — hold the LZ!"
+				"done":
+					return "Evac is complete."
+				"no_power":
+					return "The radio is dead. Restore asylum power first."
+				"early":
+					return "No channel yet — survive to wave %d." % EXFIL_MIN_WAVE
+			if game_manager == null or not game_manager.has_method("start_extraction"):
+				return ""
+			activated = true
+			_play_spatial(_sfx_latch, 1.1)
+			game_manager.start_extraction()
+			return "MAYDAY SENT — EVAC CHOPPER INBOUND. HOLD THE LZ!"
 	return ""
 
 
