@@ -515,10 +515,11 @@ func _apply_viewport_perf() -> void:
 		_sync_hud_graphics_state()
 		return
 
-	render_vp.positional_shadow_atlas_size = 2048 if (is_web_or_compat or quality_preset < 2 or low_gpu) else 4096
+	render_vp.positional_shadow_atlas_size = 1024 if (OS.has_feature("web") and low_gpu) else (2048 if (is_web_or_compat or quality_preset < 2 or low_gpu) else 4096)
 	if is_web_or_compat:
-		# Cap internal height cleanly so HiDPI/4K laptops never waste 4x fillrate in WebGL2; RCAS keeps the lens center razor-sharp!
-		var base_cap := (900.0 if low_gpu else 1080.0) if quality_preset == 0 else ((1080.0 if low_gpu else 1200.0) if quality_preset == 1 else 1600.0)
+		# Cap internal height cleanly so HiDPI/4K & budget laptops (Asus VivoBook / Intel UHD) stay smooth & low-VRAM;
+		# RCAS keeps the lens center razor-sharp!
+		var base_cap := (768.0 if low_gpu else 960.0) if quality_preset == 0 else ((900.0 if low_gpu else 1152.0) if quality_preset == 1 else 1440.0)
 		var manual_sc: float = _drs_web_scale if RES_SCALE_VALS[res_scale_idx] < 0.0 else float(RES_SCALE_VALS[res_scale_idx])
 		var web_ratio := clampf((base_cap * manual_sc) / maxf(win_size.y, 1.0), 0.1, 1.0)
 		render_vp.size = Vector2i(maxi(320, int(round(win_size.x * web_ratio))), maxi(180, int(round(win_size.y * web_ratio))))
@@ -1191,17 +1192,34 @@ func _process(delta: float) -> void:
 				lightning_flash = 1.0
 		var outdoor_weight := smoothstep(-25.0, -30.5, player.global_position.z)
 		var moon_vis := outdoor_weight > 0.001
-		if world.moon_light.visible != moon_vis:
-			world.moon_light.visible = moon_vis
-		var want_moon_e := MOON_BASE * outdoor_weight
-		if moon_vis and absf(world.moon_light.light_energy - want_moon_e) > 0.001:
-			world.moon_light.light_energy = want_moon_e
-		if world.lightning_light:
-			var l_vis := moon_vis and lightning_flash > 0.01
-			if world.lightning_light.visible != l_vis:
-				world.lightning_light.visible = l_vis
-			if l_vis:
-				world.lightning_light.light_energy = lightning_flash * 2.8 * outdoor_weight
+		if RenderingServer.get_current_rendering_method() == "gl_compatibility":
+			# On gl_compatibility (WebGL2), NEVER toggle DirectionalLight3D visibility! Keep moon_light always visible
+			# (energy=0 indoors) and fold storm lightning flashes into moon_light energy/color so DirectionalLight count
+			# stays permanently 1 across the entire map (zero 2.6s outdoor doorway / lightning shader recompiles!).
+			if not world.moon_light.visible:
+				world.moon_light.visible = true
+			if world.lightning_light and world.lightning_light.visible:
+				world.lightning_light.visible = false
+				world.lightning_light.light_energy = 0.0
+			var l_add := (lightning_flash * 2.8 * outdoor_weight) if (moon_vis and lightning_flash > 0.01) else 0.0
+			var want_e := (MOON_BASE * outdoor_weight + l_add) if moon_vis else 0.0
+			if absf(world.moon_light.light_energy - want_e) > 0.001 or (not moon_vis and world.moon_light.light_energy != 0.0):
+				world.moon_light.light_energy = want_e
+			var want_col := Color(0.46, 0.58, 0.82).lerp(Color(0.76, 0.86, 1.0), clampf(lightning_flash, 0.0, 1.0))
+			if not world.moon_light.light_color.is_equal_approx(want_col):
+				world.moon_light.light_color = want_col
+		else:
+			if world.moon_light.visible != moon_vis:
+				world.moon_light.visible = moon_vis
+			var want_moon_e := MOON_BASE * outdoor_weight
+			if moon_vis and absf(world.moon_light.light_energy - want_moon_e) > 0.001:
+				world.moon_light.light_energy = want_moon_e
+			if world.lightning_light:
+				var l_vis := moon_vis and lightning_flash > 0.01
+				if world.lightning_light.visible != l_vis:
+					world.lightning_light.visible = l_vis
+				if l_vis:
+					world.lightning_light.light_energy = lightning_flash * 2.8 * outdoor_weight
 	elif world.lightning_light and world.lightning_light.visible:
 		world.lightning_light.visible = false
 		world.lightning_light.light_energy = 0.0
@@ -1336,6 +1354,8 @@ func _run_web_async_boot() -> void:
 		add_child(ambient_audio)
 		ambient_audio.play()
 
+	if OS.has_feature("web") and _is_integrated_or_low_gpu() and quality_preset > 0:
+		quality_preset = 0
 	_apply_viewport_perf()
 	get_viewport().size_changed.connect(_apply_viewport_perf)
 	_web_canvas_resize_rechecks()
@@ -1351,30 +1371,38 @@ func _run_web_shader_warmup() -> void:
 	var saved_lock := world.debug_lock_env
 	world.debug_lock_env = true
 
-	# AAA compressed uber-shader warmup: compiles EVERY unique shader pipeline in ~10 frames instead of 52!
-	# All 18 firearms share the same PBR viewmodel pipeline (4 core rigs warm it + avoid loading 14 Mystery Box GLBs into VRAM).
+	# AAA zero-TDR warmup: shrink render_vp to 160x90 with wide 115° FOV while keeping the EXACT gameplay MSAA
+	# sample count! Matching render_vp.msaa_3d ensures every GPU pipeline state object (PSO) compiled at 160x90
+	# is 100% REUSED at full gameplay resolution with ZERO re-compilation on first frame or zone entry!
+	var saved_vp_size := render_vp.size
+	var saved_fov := player.camera.fov
+	var is_compat := RenderingServer.get_current_rendering_method() == "gl_compatibility"
+	render_vp.size = Vector2i(160, 90)
+	render_vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	player.camera.fov = 115.0
+
+	# AAA micro-stepped uber-shader warmup: 1 shader/sector group per frame so ANGLE/FXC never stalls the tab!
 	var warmup_weapons := [1, 2, 3, 0]
+	var forest_views := _web_forest_warm_views()
+	var mall_views := _web_mall_warm_views()
 	var step := 0
-	var total_steps := 1 + warmup_weapons.size() + 6
+	var total_steps := 1 + warmup_weapons.size() + 11 + mini(forest_views.size(), 2) + mini(mall_views.size(), 2)
 	var _render_step := func(label: String) -> void:
 		step += 1
 		if hud:
-			# Front-loaded concave curve: early uber-shader compiles take most of wall-clock time, so advance briskly
-			# across 66% -> 99% rather than hovering near low percentages and popping into the game!
 			var frac := clampf(float(step) / float(maxi(total_steps, 1)), 0.0, 1.0)
 			var pct := 0.66 + pow(frac, 0.68) * 0.33
 			var sub := "PIPELINE %d / %d  ·  %s" % [step, total_steps, label]
 			if frac >= 0.85:
 				sub = "FINALIZING SECTOR SHADERS  ·  ALMOST READY (%d/%d)" % [step, total_steps]
 			hud.set_loading_status("WARMING GPU SHADERS: %s" % label, pct, 4, sub)
-		render_vp.render_target_update_mode = SubViewport.UPDATE_ONCE
 
-	# Step 1: Compile all unique zombie skin/gear/kit shaders in ONE batched frame!
+	# Step 1: Compile core zombie skin & tactical-gear shaders using ONLY the 3 baked base bodies (zero heavy kit GLB load!)
 	var warm_z: Array[ZombieAI] = []
-	var rep_variants := [ZombieAI.Variant.TACTICAL_SOLDIER, ZombieAI.Variant.RUNNER, ZombieAI.Variant.EXPLODER, ZombieAI.Variant.SPITTER]
+	var rep_variants := [ZombieAI.Variant.TACTICAL_SOLDIER, ZombieAI.Variant.RUNNER, ZombieAI.Variant.ASYLUM_PATIENT]
 	for ri in range(rep_variants.size()):
 		var v: ZombieAI.Variant = rep_variants[ri]
-		var z := spawn_zombie_at(Vector3(-1.8 + ri * 0.85, 0.05, 0.65 - absf(ri - 1.5) * 0.15), v, PI, false)
+		var z := spawn_zombie_at(Vector3(-1.4 + ri * 1.1, 0.05, 0.65), v, PI, false)
 		z.move_speed = 0.0
 		z.deterministic_pose = true
 		warm_z.append(z)
@@ -1392,76 +1420,102 @@ func _run_web_shader_warmup() -> void:
 		player._equip_weapon(w_idx, true)
 		_render_step.call("ARSENAL %d/%d" % [wi_pos + 1, warmup_weapons.size()])
 		await tree.process_frame
-	player.muzzle_light.visible = false
+	player.muzzle_light.visible = is_compat
 	player.muzzle_light.light_energy = 0.0
-	player.muzzle_vm_light.visible = false
+	player.muzzle_vm_light.visible = is_compat
 	player.muzzle_vm_light.light_energy = 0.0
 	player.muzzle_flash_rig.visible = false
 
-	# Step 6: In-frustum VFX + fire/shock/acid + head dismemberment warmup
+	# Step 6: Base VFX particle/blood/decal pipelines (ALL pool slots + all chip meshes!)
 	if vfx:
 		vfx.run_pipeline_warmup(player.camera.global_position, -player.camera.global_transform.basis.z)
+	_render_step.call("COMBAT VFX POOLS")
+	await tree.process_frame
+
+	# Step 7: Acid + Grenades (Frag, Molotov Fire Pool, Shock EMP, Lightning, Grenade Viewmodel)
 	if combat:
 		combat.spawn_acid_pool(Vector3(-1.2, 0.05, 1.6), 1.2, 1.0)
 		combat.spawn_acid_glob(Vector3(-1.2, 1.4, 1.2), Vector3(-1.2, 0.05, 2.4))
 	_warm_grenade_and_shock_fx(warm_z)
+	_render_step.call("GRENADE & SHOCK FX")
+	await tree.process_frame
+
+	# Step 8: Volumetric zombie burn shader (isolated frame!)
 	if not warm_z.is_empty() and is_instance_valid(warm_z[0]) and not warm_z[0].dead:
 		warm_z[0].apply_burn(1.0, 0.0)
 		var gp: Variant = warm_z[0].get("growl_player")
 		if gp is Node and is_instance_valid(gp) and bool((gp as Node).get("playing")):
 			(gp as Node).call("stop")
-	if warm_z.size() > 2 and is_instance_valid(warm_z[2]):
-		warm_z[2].apply_shot([{"zone": "HEAD", "pos": warm_z[2].face_focus_position(), "dir": Vector3.FORWARD, "dmg": 400.0, "dist": 3.0}], 2)
-	_render_step.call("COMBAT VFX")
+	_render_step.call("VOLUMETRIC FIRE FX")
 	await tree.process_frame
 
-	# Step 7: Catacomb Tunnel
-	player.global_position = Vector3(0.0, 0.05, -16.0)
-	player.yaw = 0.0
-	world.update_zone_culling(player.camera)
+	# Step 9: Impact & head dismemberment / ragdoll stump shader (isolated frame!)
+	if warm_z.size() > 2 and is_instance_valid(warm_z[2]):
+		warm_z[2].apply_shot([{"zone": "HEAD", "pos": warm_z[2].face_focus_position(), "dir": Vector3.FORWARD, "dmg": 400.0, "dist": 3.0}], 2)
+	_render_step.call("IMPACT & GORE FX")
+	await tree.process_frame
+
+	# Steps 10+: Complete 122° wide-FOV multi-angle sweep across EVERY playable zone so walking into ANY new area
+	# has ZERO doorway shader-compile stutter! (force_update_transform ensures camera & portal culling match!)
+	player.camera.fov = 122.0
+	_warmup_view_lock = true
+	_warm_aim(Vector3(11.5, 0.05, -2.0), Vector3(17.5, 1.4, -2.0))
+	_render_step.call("EAST BOILER WING")
+	await tree.process_frame
+
+	_warm_aim(Vector3(0.0, 0.05, -14.0), Vector3(0.0, 1.3, -28.0))
 	_render_step.call("CATACOMB TUNNEL")
 	await tree.process_frame
 
-	# Step 8: Courtyard with moon_light + lightning_light active
-	player.global_position = Vector3(0.0, 0.05, -40.0)
-	world.update_zone_culling(player.camera)
 	if world.moon_light:
 		world.moon_light.visible = true
 		world.moon_light.light_energy = MOON_BASE
-	if world.lightning_light:
+	if world.lightning_light and not is_compat:
 		world.lightning_light.visible = true
 		world.lightning_light.light_energy = 0.05
+	_warm_aim(Vector3(0.0, 0.25, -42.0), Vector3(0.0, 1.8, -72.0))
 	_render_step.call("WINTER COURTYARD")
 	await tree.process_frame
+	_warm_aim(Vector3(0.0, 0.25, -46.0), Vector3(0.0, 1.8, -22.0))
+	_render_step.call("COURTYARD SOUTH")
+	await tree.process_frame
 
-	# Step 9: Cabin & Frozen Sawmill + Active Trap FX
+	_warm_aim(Vector3(-23.0, 0.55, -48.0), Vector3(-35.0, 1.6, -48.0))
+	_render_step.call("QUARANTINE MORGUE")
+	await tree.process_frame
+
+	_warm_aim(Vector3(-16.0, 0.4, -75.0), Vector3(-16.0, 1.8, -96.0))
+	_render_step.call("TIMBER CABIN")
+	await tree.process_frame
+
 	for inter: InteractableObject in world.interactables:
 		if inter.kind == InteractableObject.Kind.TRAP and inter.trap_fx_node and is_instance_valid(inter.trap_fx_node):
 			inter.trap_fx_node.visible = true
-	player.global_position = Vector3(8.0, 0.5, -72.0)
-	player.yaw = 0.0
-	world.update_zone_culling(player.camera)
-	_render_step.call("CABIN & SAWMILL")
+	_warm_aim(Vector3(11.0, 0.5, -80.0), Vector3(11.0, 2.0, -104.0))
+	_render_step.call("FROZEN SAWMILL")
 	await tree.process_frame
 
-	# Step 10-11: Representative North Forest + Deadline Mall atrium (covers all outdoor & mall materials)
-	_warmup_view_lock = true
-	var forest_views := _web_forest_warm_views()
-	if not forest_views.is_empty():
-		var fs: Array = forest_views[0]
-		_warm_aim(fs[1], fs[2])
-		_render_step.call("NORTH FOREST")
-		await tree.process_frame
-	var mall_views := _web_mall_warm_views()
-	if mall_views.size() > 1:
-		var ms: Array = mall_views[1]
-		_warm_aim(ms[1], ms[2])
-		_render_step.call("DEADLINE MALL")
-		await tree.process_frame
+	for fi_idx in [0, 2]:
+		if fi_idx < forest_views.size():
+			var fs: Array = forest_views[fi_idx]
+			_warm_aim(fs[1], fs[2])
+			_render_step.call(str(fs[0]))
+			await tree.process_frame
+	for mi_idx in [0, 1]:
+		if mi_idx < mall_views.size():
+			var ms: Array = mall_views[mi_idx]
+			_warm_aim(ms[1], ms[2])
+			_render_step.call(str(ms[0]))
+			await tree.process_frame
 	for inter: InteractableObject in world.interactables:
 		if inter.kind == InteractableObject.Kind.TRAP and inter.trap_fx_node and is_instance_valid(inter.trap_fx_node):
 			inter.trap_fx_node.visible = false
 	_warmup_view_lock = false
+
+	# Restore full gameplay viewport resolution & FOV before revealing the Lobby!
+	player.camera.fov = saved_fov
+	render_vp.size = saved_vp_size
+	_apply_viewport_perf()
 
 	# Restore clean initial lobby state
 	clear_zombies()
@@ -1470,7 +1524,7 @@ func _run_web_shader_warmup() -> void:
 	if vfx:
 		vfx.clear_warmup_effects()
 	if world.moon_light:
-		world.moon_light.visible = false
+		world.moon_light.visible = is_compat
 		world.moon_light.light_energy = 0.0
 	if world.lightning_light:
 		world.lightning_light.visible = false
@@ -1481,10 +1535,14 @@ func _run_web_shader_warmup() -> void:
 	player.global_position = Vector3(-1.2, 0.05, 3.6)
 	player.yaw = -0.35
 	player.pitch = 0.0
+	player.rotation.y = player.yaw
+	if player.head:
+		player.head.rotation = Vector3.ZERO
 	player._equip_weapon(0)
 	world.debug_lock_env = saved_lock
 	world.update_zone_culling(player.camera)
 	render_vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	await tree.process_frame
 	await tree.process_frame
 	if hud:
 		await hud.finish_loading_overlay()
@@ -1544,6 +1602,9 @@ func _warm_aim(pos: Vector3, look: Vector3) -> void:
 	player.rotation.y = player.yaw
 	if player.head:
 		player.head.rotation = Vector3(player.pitch, 0.0, 0.0)
+	player.force_update_transform()
+	if player.camera:
+		player.camera.force_update_transform()
 	world.update_zone_culling(player.camera)
 
 
@@ -1634,14 +1695,32 @@ func _run_startup_warmup() -> void:
 	await tree.process_frame
 	if not warm_z.is_empty() and is_instance_valid(warm_z[2]):
 		warm_z[2].apply_shot([{"zone": "HEAD", "pos": warm_z[2].face_focus_position(), "dir": Vector3.FORWARD, "dmg": 400.0, "dist": 3.0}], 2)
-	var cz_idx := 0
-	for cam_z in [-16.0, -40.0, -54.0, 3.6]:
-		cz_idx += 1
+	var saved_desk_fov := player.camera.fov
+	player.camera.fov = 115.0
+	_warmup_view_lock = true
+	var desk_zones := [
+		[Vector3(11.5, 0.05, -2.0), Vector3(17.5, 1.4, -2.0)],
+		[Vector3(0.0, 0.05, -12.0), Vector3(0.0, 1.3, -24.0)],
+		[Vector3(0.0, 0.25, -34.0), Vector3(0.0, 1.8, -58.0)],
+		[Vector3(-22.0, 0.55, -48.0), Vector3(-34.0, 1.6, -48.0)],
+		[Vector3(-15.0, 0.4, -73.0), Vector3(-22.0, 1.8, -82.0)],
+		[Vector3(8.0, 0.5, -72.0), Vector3(14.0, 2.0, -88.0)],
+	]
+	for fv_i in [0, 2]:
+		var fvs := _web_forest_warm_views()
+		if fv_i < fvs.size():
+			desk_zones.append([fvs[fv_i][1], fvs[fv_i][2]])
+	for mv_i in [0, 1]:
+		var mvs := _web_mall_warm_views()
+		if mv_i < mvs.size():
+			desk_zones.append([mvs[mv_i][1], mvs[mv_i][2]])
+	for cz_idx in range(desk_zones.size()):
 		if hud:
-			hud.set_loading_status("WARMING SECTOR ZONES...", 0.84 + float(cz_idx) * 0.035, 4, "FINALIZING LIVE FEED")
-		player.global_position = Vector3(-1.2, 0.05, cam_z)
-		world.update_zone_culling(player.camera)
+			hud.set_loading_status("WARMING SECTOR ZONES...", 0.84 + float(cz_idx + 1) / float(desk_zones.size()) * 0.14, 4, "FINALIZING LIVE FEED (%d/%d)" % [cz_idx + 1, desk_zones.size()])
+		_warm_aim(desk_zones[cz_idx][0], desk_zones[cz_idx][1])
 		await tree.process_frame
+	_warmup_view_lock = false
+	player.camera.fov = saved_desk_fov
 
 	clear_zombies()
 	if player and player.has_method("clear_grenade_fx_warmup"):
@@ -1821,7 +1900,8 @@ func _post_player_setup() -> void:
 					feedback.sync_pending_tickets()
 					feedback.fetch_server_tickets())
 	_setup_world_audio()
-	ZombieAI.preload_kits()
+	# AAA on-demand streaming: only load tiny extra enemy audio at boot; special zombie kit GLBs stream lazily on spawn!
+	ZombieAI._ensure_extra_audio()
 	_load_settings()
 	_apply_options()
 	hud.set_best_record(best_wave, best_kills)

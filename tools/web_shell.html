@@ -495,14 +495,16 @@ const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 		return;
 	}
 
-	// ---- local archive (Cache Storage) ----------------------------------------------------------------------------
-	// HTTP caches refuse single entries this large (Firefox caps an entry at 50 MB, Chromium at 1/8 of its cache), so
-	// the content-hashed pack and wasm are kept in Cache Storage instead. The first load streams each file to the
-	// engine and into the cache at the same time; repeat loads read it from disk; other builds' files are evicted once
-	// the game is running. Any Cache Storage failure (private mode, quota) falls back to the network transparently.
-	const CACHE_NAME = 'deadcam-archive-v1';
+	// ---- local archive (zero-RAM-spike OPFS for .pck + Cache Storage for .wasm) ----------------------------------
+	// Never use resp.body.tee() on large .pck files: on 8 GB laptops Chrome's backpressure-coupled Cache Storage
+	// write buffers 2x the pack in JS RAM and can deadlock halfway through download. Instead:
+	//   * .wasm (~8 MB) uses Cache Storage (tiny, safe)
+	//   * .pck streams straight to Godot with ZERO memory doubling, while writing each chunk independently to OPFS
+	//     (Origin Private File System) only when >= 1.5 GB quota is free. Any failure falls back cleanly to network.
+	const CACHE_NAME = 'deadcam-archive-v2';
 	const archived = DEADCAM_BUILD ? [DEADCAM_BUILD.pck, DEADCAM_BUILD.wasm] : [];
-	const canArchive = archived.length > 0 && 'caches' in window && typeof ReadableStream !== 'undefined';
+	const canCache = archived.length > 0 && 'caches' in window;
+	const canOpfs = Boolean(DEADCAM_BUILD && navigator.storage && typeof navigator.storage.getDirectory === 'function' && typeof ReadableStream !== 'undefined');
 	let fromCache = false;
 	const nativeFetch = window.fetch.bind(window);
 	function archiveName(input, init) {
@@ -513,48 +515,174 @@ const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 		const name = url.split('?')[0].split('#')[0].split('/').pop();
 		return archived.indexOf(name) >= 0 ? name : null;
 	}
-	if (canArchive) {
+	async function hasOpfsQuota() {
+		try {
+			if (navigator.storage && navigator.storage.estimate) {
+				const est = await navigator.storage.estimate();
+				const free = (est.quota || 0) - (est.usage || 0);
+				if (free < 1200 * 1024 * 1024) {
+					return false;
+				}
+			}
+			return true;
+		} catch (e) {
+			return false;
+		}
+	}
+	if (canCache || canOpfs) {
 		window.fetch = async function (input, init) {
 			const name = archiveName(input, init);
 			if (!name) {
 				return nativeFetch(input, init);
 			}
+			const isPck = Boolean(DEADCAM_BUILD && name === DEADCAM_BUILD.pck);
 			const type = name.endsWith('.wasm') ? 'application/wasm' : 'application/octet-stream';
-			let cache = null;
-			try {
-				cache = await caches.open(CACHE_NAME);
-				const hit = await cache.match(name);
-				if (hit) {
-					if (name === DEADCAM_BUILD.pck) {
+			// 1. Check local archive first (OPFS for .pck, Cache Storage for .wasm)
+			if (isPck && canOpfs) {
+				try {
+					const dir = await navigator.storage.getDirectory();
+					const fh = await dir.getFileHandle(name);
+					const file = await fh.getFile();
+					const expected = (DEADCAM_BUILD.sizes && DEADCAM_BUILD.sizes[name]) ? DEADCAM_BUILD.sizes[name].raw : 0;
+					if (file.size > 0 && (expected === 0 || file.size === expected)) {
 						fromCache = true;
+						return new Response(file.stream(), { status: 200, headers: { 'Content-Type': type, 'Content-Length': String(file.size) } });
 					}
-					return hit;
-				}
-			} catch (e) {
-				cache = null;
+				} catch (e) { /* miss */ }
+			} else if (!isPck && canCache) {
+				try {
+					const cache = await caches.open(CACHE_NAME);
+					const hit = await cache.match(name);
+					if (hit) {
+						return hit;
+					}
+				} catch (e) { /* miss */ }
 			}
+			// 2. Network download — stream directly to Godot with ZERO tee() memory doubling!
 			const resp = await nativeFetch(input, init);
-			if (!cache || !resp.ok || !resp.body) {
+			if (!resp.ok || !resp.body) {
 				return resp;
 			}
-			// Bodies are already decoded here, so neither copy may claim a Content-Encoding
-			const [toEngine, toCache] = resp.body.tee();
-			cache.put(name, new Response(toCache, { headers: { 'Content-Type': type } })).catch(() => {});
-			return new Response(toEngine, { status: resp.status, statusText: resp.statusText, headers: { 'Content-Type': type } });
+			if (!isPck && canCache) {
+				// .wasm is small (~8 MB): safe to clone into Cache Storage
+				try {
+					const cache = await caches.open(CACHE_NAME);
+					cache.put(name, resp.clone()).catch(() => {});
+				} catch (e) {}
+				return resp;
+			}
+			if (isPck && canOpfs && await hasOpfsQuota()) {
+				// Stream each incoming chunk straight to Godot immediately while writing asynchronously to a temp OPFS file
+				// (never blocks Godot on disk I/O; if disk stalls, OPFS write aborts and download keeps flying!)
+				let writer = null;
+				let opfsOk = false;
+				const tmpName = name + '.part';
+				try {
+					const dir = await navigator.storage.getDirectory();
+					const fh = await dir.getFileHandle(tmpName, { create: true });
+					if (typeof fh.createWritable === 'function' && typeof fh.move === 'function') {
+						writer = await fh.createWritable();
+						opfsOk = true;
+					} else {
+						dir.removeEntry(tmpName).catch(() => {});
+					}
+				} catch (e) {
+					writer = null;
+					opfsOk = false;
+				}
+				if (opfsOk && writer) {
+					let writeChain = Promise.resolve();
+					let pendingWrites = 0;
+					const reader = resp.body.getReader();
+					const passThrough = new ReadableStream({
+						async pull(controller) {
+							const { done, value } = await reader.read();
+							if (done) {
+								controller.close();
+								if (opfsOk && writer) {
+									writeChain.then(async () => {
+										try {
+											await writer.close();
+											const dir = await navigator.storage.getDirectory();
+											const tmpFh = await dir.getFileHandle(tmpName);
+											if (typeof tmpFh.move === 'function') {
+												await tmpFh.move(name);
+											} else {
+												await dir.removeEntry(tmpName).catch(() => {});
+											}
+										} catch (e) {
+											try {
+												const dir = await navigator.storage.getDirectory();
+												await dir.removeEntry(tmpName).catch(() => {});
+											} catch (e2) {}
+										}
+									}).catch(() => {});
+								}
+								return;
+							}
+							controller.enqueue(value);
+							if (opfsOk && writer) {
+								if (pendingWrites > 6) {
+									// Disk is slower than network (e.g. budget laptop): drop OPFS write immediately so download never stalls!
+									opfsOk = false;
+									const wRef = writer;
+									writer = null;
+									wRef.abort().catch(() => {});
+								} else {
+									pendingWrites++;
+									const copy = value;
+									writeChain = writeChain.then(() => writer ? writer.write(copy) : null)
+										.then(() => { pendingWrites = Math.max(0, pendingWrites - 1); })
+										.catch(() => { opfsOk = false; writer = null; });
+								}
+							}
+						},
+						cancel() {
+							reader.cancel().catch(() => {});
+							if (writer) {
+								writer.abort().catch(() => {});
+								writer = null;
+							}
+						}
+					});
+					return new Response(passThrough, { status: resp.status, statusText: resp.statusText, headers: { 'Content-Type': type } });
+				}
+			}
+			return resp;
 		};
 	}
 	function pruneArchive() {
-		if (!canArchive) {
-			return;
+		if (canCache) {
+			caches.open(CACHE_NAME).then((c) => c.keys().then((reqs) => Promise.all(reqs.map((r) => {
+				return archived.indexOf(r.url.split('/').pop()) >= 0 ? null : c.delete(r);
+			})))).catch(() => {});
+			caches.keys().then((keys) => keys.forEach((k) => {
+				if (k.indexOf('deadcam-archive-') === 0 && k !== CACHE_NAME) {
+					caches.delete(k);
+				}
+			})).catch(() => {});
 		}
-		caches.open(CACHE_NAME).then((c) => c.keys().then((reqs) => Promise.all(reqs.map((r) => {
-			return archived.indexOf(r.url.split('/').pop()) >= 0 ? null : c.delete(r);
-		})))).catch(() => {});
-		caches.keys().then((keys) => keys.forEach((k) => {
-			if (k.indexOf('deadcam-archive-') === 0 && k !== CACHE_NAME) {
-				caches.delete(k);
+		if (canOpfs) {
+			const activePart = DEADCAM_BUILD ? (DEADCAM_BUILD.pck + '.part') : '';
+			navigator.storage.getDirectory().then(async (dir) => {
+				for await (const [entryName] of dir.entries()) {
+					if (entryName.endsWith('.pck') || entryName.endsWith('.part')) {
+						if (archived.indexOf(entryName) < 0 && entryName !== activePart) {
+							dir.removeEntry(entryName).catch(() => {});
+						}
+					}
+				}
+			}).catch(() => {});
+		}
+	}
+	const canvasEl = $('canvas');
+	if (canvasEl) {
+		canvasEl.addEventListener('webglcontextlost', (ev) => {
+			ev.preventDefault();
+			if (!finished) {
+				fail('GPU SIGNAL RESET', 'Your browser reset the WebGL2 graphics driver during loading. Close other heavy tabs or reload to retry.', 'webglcontextlost');
 			}
-		})).catch(() => {});
+		}, false);
 	}
 
 	// ---- download accounting --------------------------------------------------------------------------------------

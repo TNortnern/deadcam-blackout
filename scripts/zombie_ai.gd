@@ -101,6 +101,8 @@ func _ensure_burn_fx() -> void:
 		return
 	if _burn_fire_shader == null and ResourceLoader.exists("res://shaders/realistic_fire.gdshader"):
 		_burn_fire_shader = load("res://shaders/realistic_fire.gdshader") as Shader
+		if _burn_fire_shader and ResourceLoader.exists("res://assets/textures/fire_noise_256.png"):
+			_burn_fire_shader.set_default_texture_parameter(&"noise_tex", load("res://assets/textures/fire_noise_256.png") as Texture2D)
 	if _burn_fire_tex == null and ResourceLoader.exists("res://assets/textures/fire_plume_sheet.png"):
 		_burn_fire_tex = load("res://assets/textures/fire_plume_sheet.png") as Texture2D
 	if _burn_smoke_tex == null and ResourceLoader.exists("res://assets/textures/gunsmoke_wisp.png"):
@@ -3385,7 +3387,7 @@ func _detonate_exploder(was_headshot: bool) -> void:
 
 
 func _ensure_status_light() -> void:
-	if OS.has_feature("web"):
+	if OS.has_feature("web") or RenderingServer.get_current_rendering_method() == "gl_compatibility":
 		return
 	if _status_light == null or not is_instance_valid(_status_light):
 		_status_light = OmniLight3D.new()

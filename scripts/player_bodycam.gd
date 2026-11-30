@@ -541,6 +541,12 @@ var flashlight_cone: MeshInstance3D
 var dust_motes: GPUParticles3D
 var muzzle_light: OmniLight3D
 var muzzle_vm_light: OmniLight3D
+var _is_compat_renderer: bool = false
+var _fx_flash_light: OmniLight3D
+var _fx_flash_age: float = 0.0
+var _fx_flash_dur: float = 0.0
+var _fx_flash_peak: float = 0.0
+static var _shock_dome_mesh: SphereMesh = null
 var muzzle_flash_rig: Node3D
 var _flash_mats: Array[ShaderMaterial] = []
 var muzzle_smoke: GPUParticles3D
@@ -1398,7 +1404,10 @@ func _build_rig() -> void:
 	# Camera-following ambient floating dust motes (lit strictly by real flashlight/lamps!)
 	_build_dust_motes()
 
-	# World muzzle flash light + dedicated viewmodel flash light (both off until firing -> zero idle tunnel overhead!)
+	# World muzzle flash light + dedicated viewmodel flash light
+	# On gl_compatibility (WebGL2), keep pooled dynamic lights visible with energy=0.0 so firing, grenades &
+	# flashlight toggles NEVER trigger Godot Compatibility's 1-2s shader-variant recompile or shadow FBO rebuild!
+	_is_compat_renderer = (RenderingServer.get_current_rendering_method() == "gl_compatibility")
 	muzzle_light = OmniLight3D.new()
 	muzzle_light.light_color = Color(1.0, 0.78, 0.44)
 	muzzle_light.light_energy = 0.0
@@ -1408,7 +1417,7 @@ func _build_rig() -> void:
 	muzzle_light.shadow_enabled = false
 	muzzle_light.light_bake_mode = Light3D.BAKE_DISABLED
 	muzzle_light.light_cull_mask = 0xFFFFD
-	muzzle_light.visible = false
+	muzzle_light.visible = _is_compat_renderer
 	weapon_pivot.add_child(muzzle_light)
 
 	muzzle_vm_light = OmniLight3D.new()
@@ -1420,8 +1429,22 @@ func _build_rig() -> void:
 	muzzle_vm_light.shadow_enabled = false
 	muzzle_vm_light.light_bake_mode = Light3D.BAKE_DISABLED
 	muzzle_vm_light.light_cull_mask = 2
-	muzzle_vm_light.visible = false
+	muzzle_vm_light.visible = _is_compat_renderer
 	weapon_pivot.add_child(muzzle_vm_light)
+
+	if _is_compat_renderer:
+		_fx_flash_light = OmniLight3D.new()
+		_fx_flash_light.top_level = true
+		_fx_flash_light.light_color = Color(1.0, 0.82, 0.50)
+		_fx_flash_light.light_energy = 0.0
+		_fx_flash_light.omni_range = 14.0
+		_fx_flash_light.omni_attenuation = 1.2
+		_fx_flash_light.shadow_enabled = false
+		_fx_flash_light.light_bake_mode = Light3D.BAKE_DISABLED
+		_fx_flash_light.light_cull_mask = 0xFFFFD
+		_fx_flash_light.light_volumetric_fog_energy = 0.0
+		_fx_flash_light.visible = true
+		add_child(_fx_flash_light)
 
 	_build_muzzle_flash_rig()
 	_build_muzzle_smoke()
@@ -3099,6 +3122,8 @@ func _apply_deterministic_auto_iris() -> void:
 			flashlight.light_energy *= 1.45 * lerpf(0.68, 1.0, smoothstep(0.6, 2.2, nearest))
 	else:
 		flashlight.light_energy = base_e * _close_surface_flash_scale(-1.0)
+	if not flashlight_on:
+		flashlight.light_energy = 0.0
 
 	if game_manager and game_manager.hud and game_manager.hud.post_mat:
 		if nearest < 2.4:
@@ -3202,8 +3227,8 @@ func _update_flashlight_and_iris(delta: float) -> void:
 	var fcol := Color(0.95, 0.97, 1.0).lerp(Color(1.0, 0.72, 0.40), _flash_shadow_boost * 0.75)
 	if not flashlight.light_color.is_equal_approx(fcol):
 		flashlight.light_color = fcol
-	var fe := target_e * _iris_wall_dim * (1.0 + 0.28 * _flash_shadow_boost)
-	if absf(flashlight.light_energy - fe) > 0.02:
+	var fe := (target_e * _iris_wall_dim * (1.0 + 0.28 * _flash_shadow_boost)) if flashlight_on else 0.0
+	if absf(flashlight.light_energy - fe) > 0.02 or (not flashlight_on and flashlight.light_energy != 0.0):
 		flashlight.light_energy = fe
 	_update_flashlight_bounce(beam_hit, fe, k)
 	var show_cone := _should_show_flashlight_cone()
@@ -3852,7 +3877,13 @@ func set_deterministic_view(pos: Vector3, look_yaw: float, look_pitch: float, we
 	if weapon_rig_holder:
 		weapon_rig_holder.visible = not (current_weapon == 7 and sniper_scope_alpha >= 0.92)
 	flashlight_on = light_state
-	flashlight.visible = flashlight_on
+	if _is_compat_renderer:
+		flashlight.visible = true
+		flashlight.shadow_caster_mask = (1 | 8) if flashlight_on else 0
+		if not flashlight_on:
+			flashlight.light_energy = 0.0
+	else:
+		flashlight.visible = flashlight_on
 	flashlight_spill.visible = false
 	flashlight_cone.visible = _should_show_flashlight_cone()
 	if flashlight_bounce and not flashlight_on:
@@ -4527,15 +4558,17 @@ func _process(delta: float) -> void:
 		muzzle_elapsed += delta
 		var e := muzzle_peak_e * exp(-muzzle_elapsed / 0.017) if muzzle_elapsed < 0.060 else 0.0
 		var active := e > 0.01
-		muzzle_light.visible = active
+		if not _is_compat_renderer:
+			muzzle_light.visible = active
+			muzzle_vm_light.visible = active
 		muzzle_light.light_energy = e
-		muzzle_vm_light.visible = active
 		muzzle_vm_light.light_energy = minf(e * 0.38, 1.25)
 	else:
 		muzzle_light.light_energy = 0.0
-		muzzle_light.visible = false
 		muzzle_vm_light.light_energy = 0.0
-		muzzle_vm_light.visible = false
+		if not _is_compat_renderer:
+			muzzle_light.visible = false
+			muzzle_vm_light.visible = false
 
 	if muzzle_flash_timer > 0.0:
 		muzzle_flash_timer -= delta
@@ -7391,7 +7424,15 @@ func _detonate_explosive_bolt(pos: Vector3) -> void:
 
 func toggle_flashlight() -> void:
 	flashlight_on = not flashlight_on
-	flashlight.visible = flashlight_on
+	if _is_compat_renderer:
+		# Keep SpotLight3D visible at energy=0 with shadow_caster_mask=0 when OFF: eliminates Godot Compatibility's
+		# 1-2s shader-variant recompile & shadow FBO rebuild on toggle while dropping shadow draw calls to 0!
+		flashlight.visible = true
+		flashlight.shadow_caster_mask = (1 | 8) if flashlight_on else 0
+		if not flashlight_on:
+			flashlight.light_energy = 0.0
+	else:
+		flashlight.visible = flashlight_on
 	flashlight_spill.visible = false
 	flashlight_cone.visible = _should_show_flashlight_cone()
 	if flashlight_bounce and not flashlight_on:
@@ -9617,10 +9658,8 @@ void fragment() {
 
 
 func _build_grenade_shock_band(inst: Node) -> void:
-	var sh := Shader.new()
-	sh.code = _SHOCK_BAND_SHADER_CODE
 	_grenade_vm_shock_mat = ShaderMaterial.new()
-	_grenade_vm_shock_mat.shader = sh
+	_grenade_vm_shock_mat.shader = _get_shock_band_shader()
 	_grenade_vm_shock_mat.set_shader_parameter("band_h", GRENADE_SHOCK_BAND_H)
 	_grenade_vm_shock_mat.set_shader_parameter("glow", 0.0)
 	for mn in inst.find_children("*", "MeshInstance3D", true, false):
@@ -10284,16 +10323,25 @@ func warm_grenade_fx(center: Vector3) -> void:
 	var fp := _project_to_floor(center + Vector3(0.0, 0.5, 0.0))
 	_spawn_frag_blast(fp + Vector3(0.0, 0.25, 0.0), fp, true)
 	_spawn_crater(fp, 3.8)
+	_spawn_hazard_pool("fire", fp + Vector3(-0.6, 0.0, 0.0), 4.0, 2.6, false, false)
 	_spawn_gfx_part("glass", fp + Vector3(0.0, 0.4, 0.0), Vector3.ZERO, 0.5, 1.0, fp.y)
 	_spawn_gfx_part("fuze_smoke", fp + Vector3(0.0, 0.4, 0.0), Vector3.ZERO, 0.5, 1.0, fp.y)
 	_spawn_streak("fire", fp + Vector3(0.0, 0.5, 0.0), Vector3(3.0, 1.0, 0.0), 0.5, 0.02, fp.y)
 	_spawn_streak("dirt", fp + Vector3(0.0, 0.5, 0.0), Vector3(-3.0, 1.0, 0.0), 0.5, 0.03, fp.y)
 	_draw_streaks()
 	_spawn_shock_field(fp + Vector3(0.8, 0.0, 0.0), true)
+	# Also warm grenade viewmodel + shock-band overlay so the first grenade throw never compiles a shader mid-fight!
+	if is_instance_valid(_grenade_vm_root):
+		_grenade_vm_root.visible = true
+		if _grenade_vm_shock_mat:
+			_grenade_vm_shock_mat.set_shader_parameter("glow", 1.0)
 	for h: Dictionary in _hazards:
 		var arc := h.get("arc") as AudioStreamPlayer3D
 		if arc != null and is_instance_valid(arc):
 			arc.stop()
+		var crk := h.get("crackle") as AudioStreamPlayer3D
+		if crk != null and is_instance_valid(crk):
+			crk.stop()
 		if str(h.get("kind", "")) == "shock":
 			# Draw the lightning ribbons this very frame (their material compiles on first draw)
 			h["fade"] = 1.0
@@ -10314,11 +10362,18 @@ func clear_grenade_fx_warmup() -> void:
 	var i := _hazards.size() - 1
 	while i >= 0:
 		var h: Dictionary = _hazards[i]
-		if str(h.get("kind", "")) in ["frag_blast", "crater", "shock", "flash"]:
+		if str(h.get("kind", "")) in ["frag_blast", "crater", "shock", "flash", "fire", "frag_flash"]:
 			if is_instance_valid(h.get("node")):
 				(h["node"] as Node).queue_free()
 			_hazards.remove_at(i)
 		i -= 1
+	if is_instance_valid(_grenade_vm_root):
+		_grenade_vm_root.visible = false
+		if _grenade_vm_shock_mat:
+			_grenade_vm_shock_mat.set_shader_parameter("glow", 0.0)
+	if is_instance_valid(_fx_flash_light):
+		_fx_flash_light.light_energy = 0.0
+		_fx_flash_dur = 0.0
 	for gp: Dictionary in _gfx_parts:
 		if is_instance_valid(gp.get("node")):
 			(gp["node"] as Node).queue_free()
@@ -10800,8 +10855,23 @@ func _update_gfx_parts(delta: float) -> void:
 		i -= 1
 
 
-## Generic short light-only flash hazard (Molotov ignition, etc.). Allowed on WebGL2: it lives for a fraction of a second.
+func _pulse_fx_flash_light(pos: Vector3, col: Color, peak: float, dur: float, rng: float) -> void:
+	if not is_instance_valid(_fx_flash_light):
+		return
+	_fx_flash_light.global_position = pos
+	_fx_flash_light.light_color = col
+	_fx_flash_light.light_energy = peak
+	_fx_flash_light.omni_range = clampf(rng, 4.0, 14.0)
+	_fx_flash_peak = peak
+	_fx_flash_dur = maxf(dur, 0.08)
+	_fx_flash_age = 0.0
+
+
+## Generic short light-only flash hazard (Molotov ignition, etc.). Uses pooled flash light on gl_compatibility (zero shader compile!).
 func _spawn_flash(pos: Vector3, col: Color, peak: float, dur: float, rng: float) -> void:
+	if _is_compat_renderer:
+		_pulse_fx_flash_light(pos, col, peak, dur, rng)
+		return
 	var root_n := Node3D.new()
 	root_n.position = pos
 	var light := OmniLight3D.new()
@@ -10850,17 +10920,21 @@ func _spawn_frag_blast(pos: Vector3, floor_p: Vector3, grounded: bool) -> void:
 	var root_n := Node3D.new()
 	root_n.name = "FragBlast"
 	root_n.position = pos
-	var light := OmniLight3D.new()
-	light.position = Vector3(0.0, 0.6, 0.0)
-	light.light_color = Color(1.0, 0.93, 0.80)
-	light.light_energy = 18.0
-	light.omni_range = 18.0
-	light.omni_attenuation = 1.1
-	light.shadow_enabled = false
-	light.light_cull_mask = 0xFFFFD
-	light.light_volumetric_fog_energy = 0.0
-	light.light_bake_mode = Light3D.BAKE_DISABLED
-	root_n.add_child(light)
+	var light: OmniLight3D = null
+	if _is_compat_renderer:
+		_pulse_fx_flash_light(pos + Vector3(0.0, 0.6, 0.0), Color(1.0, 0.86, 0.62), 18.0, 0.45, 14.0)
+	else:
+		light = OmniLight3D.new()
+		light.position = Vector3(0.0, 0.6, 0.0)
+		light.light_color = Color(1.0, 0.93, 0.80)
+		light.light_energy = 18.0
+		light.omni_range = 18.0
+		light.omni_attenuation = 1.1
+		light.shadow_enabled = false
+		light.light_cull_mask = 0xFFFFD
+		light.light_volumetric_fog_energy = 0.0
+		light.light_bake_mode = Light3D.BAKE_DISABLED
+		root_n.add_child(light)
 	var flash_mi := MeshInstance3D.new()
 	flash_mi.name = "ThermalFlash"
 	flash_mi.mesh = _blast_flash_mesh
@@ -11097,17 +11171,21 @@ func _spawn_shock_field(fp: Vector3, warmup := false) -> void:
 		tip_h = float(can.get_meta(&"top", 0.225)) + 0.015
 		band_mat = can.get_meta(&"band_mat") as ShaderMaterial
 		can_inst = can.get_meta(&"inst") as Node3D
-	var light := OmniLight3D.new()
-	light.position = Vector3(0.0, tip_h + 0.25, 0.0)
-	light.light_color = Color(0.42, 0.84, 1.0)
-	light.light_energy = 16.0
-	light.omni_range = rad * 1.45
-	light.omni_attenuation = 1.2
-	light.shadow_enabled = false
-	light.light_cull_mask = 0xFFFFD
-	light.light_volumetric_fog_energy = 0.0
-	light.light_bake_mode = Light3D.BAKE_DISABLED
-	root_n.add_child(light)
+	var light: OmniLight3D = null
+	if _is_compat_renderer:
+		_pulse_fx_flash_light(fp + Vector3(0.0, tip_h + 0.25, 0.0), Color(0.42, 0.84, 1.0), 14.0, 1.2, rad * 1.35)
+	else:
+		light = OmniLight3D.new()
+		light.position = Vector3(0.0, tip_h + 0.25, 0.0)
+		light.light_color = Color(0.42, 0.84, 1.0)
+		light.light_energy = 16.0
+		light.omni_range = rad * 1.45
+		light.omni_attenuation = 1.2
+		light.shadow_enabled = false
+		light.light_cull_mask = 0xFFFFD
+		light.light_volumetric_fog_energy = 0.0
+		light.light_bake_mode = Light3D.BAKE_DISABLED
+		root_n.add_child(light)
 	var field_mat: ShaderMaterial = null
 	var fs := _get_electric_field_shader()
 	if fs != null:
@@ -11118,9 +11196,11 @@ func _spawn_shock_field(fp: Vector3, warmup := false) -> void:
 		field_mat.set_shader_parameter("fade_alpha", 1.0)
 		field_mat.set_shader_parameter("pulse_strength", 1.6)
 		field_mat.set_shader_parameter("impact_ring", 0.0)
-		var clr := _wall_clearance(fp, half, 16)
+		var ray_n := 8 if (web or _is_compat_renderer) else 16
+		var clr := _wall_clearance(fp, half, ray_n)
 		var clip := PackedFloat32Array()
-		for v in clr:
+		for k in range(16):
+			var v: float = clr[k >> 1] if ray_n == 8 else clr[k]
 			clip.append(clampf((v + 0.08) / half, 0.05, 1.2))
 		field_mat.set_shader_parameter("clip_r", clip)
 		field_mat.set_shader_parameter("clip_on", 1.0)
@@ -11135,15 +11215,16 @@ func _spawn_shock_field(fp: Vector3, warmup := false) -> void:
 	var dome_mat := ShaderMaterial.new()
 	dome_mat.shader = _get_shock_dome_shader()
 	dome_mat.set_shader_parameter("fade", 1.0)
-	var sph := SphereMesh.new()
-	sph.radius = 1.0
-	sph.height = 1.0
-	sph.is_hemisphere = true
-	sph.radial_segments = 20 if web else 32
-	sph.rings = 8 if web else 12
+	if _shock_dome_mesh == null:
+		_shock_dome_mesh = SphereMesh.new()
+		_shock_dome_mesh.radius = 1.0
+		_shock_dome_mesh.height = 1.0
+		_shock_dome_mesh.is_hemisphere = true
+		_shock_dome_mesh.radial_segments = 20 if (web or _is_compat_renderer) else 32
+		_shock_dome_mesh.rings = 8 if (web or _is_compat_renderer) else 12
 	var dome := MeshInstance3D.new()
 	dome.name = "EmpDome"
-	dome.mesh = sph
+	dome.mesh = _shock_dome_mesh
 	dome.material_override = dome_mat
 	dome.scale = Vector3.ONE * 0.25
 	dome.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
@@ -11526,6 +11607,8 @@ func _rebuild_lightning_bolts(mesh: ImmediateMesh, cam_pos: Vector3, bolts: Arra
 func _ensure_fire_fx_assets() -> void:
 	if _fire_shader == null and ResourceLoader.exists("res://shaders/realistic_fire.gdshader"):
 		_fire_shader = load("res://shaders/realistic_fire.gdshader") as Shader
+		if _fire_shader and ResourceLoader.exists("res://assets/textures/fire_noise_256.png"):
+			_fire_shader.set_default_texture_parameter(&"noise_tex", load("res://assets/textures/fire_noise_256.png") as Texture2D)
 	if _smoke_wisp_tex == null and ResourceLoader.exists("res://assets/textures/gunsmoke_wisp.png"):
 		_smoke_wisp_tex = load("res://assets/textures/gunsmoke_wisp.png") as Texture2D
 	if _fire_plume_tex == null and ResourceLoader.exists("res://assets/textures/fire_plume_sheet.png"):
@@ -11774,8 +11857,8 @@ func _spawn_hazard_pool(kind: String, pos: Vector3, dur: float, radius: float, f
 					hh["radius"] = minf(float(hh["radius"]) + 0.25, 3.6)
 					hh["spread_left"] = maxi(int(hh.get("spread_left", 0)), 1 if not satellite else 0)
 					return
-		# Keep the clinging napalm trail bounded while allowing a huge sweeping fire wall (7 on Web, 14 on Desktop)
-		var flamer_cap := 7 if is_web else 14
+		# Keep the clinging napalm trail bounded while allowing a huge sweeping fire wall (4 on Compat/Web, 14 on Desktop Forward+)
+		var flamer_cap := 4 if (is_web or _is_compat_renderer) else 14
 		var live: Array[Dictionary] = []
 		for hh: Dictionary in _hazards:
 			if bool(hh.get("from_flamer", false)) and float(hh["age"]) < float(hh["dur"]) * 0.78:
@@ -11787,14 +11870,21 @@ func _spawn_hazard_pool(kind: String, pos: Vector3, dur: float, radius: float, f
 	var root_n := Node3D.new()
 	root_n.position = pos + Vector3(0.0, 0.02, 0.0)
 	var light: OmniLight3D = null
-	# Skip dynamic hazard OmniLights on WebGL2 so overlapping flame pools never exceed 8-light per-object budget!
-	if (not is_web or kind == "frag_flash") and not satellite:
+	# On gl_compatibility / WebGL2, NEVER allocate dynamic hazard OmniLights mid-combat (triggers shader-bucket
+	# recompile & 8-light overflow); pulse the persistent pooled _fx_flash_light instead!
+	if _is_compat_renderer or is_web:
+		if not satellite:
+			if kind == "frag_flash":
+				_pulse_fx_flash_light(pos + Vector3(0.0, 0.72, 0.0), Color(1.0, 0.56, 0.16), 14.0, 0.45, radius * 2.2)
+			elif kind == "fire":
+				_pulse_fx_flash_light(pos + Vector3(0.0, 0.72, 0.0), Color(1.0, 0.42, 0.08), 5.2, 2.2, radius * 1.8)
+	elif not satellite:
 		light = OmniLight3D.new()
 		light.position = Vector3(0.0, 0.72, 0.0)
 		light.shadow_enabled = false
 		light.light_cull_mask = 0xFFFFD
 		# Desktop Forward+ only: fire pools illuminate 3D volumetric fog with flickering amber-orange air scatter!
-		light.light_volumetric_fog_energy = 1.55 if (kind == "fire" and not is_web and RenderingServer.get_current_rendering_method() != "gl_compatibility") else 0.0
+		light.light_volumetric_fog_energy = 1.55 if (kind == "fire" and not is_web and not _is_compat_renderer) else 0.0
 		light.omni_range = radius * 2.2
 		if kind == "shock":
 			light.light_color = Color(0.25, 0.82, 1.0)
@@ -11882,14 +11972,14 @@ func _spawn_hazard_pool(kind: String, pos: Vector3, dur: float, radius: float, f
 				core_cnt = 2
 				mid_cnt = 3
 				lick_cnt = 3
-			if is_web:
-				# WebGL2: fewer, wider layers keep the overdraw bounded at 60 FPS while the mass still reads as solid
-				core_cnt = maxi(2, core_cnt - 2)
-				mid_cnt = maxi(1, int(ceil(float(mid_cnt) * 0.5)))
-				lick_cnt = maxi(1, int(ceil(float(lick_cnt) * 0.4)))
+			if is_web or _is_compat_renderer:
+				# WebGL2 / Compatibility: fewer, wider LUT-accelerated flame layers keep fillrate locked at 60 FPS!
+				core_cnt = 2
+				mid_cnt = 1 if (from_flamer or satellite) else 2
+				lick_cnt = 1
 			var plume_cnt := core_cnt + mid_cnt + lick_cnt
 			var snow_seat := _is_snow_floor(root_n.position)
-			var web_w := 1.18 if is_web else 1.0
+			var web_w := 1.24 if (is_web or _is_compat_renderer) else 1.0
 			for fi in range(plume_cnt):
 				var sm := ShaderMaterial.new()
 				sm.shader = _fire_shader
@@ -11951,9 +12041,10 @@ func _spawn_hazard_pool(kind: String, pos: Vector3, dur: float, radius: float, f
 
 		# Dense procedural billowing fire-underlit smoke column rising above every blaze (oily soot top + glowing orange underside!)
 		if _fire_shader != null:
-			var smoke_cnt := (1 if is_web else 2) if from_flamer else (2 if is_web else 4)
+			var lean_fx := is_web or _is_compat_renderer
+			var smoke_cnt := (1 if lean_fx else 2) if from_flamer else (1 if lean_fx else 4)
 			if satellite:
-				smoke_cnt = 0 if is_web else 1
+				smoke_cnt = 0 if lean_fx else 1
 			for si in range(smoke_cnt):
 				var smat := ShaderMaterial.new()
 				smat.shader = _fire_shader
@@ -12066,6 +12157,15 @@ func _spawn_hazard_pool(kind: String, pos: Vector3, dur: float, radius: float, f
 
 
 func _update_hazards(delta: float) -> void:
+	if is_instance_valid(_fx_flash_light) and _fx_flash_dur > 0.0:
+		_fx_flash_age += delta
+		if _fx_flash_age >= _fx_flash_dur:
+			_fx_flash_light.light_energy = 0.0
+			_fx_flash_dur = 0.0
+		else:
+			var uf := clampf(_fx_flash_age / _fx_flash_dur, 0.0, 1.0)
+			var flick := 0.88 + 0.12 * sin(_fx_flash_age * 29.0)
+			_fx_flash_light.light_energy = _fx_flash_peak * (1.0 - uf) * (1.0 - uf) * flick
 	if _hazards.is_empty():
 		return
 	var i := _hazards.size() - 1

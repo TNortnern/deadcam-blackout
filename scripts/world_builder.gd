@@ -199,7 +199,8 @@ func build_world_web_async(hud: BodycamHUD = null) -> void:
 	_build_world_life()
 	await tree.process_frame
 	_build_deadline_mall()
-	_batch_static_world()
+	await tree.process_frame
+	await _batch_static_world_web_async(hud)
 	_build_snow_particles()
 	_build_voxel_gi()
 	_optimize_lights_recursive(self)
@@ -222,13 +223,13 @@ func _optimize_lights_recursive(n: Node) -> void:
 			l.distance_fade_length = 6.0
 		elif r >= 7.0:
 			# Hero room/courtyard lights stay lit across full sightlines while culling far rooms behind walls
-			l.distance_fade_shadow = 16.0
-			l.distance_fade_begin = 34.0 if _is_compat_renderer() else 42.0
-			l.distance_fade_length = 12.0
+			l.distance_fade_shadow = 14.0 if OS.has_feature("web") else 16.0
+			l.distance_fade_begin = 28.0 if OS.has_feature("web") else (34.0 if _is_compat_renderer() else 42.0)
+			l.distance_fade_length = 10.0 if OS.has_feature("web") else 12.0
 		else:
-			l.distance_fade_shadow = 12.0
-			l.distance_fade_begin = 20.0 if _is_compat_renderer() else 24.0
-			l.distance_fade_length = 8.0
+			l.distance_fade_shadow = 10.0 if OS.has_feature("web") else 12.0
+			l.distance_fade_begin = 16.0 if OS.has_feature("web") else (20.0 if _is_compat_renderer() else 24.0)
+			l.distance_fade_length = 6.0 if OS.has_feature("web") else 8.0
 		if l is OmniLight3D and l.shadow_enabled:
 			# Animated zombies in omni range invalidate dual-paraboloid omni caches (+425 shadow draws/frame); keep SpotLights + flashlight shadowing!
 			l.shadow_enabled = false
@@ -466,26 +467,29 @@ func update_zone_culling(cam_or_pos) -> void:
 		show_outdoor = 1
 	elif z < -8.60:
 		show_outdoor = 1 if (cam == null or _is_portal_possibly_visible(cam, cam_pos, TUNNEL_EXIT)) else 0
-	else:
+	elif z < -4.50 and absf(cam_pos.x) < 4.8:
+		# Only check tunnel-to-courtyard sightline when standing right near the tunnel mouth; from the main Lobby
+		# (25-36m back behind a 20m dark foggy tunnel), keeping SnowCourtyard hidden saves 353 draw calls & 1.55M tris!
 		show_outdoor = 1 if (cam == null or _can_see_through_tunnel(cam, cam_pos, TUNNEL_DOOR, TUNNEL_EXIT)) else 0
+	else:
+		show_outdoor = 0
 
 	var in_mall := z < -196.0 and absf(cam_pos.x) < 28.0
 	if not debug_lock_env and world_env and world_env.environment:
 		_update_plaza_ambient(cam_pos)
-	# Sub-zone portal & sightline culling: never submit far outdoor sectors (NorthForest, Sawmill, Morgue, Cabin, Mall)
-	# or side wings (EastBoilerWing) when physically occluded behind solid walls or the 20m Catacomb Tunnel!
+	# Sub-zone portal & sightline culling with 3m doorway hysteresis so strafing across thresholds never thrashes visibility!
 	var show_boiler := 0
 	if show_indoor == 1:
-		if cam_pos.x > 8.2:
+		if cam_pos.x > (6.5 if _last_boiler == 1 else 8.2):
 			show_boiler = 1
 		elif z > -10.5 and (cam == null or _is_portal_possibly_visible(cam, cam_pos, BOILER_DOOR)):
 			show_boiler = 1
-	var show_courtyard := 1 if (show_outdoor == 1 and not (in_mall and z < -208.0)) else 0
-	var show_cabin := 1 if (show_outdoor == 1 and z < -18.0 and z > -148.0) else 0
-	var show_sawmill := 1 if (show_outdoor == 1 and z < -26.0 and z > -168.0) else 0
-	var show_morgue := 1 if (show_outdoor == 1 and z < -24.0 and z > -130.0 and cam_pos.x < 24.0) else 0
-	var show_forest := 1 if (show_outdoor == 1 and z < -34.0) else 0
-	var show_side_trees := 1 if (show_outdoor == 1 and z < -22.0 and not (in_mall and z < -208.0)) else 0
+	var show_courtyard := 1 if (show_outdoor == 1 and not (in_mall and z < (-205.0 if _last_courtyard == 0 else -210.0))) else 0
+	var show_cabin := 1 if (show_outdoor == 1 and z < (-15.0 if _last_cabin == 1 else -18.0) and z > (-151.0 if _last_cabin == 1 else -148.0)) else 0
+	var show_sawmill := 1 if (show_outdoor == 1 and z < (-23.0 if _last_sawmill == 1 else -26.0) and z > (-171.0 if _last_sawmill == 1 else -168.0)) else 0
+	var show_morgue := 1 if (show_outdoor == 1 and z < (-21.0 if _last_morgue == 1 else -24.0) and z > (-133.0 if _last_morgue == 1 else -130.0) and cam_pos.x < (27.0 if _last_morgue == 1 else 24.0)) else 0
+	var show_forest := 1 if (show_outdoor == 1 and z < (-31.0 if _last_forest == 1 else -34.0)) else 0
+	var show_side_trees := 1 if (show_outdoor == 1 and z < (-19.0 if _last_side_trees == 1 else -22.0) and not (in_mall and z < -208.0)) else 0
 	if world_env and world_env.environment and not debug_lock_env and not is_compat:
 		var env := world_env.environment
 		# Keep photoreal SSAO contact shadows active across the ENTIRE playable world (Lobby, Courtyard, Forest & Deadline Mall!)
@@ -670,7 +674,7 @@ func _load_assets_web_async(hud: BodycamHUD = null) -> void:
 		var gp := "res://assets/models/%s.glb" % gname
 		if ResourceLoader.exists(gp):
 			glbs[gname] = load(gp)
-		if Time.get_ticks_msec() - t0 >= 20 or i == total - 1:
+		if Time.get_ticks_msec() - t0 >= 10 or i == total - 1:
 			if hud:
 				var frac := float(i + 1) / float(maxi(total, 1))
 				hud.set_loading_status("LOADING WORLD ASSETS...", 0.05 + frac * 0.15, 0, "%d / %d ENVIRONMENT MODELS" % [i + 1, total])
@@ -1031,13 +1035,16 @@ func _setup_environment() -> void:
 	world_env.environment = env
 	add_child(world_env)
 
+	var is_compat_init := _is_compat_renderer()
 	moon_light = DirectionalLight3D.new()
 	moon_light.light_color = Color(0.46, 0.58, 0.82)
-	moon_light.light_energy = 0.24
+	moon_light.light_energy = 0.0 if is_compat_init else 0.24
 	moon_light.light_volumetric_fog_energy = 0.06
 	moon_light.light_bake_mode = Light3D.BAKE_DISABLED
 	moon_light.shadow_enabled = false
-	moon_light.visible = false
+	# On gl_compatibility (WebGL2), keep moon_light permanently visible (at energy=0 indoors) so stepping outdoors
+	# or toggling daylight NEVER changes the active DirectionalLight3D count (eliminates 2.6s outdoor shader compiles!)
+	moon_light.visible = is_compat_init
 	moon_light.rotation_degrees = Vector3(-38.0, 28.0, 0.0)
 	add_child(moon_light)
 
@@ -1121,10 +1128,10 @@ func set_daylight_mode(enabled: bool) -> void:
 			env.volumetric_fog_albedo = Color(0.26, 0.28, 0.32)
 			env.volumetric_fog_length = 38.0
 		if moon_light:
-			moon_light.visible = false
+			moon_light.visible = is_compat
 			moon_light.shadow_enabled = false
 			moon_light.light_color = Color(0.46, 0.58, 0.82)
-			moon_light.light_energy = 0.24
+			moon_light.light_energy = 0.0 if is_compat else 0.24
 			moon_light.light_volumetric_fog_energy = 0.06
 			moon_light.rotation_degrees = Vector3(-38.0, 28.0, 0.0)
 
@@ -3329,6 +3336,8 @@ func _spawn_trap(parent_grp: Node3D, node_name: String, t_type: String, t_label:
 				noz.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 				frame_root.add_child(noz)
 		var fire_sh := load("res://shaders/realistic_fire.gdshader") as Shader
+		if fire_sh and ResourceLoader.exists("res://assets/textures/fire_noise_256.png"):
+			fire_sh.set_default_texture_parameter(&"noise_tex", load("res://assets/textures/fire_noise_256.png") as Texture2D)
 		var fire_tex: Texture2D = load("res://assets/textures/fire_plume_sheet.png") as Texture2D if ResourceLoader.exists("res://assets/textures/fire_plume_sheet.png") else null
 		var f_idx := 0
 		var heights := [1.65, 2.18, 1.92, 2.30, 1.80, 2.20, 1.72, 2.05]
@@ -6639,6 +6648,39 @@ func _batch_static_world() -> void:
 		var grp2: Node3D = mt[0]
 		if grp2 != null and is_instance_valid(grp2):
 			_batch_static_meshes_to_multimesh(grp2, float(mt[1]))
+
+
+func _batch_static_world_web_async(hud: BodycamHUD = null) -> void:
+	# Frame-budgeted static batching for single-threaded WebAssembly: yields after each sector so budget laptops
+	# never block the browser main thread or trigger Chrome's "Page Unresponsive" freeze during loading!
+	var tree := get_tree()
+	var zones := [
+		[lobby_group, 0.0, 0.0, "LOBBY"],
+		[boiler_group, 0.0, 0.0, "BOILER WING"],
+		[staircase_group, 0.0, 0.0, "STAIRCASE"],
+		[alcove_group, 0.0, -1.0, "STORAGE"],
+		[tunnel_group, 0.0, 0.0, "TUNNEL"],
+		[morgue_group, 0.0, 0.0, "MORGUE"],
+		[cabin_group, 0.0, 0.0, "CABIN"],
+		[sawmill_group, 18.0, 20.0, "SAWMILL"],
+		[courtyard_group, 22.0, 22.0, "COURTYARD"],
+		[forest_group, -1.0, 28.0, "NORTH FOREST"],
+		[mall_group, -1.0, 22.0, "DEADLINE MALL"],
+	]
+	for zi in range(zones.size()):
+		var z: Array = zones[zi]
+		var grp: Node3D = z[0]
+		if grp != null and is_instance_valid(grp):
+			var bc: float = float(z[1])
+			var mc: float = float(z[2])
+			if bc >= 0.0:
+				_merge_static_boxes(grp, bc)
+			if mc >= 0.0:
+				_batch_static_meshes_to_multimesh(grp, mc)
+		if hud:
+			var pct := 0.415 + (float(zi + 1) / float(zones.size())) * 0.025
+			hud.set_loading_status("OPTIMIZING SECTOR GEOMETRY...", pct, 1, "BATCHING %s (%d/%d)" % [str(z[3]), zi + 1, zones.size()])
+		await tree.process_frame
 
 
 func _is_node_dynamic_or_special(mi: MeshInstance3D, root: Node3D) -> bool:

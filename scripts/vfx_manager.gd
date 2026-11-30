@@ -171,13 +171,24 @@ func _allocate_pools() -> void:
 		))
 
 	var n_streak := 4 if is_web else POOL_BLOOD_STREAKS
+	var streak_quad := QuadMesh.new()
+	streak_quad.size = Vector2(0.028, 0.17)
+	var streak_mat := StandardMaterial3D.new()
+	streak_mat.albedo_texture = _tex_spark_streak if _tex_spark_streak else _tex_blood_mist
+	streak_mat.albedo_color = Color(0.26, 0.005, 0.007, 0.96)
+	streak_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	streak_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	streak_mat.roughness = 0.10
+	streak_mat.metallic_specular = 0.78
+	streak_mat.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
+	streak_quad.material = streak_mat
 	for i in n_streak:
 		var p := GPUParticles3D.new()
 		p.name = "BloodStreak_%d" % i
 		p.one_shot = true
 		p.explosiveness = 0.94
 		p.emitting = false
-		p.amount = 24
+		p.amount = 16 if is_web else 24
 		p.lifetime = 0.44
 		p.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		var pm := ParticleProcessMaterial.new()
@@ -192,50 +203,39 @@ func _allocate_pools() -> void:
 		pm.scale_min = 0.70
 		pm.scale_max = 1.45
 		p.process_material = pm
-		var q := QuadMesh.new()
-		q.size = Vector2(0.028, 0.17)
-		var mat := StandardMaterial3D.new()
-		mat.albedo_texture = _tex_spark_streak if _tex_spark_streak else _tex_blood_mist
-		mat.albedo_color = Color(0.26, 0.005, 0.007, 0.96)
-		mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-		mat.cull_mode = BaseMaterial3D.CULL_DISABLED
-		mat.roughness = 0.10
-		mat.metallic_specular = 0.78
-		mat.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
-		q.material = mat
-		p.draw_pass_1 = q
+		p.draw_pass_1 = streak_quad
 		add_child(p)
 		_streak_pool.append(p)
 
 	var n_chunk := 3 if is_web else POOL_TISSUE_CHUNKS
+	var chunk_box := BoxMesh.new()
+	chunk_box.size = Vector3(0.024, 0.018, 0.030)
+	var chunk_mat := StandardMaterial3D.new()
+	chunk_mat.albedo_color = Color(0.14, 0.014, 0.016, 1.0)
+	chunk_mat.roughness = 0.24
+	chunk_mat.metallic_specular = 0.58
+	chunk_box.material = chunk_mat
+	var chunk_pm := ParticleProcessMaterial.new()
+	chunk_pm.direction = Vector3(0, 0.25, 1)
+	chunk_pm.spread = 38.0
+	chunk_pm.initial_velocity_min = 2.4
+	chunk_pm.initial_velocity_max = 6.8
+	chunk_pm.gravity = Vector3(0, -13.0, 0)
+	chunk_pm.angular_velocity_min = -320.0
+	chunk_pm.angular_velocity_max = 320.0
+	chunk_pm.scale_min = 0.6
+	chunk_pm.scale_max = 1.45
 	for i in n_chunk:
 		var p := GPUParticles3D.new()
 		p.name = "TissueChunks_%d" % i
 		p.one_shot = true
 		p.explosiveness = 0.96
 		p.emitting = false
-		p.amount = 10
+		p.amount = 8 if is_web else 10
 		p.lifetime = 0.65
 		p.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		var pm := ParticleProcessMaterial.new()
-		pm.direction = Vector3(0, 0.25, 1)
-		pm.spread = 38.0
-		pm.initial_velocity_min = 2.4
-		pm.initial_velocity_max = 6.8
-		pm.gravity = Vector3(0, -13.0, 0)
-		pm.angular_velocity_min = -320.0
-		pm.angular_velocity_max = 320.0
-		pm.scale_min = 0.6
-		pm.scale_max = 1.45
-		p.process_material = pm
-		var bm := BoxMesh.new()
-		bm.size = Vector3(0.024, 0.018, 0.030)
-		var mat := StandardMaterial3D.new()
-		mat.albedo_color = Color(0.14, 0.014, 0.016, 1.0)
-		mat.roughness = 0.24
-		mat.metallic_specular = 0.58
-		bm.material = mat
-		p.draw_pass_1 = bm
+		p.process_material = chunk_pm
+		p.draw_pass_1 = chunk_box
 		add_child(p)
 		_chunk_pool.append(p)
 
@@ -750,8 +750,27 @@ func spawn_tinted_mist(pos: Vector3, dir: Vector3, tint: Color, intensity: float
 
 func run_pipeline_warmup(cam_pos: Vector3, cam_fwd: Vector3) -> void:
 	var target_pos := cam_pos + cam_fwd.normalized() * 3.0
-	spawn_blood_impact(target_pos, cam_fwd, 1.1, true, true)
-	spawn_muzzle_sparks(cam_pos + cam_fwd * 0.7, cam_fwd, true)
+	# Warm EVERY GPUParticles3D pool slot (not just slot 0!) so WebGL2 Transform Feedback VAOs & shaders
+	# never stall mid-gunfight on shots #2, #3, #4!
+	var xf := Transform3D(_orient_along_dir(cam_fwd), target_pos)
+	for p in _mist_pool:
+		p.global_transform = xf; p.restart(); p.emitting = true
+	for p in _streak_pool:
+		p.global_transform = xf; p.restart(); p.emitting = true
+	for p in _chunk_pool:
+		p.global_transform = xf; p.restart(); p.emitting = true
+	for p in _dust_pool:
+		p.global_transform = xf; p.restart(); p.emitting = true
+	for ci in range(_chip_pool.size()):
+		var cp := _chip_pool[ci]
+		cp.draw_pass_1 = [_chip_mesh_stone, _chip_mesh_masonry, _chip_mesh_wood][ci % 3]
+		cp.global_transform = xf; cp.restart(); cp.emitting = true
+	for p in _spark_pool:
+		p.global_transform = xf; p.restart(); p.emitting = true
+	for p in _muzzle_spark_pool:
+		p.global_transform = Transform3D(_orient_along_dir(cam_fwd), cam_pos + cam_fwd * 0.7)
+		p.restart(); p.emitting = true
+	spawn_blood_decal(target_pos, -cam_fwd, Vector3(0.6, 0.3, 0.6))
 	var dummy_wood := Node.new()
 	dummy_wood.set_meta(&"surface", "wood")
 	spawn_surface_impact(target_pos + Vector3(0.3, 0.0, 0.0), -cam_fwd, cam_fwd, dummy_wood, 2)

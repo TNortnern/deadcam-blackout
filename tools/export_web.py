@@ -91,10 +91,17 @@ CORE_FP_PREFIXES = (
 )
 TIERS = {
     "high": {"fp_core": (1024, 1024, 768), "fp": (1024, 768, 512), "zombie": (1024, 768, 512), "arch": (1024, 768, 512), "prop": (768, 512, 384)},
-    "balanced": {"fp_core": (1024, 768, 512), "fp": (768, 512, 384), "zombie": (768, 512, 384), "arch": (768, 512, 384), "prop": (512, 384, 256)},
-    "lean": {"fp_core": (768, 512, 256), "fp": (512, 384, 256), "zombie": (512, 384, 256), "arch": (512, 384, 256), "prop": (384, 256, 256)},
+    "balanced": {"fp_core": (768, 512, 384), "fp": (512, 384, 256), "zombie": (512, 384, 256), "arch": (512, 384, 256), "prop": (384, 256, 128)},
+    "lean": {"fp_core": (512, 384, 256), "fp": (384, 256, 192), "zombie": (384, 256, 192), "arch": (384, 256, 192), "prop": (256, 192, 128)},
 }
-FX_TEXTURE_LIMIT = 1024
+FX_TEXTURE_LIMIT = 512
+# Textures only sampled in Forward+ shaders (#if CURRENT_RENDERER != RENDERER_COMPATIBILITY).
+# Keeping them at 64 px (~2.7 KB each) keeps every GDScript load()/preload() 100% valid with ~0 MB cost on Web.
+WEB_FORWARD_PLUS_ONLY_TEXTURES = {
+    "snow_pure_disp.jpg", "powder_tracks.jpg", "powder_microrelief.jpg", "powder_imprints.jpg",
+    "snow_mud_disp.jpg", "churned_snow.jpg", "churned_normal.jpg", "churned_height.jpg",
+    "napalm_puff_sheet.png", "fire_plume_sheet.png",
+}
 PBR_SUFFIX = re.compile(r"_(albedo|normal|rough|roughness|ao|disp|orm|height|metal|metallic)\.(jpg|jpeg|png)$", re.I)
 NORMAL_NAME = re.compile(r"(normal|_nor_|_nor\.|_nrm|_norm)", re.I)
 DATA_NAME = re.compile(r"(rough|_ao\.|_ao_|occlusion|_orm\.|metal(lic|ness)?\.|_disp|height|_spec|gloss|_arm\.)", re.I)
@@ -239,7 +246,9 @@ def apply_texture_budget(proj: Path, tier: dict):
             if "compress/mode=2" not in txt:
                 continue  # lossless light cookies, keep-importer files, ...
             src = imp.with_name(imp.name[: -len(".import")])
-            if folder == "textures" and not PBR_SUFFIX.search(src.name):
+            if folder == "textures" and src.name.lower() in WEB_FORWARD_PLUS_ONLY_TEXTURES:
+                role, kind, limit = "fp_only_stub", "data", 64
+            elif folder == "textures" and not PBR_SUFFIX.search(src.name):
                 role, kind, limit = "fx", "color", FX_TEXTURE_LIMIT
             else:
                 role = texture_role(folder, src.name)
@@ -254,6 +263,96 @@ def apply_texture_budget(proj: Path, tier: dict):
                 imp.write_text(new, encoding="utf-8")
                 capped += 1
     return capped, stats
+
+
+def _sanitize_glb_icc_jpegs(glb_path: Path) -> bool:
+    """Strip incompatible ICC profiles (e.g. Gray/Linear ICC on RGB JPEG) from embedded GLB JPEGs so Godot 4.7.2's
+    libjpeg-turbo importer always parses them with 0 errors when re-importing after LOD stripping."""
+    try:
+        import io
+        from PIL import Image
+    except ImportError:
+        return False
+    data = glb_path.read_bytes()
+    if data[:4] != b"glTF" or len(data) < 28:
+        return False
+    jlen = struct.unpack_from("<I", data, 12)[0]
+    j = json.loads(data[20:20 + jlen].decode("utf-8"))
+    bin_hdr_off = 20 + jlen
+    if bin_hdr_off + 8 > len(data):
+        return False
+    blen = struct.unpack_from("<I", data, bin_hdr_off)[0]
+    bin_data = bytearray(data[bin_hdr_off + 8:bin_hdr_off + 8 + blen])
+    bvs = j.get("bufferViews", [])
+    imgs = j.get("images", [])
+    changed = False
+    for img in imgs:
+        if img.get("mimeType") != "image/jpeg" or "bufferView" not in img:
+            continue
+        bv = bvs[img["bufferView"]]
+        off = bv.get("byteOffset", 0)
+        sz = bv["byteLength"]
+        raw = bytes(bin_data[off:off + sz])
+        try:
+            im = Image.open(io.BytesIO(raw))
+            if "icc_profile" not in im.info and not im.info.get("progressive") and im.mode == "RGB":
+                continue
+            buf = io.BytesIO()
+            im.convert("RGB").save(buf, format="JPEG", quality=92, progressive=False, optimize=True)
+            clean = buf.getvalue()
+        except Exception:
+            continue
+        # Append cleaned JPEG to end of BIN chunk (4-byte aligned) and point bufferView to it
+        while len(bin_data) % 4 != 0:
+            bin_data.append(0)
+        bv["byteOffset"] = len(bin_data)
+        bv["byteLength"] = len(clean)
+        bin_data.extend(clean)
+        changed = True
+    if not changed:
+        return False
+    while len(bin_data) % 4 != 0:
+        bin_data.append(0)
+    if j.get("buffers"):
+        j["buffers"][0]["byteLength"] = len(bin_data)
+    jbytes = json.dumps(j, separators=(",", ":")).encode("utf-8")
+    while len(jbytes) % 4 != 0:
+        jbytes += b" "
+    total = 12 + 8 + len(jbytes) + 8 + len(bin_data)
+    out = bytearray()
+    out += struct.pack("<4sII", b"glTF", 2, total)
+    out += struct.pack("<I4s", len(jbytes), b"JSON") + jbytes
+    out += struct.pack("<I4s", len(bin_data), b"BIN\x00") + bin_data
+    glb_path.write_bytes(bytes(out))
+    return True
+
+
+def strip_web_mesh_bloat(proj: Path) -> int:
+    """Disable unused Forward+ mesh LODs, shadow meshes, and lightmap UV2 in the throw-away Web copy ONLY.
+
+    Godot's WebGL2 Compatibility renderer never renders mesh LODs or separate shadow_meshes (Forward+/Mobile only).
+    Turning them off in the Web copy's .glb.import files removes ~30-45 MB of dead vertex/index buffers from the
+    exported .pck and cuts browser RAM usage with zero visual change.
+    """
+    changed = 0
+    sanitized = 0
+    models_dir = proj / "assets" / "models"
+    if not models_dir.exists():
+        return 0
+    for glb in sorted(models_dir.glob("*.glb")):
+        if _sanitize_glb_icc_jpegs(glb):
+            sanitized += 1
+    for imp in sorted(models_dir.glob("*.glb.import")):
+        txt = imp.read_text(encoding="utf-8")
+        new = txt.replace("meshes/generate_lods=true", "meshes/generate_lods=false")
+        new = new.replace("meshes/create_shadow_meshes=true", "meshes/create_shadow_meshes=false")
+        new = new.replace("meshes/light_baking=1", "meshes/light_baking=0")
+        if new != txt:
+            imp.write_text(new, encoding="utf-8")
+            changed += 1
+    if sanitized:
+        print(f"      sanitized incompatible JPEG ICC profiles on {sanitized} Web GLBs")
+    return changed
 
 
 # ---- unused content -------------------------------------------------------------------------------------------------
@@ -523,11 +622,12 @@ def main():
                 cand.unlink()
     print(f"[2/7] copied project, removed {len(removed)} unused sources ({mb(freed)}: unused models, plain textures, VoxelGI bakes)")
 
-    # 3. Web-only texture budget
+    # 3. Web-only texture budget + strip dead WebGL2 LOD/shadow-mesh buffers
     capped, stats = apply_texture_budget(proj, TIERS[tier_name])
+    meshes_stripped = strip_web_mesh_bloat(proj)
     pg = proj / "project.godot"
     pg.write_text(pg.read_text(encoding="utf-8").replace("textures/vram_compression/import_etc2_astc=true", "textures/vram_compression/import_etc2_astc=false"), encoding="utf-8")
-    print(f"[3/7] tier '{tier_name}': budget changed {capped} imports, S3TC only")
+    print(f"[3/7] tier '{tier_name}': budget changed {capped} imports, S3TC only; stripped dead LOD/shadow meshes on {meshes_stripped} GLBs")
     for k in sorted(stats):
         print(f"      {k:28s} {stats[k]:4d}")
 

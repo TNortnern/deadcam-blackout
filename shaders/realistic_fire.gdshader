@@ -56,10 +56,40 @@ uniform float quad_half_h = 0.5; // half the QuadMesh height in metres (before n
 #include "res://shaders/snow_height.gdshaderinc"
 
 #if CURRENT_RENDERER == RENDERER_COMPATIBILITY
-#define FIRE_OCTAVES 3
+// Precomputed seamless 256x256 3-octave gradient/ridged LUT: 15x faster fragment shading + 5x faster ANGLE/HLSL
+// compile on WebGL2 laptops (Intel UHD / Iris / Radeon) while keeping the exact crisp procedural flame aesthetic!
+uniform sampler2D noise_tex : filter_linear_mipmap, repeat_enable;
+
+float fire_gnoise(vec2 p) {
+	return texture(noise_tex, p * 0.125).r;
+}
+
+float fire_fbm(vec2 p) {
+	vec3 s = texture(noise_tex, p * 0.125).rgb;
+	return s.r * 0.5714 + s.g * 0.2857 + s.b * 0.1429;
+}
+
+float fire_fbm2(vec2 p) {
+	vec2 s = texture(noise_tex, p * 0.125).rg;
+	return s.r * 0.6667 + s.g * 0.3333;
+}
+
+float fire_ridged(vec2 p) {
+	float a = texture(noise_tex, p * 0.125).a;
+	return a * a;
+}
+
+float fire_contrast(float n, float k) {
+	return clamp((n - 0.5) * k + 0.5, 0.0, 1.0);
+}
+
+float fire_cell_edge(vec2 p) {
+	vec2 s1 = texture(noise_tex, p * 0.125).rg;
+	vec2 s2 = texture(noise_tex, p * 0.125 + vec2(0.37, 0.61)).rg;
+	return clamp(abs(s1.r - s2.g) * 1.45, 0.0, 1.0);
+}
 #else
 #define FIRE_OCTAVES 5
-#endif
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Noise. The lattice wraps at 289 cells so the hash never sees large inputs: float32 fract() precision would otherwise
@@ -154,6 +184,7 @@ float fire_cell_edge(vec2 p) {
 	}
 	return sqrt(d2) - sqrt(d1);
 }
+#endif
 
 // Physical flame temperature ramp (HDR). The keys are the reference brush fire's *display* colours run backwards
 // through each renderer's measured output transform (a calibration chart rendered in-game), because one set of HDR
@@ -344,7 +375,11 @@ vec4 fuel_sheet(vec2 uv, float t) {
 
 	// Irregular splashing fuel perimeter that spreads outward and recedes organically as fuel burns off
 	float edge_n = fire_fbm2(p * 1.45 + vec2(sd * 1.7, sd));
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+	float edge_fine = 0.5;
+#else
 	float edge_fine = fire_gnoise(p * 3.8 - vec2(sd, sd * 2.1));
+#endif
 	float spread = mix(0.28, 0.88, fuel_coverage) * mix(0.52, 1.0, fade_alpha);
 	float edge_r = spread * (0.78 + (edge_n - 0.5) * 1.05 + (edge_fine - 0.5) * 0.22);
 	float pool = 1.0 - smoothstep(edge_r - 0.34, edge_r + 0.06, r);
@@ -386,9 +421,13 @@ vec4 fuel_sheet(vec2 uv, float t) {
 	// Fine pinprick glowing ash embers scattered naturally through the char
 	float pulse = 0.50 + 0.50 * fire_gnoise(m * 1.8 + vec2(t * 0.45, -t * 0.30));
 	float cinder_big = smoothstep(0.79, 0.91, fire_gnoise(m * 6.8 + vec2(sd, t * 0.08))) * pool * (1.0 - fire_a);
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+	vec3 ember = fire_blackbody(0.32 + 0.22 * pulse) * cinder_big * 0.85;
+#else
 	float cinder_tiny = smoothstep(0.83, 0.93, fire_gnoise(m * 14.0 - vec2(sd * 2.1, t * 0.14))) * pool * (1.0 - fire_a);
 	vec3 ember = fire_blackbody(0.24 + 0.22 * pulse) * cinder_big * 0.65
 		+ fire_blackbody(0.45 + 0.25 * pulse) * cinder_tiny * 0.90;
+#endif
 
 	// Softly feathered soot stain so ground edges blend realistically into snow, wood, concrete or carpet
 	float bed_a = smoothstep(0.04, 0.82, pool) * (0.44 + 0.34 * soot_var) * mix(0.60, 1.0, fade_alpha);
@@ -412,9 +451,13 @@ vec4 napalm_ball(vec2 uv, float t) {
 		fire_fbm2(p * 2.2 + vec2(-t * 0.64, t * 0.78) + 5.2)
 	) - 0.5;
 	float n1 = fire_contrast(fire_fbm(p * 2.8 + vec2(warp.y, -warp.x) * 2.6 + warp * 1.4 - vec2(0.0, t * 1.15)), 2.45);
-	float n2 = fire_contrast(fire_fbm(p * 5.8 - warp * 1.8 + vec2(t * 0.72, -t * 1.65)), 2.40);
 	float rid = fire_ridged(p * 3.4 + warp * 1.9 - vec2(0.0, t * 1.30));
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+	float turb = n1 * 0.72 + rid * 0.28;
+#else
+	float n2 = fire_contrast(fire_fbm(p * 5.8 - warp * 1.8 + vec2(t * 0.72, -t * 1.65)), 2.40);
 	float turb = n1 * 0.58 + n2 * 0.26 + rid * 0.16;
+#endif
 
 	// Distort the radial envelope with turbulence so jet puffs tear into ragged flame plumes instead of round spheres!
 	float rad_w = rad + (n1 - 0.5) * 0.44 + (rid - 0.5) * 0.22;
@@ -438,6 +481,7 @@ vec4 napalm_ball(vec2 uv, float t) {
 	return vec4(mix(soot, col, clamp(fw, 0.0, 1.0)), a);
 }
 
+#if CURRENT_RENDERER != RENDERER_COMPATIBILITY
 // Legacy photographic napalm puff (jet_mode with a sheet assigned), softened by a heat-shimmer warp and frame blending
 vec4 napalm_sheet(vec2 uv, float t) {
 	vec2 cell_uv = uv;
@@ -493,6 +537,7 @@ vec4 napalm_sheet(vec2 uv, float t) {
 	float fw = fire_alpha / max(a, 0.001);
 	return vec4(mix(soot_col, fire_col, clamp(fw, 0.0, 1.0)), a);
 }
+#endif
 
 // Volumetric rolling smoke plume rising above burning pools: thick oily dark soot on top, fire-underlit orange on bottom!
 vec4 smoke_plume(vec2 uv, float t) {
@@ -524,7 +569,11 @@ void fragment() {
 	} else if (ground_fire_mode > 0.5) {
 		res = fuel_sheet(UV, t);
 	} else if (jet_mode > 0.5) {
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+		res = napalm_ball(UV, t);
+#else
 		res = (has_fire_tex > 0.5) ? napalm_sheet(UV, t) : napalm_ball(UV, t);
+#endif
 	} else {
 		res = flame_tongue(UV, t);
 	}

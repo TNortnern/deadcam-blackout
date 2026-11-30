@@ -31,7 +31,11 @@ void vertex() {
 		VERTEX.y += snow_height_fast(wp.xz) + conform_lift - wp.y;
 	}
 }
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+const int TENDRILS = 4;
+#else
 const int TENDRILS = 7;
+#endif
 
 float h11(float x) {
 	return fract(sin(x * 127.1 + 311.7) * 43758.5453);
@@ -112,7 +116,8 @@ void fragment() {
 		float w = mix(0.0075, 0.0035, r);
 		bolt_core += exp(-(d * d) / (w * w)) * taper;
 		bolt_glow += exp(-d / 0.045) * taper;
-		// Forked secondary branch leaving the trunk partway out
+#if CURRENT_RENDERER != RENDERER_COMPATIBILITY
+		// Forked secondary branch leaving the trunk partway out (Forward+ desktop)
 		float r0 = mix(0.18, 0.48, h11(jseed + 9.1));
 		float side = h11(jseed + 3.3) < 0.5 ? -1.0 : 1.0;
 		float br_len = mix(0.12, 0.30, h11(jseed + 4.4));
@@ -123,6 +128,7 @@ void fragment() {
 		float tb = br_in * on * step(0.35, h11(jseed + 12.7)) * (1.0 - (r - r0) / br_len) * 0.75;
 		bolt_core += exp(-(db * db) / (w * w * 0.6)) * max(tb, 0.0);
 		bolt_glow += exp(-db / 0.035) * max(tb, 0.0) * 0.7;
+#endif
 	}
 	// 20-35 Hz AC flicker on overall brightness
 	float ac = 0.72 + 0.28 * h11(frame + seed);
