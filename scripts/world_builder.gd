@@ -156,43 +156,45 @@ func build_world_web_async(hud: BodycamHUD = null) -> void:
 	_opaque_mesh_cache.clear()
 	var tree := get_tree()
 	await _load_assets_web_async(hud)
-	if hud: hud.set_loading_status("BODYCAM-04 // BUILDING ASYLUM LOBBY & BOILER WING...")
+	if hud: hud.set_loading_status("BUILDING ASYLUM LOBBY & BOILER WING...", 0.26, 1, "SECTOR 1/7  ·  ASYLUM INTERIOR")
 	_setup_environment()
 	_build_asylum_lobby()
 	_build_boiler_wing()
 	await tree.process_frame
-	if hud: hud.set_loading_status("BODYCAM-04 // BUILDING GRAND STAIRCASE...")
+	if hud: hud.set_loading_status("BUILDING GRAND STAIRCASE & STORAGE...", 0.28, 1, "SECTOR 2/7  ·  UPPER GALLERY")
 	_build_grand_staircase()
 	_build_storage_alcove()
 	await tree.process_frame
-	if hud: hud.set_loading_status("BODYCAM-04 // BUILDING CATACOMB TUNNEL...")
+	if hud: hud.set_loading_status("BUILDING CATACOMB TUNNEL...", 0.30, 1, "SECTOR 3/7  ·  UNDERGROUND PASSAGE")
 	_build_catacomb_tunnel()
 	await tree.process_frame
-	if hud: hud.set_loading_status("BODYCAM-04 // BUILDING WINTER COURTYARD & QUARANTINE MORGUE...")
+	if hud: hud.set_loading_status("BUILDING WINTER COURTYARD & MORGUE...", 0.32, 1, "SECTOR 4/7  ·  COURTYARD PERIMETER")
 	_build_snow_courtyard()
 	_build_quarantine_morgue()
 	await tree.process_frame
-	if hud: hud.set_loading_status("BODYCAM-04 // BUILDING CABIN, SAWMILL & LOGGING MILL...")
+	if hud: hud.set_loading_status("BUILDING CABIN, SAWMILL & LOGGING YARD...", 0.35, 1, "SECTOR 5/7  ·  FROZEN SAWMILL")
 	_build_cabin()
 	_build_sawmill_perimeter()
 	_build_extended_logging_yard()
 	await tree.process_frame
-	if hud: hud.set_loading_status("BODYCAM-04 // BUILDING NORTH FOREST, FARMHOUSE, RANGER OUTPOST & BARN...")
+	if hud: hud.set_loading_status("BUILDING NORTH FOREST & OUTPOSTS...", 0.38, 1, "SECTOR 6/7  ·  FARMHOUSE, RANGER OUTPOST & BARN")
 	_build_expanded_forest()
 	await tree.process_frame
 	_build_forest_buildings()
 	_web_cull_forest_clutter()
 	await tree.process_frame
+	if hud: hud.set_loading_status("BUILDING DEADLINE MALL & STOREFRONTS...", 0.41, 1, "SECTOR 7/7  ·  ATRIUM, ARMORY & SAW TRAP")
 	_build_occluders()
 	_build_interactables()
 	_build_polish_dressing()
 	_build_world_life()
+	await tree.process_frame
 	_build_deadline_mall()
 	_build_snow_particles()
 	_build_voxel_gi()
 	_optimize_lights_recursive(self)
 	apply_graphics_toggles()
-	if hud: hud.set_loading_status("BODYCAM-04 // LOADING NAVIGATION...")
+	if hud: hud.set_loading_status("LOADING NAVIGATION MESH...", 0.44, 1, "SECTOR PATHFINDING & COLLISION")
 	await tree.process_frame
 	build_navigation()
 	await tree.process_frame
@@ -570,6 +572,8 @@ func _load_assets_web_async(hud: BodycamHUD = null) -> void:
 		var p := "res://assets/meshes/%s.obj" % m
 		if ResourceLoader.exists(p):
 			meshes[m] = load(p)
+	if hud:
+		hud.set_loading_status("LOADING WORLD ASSETS...", 0.05, 0, "PRELOADING ARCHITECTURE MESHES")
 	await tree.process_frame
 
 	var total := WORLD_GLB_LIST.size()
@@ -581,16 +585,19 @@ func _load_assets_web_async(hud: BodycamHUD = null) -> void:
 		var gp := "res://assets/models/%s.glb" % gname
 		if ResourceLoader.exists(gp):
 			glbs[gname] = load(gp)
-		if Time.get_ticks_msec() - t0 >= 20:
+		if Time.get_ticks_msec() - t0 >= 20 or i == total - 1:
 			if hud:
-				hud.set_loading_status("BODYCAM-04 // LOADING WORLD ASSETS (%d/%d)..." % [i + 1, total])
+				var frac := float(i + 1) / float(maxi(total, 1))
+				hud.set_loading_status("LOADING WORLD ASSETS...", 0.05 + frac * 0.15, 0, "%d / %d ENVIRONMENT MODELS" % [i + 1, total])
 			await tree.process_frame
 			t0 = Time.get_ticks_msec()
 
 	if hud:
-		hud.set_loading_status("BODYCAM-04 // LOADING MATERIALS & TEXTURES...")
+		hud.set_loading_status("COMPILING SURFACE MATERIALS...", 0.22, 0, "PBR TEXTURES & WEATHERED SHADERS")
 	await tree.process_frame
 	_build_materials()
+	if hud:
+		hud.set_loading_status("SURFACE MATERIALS READY", 0.24, 0, "ENVIRONMENT ASSETS LOADED")
 	await tree.process_frame
 
 

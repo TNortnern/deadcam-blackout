@@ -2820,9 +2820,12 @@ func prebuild_weapon_rigs_web_async(hud: BodycamHUD = null) -> void:
 	_weapon_audio_vars.clear()
 	_shotgun_shell_rig = null
 	var tree := get_tree()
+	var total := maxi(WEAPONS.size(), 1)
 	for i in range(WEAPONS.size()):
 		if hud:
-			hud.set_loading_status("BODYCAM-04 // PREPARING WEAPON RIGS (%d/%d)..." % [i + 1, WEAPONS.size()])
+			var wname := str(WEAPONS[i].get("name", "WEAPON"))
+			var pct := 0.54 + (float(i + 1) / float(total)) * 0.12
+			hud.set_loading_status("PREPARING ARSENAL RIGS...", pct, 3, "%d / %d  ·  %s" % [i + 1, WEAPONS.size(), wname])
 		_build_single_weapon_rig(i)
 		await tree.process_frame
 	_build_grenade_viewmodel_rig()

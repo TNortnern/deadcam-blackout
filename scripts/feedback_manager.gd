@@ -17,6 +17,8 @@ class_name FeedbackManager
 signal live_recording_finished(result: Dictionary)
 ## Web upload result for a local ticket id: ok = the dev server stored it; message = server id or the error
 signal upload_finished(ticket_id: String, ok: bool, message: String)
+## Web: server ticket list synced from GET /api/feedback (merges across tunnel URLs)
+signal server_tickets_loaded(tickets: Array)
 
 const DB_DIR := "user://feedback"
 const MEDIA_DIR := "user://feedback/media"
@@ -124,6 +126,12 @@ const JS_HELPER := """
     post('/api/feedback', body, cb);
   };
   fb.setStatus = function (id, status, cb) { post('/api/feedback/status', JSON.stringify({ id: id, status: status }), cb); };
+  fb.listTickets = function (cb) {
+    fetch(window.location.origin + '/api/feedback', { method: 'GET', credentials: 'same-origin', cache: 'no-store' })
+      .then(function (r) { return r.text().then(function (t) { return { code: r.status, text: t }; }); })
+      .then(function (res) { cb(res.code === 200, res.text); })
+      .catch(function (e) { cb(false, ''); });
+  };
   window.__deadcamFB = fb;
 })();
 """
@@ -776,6 +784,52 @@ func list_tickets() -> Array:
 	return _load_db()
 
 
+## Web: fetch GET /api/feedback from the dev server so the TICKETS tab still shows server-saved tickets even on a new tunnel origin.
+func fetch_server_tickets() -> void:
+	if not _web:
+		return
+	var fb = _js_fb()
+	if fb == null:
+		return
+	fb.listTickets(_js_callback(_on_server_tickets_loaded))
+
+
+func _on_server_tickets_loaded(args: Array) -> void:
+	var ok := args.size() > 0 and bool(args[0])
+	var body := str(args[1]) if args.size() > 1 else ""
+	if not ok or body == "":
+		return
+	var parsed = JSON.parse_string(body)
+	if not (parsed is Dictionary) or not bool((parsed as Dictionary).get("ok", false)):
+		return
+	var srv: Variant = (parsed as Dictionary).get("tickets", [])
+	if not (srv is Array):
+		return
+	var local_arr := _load_db()
+	var seen_server_ids := {}
+	for lt in local_arr:
+		if lt is Dictionary:
+			var sid := str((lt as Dictionary).get("server_id", ""))
+			if sid != "":
+				seen_server_ids[sid] = lt
+	var merged: Array = []
+	for st in (srv as Array):
+		if not (st is Dictionary):
+			continue
+		var d: Dictionary = (st as Dictionary).duplicate(true)
+		var sid := str(d.get("id", ""))
+		if seen_server_ids.has(sid):
+			# Sync latest server status back into the local ticket
+			(seen_server_ids[sid] as Dictionary)["status"] = str(d.get("status", "open"))
+		else:
+			d["server_id"] = sid
+			d["server_upload"] = "sent"
+			merged.append(d)
+	for lt in local_arr:
+		merged.append(lt)
+	server_tickets_loaded.emit(merged)
+
+
 func submit_ticket(category: String, description: String, media: Dictionary = {}, metadata: Dictionary = {}) -> Dictionary:
 	var arr := _load_db()
 	var next := 1
@@ -908,15 +962,26 @@ func set_ticket_status(id: String, new_status: String) -> bool:
 						if r.size() > 0 and not bool(r[0]):
 							log_event("STATUS SYNC FAILED FOR %s" % sid)))
 			return _save_db(arr)
+	# Server-only ticket (e.g. submitted from a previous tunnel URL): update directly on the dev server
+	if _web and id.begins_with("WEB-"):
+		var fb2 = _js_fb()
+		if fb2 != null:
+			fb2.setStatus(id, new_status, _js_callback(func(_r: Array) -> void:
+				fetch_server_tickets()))
+			return true
 	return false
 
 
-func cycle_ticket_status(id: String) -> String:
+func cycle_ticket_status(id: String, current_status := "") -> String:
 	for t in _load_db():
 		if t is Dictionary and str((t as Dictionary).get("id", "")) == id:
 			var cur := STATUSES.find(str((t as Dictionary).get("status", "open")))
 			var nxt: String = STATUSES[(maxi(cur, 0) + 1) % STATUSES.size()]
 			return nxt if set_ticket_status(id, nxt) else ""
+	if _web and id.begins_with("WEB-"):
+		var cur2 := STATUSES.find(current_status if current_status != "" else "open")
+		var nxt2: String = STATUSES[(maxi(cur2, 0) + 1) % STATUSES.size()]
+		return nxt2 if set_ticket_status(id, nxt2) else ""
 	return ""
 
 

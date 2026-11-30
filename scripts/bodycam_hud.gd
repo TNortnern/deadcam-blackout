@@ -143,6 +143,7 @@ class DrawLayer extends Control:
 			0: hud._draw_panels(self)
 			1: hud._draw_reticle(self)
 			2: hud._draw_banners(self)
+			3: hud._draw_loading_screen(self)
 
 
 var post_rect: TextureRect
@@ -153,10 +154,21 @@ var prompt_label: Label
 var toast_label: Label
 var perf_label: Label
 var loading_overlay: ColorRect
+var _loading_canvas: DrawLayer
 var _loading_label: Label
 var _loading_tip: Label
 var _loading_bar: ColorRect
 var _loading_bar_bg: ColorRect
+var _loading_target_pct: float = 0.0
+var _loading_vis_pct: float = 0.0
+var _loading_stage: int = 0
+var _loading_msg: String = "INITIALIZING OPTICS..."
+var _loading_detail: String = ""
+var _loading_start_ms: int = 0
+var _loading_tip_idx: int = 0
+var _loading_tip_t: float = 0.0
+var _loading_finishing: bool = false
+const LOADING_STAGES := ["01 ASSETS", "02 SECTOR MAP", "03 INFECTED", "04 ARSENAL", "05 SHADERS"]
 var hit_marker: TacticalHitmarker
 var scope_overlay: SniperScopeOverlay
 var title_panel: Control
@@ -674,51 +686,310 @@ func set_best_record(best_wave: int, best_kills: int) -> void:
 func _build_loading_overlay() -> void:
 	loading_overlay = ColorRect.new()
 	loading_overlay.set_anchors_preset(Control.PRESET_FULL_RECT)
-	loading_overlay.color = Color(0.014, 0.016, 0.020, 1.0)
+	loading_overlay.color = Color(0.027, 0.035, 0.047, 1.0) # Exact #07090C match to web_shell.html & boot_splash.png
 	loading_overlay.visible = false
-	var vb := VBoxContainer.new()
-	vb.set_anchors_preset(Control.PRESET_CENTER)
-	vb.offset_left = -330
-	vb.offset_right = 330
-	vb.offset_top = -80
-	vb.offset_bottom = 80
-	vb.alignment = BoxContainer.ALIGNMENT_CENTER
-	vb.add_theme_constant_override("separation", 12)
-	var ttl := _label("DEADCAM  //  BLACKOUT", 22, Color(0.92, 0.92, 0.88), true)
-	ttl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	vb.add_child(ttl)
-	_loading_label = _label("BODYCAM-04 // INITIALIZING OPTICS & LIGHTING...", 13, Color(0.78, 0.84, 0.80))
-	_loading_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	vb.add_child(_loading_label)
+	loading_overlay.mouse_filter = Control.MOUSE_FILTER_STOP
+
+	_loading_canvas = DrawLayer.new()
+	_loading_canvas.hud = self
+	_loading_canvas.kind = 3
+	_loading_canvas.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_loading_canvas.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	loading_overlay.add_child(_loading_canvas)
+
+	# Hidden plain-text mirrors kept so tools/tests querying _loading_label/_loading_tip continue to work cleanly
+	_loading_label = Label.new()
+	_loading_label.visible = false
+	_loading_label.text = _loading_msg
+	loading_overlay.add_child(_loading_label)
+	_loading_tip = Label.new()
+	_loading_tip.visible = false
+	_loading_tip_idx = int(Time.get_ticks_msec() / 7.0) % TIPS.size()
+	_loading_tip.text = "TIP   " + str(TIPS[_loading_tip_idx])
+	loading_overlay.add_child(_loading_tip)
 	_loading_bar_bg = ColorRect.new()
-	_loading_bar_bg.color = Color(0.12, 0.14, 0.15)
-	_loading_bar_bg.custom_minimum_size = Vector2(660, 3)
+	_loading_bar_bg.visible = false
 	_loading_bar = ColorRect.new()
-	_loading_bar.color = COL_AMBER
-	_loading_bar.size = Vector2(0, 3)
+	_loading_bar.visible = false
 	_loading_bar_bg.add_child(_loading_bar)
-	vb.add_child(_loading_bar_bg)
-	_loading_tip = _label("", 12, COL_DIM)
-	_loading_tip.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	_loading_tip.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_loading_tip.text = "TIP   " + str(TIPS[int(Time.get_ticks_msec() / 7.0) % TIPS.size()])
-	vb.add_child(_loading_tip)
-	loading_overlay.add_child(vb)
+	loading_overlay.add_child(_loading_bar_bg)
+
+	_loading_start_ms = Time.get_ticks_msec()
 	add_child(loading_overlay)
 
 
-func set_loading_status(msg: String) -> void:
+func reset_loading_progress(initial_msg := "INITIALIZING OPTICS...", initial_pct := 0.03, stage := 0, detail := "") -> void:
+	_loading_finishing = false
+	_loading_target_pct = clampf(initial_pct, 0.0, 1.0)
+	_loading_vis_pct = _loading_target_pct
+	_loading_stage = clampi(stage, 0, LOADING_STAGES.size())
+	_loading_msg = initial_msg
+	_loading_detail = detail
+	_loading_start_ms = Time.get_ticks_msec()
+	_loading_tip_t = 0.0
+	_loading_tip_idx = int(Time.get_ticks_msec() / 7.0) % TIPS.size()
+	if _loading_label:
+		_loading_label.text = _loading_msg
+	if _loading_tip:
+		_loading_tip.text = "TIP   " + str(TIPS[_loading_tip_idx])
+	if loading_overlay:
+		loading_overlay.modulate.a = 1.0
+		loading_overlay.visible = true
+	if _loading_canvas:
+		_loading_canvas.queue_redraw()
+
+
+func set_loading_status(msg: String, progress: float = -1.0, stage: int = -1, detail: String = "") -> void:
+	var clean_msg := msg
+	if clean_msg.begins_with("BODYCAM-04 // "):
+		clean_msg = clean_msg.substr(14)
+	_loading_msg = clean_msg
 	if _loading_label:
 		_loading_label.text = msg
-	# "(n/m)" in the status text drives the progress bar
-	var a := msg.find("(")
-	var b := msg.find(")", a)
-	var slash := msg.find("/", a)
-	if a >= 0 and b > a and slash > a and slash < b and _loading_bar:
-		var n := float(msg.substr(a + 1, slash - a - 1))
-		var m := float(msg.substr(slash + 1, b - slash - 1))
-		if m > 0.0:
-			_loading_bar.size = Vector2(660.0 * clampf(n / m, 0.0, 1.0), 3)
+	if stage >= 0:
+		_loading_stage = maxi(_loading_stage, clampi(stage, 0, LOADING_STAGES.size()))
+	if detail != "":
+		_loading_detail = detail
+	# Strictly monotonic: progress can NEVER jump backwards during multi-stage boot!
+	if progress >= 0.0:
+		_loading_target_pct = maxf(_loading_target_pct, clampf(progress, 0.0, 1.0))
+	elif _loading_target_pct < 0.03:
+		_loading_target_pct = 0.03
+	# Snap visual progress forward gently when a major jump happens so every yielded frame reflects progress immediately
+	if _loading_vis_pct < _loading_target_pct:
+		_loading_vis_pct = lerpf(_loading_vis_pct, _loading_target_pct, 0.45)
+	if _loading_bar:
+		_loading_bar.size = Vector2(660.0 * _loading_vis_pct, 6.0)
+	if _loading_canvas:
+		_loading_canvas.queue_redraw()
+
+
+func finish_loading_overlay() -> void:
+	if loading_overlay == null or not loading_overlay.visible:
+		return
+	_loading_finishing = true
+	_loading_target_pct = 1.0
+	_loading_vis_pct = 1.0
+	_loading_stage = LOADING_STAGES.size()
+	_loading_msg = "SECTOR READY  //  ENTERING LIVE FEED"
+	_loading_detail = "ALL PIPELINES ONLINE"
+	if _loading_label:
+		_loading_label.text = _loading_msg
+	if _loading_canvas:
+		_loading_canvas.queue_redraw()
+	var tree := get_tree()
+	if tree == null:
+		loading_overlay.visible = false
+		_loading_finishing = false
+		return
+	# Hold two frames so the player cleanly sees 100% before fading into the game
+	await tree.process_frame
+	await tree.process_frame
+	if not is_instance_valid(loading_overlay) or not loading_overlay.visible:
+		_loading_finishing = false
+		return
+	var tw := create_tween()
+	tw.tween_property(loading_overlay, "modulate:a", 0.0, 0.22).set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_OUT)
+	await tw.finished
+	if is_instance_valid(loading_overlay):
+		loading_overlay.visible = false
+		loading_overlay.modulate.a = 1.0
+	_loading_finishing = false
+
+
+func _process(delta: float) -> void:
+	if loading_overlay == null or not loading_overlay.visible:
+		return
+	if not _loading_finishing:
+		# Smooth responsive interpolation + subtle creep capped just ahead of current milestone so heavy frames never look frozen
+		var cap_creep := minf(_loading_target_pct + 0.022, 0.985)
+		if _loading_vis_pct < _loading_target_pct:
+			var step_speed := maxf(0.42, (_loading_target_pct - _loading_vis_pct) * 6.5)
+			_loading_vis_pct = move_toward(_loading_vis_pct, _loading_target_pct, delta * step_speed)
+		elif _loading_vis_pct < cap_creep:
+			_loading_vis_pct = move_toward(_loading_vis_pct, cap_creep, delta * 0.014)
+		_loading_tip_t += delta
+		if _loading_tip_t >= 4.2:
+			_loading_tip_t = 0.0
+			_loading_tip_idx = (_loading_tip_idx + 1) % TIPS.size()
+			if _loading_tip:
+				_loading_tip.text = "TIP   " + str(TIPS[_loading_tip_idx])
+	if _loading_canvas:
+		_loading_canvas.queue_redraw()
+
+
+func _draw_loading_screen(ci: Control) -> void:
+	var sz: Vector2 = ci.size
+	var w: float = sz.x
+	var h: float = sz.y
+	if w < 100.0 or h < 100.0:
+		return
+	var now_s := float(Time.get_ticks_msec() - _loading_start_ms) * 0.001
+	var ink := Color(0.910, 0.894, 0.855, 1.0)     # #E8E4DA
+	var dim := Color(0.541, 0.557, 0.580, 1.0)     # #8A8E94
+	var amber := Color(1.0, 0.710, 0.278, 1.0)     # #FFB547
+	var red := Color(1.0, 0.204, 0.204, 1.0)       # #FF3434
+	var good := Color(0.56, 0.90, 0.62, 1.0)
+
+	# Silky multi-step radial sensor lift (zero hard circle seam; matches web_shell.html .lift)
+	var center := Vector2(w * 0.5, h * 0.5)
+	var max_r := maxf(w, h) * 0.56
+	for ri in range(8):
+		var frac_r := 1.0 - float(ri) / 8.0
+		ci.draw_circle(center, max_r * frac_r, Color(0.11, 0.14, 0.18, 0.022))
+	# Faint rolling CMOS scan band
+	var band_y := fmod(now_s * (h * 0.16), h + 180.0) - 90.0
+	ci.draw_rect(Rect2(0.0, band_y, w, 84.0), Color(0.91, 0.89, 0.85, 0.018), true)
+	# Subtle edge darkening strips
+	ci.draw_rect(Rect2(0.0, 0.0, w, 26.0), Color(0.0, 0.0, 0.0, 0.30), true)
+	ci.draw_rect(Rect2(0.0, h - 26.0, w, 26.0), Color(0.0, 0.0, 0.0, 0.30), true)
+
+	# ---- 4 Viewfinder Corner Brackets (matching e2e_loader.png 1:1) ----
+	var edge := clampf(w * 0.042, 20.0, 54.0)
+	var arm := clampf(w * 0.052, 34.0, 68.0)
+	var bw := 3.0
+	# Top-left
+	ci.draw_rect(Rect2(edge, edge, arm, bw), ink, true)
+	ci.draw_rect(Rect2(edge, edge, bw, arm), ink, true)
+	ci.draw_rect(Rect2(edge + 11.0, edge + 11.0, 14.0, 2.0), amber, true)
+	# Top-right
+	ci.draw_rect(Rect2(w - edge - arm, edge, arm, bw), ink, true)
+	ci.draw_rect(Rect2(w - edge - bw, edge, bw, arm), ink, true)
+	ci.draw_rect(Rect2(w - edge - 25.0, edge + 11.0, 14.0, 2.0), amber, true)
+	# Bottom-left
+	ci.draw_rect(Rect2(edge, h - edge - bw, arm, bw), ink, true)
+	ci.draw_rect(Rect2(edge, h - edge - arm, bw, arm), ink, true)
+	ci.draw_rect(Rect2(edge + 11.0, h - edge - 13.0, 14.0, 2.0), amber, true)
+	# Bottom-right
+	ci.draw_rect(Rect2(w - edge - arm, h - edge - bw, arm, bw), ink, true)
+	ci.draw_rect(Rect2(w - edge - bw, h - edge - arm, bw, arm), ink, true)
+	ci.draw_rect(Rect2(w - edge - 25.0, h - edge - 13.0, 14.0, 2.0), amber, true)
+
+	# ---- Corner HUD Stamps ----
+	var hud_pad := 28.0
+	var rec_on := fmod(now_s, 1.1) < 0.58
+	var rec_x := edge + hud_pad
+	var rec_y := edge + hud_pad + 14.0
+	if rec_on:
+		ci.draw_circle(Vector2(rec_x + 6.0, rec_y - 5.0), 9.0, Color(red, 0.24))
+		ci.draw_circle(Vector2(rec_x + 6.0, rec_y - 5.0), 5.2, red)
+	else:
+		ci.draw_circle(Vector2(rec_x + 6.0, rec_y - 5.0), 5.2, Color(red, 0.16))
+	_txt(ci, _font_b, Vector2(rec_x + 20.0, rec_y), "REC", 17, ink)
+	var mins := int(now_s / 60.0)
+	var secs := int(now_s) % 60
+	var frames := int(fmod(now_s, 1.0) * 30.0)
+	_txt(ci, _font, Vector2(rec_x, rec_y + 20.0), "T+00:%02d:%02d:%02d" % [mins, secs, frames], 12, dim)
+
+	var tr_x := w - edge - hud_pad
+	var tr_title := "BODYCAM-04 // CH-01"
+	var tr_sub := "WEBGL2 OPTICS   ·   SHADER PIPELINE" if OS.has_feature("web") else "FORWARD+ OPTICS   ·   GI & SHADERS"
+	_txt(ci, _font_b, Vector2(tr_x - _tw(_font_b, tr_title, 17), rec_y), tr_title, 17, ink)
+	_txt(ci, _font, Vector2(tr_x - _tw(_font, tr_sub, 12), rec_y + 20.0), tr_sub, 12, dim)
+
+	var bot_y := h - edge - hud_pad
+	_txt(ci, _font, Vector2(rec_x, bot_y), "ISO 6400    F/2.0    1/30", 12, dim)
+	var sig_txt := "FEED READY" if _loading_finishing else "SYNCING SECTOR"
+	var sig_col := good if _loading_finishing else dim
+	var batt_w := 28.0
+	var batt_x := tr_x - batt_w
+	var batt_y := bot_y - 10.0
+	ci.draw_rect(Rect2(batt_x, batt_y, batt_w, 12.0), dim, false, 1.6)
+	ci.draw_rect(Rect2(batt_x + batt_w + 1.0, batt_y + 3.0, 3.0, 6.0), dim, true)
+	var fill_w := clampf(0.20 + _loading_vis_pct * 0.72, 0.20, 0.92) * (batt_w - 4.0)
+	ci.draw_rect(Rect2(batt_x + 2.0, batt_y + 2.0, fill_w, 8.0), good if _loading_finishing else amber, true)
+	_txt(ci, _font, Vector2(batt_x - _tw(_font, sig_txt, 12) - 12.0, bot_y), sig_txt, 12, sig_col)
+
+	# ---- Center Hero Title + Progress Cluster ----
+	var cx := w * 0.5
+	var cy := h * 0.47
+	var title_sz := clampi(int(round(w * 0.048)), 34, 68)
+	var part_a := "DEADCAM "
+	var part_c := ":"
+	var part_b := " BLACKOUT"
+	var wa := _tw(_font_b, part_a, title_sz)
+	var wc := _tw(_font_b, part_c, title_sz)
+	var wb := _tw(_font_b, part_b, title_sz)
+	var tot_w := wa + wc + wb
+	var tx := cx - tot_w * 0.5
+	var ty := cy - 58.0
+	_txt(ci, _font_b, Vector2(tx, ty), part_a, title_sz, ink)
+	_txt(ci, _font_b, Vector2(tx + wa, ty), part_c, title_sz, amber)
+	_txt(ci, _font_b, Vector2(tx + wa + wc, ty), part_b, title_sz, ink)
+
+	# Glowing amber divider rule
+	var div_w := clampf(tot_w * 0.42, 160.0, 320.0)
+	var div_y := ty + 20.0
+	ci.draw_rect(Rect2(cx - div_w * 0.5, div_y - 1.0, div_w, 4.0), Color(amber, 0.16), true)
+	ci.draw_rect(Rect2(cx - div_w * 0.5, div_y, div_w, 2.0), amber, true)
+
+	# Subtitle
+	var sub_txt := "SECTOR INITIALIZATION   //   PREPARING LIVE FEED"
+	_txt(ci, _font, Vector2(cx - _tw(_font, sub_txt, 13) * 0.5, div_y + 28.0), sub_txt, 13, dim)
+
+	# ---- Progress Bar Block ----
+	var bar_w := clampf(w - edge * 2.0 - 160.0, 320.0, 680.0)
+	var bar_x := cx - bar_w * 0.5
+	var bar_y := div_y + 74.0
+	var bar_h := 6.0
+	var pct_int := clampi(int(round(_loading_vis_pct * 100.0)), 0, 100)
+	var stage_num := mini(_loading_stage + 1, LOADING_STAGES.size())
+	var cursor := "_" if (not _loading_finishing and fmod(now_s, 0.72) < 0.38) else " "
+	var status_left := ("STAGE %d/%d   ·   %s%s" % [stage_num, LOADING_STAGES.size(), _loading_msg, cursor]) if not _loading_finishing else _loading_msg
+	var pct_str := "%d%%" % pct_int
+	_txt(ci, _font_b, Vector2(bar_x, bar_y - 12.0), status_left, 13, ink)
+	var pct_w := _tw(_font_b, pct_str, 18)
+	_txt(ci, _font_b, Vector2(bar_x + bar_w - pct_w, bar_y - 11.0), pct_str, 18, good if pct_int >= 100 else amber)
+
+	# Track rail + border
+	ci.draw_rect(Rect2(bar_x, bar_y, bar_w, bar_h), Color(0.11, 0.13, 0.15, 0.96), true)
+	ci.draw_rect(Rect2(bar_x, bar_y, bar_w, bar_h), Color(0.91, 0.89, 0.85, 0.12), false, 1.0)
+	# Animated subtle scanner highlight across the unfilled rail (proves engine is actively working!)
+	if not _loading_finishing:
+		var scan_u := fmod(now_s * 0.55, 1.3) - 0.15
+		var scan_x := bar_x + clampf(scan_u, 0.0, 1.0) * bar_w
+		var scan_w := minf(90.0, bar_x + bar_w - scan_x)
+		if scan_w > 4.0:
+			ci.draw_rect(Rect2(scan_x, bar_y, scan_w, bar_h), Color(1.0, 0.84, 0.52, 0.16), true)
+	# Active progress fill + soft glow + hot leading edge
+	var fw := bar_w * clampf(_loading_vis_pct, 0.0, 1.0)
+	if fw > 1.0:
+		var fill_col := good if pct_int >= 100 else amber
+		ci.draw_rect(Rect2(bar_x, bar_y - 2.0, fw, bar_h + 4.0), Color(fill_col, 0.22), true)
+		ci.draw_rect(Rect2(bar_x, bar_y, fw, bar_h), fill_col, true)
+		ci.draw_rect(Rect2(bar_x + maxf(0.0, fw - 10.0), bar_y, minf(10.0, fw), bar_h), Color(1.0, 0.96, 0.85, 0.85), true)
+
+	# ---- 5 Phase Progress Pills ----
+	var pill_y := bar_y + 18.0
+	var pill_gap := 8.0
+	var n_st := LOADING_STAGES.size()
+	var pill_w := (bar_w - pill_gap * float(n_st - 1)) / float(n_st)
+	for si in range(n_st):
+		var px := bar_x + float(si) * (pill_w + pill_gap)
+		var done := (si < _loading_stage) or _loading_finishing
+		var active := (si == _loading_stage) and not _loading_finishing
+		var bg_c := Color(good, 0.14) if done else (Color(amber, 0.18) if active else Color(0.09, 0.11, 0.13, 0.72))
+		var bd_c := Color(good, 0.55) if done else (Color(amber, 0.85) if active else Color(0.91, 0.89, 0.85, 0.12))
+		var tx_c := good if done else (amber if active else Color(dim, 0.72))
+		ci.draw_rect(Rect2(px, pill_y, pill_w, 22.0), bg_c, true)
+		ci.draw_rect(Rect2(px, pill_y, pill_w, 22.0), bd_c, false, 1.0)
+		var st_name := str(LOADING_STAGES[si])
+		var lbl := ("✓ " + st_name.substr(3)) if done else st_name
+		var lw := _tw(_font_b, lbl, 10)
+		_txt(ci, _font_b, Vector2(px + (pill_w - lw) * 0.5, pill_y + 15.0), lbl, 10, tx_c)
+
+	# Sub-detail & elapsed time row
+	var det_y := pill_y + 42.0
+	if _loading_detail != "":
+		_txt(ci, _font, Vector2(bar_x, det_y), _loading_detail, 12, dim)
+	var elap_txt := "ELAPSED  %.1fs" % now_s
+	_txt(ci, _font, Vector2(bar_x + bar_w - _tw(_font, elap_txt, 12), det_y), elap_txt, 12, dim)
+
+	# Rotating field tip at bottom center
+	var tip_str := "FIELD TIP   ·   " + str(TIPS[_loading_tip_idx % TIPS.size()])
+	var tip_w := _tw(_font, tip_str, 12)
+	var tip_y := minf(h - edge - 44.0, det_y + 46.0)
+	_txt(ci, _font, Vector2(cx - tip_w * 0.5, tip_y), tip_str, 12, Color(dim, 0.88))
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1169,6 +1440,10 @@ func _build_dev_overlay() -> void:
 		["SPAWN RUNNER", "spawn_runner"],
 		["SPAWN BUTCHER", "spawn_butcher"],
 		["SPAWN SIEGE BRUTE", "spawn_siege_brute"],
+		["SPAWN SHIELD TROOPER", "spawn_shield"],
+		["SPAWN HELLHOUND", "spawn_hellhound"],
+		["SPAWN THE RAVAGER", "spawn_ravager"],
+		["SPAWN WARDEN BOSS", "spawn_warden"],
 		["TOGGLE DAYLIGHT [F9]", "toggle_daylight"],
 		["POWER ON + OPEN GATES", "unlock_world"],
 	]
@@ -2233,12 +2508,12 @@ func _build_feedback_overlay() -> void:
 	var card := PanelContainer.new()
 	card.set_anchors_preset(Control.PRESET_CENTER)
 	card.offset_left = -460
-	card.offset_top = -318
+	card.offset_top = -292
 	card.offset_right = 460
-	card.offset_bottom = 318
+	card.offset_bottom = 292
 	card.add_theme_stylebox_override("panel", _make_card_style(Color(0.95, 0.27, 0.21, 0.92)))
 	var vb := VBoxContainer.new()
-	vb.add_theme_constant_override("separation", 8)
+	vb.add_theme_constant_override("separation", 6)
 
 	var head := HBoxContainer.new()
 	head.add_theme_constant_override("separation", 8)
@@ -2264,13 +2539,13 @@ func _build_feedback_overlay() -> void:
 	vb.add_child(_rule())
 
 	var body := Control.new()
-	body.custom_minimum_size = Vector2(880, 440)
+	body.custom_minimum_size = Vector2(880, 392)
 	body.size_flags_vertical = Control.SIZE_EXPAND_FILL
 
 	# ---- NEW REPORT ----
 	var nr := VBoxContainer.new()
 	nr.set_anchors_preset(Control.PRESET_FULL_RECT)
-	nr.add_theme_constant_override("separation", 7)
+	nr.add_theme_constant_override("separation", 6)
 	nr.add_child(_label("CATEGORY", 11, COL_DIM, true))
 	var cats := HBoxContainer.new()
 	cats.add_theme_constant_override("separation", 6)
@@ -2289,7 +2564,7 @@ func _build_feedback_overlay() -> void:
 	nr.add_child(_label("DESCRIPTION", 11, COL_DIM, true))
 	_fb_desc = TextEdit.new()
 	_fb_desc.placeholder_text = "Describe what happened, what felt off, or steps to reproduce..."
-	_fb_desc.custom_minimum_size = Vector2(860, 96)
+	_fb_desc.custom_minimum_size = Vector2(860, 82)
 	_fb_desc.wrap_mode = TextEdit.LINE_WRAPPING_BOUNDARY
 	_fb_desc.add_theme_stylebox_override("normal", _fb_input_style())
 	var foc := _fb_input_style()
@@ -2378,7 +2653,7 @@ func _build_feedback_overlay() -> void:
 	tk.add_child(_fb_db_lbl)
 	var scroll := ScrollContainer.new()
 	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	scroll.custom_minimum_size = Vector2(880, 410)
+	scroll.custom_minimum_size = Vector2(880, 366)
 	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	scroll.follow_focus = false
 	_fb_list = VBoxContainer.new()
@@ -2422,13 +2697,13 @@ func _build_feedback_overlay() -> void:
 
 	card.add_child(vb)
 	feedback_panel.add_child(card)
-	# Confirmation pill just under the card (the in-run toast stack sits underneath the dark backdrop)
+	# Confirmation pill anchored safely near the bottom so it never clips off shorter laptop viewports
 	_fb_flash = PanelContainer.new()
-	_fb_flash.set_anchors_preset(Control.PRESET_CENTER)
-	_fb_flash.offset_left = -380
-	_fb_flash.offset_right = 380
-	_fb_flash.offset_top = 322
-	_fb_flash.offset_bottom = 352
+	_fb_flash.set_anchors_preset(Control.PRESET_BOTTOM_WIDE)
+	_fb_flash.offset_left = 120
+	_fb_flash.offset_right = -120
+	_fb_flash.offset_top = -44
+	_fb_flash.offset_bottom = -12
 	_fb_flash.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_fb_flash_lbl = _label("", 14, COL_GREEN, true)
 	_fb_flash_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
@@ -2599,7 +2874,8 @@ func _fb_ticket_row(t: Dictionary) -> Control:
 	pill.add_theme_color_override("font_color", pc)
 	pill.mouse_filter = Control.MOUSE_FILTER_PASS
 	var tid := str(t.get("id", ""))
-	pill.pressed.connect(func(): emit_signal("feedback_action", "cycle_status", tid))
+	var cur_st := st
+	pill.pressed.connect(func(): emit_signal("feedback_action", "cycle_status", {"id": tid, "status": cur_st}))
 	hb.add_child(pill)
 	var info := VBoxContainer.new()
 	info.mouse_filter = Control.MOUSE_FILTER_PASS

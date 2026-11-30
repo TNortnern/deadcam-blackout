@@ -80,8 +80,7 @@ func _ready() -> void:
 		hud.set_world_texture(render_vp.get_texture())
 		_connect_hud()
 		if hud.loading_overlay:
-			hud.loading_overlay.visible = true
-			hud.set_loading_status("BODYCAM-04 // INITIALIZING WEBGL2 OPTICS...")
+			hud.reset_loading_progress("INITIALIZING WEBGL2 OPTICS...", 0.03, 0, "PREPARING SECTOR FEED")
 		call_deferred("_run_web_async_boot")
 		return
 
@@ -141,7 +140,7 @@ func _ready() -> void:
 		call_deferred("_run_cli_bench")
 	elif not deterministic_mode:
 		if hud.loading_overlay:
-			hud.loading_overlay.visible = true
+			hud.reset_loading_progress("WARMING FORWARD+ OPTICS & GI...", 0.15, 4, "INITIALIZING RENDER PIPELINE")
 		call_deferred("_run_startup_warmup")
 	elif not OS.has_feature("web"):
 		call_deferred("_refresh_probes_all_zones")
@@ -398,7 +397,7 @@ func _on_dev_action(action: String, arg: Variant) -> void:
 			_start_wave(wave + 1)
 			if hud:
 				hud.show_toast("DEV: SKIPPED TO WAVE %02d" % wave)
-		"spawn_zombie", "spawn_bruiser", "spawn_exploder", "spawn_crawler", "spawn_spitter", "spawn_screamer", "spawn_runner", "spawn_butcher", "spawn_siege_brute":
+		"spawn_zombie", "spawn_bruiser", "spawn_exploder", "spawn_crawler", "spawn_spitter", "spawn_screamer", "spawn_runner", "spawn_butcher", "spawn_siege_brute", "spawn_shield", "spawn_hellhound", "spawn_ravager", "spawn_warden":
 			var fwd_s := -player.global_transform.basis.z
 			var req_d := 6.5 if action == "spawn_crawler" else 8.0
 			var spos_s := player.global_position + fwd_s * req_d
@@ -1224,7 +1223,7 @@ func _run_web_async_boot() -> void:
 	render_vp.add_child(world)
 	await world.build_world_web_async(hud)
 
-	hud.set_loading_status("BODYCAM-04 // ALLOCATING VFX POOLS...")
+	hud.set_loading_status("ALLOCATING COMBAT VFX POOLS...", 0.45, 2, "MUZZLE FLASH, FIRE, BLOOD & SHOCK FX")
 	vfx = VFXManager.new()
 	vfx.name = "VFXManager"
 	render_vp.add_child(vfx)
@@ -1236,9 +1235,11 @@ func _run_web_async_boot() -> void:
 	render_vp.add_child(zombies_root)
 	ZombieAI._ensure_audio_loaded()
 	var z_idx := 0
+	var z_total := maxi(ZombieAI.BAKED_PATHS.size(), 1)
 	for v in ZombieAI.BAKED_PATHS.keys():
 		z_idx += 1
-		hud.set_loading_status("BODYCAM-04 // LOADING INFECTED MODELS (%d/%d)..." % [z_idx, ZombieAI.BAKED_PATHS.size()])
+		var z_pct := 0.46 + (float(z_idx) / float(z_total)) * 0.08
+		hud.set_loading_status("LOADING INFECTED ARCHETYPES...", z_pct, 2, "%d / %d HOSTILE MODELS" % [z_idx, z_total])
 		var bp: String = ZombieAI.BAKED_PATHS[v]
 		if not ZombieAI._baked_scene_cache.has(v) and ResourceLoader.exists(bp):
 			ZombieAI._baked_scene_cache[v] = load(bp)
@@ -1298,7 +1299,14 @@ func _run_web_shader_warmup() -> void:
 	var _render_step := func(label: String) -> void:
 		step += 1
 		if hud:
-			hud.set_loading_status("BODYCAM-04 // COMPILING SHADERS (%d/%d): %s" % [step, total_steps, label])
+			# Front-loaded concave curve: early uber-shader compiles take most of wall-clock time, so advance briskly
+			# across 66% -> 99% rather than hovering near low percentages and popping into the game!
+			var frac := clampf(float(step) / float(maxi(total_steps, 1)), 0.0, 1.0)
+			var pct := 0.66 + pow(frac, 0.62) * 0.33
+			var sub := "PIPELINE %d / %d  ·  %s" % [step, total_steps, label]
+			if frac >= 0.85:
+				sub = "FINALIZING SECTOR SHADERS  ·  ALMOST READY (%d/%d)" % [step, total_steps]
+			hud.set_loading_status("WARMING GPU SHADERS: %s" % label, pct, 4, sub)
 		render_vp.render_target_update_mode = SubViewport.UPDATE_ONCE
 
 	# Steps 1-3: Each zombie variant directly in front of camera under flashlight + lobby omni
@@ -1458,8 +1466,8 @@ func _run_web_shader_warmup() -> void:
 	world.update_zone_culling(player.camera)
 	render_vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS
 	await tree.process_frame
-	if hud and hud.loading_overlay:
-		hud.loading_overlay.visible = false
+	if hud:
+		await hud.finish_loading_overlay()
 
 
 const WEB_WARM_FOREST_STEPS := 6
@@ -1554,7 +1562,7 @@ func _run_startup_warmup() -> void:
 		return
 
 	if hud.loading_overlay:
-		hud.loading_overlay.visible = true
+		hud.reset_loading_progress("WARMING FORWARD+ OPTICS & LIGHTING...", 0.18, 4, "GLOBAL ILLUMINATION & REFLECTION PROBES")
 	var tree := get_tree()
 	await tree.process_frame
 
@@ -1565,16 +1573,22 @@ func _run_startup_warmup() -> void:
 			needs_gi_bake = true
 			break
 	if needs_gi_bake:
+		if hud:
+			hud.set_loading_status("BAKING VOXEL GLOBAL ILLUMINATION...", 0.30, 4, "LIGHT BOUNCE VOLUMES")
 		world.bake_voxel_gis(false)
 		await tree.process_frame
 
 	# Capture ReflectionProbes while all zones and courtyard foliage are visible
+	if hud:
+		hud.set_loading_status("CAPTURING SECTOR REFLECTION PROBES...", 0.45, 4, "ASYLUM, FOREST & DEADLINE MALL")
 	world.set_all_zones_visible_for_bake(true)
 	world.refresh_reflection_probes()
 	await tree.process_frame
 	await tree.process_frame
 
 	# Exercise all 3 zombie variants, VFX decals/particles/blood pools, weapons, and all 4 zones!
+	if hud:
+		hud.set_loading_status("WARMING INFECTED & ARSENAL SHADERS...", 0.62, 4, "CHARACTERS & VIEWMODELS")
 	var saved_lock := world.debug_lock_env
 	world.debug_lock_env = true
 	var warm_z: Array[ZombieAI] = []
@@ -1588,6 +1602,8 @@ func _run_startup_warmup() -> void:
 		player._equip_weapon(w_idx, true)
 		await tree.process_frame
 
+	if hud:
+		hud.set_loading_status("WARMING COMBAT VFX & FIRE PIPELINES...", 0.78, 4, "VOLUMETRIC FIRE, SHOCK & ACID FX")
 	if vfx:
 		vfx.run_pipeline_warmup(player.camera.global_position, -player.camera.global_transform.basis.z)
 	if combat:
@@ -1598,7 +1614,11 @@ func _run_startup_warmup() -> void:
 	await tree.process_frame
 	if not warm_z.is_empty() and is_instance_valid(warm_z[2]):
 		warm_z[2].apply_shot([{"zone": "HEAD", "pos": warm_z[2].face_focus_position(), "dir": Vector3.FORWARD, "dmg": 400.0, "dist": 3.0}], 2)
+	var cz_idx := 0
 	for cam_z in [-16.0, -40.0, -54.0, 3.6]:
+		cz_idx += 1
+		if hud:
+			hud.set_loading_status("WARMING SECTOR ZONES...", 0.84 + float(cz_idx) * 0.035, 4, "FINALIZING LIVE FEED")
 		player.global_position = Vector3(-1.2, 0.05, cam_z)
 		world.update_zone_culling(player.camera)
 		await tree.process_frame
@@ -1619,8 +1639,8 @@ func _run_startup_warmup() -> void:
 	world.set_all_zones_visible_for_bake(false)
 	world.update_zone_culling(player.camera)
 	await tree.process_frame
-	if hud.loading_overlay:
-		hud.loading_overlay.visible = false
+	if hud:
+		await hud.finish_loading_overlay()
 
 
 func _refresh_probes_all_zones() -> void:
@@ -1768,6 +1788,7 @@ func _post_player_setup() -> void:
 		feedback.setup(render_vp.get_texture(), hud.post_mat if hud else null)
 		feedback.live_recording_finished.connect(_on_live_recording_finished)
 		feedback.upload_finished.connect(_on_feedback_upload_finished)
+		feedback.server_tickets_loaded.connect(_on_feedback_server_tickets_loaded)
 	_setup_world_audio()
 	ZombieAI.preload_kits()
 	_load_settings()
@@ -2613,6 +2634,8 @@ func _refresh_feedback_ui() -> void:
 	var md := feedback.collect_metadata(self, player)
 	hud.feedback_set_metadata(feedback.metadata_strip(md))
 	hud.feedback_set_tickets(feedback.list_tickets(), feedback.get_db_path())
+	if OS.has_feature("web"):
+		feedback.fetch_server_tickets()
 	var pm := feedback.pending_media
 	if pm.is_empty():
 		hud.feedback_set_media({}, "NO MEDIA ATTACHED", null)
@@ -2699,10 +2722,14 @@ func _on_feedback_action(action: String, arg: Variant) -> void:
 			hud.play_ui("ui_buy")
 			hud.feedback_set_tickets(feedback.list_tickets(), feedback.get_db_path())
 		"cycle_status":
-			var ns := feedback.cycle_ticket_status(str(arg))
+			var cid := str(arg.get("id", "")) if arg is Dictionary else str(arg)
+			var cst := str(arg.get("status", "")) if arg is Dictionary else ""
+			var ns := feedback.cycle_ticket_status(cid, cst)
 			if ns != "":
-				hud.feedback_set_status("%s -> %s" % [str(arg), ns.replace("_", " ").to_upper()], true)
+				hud.feedback_set_status("%s -> %s" % [cid, ns.replace("_", " ").to_upper()], true)
 			hud.feedback_set_tickets(feedback.list_tickets(), feedback.get_db_path())
+			if OS.has_feature("web"):
+				feedback.fetch_server_tickets()
 		"open_media":
 			if not feedback.open_media(str(arg)):
 				hud.feedback_set_status("MEDIA FILE NOT FOUND: %s" % str(arg), false)
@@ -2731,7 +2758,14 @@ func _on_feedback_upload_finished(ticket_id: String, ok: bool, message: String) 
 		hud.feedback_set_status(msg, ok)
 		hud.feedback_flash(msg, ok)
 		hud.feedback_set_tickets(feedback.list_tickets(), feedback.get_db_path())
+		if ok and feedback:
+			feedback.fetch_server_tickets()
 	hud.show_toast(msg, 4.5, ok)
+
+
+func _on_feedback_server_tickets_loaded(tickets: Array) -> void:
+	if hud != null and feedback != null and hud.feedback_panel != null and hud.feedback_panel.visible:
+		hud.feedback_set_tickets(tickets, feedback.get_db_path())
 
 
 func _on_live_recording_finished(res: Dictionary) -> void:
