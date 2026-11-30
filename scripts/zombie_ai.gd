@@ -1179,7 +1179,7 @@ func _ready() -> void:
 			_lunge_speed = 4.8
 			_chest_armor_mult = 1.15
 			_impulse_scale = 1.10
-			_model_scale_val = 1.05
+			_model_scale_val = 1.10 # swollen gut / chest / shoulder humps: reads bulky, still fits doorways
 			kill_points = 120
 		Variant.SPITTER:
 			_is_tactical = false
@@ -1215,16 +1215,16 @@ func _ready() -> void:
 			_special_cd = randf_range(0.4, 1.2)
 		Variant.BUTCHER:
 			_is_tactical = true
-			max_health = 340.0
+			max_health = 420.0 # tankier brawler, still under the Siege Brute's 480 HP + 0.42 boiler armour
 			move_speed = 2.05
 			attack_damage = 30.0
-			poise_max = 185.0
+			poise_max = 220.0
 			_windup_dur = 0.62
 			_strike_dur = 0.20
 			_recover_dur = 0.80
 			_trigger_range = 2.35
 			_lunge_speed = 3.6
-			_chest_armor_mult = 0.85
+			_chest_armor_mult = 0.72 # thick leather apron over heavy muscle (stays > 0.7: no armour-block spark)
 			_impulse_scale = 0.30
 			_model_scale_val = 1.14 * 1.24
 			kill_points = 240
@@ -3341,8 +3341,8 @@ func _tick_status_effects(delta: float) -> void:
 		if _kit_parts.is_empty():
 			_exploder_sac.scale = Vector3.ONE * (pulse + shk * (0.06 + 0.08 * absf(sin(_shock_clock * 21.0))))
 		if _exploder_light and is_instance_valid(_exploder_light):
-			_exploder_light.light_energy = (0.6 + 0.35 * sin(Time.get_ticks_msec() * 0.012)) if not _kit_parts.is_empty() else (1.6 + 0.9 * sin(Time.get_ticks_msec() * 0.012))
-			_exploder_light.light_color = Color(1.0, 0.44, 0.08).lerp(Color(0.62, 0.88, 1.0), 0.65 * shk)
+			_exploder_light.light_energy = (0.50 + 0.22 * sin(Time.get_ticks_msec() * 0.012)) if not _kit_parts.is_empty() else (1.6 + 0.9 * sin(Time.get_ticks_msec() * 0.012))
+			_exploder_light.light_color = Color(1.0, 0.50, 0.12).lerp(Color(0.62, 0.88, 1.0), 0.65 * shk)
 			if shk > 0.01:
 				# Overcharged sac strobing faster and harder as the cumulative charge nears overload
 				var over := clampf(_shock_accum / 2.2, 0.0, 1.0)
@@ -5184,20 +5184,26 @@ static func _tune_kit_material(mat: Material) -> Material:
 	if "bilesac" in nm or "pustulesac" in nm:
 		# Stretched fluid-filled tissue: wet clearcoat, light bleeding through the membrane, a faint inner glow
 		var m := src.duplicate() as BaseMaterial3D
-		m.roughness = minf(m.roughness, 0.30)
+		# Bloater sacs keep their baked wet-mucus roughness map (0.14-0.28); the scalar only caps it
+		m.roughness = minf(m.roughness, 0.30 if "bile" in nm else 0.26)
 		m.clearcoat_enabled = true
 		m.clearcoat = 0.75
 		m.clearcoat_roughness = 0.12
 		m.rim_enabled = true
-		m.rim = 0.35
-		m.rim_tint = 0.7
+		m.rim = 0.35 if "bile" in nm else 0.16
+		m.rim_tint = 0.7 if "bile" in nm else 0.9
 		m.emission_enabled = true
-		m.emission = Color(0.42, 0.50, 0.06) if "bile" in nm else Color(0.95, 0.40, 0.05)
+		m.emission = Color(0.42, 0.50, 0.06) if "bile" in nm else Color(0.95, 0.52, 0.10)
 		# Only a hint of light through the membrane; it should read as wet tissue, not a lamp
-		m.emission_energy_multiplier = 0.07 if "bile" in nm else 0.16
+		m.emission_energy_multiplier = 0.07 if "bile" in nm else 0.09
 		if m.albedo_texture:
 			m.emission_texture = m.albedo_texture
 		out = m
+	elif "bloaterskin" in nm or "bloatergown" in nm or "spitterbelly" in nm:
+		# Dull stretched flesh / sodden cloth: a weak specular lobe so the flashlight never glazes them white
+		var fl := src.duplicate() as BaseMaterial3D
+		fl.metallic_specular = 0.28
+		out = fl
 	elif "riotvisor" in nm:
 		var v := src.duplicate() as BaseMaterial3D
 		v.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
@@ -5267,6 +5273,10 @@ func _setup_variant_identity() -> void:
 						_goitre_base_xf[pn] = [mi.transform, mi.mesh.get_aabb().get_center()]
 		Variant.EXPLODER:
 			if has_kit:
+				# The volatile chest cluster is THE sac (pulse, shock anchor, defuse); fall back to any other sac part
+				for pn in ["Spine2__SacCluster", "Spine1__SacCluster", "RightShoulder__SacCluster"]:
+					if _exploder_sac == null and _kit_parts.has(pn):
+						_exploder_sac = _kit_parts[pn]
 				for pn in _kit_parts.keys():
 					if _exploder_sac == null:
 						_exploder_sac = _kit_parts[pn]
@@ -5274,13 +5284,14 @@ func _setup_variant_identity() -> void:
 				_attach_exploder_visuals()
 			if _exploder_sac != null and not OS.has_feature("web") and _exploder_light == null:
 				var el := OmniLight3D.new()
-				el.light_color = Color(1.0, 0.44, 0.08)
-				el.light_energy = 0.7
-				el.omni_range = 2.4
+				el.light_color = Color(1.0, 0.50, 0.12)
+				el.light_energy = 0.55
+				el.light_specular = 0.25 # warm glow on the wet sacs without white specular blow-outs
+				el.omni_range = 2.6
 				el.shadow_enabled = false
 				el.light_cull_mask = 0xFFFFD
 				el.light_volumetric_fog_energy = 0.0
-				el.position = Vector3(0.0, 1.25, 0.25)
+				el.position = Vector3(0.0, 1.22, 0.38)
 				add_child(el)
 				_exploder_light = el
 
@@ -5736,10 +5747,12 @@ func _start_special(kind: String, dur: float) -> void:
 		"spit":
 			# The wet gurgle -> pressurised hiss starts the instant the charge begins (heard from behind too)
 			_play_tele(_sfx_spit_charge, randf_range(0.97, 1.03), 4.0)
-		"cleave_chop":
-			_play_tele(_sfx_butcher_roar, randf_range(0.95, 1.03), 5.0)
-		"cleave_sweep":
-			_play_tele(_sfx_butcher_roar, randf_range(1.12, 1.20), 2.0)
+		"cleave_chop", "cleave_sweep":
+			# Escalating scrape -> roar charge-up on BOTH cleaver windups. The roar peaks ~0.98 s in, so the shorter
+			# sweep windup starts the clip later to land the peak on the swing (the scrape still reads first).
+			var pitch := randf_range(0.94, 1.05)
+			var skip := maxf(0.0, 0.98 / pitch - dur) * pitch
+			_play_tele(_sfx_butcher_roar, pitch, 6.0, skip)
 		"cleave_chop_hit", "cleave_sweep_hit":
 			if impact_audio and _sfx_butcher_cleave:
 				impact_audio.stream = _sfx_butcher_cleave
@@ -5961,14 +5974,14 @@ func _nav_waypoint(tp: Vector3) -> Variant:
 # Telegraphs and heavy-variant reactions: Spitter charge, Butcher cleaver / knee drop, Siege Brute pound / back tank
 # ---------------------------------------------------------------------------------------------------------------------
 
-func _play_tele(stream: AudioStream, pitch := 1.0, vol_db := 4.0) -> void:
+func _play_tele(stream: AudioStream, pitch := 1.0, vol_db := 4.0, from_pos := 0.0) -> void:
 	var ap := _tele_audio if _tele_audio else growl_player
 	if ap == null or stream == null:
 		return
 	ap.stream = stream
 	ap.pitch_scale = pitch
 	ap.volume_db = vol_db
-	ap.play()
+	ap.play(from_pos)
 
 
 ## Hip-to-ankle length in skeleton units (cached): lets poses drop the pelvis independent of rig scale / import units.

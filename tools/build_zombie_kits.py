@@ -32,21 +32,32 @@ K.SRC_SPECS.update({
                  hsv=(0.5, 1.05, 0.92),
                  veins=dict(scale=9.0, width=0.020, amount=0.45, color=(0.07, 0.015, 0.03), warp=0.22, warp_scale=7.0, break_scale=5.0),
                  prox=dict(tex="src_infected_flesh.jpg", scale=3.5, tint=(0.42, 0.34, 0.36), rough=0.55, lo=0.30, hi=0.85)),
-    "belly": dict(final="SpitterBelly", tex="src_belly_skin.jpg", scale=2.4, offset=(0.50, 0.15, 0.30), rough=(0.66, 0.46), bump=0.55, bump_dist=0.005,
-                  tint=(0.44, 0.385, 0.40),
-                  veins=dict(scale=8.0, width=0.016, amount=0.30, color=(0.10, 0.06, 0.12), warp=0.22, warp_scale=6.0, break_scale=4.0),
-                  grime=dict(scale=5.0, amount=0.28, color=(0.07, 0.045, 0.04), rough=0.7),
+    "belly": dict(final="SpitterBelly", tex="src_belly_skin.jpg", scale=2.4, offset=(0.50, 0.15, 0.30), rough=(0.90, 0.76), bump=4.0, bump_dist=0.006,
+                  hsv=(0.5, 0.70, 0.80), tint=(0.100, 0.096, 0.050),          # dark jaundiced olive, not a pale white blob
+                  veins=dict(scale=8.0, width=0.018, amount=0.50, color=(0.035, 0.030, 0.018), warp=0.22, warp_scale=6.0, break_scale=4.0),
+                  grime=dict(scale=5.0, amount=0.50, color=(0.052, 0.046, 0.022), rough=0.80),
                   prox=dict(color=SKIN_EDGE, rough=0.72, lo=0.25, hi=0.85, breakup=0.45)),
-    # ---- bloater
-    "pustule": dict(final="PustuleSac", tex="src_pustule.jpg", scale=2.0, offset=(0.55, 0.05, 0.0), rough=(0.40, 0.18), bump=0.6, bump_dist=0.006,
-                    hsv=(0.5, 1.08, 0.88),
-                    veins=dict(scale=12.0, width=0.020, amount=0.42, color=(0.12, 0.012, 0.01), warp=0.22, warp_scale=7.0, break_scale=6.0),
-                    grime=dict(scale=7.0, amount=0.30, color=(0.42, 0.08, 0.02), rough=0.3),
-                    prox=dict(tex="src_infected_flesh.jpg", scale=3.5, tint=(0.60, 0.42, 0.40), rough=0.5, lo=0.35, hi=0.9)),
-    "pusflesh": dict(final="PustuleFlesh", tex="src_infected_flesh.jpg", scale=3.2, rough=(0.72, 0.42), bump=0.8, bump_dist=0.008,
-                     tint=(0.50, 0.38, 0.38),
-                     veins=dict(scale=11.0, width=0.03, amount=0.5, color=(0.05, 0.01, 0.03), warp=0.12),
-                     prox=dict(color=SKIN_EDGE, rough=0.75, lo=0.45, hi=0.95, breakup=0.5)),
+    # ---- bloater: livid stretched gut skin, translucent amber gas sacs, raw crimson ulcers, torn gown
+    "bloatskin": dict(final="BloaterSkin", tex="src_belly_skin.jpg", scale=2.2, offset=(0.30, 0.10, 0.20), rough=(0.90, 0.78), lum_range=(0.15, 0.85),
+                      bump=3.0, bump_dist=0.006, hsv=(0.5, 0.85, 0.80), tint=(0.255, 0.225, 0.250),
+                      veins=dict(scale=7.0, width=0.022, amount=0.60, color=(0.035, 0.012, 0.05), warp=0.26, warp_scale=6.0, break_scale=3.5, lift=0.10),
+                      grime=dict(scale=4.0, amount=0.42, color=(0.070, 0.038, 0.052), rough=0.88),
+                      prox=dict(tex="src_infected_flesh.jpg", scale=3.0, hsv=(0.5, 0.85, 0.72), tint=(0.40, 0.30, 0.34), rough=0.74, lo=0.42, hi=0.92, breakup=0.55)),
+    "pustule": dict(final="PustuleSac", tex="src_pustule.jpg", scale=2.0, offset=(0.55, 0.05, 0.0), rough=(0.28, 0.14), bump=1.4, bump_dist=0.005,
+                    hsv=(0.522, 0.95, 0.52), tint=(0.92, 0.70, 0.34),
+                    veins=dict(scale=12.0, width=0.027, amount=0.78, color=(0.075, 0.006, 0.010), warp=0.26, warp_scale=7.0, break_scale=5.0, lift=0.4),
+                    grime=dict(scale=7.0, amount=0.50, color=(0.15, 0.045, 0.012), rough=0.22),
+                    prox=dict(tex="src_infected_flesh.jpg", scale=3.5, hsv=(0.5, 1.0, 0.70), tint=(0.40, 0.14, 0.12), rough=0.34, lo=0.30, hi=0.88, breakup=0.40)),
+    "ulcer": dict(final="PustuleFlesh", tex="src_infected_flesh.jpg", scale=3.2, rough=(0.52, 0.24), bump=1.8, bump_dist=0.007,
+                  hsv=(0.5, 1.15, 0.78), tint=(0.58, 0.11, 0.09),
+                  veins=dict(scale=11.0, width=0.03, amount=0.55, color=(0.04, 0.006, 0.012), warp=0.12),
+                  blood=dict(amount=0.65, lo=0.50, scale=12.0, rough=0.28, color=(0.05, 0.006, 0.004)),
+                  prox=dict(color=(0.085, 0.060, 0.072), rough=0.84, lo=0.30, hi=0.95, breakup=0.45)),
+    "gown": dict(final="BloaterGown", tex="src_canvas.jpg", scale=7.0, rough=(0.97, 0.86), bump=0.9, bump_dist=0.004,
+                 hsv=(0.5, 0.35, 0.86), tint=(0.50, 0.49, 0.46),
+                 blood=dict(amount=0.80, lo=0.53, scale=6.0, rough=0.55, color=(0.050, 0.006, 0.004)),
+                 grime=dict(amount=0.68, color=(0.12, 0.095, 0.065), scale=4.0, rough=0.95),
+                 prox=dict(color=(0.085, 0.020, 0.012), rough=0.62, lo=0.30, hi=0.90, breakup=0.55)),
 })
 
 
@@ -145,118 +156,588 @@ def kit_spitter(body):
 
 
 # =========================================================================== BLOATER (patient)
+# A distended, gas-swollen patient: the gut and chest are height fields grown out of the body surface (smoothed so the
+# ribs / abs don't print through), pustules sit in ulcer craters carved into those swellings, and the hospital gown is
+# a separate thin layer stretched over the swelling and torn open down the front / across the back.
+Y_UP = V((0.0, 1.0, 0.0))
+
+
+def _blur(a, it, wrap=False):
+    import numpy as np
+    a = a.copy()
+    for _ in range(it):
+        if wrap:
+            l_, r_ = np.roll(a, 1, axis=1), np.roll(a, -1, axis=1)
+        else:
+            l_ = np.concatenate([a[:, :1], a[:, :-1]], 1)
+            r_ = np.concatenate([a[:, 1:], a[:, -1:]], 1)
+        u_ = np.concatenate([a[:1], a[:-1]], 0)
+        d_ = np.concatenate([a[1:], a[-1:]], 0)
+        a = (a * 2.0 + l_ + r_ + u_ + d_) / 6.0
+    return a
+
+
+class Patch:
+    """Height field over the body on a (u, v) grid: vertex = base + dir * h - Y * sag.
+    `metric` converts parameter steps to metres (u, v) for crater / sac spacing."""
+
+    def __init__(self, us, vs, base, dirs, closed=False, metric=(1.0, 1.0)):
+        self.us, self.vs, self.closed, self.metric = us, vs, closed, metric
+        self.base, self.dirs = base, dirs              # [j][i] Vectors
+        self.nu, self.nv = len(us), len(vs)
+
+    def set_height(self, hfn, sagfn=None):
+        self.H = [[hfn(u, v) for u in self.us] for v in self.vs]
+        self.S = [[(sagfn(u, v, self.H[j][i]) if sagfn else 0.0) for i, u in enumerate(self.us)] for j, v in enumerate(self.vs)]
+
+    def vert(self, i, j, extra=0.0):
+        return self.base[j][i] + self.dirs[j][i] * (self.H[j][i] + extra) - Y_UP * self.S[j][i]
+
+    def _idx(self, u, v):
+        fu = (u - self.us[0]) / (self.us[-1] - self.us[0]) * (self.nu - 1)
+        fv = (v - self.vs[0]) / (self.vs[-1] - self.vs[0]) * (self.nv - 1)
+        return fu, fv
+
+    def at(self, u, v, extra=0.0):
+        fu, fv = self._idx(u, v)
+        i0 = min(max(int(math.floor(fu)), 0), self.nu - 2)
+        j0 = min(max(int(math.floor(fv)), 0), self.nv - 2)
+        a, b = min(max(fu - i0, 0.0), 1.0), min(max(fv - j0, 0.0), 1.0)
+        p00, p10 = self.vert(i0, j0, extra), self.vert(i0 + 1, j0, extra)
+        p01, p11 = self.vert(i0, j0 + 1, extra), self.vert(i0 + 1, j0 + 1, extra)
+        return (p00 * (1 - a) + p10 * a) * (1 - b) + (p01 * (1 - a) + p11 * a) * b
+
+    def h_at(self, u, v):
+        fu, fv = self._idx(u, v)
+        i0 = min(max(int(math.floor(fu)), 0), self.nu - 2)
+        j0 = min(max(int(math.floor(fv)), 0), self.nv - 2)
+        a, b = min(max(fu - i0, 0.0), 1.0), min(max(fv - j0, 0.0), 1.0)
+        H = self.H
+        return (H[j0][i0] * (1 - a) + H[j0][i0 + 1] * a) * (1 - b) + (H[j0 + 1][i0] * (1 - a) + H[j0 + 1][i0 + 1] * a) * b
+
+    def frame(self, u, v):
+        du = (self.us[-1] - self.us[0]) / (self.nu - 1)
+        dv = (self.vs[-1] - self.vs[0]) / (self.nv - 1)
+        p = self.at(u, v)
+        tu = self.at(u + du, v) - self.at(u - du, v)
+        tv = self.at(u, v + dv) - self.at(u, v - dv)
+        n = tu.cross(tv).normalized()
+        fu, fv = self._idx(u, v)
+        ref = self.dirs[min(max(int(round(fv)), 0), self.nv - 1)][min(max(int(round(fu)), 0), self.nu - 1)]
+        if n.dot(ref) < 0.0:
+            n = -n
+        return p, n
+
+    def inside(self, u, v, margin=0.08):
+        fu, fv = self._idx(u, v)
+        mu, mv = margin * (self.nu - 1), margin * (self.nv - 1)
+        return (self.closed or mu <= fu <= self.nu - 1 - mu) and mv <= fv <= self.nv - 1 - mv
+
+    def mesh(self, name, mat, extra=None, mask=None):
+        """Grid mesh; with `mask(u, v)` (> 0 keeps) the boundary is snapped onto the mask's zero line."""
+        nu, nv = self.nu, self.nv
+        ex = [[(extra(u, v) if extra else 0.0) for u in self.us] for v in self.vs]
+        P = [[self.vert(i, j, ex[j][i]) for i in range(nu)] for j in range(nv)]
+        cols = nu if self.closed else nu - 1
+        if mask is None:
+            keep = [[True] * cols for _ in range(nv - 1)]
+        else:
+            M = [[mask(u, v) for u in self.us] for v in self.vs]
+            keep = [[all(M[jj][ii % nu] > 0.0 for ii, jj in ((i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1))) for i in range(cols)] for j in range(nv - 1)]
+            used = [[False] * nu for _ in range(nv)]
+            for j in range(nv - 1):
+                for i in range(cols):
+                    if keep[j][i]:
+                        for ii, jj in ((i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)):
+                            used[jj][ii % nu] = True
+            moved = {}
+            for j in range(nv):
+                for i in range(nu):
+                    if not used[j][i]:
+                        continue
+                    acc, n = V((0, 0, 0)), 0
+                    for di, dj in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                        ii, jj = i + di, j + dj
+                        if self.closed:
+                            ii %= nu
+                        if not (0 <= ii < nu and 0 <= jj < nv) or M[jj][ii] > 0.0:
+                            continue
+                        t = M[j][i] / (M[j][i] - M[jj][ii])
+                        acc += (P[jj][ii] - P[j][i]) * min(t, 0.92)
+                        n += 1
+                    if n:
+                        moved[(i, j)] = P[j][i] + acc / n
+            for (i, j), p in moved.items():
+                P[j][i] = p
+        verts, faces, index = [], [], {}
+        for j in range(nv - 1):
+            for i in range(cols):
+                if not keep[j][i]:
+                    continue
+                q = []
+                for ii, jj in ((i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)):
+                    ii %= nu
+                    if (ii, jj) not in index:
+                        index[(ii, jj)] = len(verts)
+                        verts.append(P[jj][ii])
+                    q.append(index[(ii, jj)])
+                faces.append(tuple(q))
+        ob = K.new_obj(name, verts, faces, mat)
+        return ob
+
+
+def _torso_patch(body, phis, rows, closed, y_range):
+    """Horizontal-ray height field round the torso.  rows: v in [0, 1]; y_range(phi) -> (y0, y1)."""
+    import numpy as np
+    nu, nv = len(phis), len(rows)
+    R = np.zeros((nv, nu))
+    Ys = np.zeros((nv, nu))
+    for j, v in enumerate(rows):
+        for i, ph in enumerate(phis):
+            y0, y1 = y_range(ph)
+            y = lerp(y0, y1, v)
+            d = V((math.sin(ph), 0.0, math.cos(ph)))
+            c = V((0.005, y, lerp(0.045, -0.035, smoothstep(1.30, 1.80, y))))
+            o = c + d * 0.45
+            hit = None
+            for _k in range(5):                    # skip the T-posed upper arm: only the torso wall counts
+                hit = body.ray(o, -d, 0.6)
+                if hit is None or not (abs(hit.x) > 0.262 and hit.y > 1.66):
+                    break
+                o = hit - d * 0.002
+            if hit is None:
+                hit = body.near(c + d * 0.2)[0]
+            R[j, i] = (V((hit.x, 0.0, hit.z)) - V((c.x, 0.0, c.z))).dot(d)
+            Ys[j, i] = y
+    # reject single-ray outliers (arm / armpit grazes) against a median along the row before smoothing
+    k = 4
+    stack = [np.roll(R, s, axis=1) if closed else np.pad(R, ((0, 0), (k, k)), mode='edge')[:, k + s:k + s + nu] for s in range(-k, k + 1)]
+    med = np.median(np.stack(stack, 0), axis=0)
+    R = np.where(np.abs(R - med) > 0.018, med, R)
+    Rs = _blur(R, 10, wrap=closed)
+    Rs = np.maximum(Rs, R - 0.004)                 # smoothed, but never sunk more than 4 mm into the body
+    base, dirs = [], []
+    for j in range(nv):
+        brow, drow = [], []
+        for i, ph in enumerate(phis):
+            d = V((math.sin(ph), 0.0, math.cos(ph)))
+            y = Ys[j, i]
+            c = V((0.005, y, lerp(0.045, -0.035, smoothstep(1.30, 1.80, y))))
+            brow.append(c + d * Rs[j, i])
+            drow.append(d)
+        base.append(brow)
+        dirs.append(drow)
+    pt = Patch(phis, rows, base, dirs, closed=closed, metric=(0.21, 1.0))
+    pt.y_of = lambda ph, v: lerp(y_range(ph)[0], y_range(ph)[1], v)
+    return pt
+
+
+def _top_patch(body, xs, zs, y_start=1.975):
+    """Downward-ray height field over the tops of the shoulders (u = x, v = z)."""
+    import numpy as np
+    nu, nv = len(xs), len(zs)
+    Hy = np.zeros((nv, nu))
+    for j, z in enumerate(zs):
+        for i, x in enumerate(xs):
+            hit = body.ray(V((x, y_start, z)), (0, -1, 0), 0.5)
+            Hy[j, i] = hit.y if hit is not None else 1.80
+    Hs = np.maximum(_blur(Hy, 6), Hy - 0.003)
+    base, dirs = [], []
+    for j, z in enumerate(zs):
+        brow, drow = [], []
+        for i, x in enumerate(xs):
+            out = V((x - 0.005, 0.0, z + 0.03))
+            out = out.normalized() if out.length > 1e-6 else V((1, 0, 0))
+            brow.append(V((x, Hs[j, i], z)))
+            drow.append((Y_UP * 0.88 + out * 0.40).normalized())
+        base.append(brow)
+        dirs.append(drow)
+    return Patch(xs, zs, base, dirs, closed=False, metric=(1.0, 1.0))
+
+
+def _crater(sacs, metric, u, v):
+    """Ulcer crater carved round each sac base: pit under the sac plus a raised, inflamed lip."""
+    h = 0.0
+    for s in sacs:
+        d = math.hypot((u - s["u"]) * metric[0], (v - s["v"]) * metric[1])
+        r = s["r"]
+        h += -0.45 * r * math.exp(-(d / (0.92 * r)) ** 2) + 0.17 * r * math.exp(-((d - 1.28 * r) / (0.36 * r)) ** 2)
+    return h
+
+
+def _plan_sacs(majors, n_sat, patch, rnd, lo=0.015, hi=0.030, keep=None):
+    """majors: (u, v, r).  Satellites crowd round them in parameter space (metres via patch.metric)."""
+    mu, mv = patch.metric
+    sacs = [dict(u=u, v=v, r=r) for (u, v, r) in majors]
+    tries = 0
+    while len(sacs) < len(majors) + n_sat and tries < 600:
+        tries += 1
+        m = sacs[rnd.randrange(len(majors))]
+        r = rnd.uniform(lo, hi)
+        a = rnd.uniform(0, 2 * math.pi)
+        dist = (m["r"] + r) * rnd.uniform(1.02, 1.30)
+        u, v = m["u"] + math.cos(a) * dist / mu, m["v"] + math.sin(a) * dist / mv
+        if not patch.inside(u, v, 0.10) or (keep and not keep(u, v)):
+            continue
+        if any(math.hypot((u - o["u"]) * mu, (v - o["v"]) * mv) < (o["r"] + r) * 0.95 for o in sacs):
+            continue
+        sacs.append(dict(u=u, v=v, r=r))
+    return sacs
+
+
+def _set_attr_kd(ob, pts, vals, name="prox"):
+    from mathutils.kdtree import KDTree
+    kd = KDTree(len(pts))
+    for k, p in enumerate(pts):
+        kd.insert(p, k)
+    kd.balance()
+    me = ob.data
+    attr = me.color_attributes.get(name) or me.color_attributes.new(name, 'FLOAT_COLOR', 'POINT')
+    out = []
+    for vtx in me.vertices:
+        _co, k, _d = kd.find(vtx.co)
+        p = float(vals[k])
+        out += [p, p, p, 1.0]
+    attr.data.foreach_set("color", out)
+
+
+def _grid_samples(patch, fn, extra=None):
+    pts, vals = [], []
+    for j, v in enumerate(patch.vs):
+        for i, u in enumerate(patch.us):
+            pts.append(patch.vert(i, j, extra(u, v) if extra else 0.0))
+            vals.append(fn(u, v))
+    return pts, vals
+
+
+def _decimate(ob, tris):
+    n = K.tri_count(ob)
+    if n > tris:
+        K.mod(ob, 'DECIMATE', ratio=tris / n)
+
+
+def _orient(ob, patch):
+    """Point every face the way the patch grows (vote against the nearest grid direction)."""
+    from mathutils.kdtree import KDTree
+    kd = KDTree(patch.nu * patch.nv)
+    for j in range(patch.nv):
+        for i in range(patch.nu):
+            kd.insert(patch.base[j][i], j * patch.nu + i)
+    kd.balance()
+    me = ob.data
+    s = 0.0
+    for poly in me.polygons:
+        _co, k, _d = kd.find(poly.center)
+        s += poly.normal.dot(patch.dirs[k // patch.nu][k % patch.nu]) * poly.area
+    if s < 0.0:
+        bm = bmesh.new()
+        bm.from_mesh(me)
+        bmesh.ops.reverse_faces(bm, faces=bm.faces[:])
+        bm.to_mesh(me)
+        bm.free()
+        me.update()
+
+
+def _swelling(patch, name, tris, bruise, body):
+    """Skin shell of a patch (normals out, prox = bruising mask for the infected-flesh layer)."""
+    ob = patch.mesh(name, "bloatskin")
+    K.fix_normals(ob)
+    _orient(ob, patch)
+    K.cull_inside(ob, body, 0.0025)
+    _decimate(ob, tris)
+    K.shade(ob)
+    pts, vals = _grid_samples(patch, bruise)
+    _set_attr_kd(ob, pts, vals)
+    return ob
+
+
+def _gown(patch, name, mask, tris, lift=0.0035, gap=0.0024, soak=0.045):
+    """Hospital gown stretched over the swelling, torn open where mask(u, v) <= 0 (the tear curls up a few mm).
+    Its outer edge follows the swelling's footprint and tucks flat into the body's own gown."""
+    def extra(u, v):
+        m = mask(u, v)
+        h = patch.h_at(u, v)
+        return gap * smoothstep(-0.0025, 0.004, h) - 0.005 * (1.0 - smoothstep(0.0, 0.007, h)) + lift * math.exp(-max(m, 0.0) / 0.035)
+
+    def keep(u, v):
+        p = patch.at(u, v)
+        outer = (patch.h_at(u, v) + 0.0030) * 4.0 + 0.0025 * noise.noise(p * 38.0 + V((2.0, 7.0, 1.0)))
+        return min(mask(u, v), outer)
+    ob = patch.mesh(name, "gown", extra=extra, mask=keep)
+    K.fix_normals(ob)
+    _orient(ob, patch)
+    _decimate(ob, tris)
+    K.mod(ob, 'SOLIDIFY', thickness=0.0017, offset=1.0, use_even_offset=True, use_rim=True)
+    K.shade(ob, 55)
+    pts, vals = _grid_samples(patch, lambda u, v: math.exp(-max(mask(u, v), 0.0) / soak), extra)
+    _set_attr_kd(ob, pts, vals)
+    return ob
+
+
+def _sac_cluster(patch, sacs, node, field, tris_sac, tris_base, seed, rnd):
+    """Translucent gas sacs seated in the patch's ulcer craters + a raw crimson ulcer ring round every base."""
+    placed = []
+    for s in sacs:
+        p, n = patch.frame(s["u"], s["v"])
+        placed.append(dict(p=p, n=n, r=s["r"], c=p + n * (s["r"] * rnd.uniform(-0.18, 0.0))))
+    blobs = []
+    r2 = random.Random(seed)
+    for s in placed:
+        n = s["n"]
+        t1 = n.orthogonal().normalized()
+        blobs.append(dict(c=s["c"], r=s["r"], frame=(t1, n.cross(t1), n),
+                          scale=(r2.uniform(0.92, 1.10), r2.uniform(0.88, 1.04), r2.uniform(0.72, 0.90)),
+                          lump=0.13 if s["r"] > 0.03 else 0.09, freq=4.2))
+    sac_ob = K.blob_union(node + "_sacs", blobs, "pustule", voxel=0.0030, smooth=2, tris=int(tris_sac * 1.6), seed=seed)
+    K.cull_inside(sac_ob, field, 0.008)
+    _decimate(sac_ob, tris_sac)
+    K.shade(sac_ob)
+    K.set_prox(sac_ob, field, -0.004, 0.020, power=1.4)
+    rings = []
+    for s in placed:
+        n = s["n"]
+        t1 = n.orthogonal().normalized()
+        rings.append(dict(c=s["p"] - n * 0.003, r=s["r"] * 1.55 + 0.010, frame=(t1, n.cross(t1), n), scale=(1.0, 1.0, 0.24), lump=0.20, freq=8.0))
+    for i, a in enumerate(placed):                       # raw tissue webbing between crowded neighbours
+        for b in placed[i + 1:]:
+            dd = (a["p"] - b["p"]).length
+            if dd < (a["r"] + b["r"]) * 1.55:
+                n = (a["n"] + b["n"]).normalized()
+                t1 = n.orthogonal().normalized()
+                rings.append(dict(c=(a["p"] + b["p"]) * 0.5 - n * 0.003, r=dd * 0.50, frame=(t1, n.cross(t1), n), scale=(1.0, 1.0, 0.20), lump=0.2, freq=8.0))
+    base_ob = K.blob_union(node + "_ulcer", rings, "ulcer", voxel=0.0034, smooth=3, tris=int(tris_base * 1.6), seed=seed + 100)
+    K.cull_inside(base_ob, field, 0.004)
+    _decimate(base_ob, tris_base)
+    for vtx in base_ob.data.vertices:                    # lay the ulcer down on the swelling: no lips curling off
+        loc, _nrm, _i, _d = field.bvh.find_nearest(vtx.co)
+        sd = field.sdist(vtx.co)
+        if loc is not None and sd > 0.0:
+            vtx.co = loc + (vtx.co - loc).normalized() * (0.0065 * (1.0 - math.exp(-sd / 0.0065)))
+    base_ob.data.update()
+    K.shade(base_ob)
+    pts = [s["p"] for s in placed]
+    me = base_ob.data
+    attr = me.color_attributes.new("prox", 'FLOAT_COLOR', 'POINT')
+    vals = []
+    for vtx in me.vertices:                              # 0 = raw crater core, 1 = outer rim fading into the skin
+        k = min(((vtx.co - s["p"]).length / (s["r"] * 1.55 + 0.010)) for s in placed)
+        p = smoothstep(0.55, 1.0, k)
+        vals += [p, p, p, 1.0]
+    attr.data.foreach_set("color", vals)
+    return K.join([sac_ob, base_ob], node), placed
+
+
+def _cysts(body, specs, node, seed, tris_flesh, tris_heads):
+    """Swollen boils pushed out of the skin (flared roots laid on the body) with pus heads."""
+    flesh, heads = [], []
+    r2 = random.Random(seed)
+    for (p0, r, k_head) in specs:
+        loc, nrm, _d = body.near(V(p0))
+        n = nrm.normalized()
+        t1 = n.orthogonal().normalized()
+        fr = (t1, n.cross(t1), n)
+        flesh.append(dict(c=loc + n * (0.05 * r), r=r, frame=fr, scale=(r2.uniform(0.92, 1.08), r2.uniform(0.92, 1.08), 0.92), lump=0.12, freq=4.5))
+        flesh.append(dict(c=loc - n * (0.10 * r), r=r * 1.30, frame=fr, scale=(1.0, 1.0, 0.42), lump=0.14, freq=6.0))
+        if k_head > 0.0:
+            heads.append(dict(c=loc + n * (r * 0.78), r=r * k_head, frame=fr, scale=(1.0, 1.0, 0.85), lump=0.07, freq=5.0))
+    f_ob = K.blob_union(node + "_flesh", flesh, "bloatskin", voxel=0.0024, smooth=3, tris=int(tris_flesh * 1.6), seed=seed)
+    K.cull_inside(f_ob, body, 0.004)
+    _decimate(f_ob, tris_flesh)
+    K.shade(f_ob)
+    K.set_prox(f_ob, body, 0.0, 0.014)
+    obs = [f_ob]
+    if heads:
+        field = K.MeshField(f_ob)
+        h_ob = K.blob_union(node + "_heads", heads, "pustule", voxel=0.0018, smooth=2, tris=int(tris_heads * 1.6), seed=seed + 7)
+        K.cull_inside(h_ob, field, 0.003)
+        _decimate(h_ob, tris_heads)
+        K.shade(h_ob)
+        K.set_prox(h_ob, field, -0.002, 0.008, power=1.3)
+        obs.append(h_ob)
+    return K.join(obs, node)
+
+
+def _n(x, y, z, s=1.0, off=(0.0, 0.0, 0.0)):
+    return noise.noise(V((x * s + off[0], y * s + off[1], z * s + off[2])))
+
+
 def kit_bloater(body):
     rnd = random.Random(41)
-    # (approx position near the skin, sac radius, how far the centre sits out: fraction of r)
-    spine2_major = [
-        (V((-0.025, 1.655, 0.140)), 0.104, 0.52),   # the big one on the sternum
-        (V((-0.105, 1.760, 0.100)), 0.066, 0.50),
-        (V((-0.155, 1.690, 0.110)), 0.054, 0.55),
-        (V((-0.065, 1.805, 0.070)), 0.044, 0.50),
-        (V((0.055, 1.745, 0.105)), 0.048, 0.45),
-        (V((-0.125, 1.590, 0.135)), 0.050, 0.50),
-        (V((0.045, 1.580, 0.150)), 0.038, 0.45),
-        (V((-0.100, 1.760, -0.200)), 0.076, 0.50),   # upper back
-        (V((0.000, 1.805, -0.185)), 0.058, 0.50),
-        (V((-0.165, 1.685, -0.190)), 0.056, 0.55),
-        (V((-0.040, 1.675, -0.190)), 0.066, 0.50),
-        (V((0.085, 1.735, -0.200)), 0.048, 0.45),
-        (V((-0.095, 1.595, -0.165)), 0.044, 0.50),
-        (V((0.055, 1.630, -0.165)), 0.038, 0.45),
-    ]
-    shoulder_major = [
-        (V((-0.130, 1.890, -0.040)), 0.062, 0.55),
-        (V((-0.195, 1.885, -0.075)), 0.054, 0.55),
-        (V((-0.105, 1.875, -0.115)), 0.047, 0.50),
-        (V((-0.170, 1.865, 0.005)), 0.041, 0.50),
-        (V((-0.222, 1.872, -0.020)), 0.034, 0.50),
-        (V((-0.150, 1.860, -0.135)), 0.036, 0.50),
-    ]
-
-    def place(lst):
-        out = []
-        for (p, r, k) in lst:
-            loc, nrm, _d = body.near(p)
-            n = (p - loc).normalized() if (p - loc).length > 0.004 and (p - loc).dot(nrm) > 0 else nrm.normalized()
-            out.append(dict(p=loc, n=n, r=r, c=loc + n * (r * k)))
-        return out
-
-    def satellites(majors, count, lo=0.017, hi=0.032):
-        sats = []
-        tries = 0
-        while len(sats) < count and tries < 400:
-            tries += 1
-            m = rnd.choice(majors)
-            r = rnd.uniform(lo, hi)
-            t = m["n"].orthogonal().normalized()
-            t.rotate(Matrix.Rotation(rnd.uniform(0, 2 * math.pi), 3, m["n"]))
-            q = m["c"] + t * (m["r"] + r) * rnd.uniform(0.78, 0.98)
-            loc, nrm, _d = body.near(q)
-            if loc.y > 1.905 or loc.x < -0.245 or loc.x > 0.12 or loc.y < 1.52:
-                continue
-            c = loc + nrm.normalized() * (r * rnd.uniform(0.35, 0.6))
-            if any((c - o["c"]).length < (o["r"] + r) * 0.62 for o in majors + sats):
-                continue
-            sats.append(dict(p=loc, n=nrm.normalized(), r=r, c=c))
-        return sats
-
-    def blobs_for(sacs, seed):
-        r2 = random.Random(seed)
-        out = []
-        for s in sacs:
-            n = s["n"]
-            t1 = n.orthogonal().normalized()
-            t2 = n.cross(t1)
-            out.append(dict(c=s["c"], r=s["r"], frame=(t1, t2, n),
-                            scale=(r2.uniform(0.92, 1.08), r2.uniform(0.92, 1.08), r2.uniform(0.9, 1.12)),
-                            lump=0.07 if s["r"] > 0.04 else 0.05, freq=5.0))
-        return out
-
-    def base_blobs(sacs):
-        out = []
-        for s in sacs:
-            n = s["n"]
-            t1 = n.orthogonal().normalized()
-            t2 = n.cross(t1)
-            out.append(dict(c=s["p"] - n * 0.004, r=s["r"] * 1.30 + 0.014, frame=(t1, t2, n), scale=(1.0, 1.0, 0.24), lump=0.16, freq=7.0))
-        for i, a in enumerate(sacs):                      # webbing between neighbours
-            for b in sacs[i + 1:]:
-                dd = (a["p"] - b["p"]).length
-                if dd < (a["r"] + b["r"]) * 1.9:
-                    mid = (a["p"] + b["p"]) * 0.5
-                    loc, nrm, _d = body.near(mid)
-                    n = nrm.normalized()
-                    t1 = n.orthogonal().normalized()
-                    out.append(dict(c=loc - n * 0.004, r=dd * 0.55, frame=(t1, n.cross(t1), n), scale=(1.0, 1.0, 0.22), lump=0.18, freq=8.0))
-        return out
-
     parts = []
-    for node, majors_raw, nsat, tris_sac, tris_base, seed in (
-            ("Spine2__SacCluster", spine2_major, 18, 11800, 4400, 5),
-            ("RightShoulder__SacCluster", shoulder_major, 7, 4600, 1800, 9)):
-        majors = place(majors_raw)
-        sacs = majors + satellites(majors, nsat)
-        sac_ob = K.blob_union(node + "_sacs", blobs_for(sacs, seed), "pustule", voxel=0.0032, smooth=2, tris=int(tris_sac * 1.5), seed=seed)
-        K.cull_inside(sac_ob, body, 0.010)
-        n = K.tri_count(sac_ob)
-        if n > tris_sac:
-            K.mod(sac_ob, 'DECIMATE', ratio=tris_sac / n)
-        K.shade(sac_ob)
-        K.set_prox(sac_ob, body, 0.001, 0.022)
-        base_ob = K.blob_union(node + "_base", base_blobs(sacs), "pusflesh", voxel=0.0038, smooth=3, tris=int(tris_base * 1.6), seed=seed + 100)
-        K.cull_inside(base_ob, body, 0.005)
-        n = K.tri_count(base_ob)
-        if n > tris_base:
-            K.mod(base_ob, 'DECIMATE', ratio=tris_base / n)
-        for vtx in base_ob.data.vertices:                 # lay the flesh down on the skin: no lips curling off the body
-            loc, _nrm, _d = body.near(vtx.co)
-            sd = body.sdist(vtx.co)
-            if sd > 0.0:
-                vtx.co = loc + (vtx.co - loc).normalized() * (0.014 * (1.0 - math.exp(-sd / 0.014)))
-        base_ob.data.update()
-        K.shade(base_ob)
-        K.set_prox(base_ob, body, 0.003, 0.011)
-        parts.append((node, K.join([sac_ob, base_ob], node)))
+    gauss = lambda d, w: math.exp(-(d / w) ** 2)
+    wrap = lambda a: math.atan2(math.sin(a), math.cos(a))
+
+    # ------------------------------------------------------------------ Spine1: distended necrotic gut
+    PH_G = 2.15
+    gut_y = lambda ph: (1.262, lerp(1.705, 1.575, smoothstep(0.85, 1.55, abs(ph))))   # low on the flanks: clear of the lats
+    gut = _torso_patch(body, K.linspace(-PH_G, PH_G, 120), K.linspace(0.0, 1.0, 66), False, gut_y)
+    gut_major = [(0.78, 0.30, 0.040), (1.02, 0.44, 0.032), (0.60, 0.16, 0.026), (-0.42, 0.21, 0.030), (0.30, 0.52, 0.022)]
+    gut_sacs = _plan_sacs(gut_major, 9, gut, rnd, 0.012, 0.024, keep=lambda u, v: abs(u) < 1.35 and 0.08 < v < 0.66)
+
+    def gut_h(ph, v):
+        y = gut.y_of(ph, v)
+        a = abs(ph)
+        f_ph = 0.84 * gauss(ph - 0.04, 1.10) + 0.16 * gauss(ph, 1.95)
+        up = smoothstep(1.262, 1.40, y) ** 0.75
+        down = (1.0 - smoothstep(1.42, gut_y(ph)[1], y)) ** 1.15
+        h = 0.138 * f_ph * up * down
+        h += 0.026 * gauss(ph - 0.92, 0.42) * gauss(y - 1.37, 0.06)          # sagging left flank lobe
+        h += 0.016 * gauss(ph + 0.62, 0.36) * gauss(y - 1.50, 0.05)          # right upper lobe
+        h *= 1.0 - 0.17 * gauss(y - 1.552, 0.024) * smoothstep(1.4, 0.4, a)   # fold where the chest mass sits on the gut
+        lump = 1.0 + 0.085 * _n(math.sin(ph) * 0.25, y, math.cos(ph) * 0.25, 7.0, (3.1, 1.7, 7.3)) \
+            + 0.035 * _n(math.sin(ph) * 0.25, y, math.cos(ph) * 0.25, 19.0, (9.0, 2.0, 4.0))
+        h *= lump
+        dn = math.hypot((ph - 0.05) * 0.21, y - 1.405)
+        h += -0.017 * gauss(dn, 0.015) + 0.005 * gauss(dn - 0.022, 0.008)  # stretched, everted navel
+        wn = 0.05 * _n(math.sin(ph) * 0.25, y, math.cos(ph) * 0.25, 11.0, (6.0, 3.0, 9.0))
+        y_top = gut_y(ph)[1]
+        win = smoothstep(PH_G, PH_G - 0.45, a + wn * 4.0) * smoothstep(1.262, 1.29, y + wn * 0.3) * smoothstep(y_top, y_top - 0.05, y - wn * 0.5)
+        h = h * win - 0.009 * (1.0 - win)
+        return h + _crater(gut_sacs, gut.metric, ph, v) * smoothstep(0.004, 0.03, h)
+
+    gut.set_height(gut_h, lambda ph, v, h: 0.26 * max(h, 0.0) * (1.0 - smoothstep(1.34, 1.56, gut.y_of(ph, v))))
+
+    def gut_open(ph, v):                                  # > 0 where the gown still covers
+        y = gut.y_of(ph, v)
+        w = K.catmull_f([0.50, 0.78, 0.93, 0.82, 0.68, 0.62], smoothstep(1.262, 1.705, y))
+        rag = 0.10 * _n(ph * 0.4, y * 9.0, 0.0, 1.0, (4.4, 0.0, 2.2)) + 0.05 * _n(ph * 1.5, y * 31.0, 1.0, 1.0, (1.0, 7.0, 0.0))
+        rag += 0.10 * max(0.0, _n(0.0, y * 22.0, 5.0 + (ph > 0) * 3.0)) ** 2 * 3.0    # torn tongues
+        return (abs(ph - 0.05) - w - rag) * 0.21
+
+    def gut_bruise(ph, v):
+        y = gut.y_of(ph, v)
+        b = 0.45 + 0.55 * _n(math.sin(ph) * 0.3, y, math.cos(ph) * 0.3, 6.0, (2.0, 5.0, 1.0))
+        for s in gut_sacs:
+            b += 0.9 * gauss(math.hypot((ph - s["u"]) * 0.21, gut.y_of(s["u"], s["v"]) - y), s["r"] * 2.6)
+        b += 0.6 * gauss(max(gut_open(ph, v), 0.0), 0.02)  # bruised where the torn gown cuts in
+        return min(max(b, 0.0), 1.0)
+
+    gut_skin = _swelling(gut, "gut_skin", 4500, gut_bruise, body)
+    gut_gown = _gown(gut, "gut_gown", gut_open, 1500)
+    gut_field = K.MeshField(gut_skin)
+    gut_sac_ob, _gp = _sac_cluster(gut, gut_sacs, "Spine1__SacCluster", gut_field, 2600, 1000, 13, rnd)
+    parts.append(("Spine1__BloaterGut", K.join([gut_skin, gut_gown], "Spine1__BloaterGut")))
+    parts.append(("Spine1__SacCluster", gut_sac_ob))
+
+    # ------------------------------------------------------------------ Spine2: swollen chest + dorsal hump (closed ring)
+    def ring_y(ph):
+        a = abs(wrap(ph))
+        side = gauss(a - math.pi / 2, 0.60)                 # under the armpits the ring stays low
+        y0 = lerp(1.505, 1.615, smoothstep(0.5, math.pi, a))
+        y1 = lerp(lerp(1.845, 1.825, smoothstep(0.0, math.pi, a)), 1.665, side)
+        return y0, y1
+
+    nring = 168
+    ring = _torso_patch(body, [-math.pi + 2 * math.pi * i / nring for i in range(nring)], K.linspace(0.0, 1.0, 46), True, ring_y)
+    chest_major = [(-0.42, 0.62, 0.050), (-0.70, 0.74, 0.038), (-0.20, 0.80, 0.032), (0.10, 0.70, 0.030), (-0.62, 0.45, 0.034), (0.36, 0.60, 0.026)]
+    back_major = [(math.pi - 0.30, 0.62, 0.044), (-math.pi + 0.35, 0.70, 0.038), (math.pi - 0.75, 0.50, 0.032), (-math.pi + 0.80, 0.55, 0.030),
+                  (math.pi - 0.05, 0.80, 0.028)]
+    ring_sacs = _plan_sacs(chest_major, 10, ring, rnd, 0.012, 0.026, keep=lambda u, v: abs(u) < 0.95 and 0.25 < v < 0.92)
+    back_sacs = _plan_sacs(back_major, 7, ring, rnd, 0.012, 0.022, keep=lambda u, v: abs(u) > 2.15 and 0.25 < v < 0.92)
+    all_ring_sacs = ring_sacs + back_sacs
+
+    def ring_h(ph, v):
+        y = ring.y_of(ph, v)
+        a = abs(wrap(ph))
+        front = 0.068 * gauss(ph + 0.10, 0.88) * gauss(y - 1.715, 0.10)
+        front += 0.022 * gauss(ph + 0.58, 0.40) * gauss(y - 1.69, 0.06)      # right breast mass under the sac cluster
+        back = 0.060 * gauss(a - math.pi, 0.62) * gauss(y - 1.745, 0.075)
+        back += 0.020 * gauss(wrap(ph - 2.75), 0.35) * gauss(y - 1.66, 0.05)
+        h = front + back
+        h *= 1.0 - gauss(a - math.pi / 2, 1.0) * smoothstep(1.56, 1.70, y)         # arm-joint keep-out
+        h *= 1.0 + 0.10 * _n(math.sin(ph) * 0.25, y, math.cos(ph) * 0.25, 8.0, (5.5, 8.1, 2.2)) + 0.04 * _n(math.sin(ph) * 0.25, y, math.cos(ph) * 0.25, 21.0)
+        wn = 0.06 * _n(math.sin(ph) * 0.25, y, math.cos(ph) * 0.25, 10.0, (1.0, 6.0, 4.0))
+        win = smoothstep(0.0, 0.20, v + wn) * smoothstep(1.0, 0.82, v + wn)
+        h = h * win - 0.009 * (1.0 - win)
+        return h + _crater(all_ring_sacs, ring.metric, ph, v) * smoothstep(0.004, 0.025, h)
+
+    ring.set_height(ring_h)
+
+    def ring_open(ph, v):
+        y = ring.y_of(ph, v)
+        w = lerp(0.58, 0.98, smoothstep(1.52, 1.84, y))
+        rag = 0.10 * _n(ph * 0.5, y * 9.0, 3.0, 1.0, (1.4, 0.0, 6.2)) + 0.05 * _n(ph * 1.7, y * 33.0, 4.0)
+        rag += 0.09 * max(0.0, _n(0.0, y * 24.0, 9.0 + (ph > 0) * 3.0)) ** 2 * 3.0
+        m_front = abs(ph + 0.05) - w - rag
+        a = wrap(ph - math.pi)
+        e = math.hypot(a / 0.78, (y - 1.735) / 0.105)      # torn hole across the back where the dorsal cysts erupt
+        m_back = (e - 1.0) * 0.55 - 0.08 * _n(a * 2.0, y * 14.0, 7.0)
+        return min(m_front, m_back) * 0.21
+
+    def ring_bruise(ph, v):
+        y = ring.y_of(ph, v)
+        b = 0.40 + 0.55 * _n(math.sin(ph) * 0.3, y, math.cos(ph) * 0.3, 6.0, (8.0, 1.0, 3.0))
+        for s in all_ring_sacs:
+            b += 0.9 * gauss(math.hypot(wrap(ph - s["u"]) * 0.21, ring.y_of(s["u"], s["v"]) - y), s["r"] * 2.6)
+        b += 0.6 * gauss(max(ring_open(ph, v), 0.0), 0.02)
+        return min(max(b, 0.0), 1.0)
+
+    ring_skin = _swelling(ring, "ring_skin", 4200, ring_bruise, body)
+    ring_gown = _gown(ring, "ring_gown", ring_open, 1800)
+    ring_field = K.MeshField(ring_skin)
+    ring_sac_ob, _rp = _sac_cluster(ring, all_ring_sacs, "Spine2__SacCluster", ring_field, 4600, 1800, 5, rnd)
+    parts.append(("Spine2__BloaterChest", K.join([ring_skin, ring_gown], "Spine2__BloaterChest")))
+    parts.append(("Spine2__SacCluster", ring_sac_ob))
+
+    # ------------------------------------------------------------------ shoulders: asymmetric necrotic humps
+    for side, sx, big in (("Right", -1, True), ("Left", 1, False)):
+        xs = K.linspace(0.080, 0.228, 30) if sx > 0 else K.linspace(-0.228, -0.080, 30)
+        zs = K.linspace(-0.168, 0.060, 40)                      # off the scapula (it slides when the arm comes up)
+        hp = _top_patch(body, xs, zs)
+        cx, cz = 0.152 * sx, -0.078
+        H0 = 0.072 if big else 0.048
+        if big:
+            hs_major = [(-0.165, -0.100, 0.032), (-0.135, -0.035, 0.025), (-0.195, -0.055, 0.020)]
+            h_sacs = _plan_sacs(hs_major, 6, hp, rnd, 0.010, 0.019)
+        else:
+            h_sacs = _plan_sacs([(0.155, -0.090, 0.020), (0.190, -0.045, 0.015)], 3, hp, rnd, 0.008, 0.013)
+
+        def hump_h(x, z, sx=sx, cx=cx, cz=cz, H0=H0, big=big, h_sacs=h_sacs, xs=xs, zs=zs):
+            dx, dz = (x - cx), (z - cz)
+            h = H0 * gauss(math.hypot(dx / 1.0, dz / 1.25), 0.072)
+            h += (0.030 if big else 0.018) * gauss(math.hypot(x - (cx + 0.035 * sx), z - (cz - 0.065)), 0.045)    # lobe over the shoulder blade
+            h += (0.016 if big else 0.010) * gauss(math.hypot(x - (cx - 0.035 * sx), z - (cz + 0.06)), 0.035)
+            h *= 1.0 + 0.12 * _n(x, 0.0, z, 22.0, (sx * 3.0, 1.0, 0.0)) + 0.05 * _n(x, 1.0, z, 55.0)
+            u = (x - xs[0]) / (xs[-1] - xs[0]) * 2.0 - 1.0
+            w = (z - zs[0]) / (zs[-1] - zs[0]) * 2.0 - 1.0
+            e = math.hypot(u, w) + 0.10 * _n(x, 5.0, z, 30.0, (sx * 2.0, 0.0, 1.0))
+            win = smoothstep(0.98, 0.62, e)                       # rounded, ragged footprint (no square corners)
+            h = h * win - 0.009 * (1.0 - win)
+            return h + _crater(h_sacs, (1.0, 1.0), x, z) * smoothstep(0.004, 0.02, h)
+
+        hp.set_height(hump_h)
+
+        def hump_open(x, z, sx=sx, cx=cx, cz=cz, big=big):
+            e = math.hypot((x - cx) / (0.068 if big else 0.052), (z - (cz - 0.02)) / (0.092 if big else 0.070))
+            m = (e - 1.0) * 0.06 - 0.010 * _n(x, 2.0, z, 60.0, (sx, 0.0, 3.0)) - 0.006 * _n(x, 3.0, z, 140.0)
+            return min(m, (abs(x) - 0.112) * 0.5)
+
+        def hump_bruise(x, z, h_sacs=h_sacs, hump_open=hump_open):
+            b = 0.45 + 0.5 * _n(x, 4.0, z, 18.0)
+            for s in h_sacs:
+                b += 0.9 * gauss(math.hypot(x - s["u"], z - s["v"]), s["r"] * 2.6)
+            b += 0.6 * gauss(max(hump_open(x, z), 0.0), 0.015)
+            return min(max(b, 0.0), 1.0)
+
+        hs = _swelling(hp, side + "_hump_skin", 1600, hump_bruise, body)
+        hg = _gown(hp, side + "_hump_gown", hump_open, 700, lift=0.003, soak=0.03)
+        hfield = K.MeshField(hs)
+        node = side + "Shoulder__BloaterHump"
+        if big:
+            sac_ob, _ = _sac_cluster(hp, h_sacs, "RightShoulder__SacCluster", hfield, 1500, 600, 9, rnd)
+            parts.append((node, K.join([hs, hg], node)))
+            parts.append(("RightShoulder__SacCluster", sac_ob))
+        else:
+            sac_ob, _ = _sac_cluster(hp, h_sacs, side + "_cysts", hfield, 700, 320, 17, rnd)
+            parts.append((node, K.join([hs, hg, sac_ob], node)))
+
+    # ------------------------------------------------------------------ head + neck: swollen jaw / cheek / throat boils
+    head_cysts = [((-0.066, 1.990, 0.092), 0.019, 0.40), ((-0.070, 1.945, 0.036), 0.025, 0.36), ((-0.074, 1.972, -0.014), 0.015, 0.0),
+                  ((0.068, 2.035, 0.066), 0.011, 0.45)]
+    parts.append(("Head__BloaterCysts", _cysts(body, head_cysts, "Head__BloaterCysts", 23, 1200, 400)))
+    neck_cysts = [((-0.058, 1.900, -0.010), 0.024, 0.40), ((-0.022, 1.893, -0.082), 0.020, 0.42), ((-0.036, 1.880, 0.050), 0.015, 0.0),
+                  ((0.050, 1.895, -0.060), 0.014, 0.45)]
+    parts.append(("Neck__BloaterCysts", _cysts(body, neck_cysts, "Neck__BloaterCysts", 29, 900, 320)))
     return parts
 
 
@@ -866,12 +1347,13 @@ KITS = {
                            ("c_front", (0, 1.66, 0.1), (0, 0, 1), 0.95, (900, 900)), ("c_left", (0, 1.66, 0.1), (1, 0, 0), 0.95, (900, 900)),
                            ("c_34", (0, 1.66, 0.1), (0.62, 0.22, 0.75), 0.95, (900, 900)), ("c_34r", (0, 1.66, 0.1), (-0.7, 0.1, 0.7), 0.95, (900, 900)),
                            ("c_low", (0, 1.62, 0.1), (0.3, -0.5, 0.8), 0.95, (900, 900))]),
-    "bloater": dict(variant="patient", build=kit_bloater, file="zombie_kit_bloater.glb",
+    "bloater": dict(variant="patient", build=kit_bloater, file="zombie_kit_bloater.glb", bake=dict(ao_dist=0.10),
                     shots=[("front", (0, 1.12, 0), (0, 0, 1), 2.45, (1000, 1000)), ("left", (0, 1.12, 0), (1, 0, 0), 2.45, (700, 1000)),
                            ("34", (0, 1.12, 0), (-0.62, 0.22, 0.75), 2.45, (1000, 1000)),
-                           ("c_front", (-0.03, 1.74, 0.0), (0, 0, 1), 0.85, (900, 900)), ("c_right", (-0.03, 1.74, 0.0), (-1, 0, 0), 0.85, (900, 900)),
-                           ("c_34", (-0.03, 1.74, 0.0), (-0.62, 0.3, 0.72), 0.85, (900, 900)), ("c_back", (-0.03, 1.74, 0.0), (-0.25, 0.2, -1), 0.85, (900, 900)),
-                           ("c_top", (-0.05, 1.74, 0.0), (-0.2, 1, 0.25), 0.85, (900, 900))]),
+                           ("c_front", (0.0, 1.62, 0.0), (0, 0, 1), 0.95, (900, 900)), ("c_right", (0.0, 1.62, 0.0), (-1, 0, 0), 0.95, (900, 900)),
+                           ("c_left", (0.0, 1.62, 0.0), (1, 0, 0), 0.95, (900, 900)),
+                           ("c_34", (0.0, 1.62, 0.0), (-0.62, 0.3, 0.72), 0.95, (900, 900)), ("c_back", (0.0, 1.66, 0.0), (-0.25, 0.2, -1), 0.95, (900, 900)),
+                           ("c_top", (-0.02, 1.74, 0.0), (-0.2, 1, 0.25), 0.95, (900, 900)), ("c_head", (-0.02, 1.96, 0.04), (-0.55, 0.1, 0.8), 0.40, (900, 900))]),
     "screamer": dict(variant="patient", build=kit_screamer, file="zombie_kit_screamer.glb",
                      shots=[("front", (0, 1.12, 0), (0, 0, 1), 2.45, (1000, 1000)), ("left", (0, 1.12, 0), (1, 0, 0), 2.45, (700, 1000)),
                             ("34", (0, 1.12, 0), (0.62, 0.22, 0.75), 2.45, (1000, 1000)),

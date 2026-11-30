@@ -591,6 +591,15 @@ var reload_pos_off: Vector3 = Vector3.ZERO
 var reload_rot_off: Vector3 = Vector3.ZERO
 var _rl_layer_p: Vector3 = Vector3.ZERO
 var _rl_layer_r: Vector3 = Vector3.ZERO
+# Reload choreography: crisp viewmodel tracking of the reload offsets and a spring-damped camera layer
+const RL_CAM_W := 34.0
+const RL_CAM_Z := 0.42
+var _vm_rl_p: Vector3 = Vector3.ZERO
+var _vm_rl_r: Vector3 = Vector3.ZERO
+var _rl_cam_rot: Vector3 = Vector3.ZERO
+var _rl_cam_vel: Vector3 = Vector3.ZERO
+var _rl_fov_kick: float = 0.0
+var _sfx_cod := {}
 
 var fire_cd: float = 0.0
 var muzzle_elapsed: float = 9.0
@@ -1080,6 +1089,10 @@ func _preload_combat_fx() -> void:
 		_sfx_fire_crackle = load("res://assets/audio/fire_crackle.wav")
 	if ResourceLoader.exists("res://assets/audio/garand_ping.wav"):
 		_sfx_garand_ping = load("res://assets/audio/garand_ping.wav")
+	for k in ["cloth", "hk_slap", "ak_bolt", "ar_catch", "lmg_cover_open", "lmg_cover_slam", "lmg_belt", "revolver_open", "revolver_snap", "db_open", "db_shut", "bolt_open", "bolt_close", "rpg_lock"]:
+		var rp := "res://assets/audio/reload_%s.wav" % k
+		if ResourceLoader.exists(rp):
+			_sfx_cod[k] = load(rp)
 	if ResourceLoader.exists("res://assets/audio/melee_blunt.wav"):
 		_sfx_melee_blunt = load("res://assets/audio/melee_blunt.wav")
 	if ResourceLoader.exists("res://assets/audio/melee_wall.wav"):
@@ -4071,11 +4084,12 @@ func _process(delta: float) -> void:
 	var target_h := (1.05 if is_crouching else 1.56) - _land_dip - 0.13 * stomp_k
 	head.position.y = lerpf(head.position.y, target_h + sin(bob_phase * 2.0) * bob_amp, 1.0 - exp(-delta * 15.0))
 	_grenade_camera_offsets(_grenade_vis_time())
-	head.rotation.x = clampf(pitch + recoil_vel.y + hit_pitch_kick + shake_p + breath_y - 0.30 * stomp_k - 0.045 * _kick_tilt + _grenade_cam_p, -1.42, 1.42)
-	head.rotation.y = shake_y + breath_x
+	_update_reload_cam_spring(delta)
+	head.rotation.x = clampf(pitch + recoil_vel.y + hit_pitch_kick + shake_p + breath_y - 0.30 * stomp_k - 0.045 * _kick_tilt + _grenade_cam_p + _rl_cam_rot.x, -1.42, 1.42)
+	head.rotation.y = shake_y + breath_x + _rl_cam_rot.y
 	# Smooth base roll separately so hit_roll_kick NEVER accumulates across render frames!
 	_base_head_roll = lerpf(_base_head_roll, -iv.x * 0.048 + sin(bob_phase) * bob_amp * 0.72 + step_roll_impulse, 1.0 - exp(-delta * 12.0))
-	head.rotation.z = _base_head_roll + hit_roll_kick + shake_r + 0.055 * _kick_tilt + _grenade_cam_r
+	head.rotation.z = _base_head_roll + hit_roll_kick + shake_r + 0.055 * _kick_tilt + _grenade_cam_r + _rl_cam_rot.z
 	# Guard brace: a slight protective roll of the view toward the raised weapon
 	camera.rotation.z = lerpf(-0.061, -0.042, _ads_blend) + recoil_roll + 0.022 * (_melee_guard_brace if current_weapon == 3 else 0.0)
 
@@ -4185,8 +4199,18 @@ func _process(delta: float) -> void:
 	var vm_fast := _melee_timer > 0.0 or parry_flash > 0.05 or g_vis_t >= 0.0 or _melee_parry_whip > 0.0 or (current_weapon == 3 and _melee_guard_pose > 0.02 and _melee_guard_pose < 0.97)
 	var vm_rate_p := 34.0 if (g_vis_t >= 0.0 or _melee_parry_whip > 0.0) else (28.0 if vm_fast else 18.0)
 	var vm_rate_r := 32.0 if (g_vis_t >= 0.0 or _melee_parry_whip > 0.0) else (26.0 if vm_fast else 16.0)
-	weapon_pivot.position = weapon_pivot.position.lerp(target_pos + melee_p, 1.0 - exp(-delta * vm_rate_p))
-	weapon_pivot.rotation = weapon_pivot.rotation.lerp(target_rot + melee_r, 1.0 - exp(-delta * vm_rate_r))
+	# The reload offsets ride on top of the smoothed hip/sway base as their own filter state. Exponential smoothing is
+	# linear, so at equal rates this is identical to smoothing the sum (G17/M870 and every non-reload state unchanged);
+	# during the other reloads that layer tracks at ~50/s so 35-50 ms snaps, seats and slams keep their edge
+	var rl_tp := Vector3.ZERO if (_quick_melee_active and _melee_timer > 0.0) else reload_pos_off
+	var rl_tr := Vector3.ZERO if (_quick_melee_active and _melee_timer > 0.0) else reload_rot_off
+	var rl_crisp := is_reloading and current_weapon != 0 and current_weapon != 2
+	var base_vp := (weapon_pivot.position - _vm_rl_p).lerp(target_pos + melee_p - rl_tp, 1.0 - exp(-delta * vm_rate_p))
+	var base_vr := (weapon_pivot.rotation - _vm_rl_r).lerp(target_rot + melee_r - rl_tr, 1.0 - exp(-delta * vm_rate_r))
+	_vm_rl_p = _vm_rl_p.lerp(rl_tp, 1.0 - exp(-delta * (52.0 if rl_crisp else vm_rate_p)))
+	_vm_rl_r = _vm_rl_r.lerp(rl_tr, 1.0 - exp(-delta * (50.0 if rl_crisp else vm_rate_r)))
+	weapon_pivot.position = base_vp + _vm_rl_p
+	weapon_pivot.rotation = base_vr + _vm_rl_r
 	_sync_melee_left_grip()
 
 	var ads_fov_val := float(w.get("ads_fov", 60.5))
@@ -4197,7 +4221,7 @@ func _process(delta: float) -> void:
 		_sniper_ads_raw = move_toward(_sniper_ads_raw, 1.0 if want_scope else 0.0, delta * spd_s)
 		var s := _sniper_ads_raw * _sniper_ads_raw * (3.0 - 2.0 * _sniper_ads_raw)
 		var fov_s := pow(s, 1.55)
-		camera.fov = lerpf(base_fov, ads_fov_val, fov_s) + _sprint_blend * 5.5 + recoil_fov
+		camera.fov = lerpf(base_fov, ads_fov_val, fov_s) + _sprint_blend * 5.5 + recoil_fov + _rl_fov_kick
 		if not (_quick_melee_active and _melee_timer > 0.0):
 			# Snap weapon_pivot cleanly along exact eye-relief path into ocular center
 			weapon_pivot.position = (w["hip_pos"] as Vector3).lerp(w["ads_pos"] as Vector3, s) + reload_pos_off + melee_p + Vector3(0.0, 0.0, recoil_z)
@@ -4211,7 +4235,7 @@ func _process(delta: float) -> void:
 		sniper_scope_alpha = 0.0
 		sniper_iris_scale = 1.0
 		# Guard brace-in: the view tightens ~2.5 deg while the guard is up
-		var target_fov := lerpf(base_fov, ads_fov_val, _ads_blend) + _sprint_blend * 5.5 + recoil_fov - 2.5 * (_melee_guard_brace if current_weapon == 3 else 0.0)
+		var target_fov := lerpf(base_fov, ads_fov_val, _ads_blend) + _sprint_blend * 5.5 + recoil_fov - 2.5 * (_melee_guard_brace if current_weapon == 3 else 0.0) + _rl_fov_kick
 		camera.fov = lerpf(camera.fov, target_fov, 1.0 - exp(-delta * 14.0))
 		if weapon_rig_holder and not weapon_rig_holder.visible:
 			weapon_rig_holder.visible = true
@@ -4686,172 +4710,821 @@ func _dispatch_reload(delta: float) -> void:
 		_update_reload_shotgun(delta)
 
 
-func _update_reload_sawed_off() -> void:
-	# Break-action DB: sharp downward break flick -> hulls kicked out -> two staggered thumb shoves -> upward wrist-whip snap shut
+# =====================================================================================================================
+# MW2019-grade reload choreography (every reload except the G17 and M870, which keep their own hand-tuned functions).
+# Each reload is a keyframed clip: weapon pose, moving parts, and both palms. Palms are placed at absolute holder-space
+# points measured from the meshes (inspect_cod_reloads_v1/measure_rigs.gd); a palm can lock onto a moving part
+# (mag, bolt handle, cover, loader) so it never floats off it. Forearm direction is aimed in camera space, so elbows
+# always run down and out of frame however far the weapon cants.
+# =====================================================================================================================
+const EZ_LIN := 0
+const EZ_IO := 1
+const EZ_OUT := 2
+const EZ_IN := 3
+const EZ_SPR := 4
+const EZ_HOLD := 5
+const EZ_SNAP := 6
+
+# Per gloved arm mesh (pivot-node space): palm centroid, rest forearm direction (palm -> cuff), palm normal (the
+# direction from the palm to whatever the closed hand holds at rest) and grip radius (palm centroid -> held axis)
+const ARM_RIFLE_L := [Vector3(0.0122, -0.0263, -0.3300), Vector3(-0.4341, -0.3316, 0.8376), Vector3(-0.42, 0.91, 0.0), 0.026]
+const ARM_RIFLE_R := [Vector3(0.0005, -0.1152, -0.0128), Vector3(-0.1038, -0.1129, 0.9882), Vector3(-1.0, 0.0, 0.0), 0.014]
+const ARM_PISTOL_L := [Vector3(0.0103, -0.0518, -0.1313), Vector3(-0.2534, -0.1923, 0.9480), Vector3(-0.20, 0.98, 0.0), 0.022]
+const ARM_PISTOL_R := [Vector3(0.0006, -0.0250, -0.1314), Vector3(0.1522, -0.0833, 0.9848), Vector3(-1.0, 0.0, 0.0), 0.014]
+
+# Forearm directions (camera space, palm -> elbow): every working pose keeps the elbow low and outboard
+const DL_MAG := Vector3(-0.28, -0.86, 0.42)
+const DL_POUCH := Vector3(-0.52, -0.74, 0.42)
+const DL_SIDE := Vector3(-0.45, -0.80, 0.40)
+const DL_HIGH := Vector3(-0.40, -0.82, 0.42)
+const DR_LOW := Vector3(0.30, -0.85, 0.43)
+const DR_SIDE := Vector3(0.40, -0.80, 0.45)
+const DL_OVER := Vector3(-0.70, -0.55, 0.45)
+const DR_FLAT := Vector3(0.55, -0.70, 0.45)
+# Support hand still on the handguard of a weapon pushed out into the workspace: forearm runs back toward the body so
+# the open cuff end stays below/behind the frame instead of hanging in view
+const DL_HOLD := Vector3(-0.30, -0.42, 0.86)
+# Palm normals (holder space, palm -> held part)
+const N_MAG := Vector3(0.90, 0.35, -0.10)
+const N_UP := Vector3(0.15, 1.0, 0.0)
+const N_DOWN := Vector3(0.15, -1.0, 0.0)
+const N_IN := Vector3(1.0, 0.0, 0.0)
+
+var _mw_clips := {}
+
+
+func _ez(u: float, e: int) -> float:
+	var x := clampf(u, 0.0, 1.0)
+	if e == EZ_LIN:
+		return x
+	if e == EZ_OUT:
+		return 1.0 - pow(1.0 - x, 3.0)
+	if e == EZ_IN:
+		return x * x * x
+	if e == EZ_SPR:
+		return 1.0 - pow(1.0 - x, 3.0) * cos(x * PI * 1.40)
+	if e == EZ_HOLD:
+		return 1.0 if x >= 1.0 else 0.0
+	if e == EZ_SNAP:
+		return 1.0 - pow(1.0 - x, 5.0)
+	return x * x * (3.0 - 2.0 * x)
+
+
+func _kf(tr: Array, t: float) -> Variant:
+	# Keys are [time, value, ease-into-this-key]; values are float or Vector3
+	var k0: Array = tr[0]
+	if t <= float(k0[0]):
+		return k0[1]
+	for i in range(1, tr.size()):
+		var k1: Array = tr[i]
+		if t < float(k1[0]):
+			var span := maxf(float(k1[0]) - float(k0[0]), 0.0001)
+			return lerp(k0[1], k1[1], _ez((t - float(k0[0])) / span, int(k1[2]) if k1.size() > 2 else EZ_IO))
+		k0 = k1
+	return k0[1]
+
+
+func _kf_dir(tr: Array, t: float, rest_c: Vector3) -> Vector3:
+	# Direction track; a ZERO key means "the arm's rest direction"
+	var k0: Array = tr[0]
+	var v0: Vector3 = rest_c if (k0[1] as Vector3) == Vector3.ZERO else (k0[1] as Vector3).normalized()
+	if t <= float(k0[0]):
+		return v0
+	for i in range(1, tr.size()):
+		var k1: Array = tr[i]
+		var v1: Vector3 = rest_c if (k1[1] as Vector3) == Vector3.ZERO else (k1[1] as Vector3).normalized()
+		if t < float(k1[0]):
+			var span := maxf(float(k1[0]) - float(k0[0]), 0.0001)
+			return v0.lerp(v1, _ez((t - float(k0[0])) / span, int(k1[2]) if k1.size() > 2 else EZ_IO)).normalized()
+		k0 = k1
+		v0 = v1
+	return v0
+
+
+func _mw_arm(grp: String) -> Array:
+	# [rest palm (holder), palm (pivot-node space), rest forearm dir, rest palm normal, grip radius, rest grip point]
+	var spec: Array = (ARM_PISTOL_L if grp == "arm_left" else ARM_PISTOL_R) if current_weapon == 6 else (ARM_RIFLE_L if grp == "arm_left" else ARM_RIFLE_R)
+	var rest := Vector3.ZERO
+	if _w_parts.has(grp) and not (_w_parts[grp] as Array).is_empty():
+		rest = _w_rest_pos.get((_w_parts[grp][0] as Node3D).get_instance_id(), Vector3.ZERO)
+	var d: Vector3 = (spec[1] as Vector3).normalized()
+	var n: Vector3 = spec[2]
+	n = (n - d * n.dot(d)).normalized()
+	var palm: Vector3 = rest + (spec[0] as Vector3)
+	return [palm, spec[0], d, n, float(spec[3]), palm + n * float(spec[3])]
+
+
+func _mw_gun_basis() -> Basis:
+	return Basis.from_euler((WEAPONS[current_weapon]["hip_rot"] as Vector3) + reload_rot_off)
+
+
+func _mw_hand_set(grp: String, grip: Vector3, dir_cam: Vector3, twist := 0.0, n_h := Vector3.ZERO) -> void:
+	# Close the hand on a holder-space grip point: the forearm runs along dir_cam (camera space, ZERO = rest), the palm
+	# faces n_h (holder space, ZERO = carried by the forearm swing) and sits one grip radius back from the point, so the
+	# glove wraps the part instead of hovering beside it. The arm rotates about the palm, never about the cuff.
+	if not _w_parts.has(grp) or (_w_parts[grp] as Array).is_empty():
+		return
+	var a := _mw_arm(grp)
+	var r_loc: Vector3 = a[2]
+	var n_loc: Vector3 = a[3]
+	var dh := r_loc if dir_cam == Vector3.ZERO else (_mw_gun_basis().inverse() * dir_cam).normalized()
+	var b := Basis.IDENTITY
+	if r_loc.dot(dh) < 0.99999:
+		b = Basis(Quaternion(r_loc, dh))
+	if n_h != Vector3.ZERO:
+		var nt := n_h - dh * n_h.dot(dh)
+		if nt.length_squared() > 1e-6:
+			nt = nt.normalized()
+			var b_t := Basis(dh, nt, dh.cross(nt))
+			var b_0 := Basis(r_loc, n_loc, r_loc.cross(n_loc))
+			b = (b_t * b_0.inverse()).orthonormalized()
+	if absf(twist) > 0.0001:
+		b = Basis(dh, twist) * b
+	var palm := grip - (b * n_loc) * float(a[4])
+	_pose_part(grp, palm - (a[0] as Vector3), b.get_euler() if not b.is_equal_approx(Basis.IDENTITY) else Vector3.ZERO, a[1])
+
+
+func _mw_holder_xf(n: Node3D, rest: bool) -> Transform3D:
+	var holder: Node = _weapon_rigs[current_weapon] if current_weapon < _weapon_rigs.size() else null
+	var xf := Transform3D.IDENTITY
+	var cur: Node = n
+	while cur != null and cur != holder and cur is Node3D:
+		var c3 := cur as Node3D
+		var lx := c3.transform
+		var iid := c3.get_instance_id()
+		if rest and _w_rest_pos.has(iid):
+			lx = Transform3D(Basis.from_euler(_w_rest_rot.get(iid, Vector3.ZERO)) * Basis.from_scale(c3.scale), _w_rest_pos[iid])
+		xf = lx * xf
+		cur = cur.get_parent()
+	return xf
+
+
+func _mw_part_pt(grp: String, c_rest: Vector3) -> Vector3:
+	# Where a holder-space point rigidly attached to a part (measured at rest) is right now
+	if not _w_parts.has(grp) or (_w_parts[grp] as Array).is_empty():
+		return c_rest
+	var nd := _w_parts[grp][0] as Node3D
+	return _mw_holder_xf(nd, false) * (_mw_holder_xf(nd, true).affine_inverse() * c_rest)
+
+
+func _mw_play(c: Dictionary, t: float) -> void:
+	reload_pos_off = _kf(c["gp"], t)
+	reload_rot_off = _kf(c["gr"], t)
+	for im: Array in c.get("imp", []):
+		var k := _cod_punch(t, im[0], im[1]) if int(im[2]) == 0 else _cod_torque(t, im[0], im[1])
+		if k != 0.0:
+			reload_pos_off += (im[3] as Vector3) * k
+			reload_rot_off += (im[4] as Vector3) * k
+	var parts: Dictionary = c.get("parts", {})
+	for grp in parts:
+		var ps: Dictionary = parts[grp]
+		var dp: Vector3 = _kf(ps["p"], t) if ps.has("p") else Vector3.ZERO
+		var dr: Vector3 = _kf(ps["r"], t) if ps.has("r") else Vector3.ZERO
+		var vis: bool = float(_kf(ps["v"], t)) > 0.5 if ps.has("v") else true
+		_pose_part(grp, dp, dr, ps.get("piv", Vector3.ZERO), vis)
+	for grp in ["arm_left", "arm_right"]:
+		if not c.has(grp):
+			continue
+		var hs: Dictionary = c[grp]
+		var a := _mw_arm(grp)
+		var pos: Vector3 = _kf(hs["p"], t) if hs.has("p") else (a[5] as Vector3)
+		for at: Array in hs.get("att", []):
+			var w := clampf(float(_kf(at[2], t)), 0.0, 1.0)
+			if w > 0.0001:
+				pos = pos.lerp(_mw_part_pt(at[0], at[1]), w)
+		var gb := _mw_gun_basis()
+		var dc: Vector3 = _kf_dir(hs["d"], t, gb * (a[2] as Vector3)) if hs.has("d") else Vector3.ZERO
+		var tw: float = float(_kf(hs["tw"], t)) if hs.has("tw") else 0.0
+		var nh := Vector3.ZERO
+		if hs.has("n"):
+			# Palm-normal track (holder space); a ZERO key means "whatever the forearm swing carries it to"
+			var dh: Vector3 = (a[2] as Vector3) if dc == Vector3.ZERO else (gb.inverse() * dc).normalized()
+			var n_def: Vector3 = (Basis(Quaternion(a[2] as Vector3, dh)) * (a[3] as Vector3)) if (a[2] as Vector3).dot(dh) < 0.99999 else (a[3] as Vector3)
+			nh = _kf_dir(hs["n"], t, n_def)
+		_mw_hand_set(grp, pos, dc, tw, nh)
+
+
+func _mw_clip(key: String) -> Dictionary:
+	if _mw_clips.has(key):
+		return _mw_clips[key]
+	var c := {}
+	match key:
+		"m16_e": c = _mw_clip_m16(true)
+		"m16_t": c = _mw_clip_m16(false)
+		"mp5_e": c = _mw_clip_mp5(true)
+		"mp5_t": c = _mw_clip_mp5(false)
+		"ak_e": c = _mw_clip_ak(true)
+		"ak_t": c = _mw_clip_ak(false)
+		"famas_e": c = _mw_clip_famas(true)
+		"famas_t": c = _mw_clip_famas(false)
+		"m249": c = _mw_clip_m249()
+		"db": c = _mw_clip_db()
+		"magnum": c = _mw_clip_magnum()
+		"garand": c = _mw_clip_garand()
+		"kar": c = _mw_clip_kar()
+		"xbow": c = _mw_clip_xbow()
+		"rpg": c = _mw_clip_rpg()
+	_mw_clips[key] = c
+	return c
+
+
+func _rl_cam(pitch_deg: float, yaw_deg: float, roll_deg: float, fov_k := 0.0, tr := 0.0) -> void:
+	# Spring-damped camera impulse (peaks ~37 ms later at roughly the given angles, ~23% rebound, settles in ~0.2 s)
+	_rl_cam_vel += Vector3(deg_to_rad(pitch_deg), deg_to_rad(yaw_deg), deg_to_rad(roll_deg)) * (RL_CAM_W / 0.591)
+	_rl_fov_kick += fov_k
+	if tr > 0.0:
+		trauma = minf(1.0, trauma + tr)
+
+
+func _update_reload_cam_spring(delta: float) -> void:
+	var steps := clampi(int(ceil(delta / 0.004)), 1, 12)
+	var h := delta / float(steps)
+	for _i in range(steps):
+		var acc := -RL_CAM_W * RL_CAM_W * _rl_cam_rot - 2.0 * RL_CAM_Z * RL_CAM_W * _rl_cam_vel
+		_rl_cam_vel += acc * h
+		_rl_cam_rot += _rl_cam_vel * h
+	_rl_cam_rot = _rl_cam_rot.limit_length(0.12)
+	_rl_fov_kick = lerpf(_rl_fov_kick, 0.0, 1.0 - exp(-delta * 9.0))
+
+
+func _rl_snd(key: String, fallback: AudioStream, pitch := 1.0) -> void:
+	_play_reload_sfx(_sfx_cod.get(key, fallback) as AudioStream, pitch)
+
+
+func _mw_end(t: float) -> void:
+	_reload_settle(t)
+	if t >= reload_dur:
+		is_reloading = false
+		_reset_weapon_parts()
+
+
+# --------------------------------------------------------------------------------------------------- M16A2
+func _mw_clip_m16(empty: bool) -> Dictionary:
+	var Z := Vector3.ZERO
+	var RL: Vector3 = _mw_arm("arm_left")[5]
+	var E := EJECT_AR
+	var WP := Vector3(-0.060, 0.165, -0.090)
+	var WR := Vector3(0.18, 0.30, -0.48)
+	var FP := Vector3(-0.050, 0.150, -0.080)
+	var FR := Vector3(0.10, 0.36, -0.66)
+	var MG := Vector3(0.000, -0.172, -0.150)    # grip point: STANAG body, lower half (palm on its left flank)
+	var MB := Vector3(0.000, -0.236, -0.152)    # floorplate (palm under it for the seat slap)
+	var POUCH := E * 0.30 + Vector3(-0.11, -0.13, 0.12)
+	var BC := Vector3(-0.0194, -0.0351, -0.0806)  # bolt-catch paddle centroid
+	var BC_HIT := BC
+	var BC_HOV := BC + Vector3(-0.032, -0.012, 0.004)
+	var BC_COCK := BC + Vector3(-0.052, 0.006, 0.010)
+	var c := {}
+	var gp := [[0.0, Z], [0.10, Vector3(-0.006, -0.014, 0.006), EZ_OUT], [0.28, WP, EZ_SPR], [0.60, WP + Vector3(-0.010, -0.016, 0.004)], [0.86, WP + Vector3(0.004, 0.006, -0.004)], [1.06, WP + Vector3(0.0, -0.004, 0.0)]]
+	var gr := [[0.0, Z], [0.10, Vector3(-0.05, 0.0, 0.05), EZ_OUT], [0.28, WR, EZ_SPR], [0.60, WR + Vector3(-0.04, 0.03, 0.06)], [0.86, WR + Vector3(0.02, -0.01, -0.02)], [1.06, WR]]
+	if empty:
+		gp.append_array([[1.30, FP, EZ_SPR], [1.47, FP + Vector3(-0.004, 0.004, 0.0)], [1.66, FP], [2.06, Vector3(0.0, -0.006, 0.004), EZ_OUT], [2.28, Z]])
+		gr.append_array([[1.30, FR, EZ_SPR], [1.47, FR + Vector3(0.0, 0.02, -0.03)], [1.66, FR], [2.06, Vector3(-0.02, 0.0, 0.01), EZ_OUT], [2.28, Z]])
+	else:
+		gp.append_array([[1.24, WP + Vector3(0.0, 0.004, 0.0)], [1.68, Vector3(0.0, -0.006, 0.004), EZ_OUT], [1.88, Z]])
+		gr.append_array([[1.24, WR + Vector3(0.02, 0.0, 0.0)], [1.68, Vector3(-0.02, 0.0, 0.01), EZ_OUT], [1.88, Z]])
+	c["gp"] = gp
+	c["gr"] = gr
+	var drop_t := 0.44 if empty else 0.52
+	var mp := [[0.0, Z], [0.24, Z, EZ_LIN], [0.27, E * 0.008, EZ_OUT]]
+	var mr := [[0.0, Z], [0.27, Z]]
+	if empty:
+		# Drop-free: the release pops it and the empty STANAG falls out under its own weight
+		mp.append_array([[0.45, E * 0.30 + Vector3(0.0, 0.0, 0.03), EZ_IN]])
+		mr.append_array([[0.45, Vector3(-0.30, 0.0, 0.12), EZ_IN]])
+	else:
+		mp.append_array([[0.30, E * 0.012], [0.50, E * 0.25, EZ_OUT]])
+		mr.append_array([[0.30, Z], [0.50, Vector3(-0.18, 0.0, 0.0), EZ_OUT]])
+	mp.append_array([[0.62, POUCH, EZ_HOLD], [0.90, E * 0.075, EZ_OUT], [0.98, E * 0.050, EZ_IO], [1.08, Z, EZ_IN]])
+	mr.append_array([[0.62, Vector3(-0.40, 0.0, 0.30), EZ_HOLD], [0.90, Vector3(-0.16, 0.0, 0.0), EZ_OUT], [0.98, Vector3(-0.10, 0.0, 0.0)], [1.08, Z, EZ_IN]])
+	c["parts"] = {"mag": {"p": mp, "r": mr, "piv": PIVOT_AR_MAG, "v": [[0.0, 1.0], [drop_t, 0.0, EZ_HOLD], [0.66, 1.0, EZ_HOLD]]}}
+	var lp := [[0.0, RL], [0.10, RL + Vector3(-0.010, -0.030, 0.030), EZ_OUT], [0.20, MG, EZ_OUT]]
+	var att_w := [[0.0, 0.0], [0.15, 0.0], [0.20, 1.0]]
+	if empty:
+		lp.append_array([[0.30, MG + E * 0.010], [0.42, MG + Vector3(-0.06, -0.12, 0.06), EZ_IN], [0.60, MG + POUCH]])
+		att_w.append_array([[0.26, 1.0], [0.31, 0.0]])
+	else:
+		lp.append_array([[0.50, MG + E * 0.25, EZ_OUT], [0.62, MG + POUCH]])
+		att_w.append_array([[0.50, 1.0], [0.53, 0.0]])
+	att_w.append_array([[0.62, 0.0], [0.65, 1.0], [1.02, 1.0], [1.045, 0.0]])
+	lp.append_array([[0.98, MG + E * 0.05], [1.03, MB + E * 0.035], [1.08, MB, EZ_IN], [1.15, MB + Vector3(-0.010, -0.030, 0.020), EZ_OUT]])
+	var ld := [[0.0, Z], [0.20, DL_MAG, EZ_OUT], [0.50, DL_MAG], [0.62, DL_POUCH], [0.92, DL_MAG], [1.10, DL_MAG]]
+	var ln := [[0.0, Z], [0.20, N_MAG, EZ_OUT], [1.02, N_MAG], [1.06, N_UP], [1.16, N_UP]]
+	if empty:
+		lp.append_array([[1.28, BC_HOV, EZ_OUT], [1.43, BC_COCK, EZ_IO], [1.50, BC_HIT, EZ_IN], [1.55, BC_HIT + Vector3(-0.004, 0.0, 0.0)], [1.66, BC_HOV + Vector3(-0.02, -0.03, 0.02), EZ_OUT], [1.98, RL], [2.28, RL]])
+		ld.append_array([[1.30, DL_SIDE], [1.66, DL_SIDE], [1.98, Z], [2.28, Z]])
+		ln.append_array([[1.30, N_IN], [1.66, N_IN], [1.98, Z], [2.28, Z]])
+	else:
+		lp.append_array([[1.32, RL + Vector3(-0.010, -0.030, 0.020)], [1.62, RL], [1.88, RL]])
+		ld.append_array([[1.40, Z], [1.88, Z]])
+		ln.append_array([[1.40, Z], [1.88, Z]])
+	c["arm_left"] = {"p": lp, "d": ld, "n": ln, "att": [["mag", MG, att_w]]}
+	var imps := [[0.28, 0.30, 0, Vector3(0.006, 0.010, 0.002), Vector3(0.03, -0.02, -0.06)], [1.08, 0.36, 0, Vector3(0.0, 0.030, -0.012), Vector3(0.10, 0.0, 0.07)], [1.08, 0.32, 1, Z, Vector3(0.0, 0.045, -0.055)], [0.62, 0.40, 0, Vector3(0.0, -0.006, 0.0), Vector3(-0.02, 0.0, 0.03)]]
+	if empty:
+		imps.append_array([[1.50, 0.32, 0, Vector3(0.016, -0.006, 0.004), Vector3(-0.02, -0.06, 0.10)], [1.50, 0.30, 1, Z, Vector3(0.02, -0.05, 0.09)], [1.40, 0.18, 0, Vector3(-0.004, 0.004, 0.0), Vector3(0.02, 0.0, -0.02)]])
+	c["imp"] = imps
+	return c
+
+
+func _update_reload_rifle() -> void:
 	var t := reload_elapsed
-	var cant_p := Vector3(-0.045, 0.085, -0.045)
-	var cant_r := Vector3(0.24, 0.36, -0.34)
+	var empty := reload_was_empty
+	_pose_part("dust_cover", Vector3.ZERO, Vector3.ZERO if (_m16_dust_open or empty) else Vector3(0.0, 0.0, 1.48), PIVOT_AR_DUST)
+	if _reload_event(0.24, 1):
+		_play_reload_sfx(_sfx_mag_out, 1.0)
+		_rl_cam(-1.4, 0.4, 0.8)
+	if _reload_event(0.44 if empty else 0.52, 32):
+		_spawn_dropped_mag(1)
+	if _reload_event(0.62, 64):
+		_rl_snd("cloth", null, 1.0)
+	if _reload_event(1.08, 2):
+		_play_reload_sfx(_sfx_mag_in, 1.0)
+		_rl_cam(2.6, -0.6, -1.4, -1.2)
+	if _reload_event(1.14, 4):
+		_commit_mag_ammo()
+		if not empty:
+			weapon_chambered[1] = true
+		trauma = minf(1.0, trauma + 0.09)
+	if empty and _reload_event(1.50, 8):
+		weapon_chambered[1] = true
+		_m16_dust_open = true
+		_rl_snd("ar_catch", _sfx_bolt, 1.0)
+		_rl_cam(-1.2, 3.0, 2.2, -0.8, 0.10)
+	_mw_play(_mw_clip("m16_e" if empty else "m16_t"), t)
+	# Bolt stays locked back until the paddle is slapped, then the carrier slams home
+	_pose_part("slide", Vector3(0.0, 0.0, 0.052 * (1.0 - smoothstep(1.50, 1.535, t))) if empty else Vector3.ZERO)
+	_pose_part("mag_bullet", Vector3.ZERO, Vector3.ZERO, Vector3.ZERO, (not empty) if t < 0.66 else true)
+	if empty:
+		var slap := smoothstep(1.48, 1.50, t) * (1.0 - smoothstep(1.56, 1.64, t))
+		_pose_part("bolt_catch", Vector3.ZERO, Vector3(0.0, 0.0, 0.28 * slap), PIVOT_AR_CATCH)
+	_mw_end(t)
+
+
+# --------------------------------------------------------------------------------------------------- MP5A3
+func _mw_clip_mp5(empty: bool) -> Dictionary:
+	var Z := Vector3.ZERO
+	var RL: Vector3 = _mw_arm("arm_left")[5]
+	var E := Vector3(-0.02, -0.94, -0.33).normalized()
+	var WP := Vector3(-0.046, 0.085, -0.010)
+	var WR := Vector3(0.14, 0.30, -0.48)
+	var HP := Vector3(-0.036, 0.100, -0.110)
+	var HR := Vector3(0.30, 0.42, -0.30)
+	var MG := Vector3(0.000, -0.176, -0.198)    # grip point on the curved 9 mm mag body
+	var MB := Vector3(0.000, -0.244, -0.212)    # floorplate
+	var POUCH := E * 0.28 + Vector3(-0.11, -0.12, 0.14)
+	var KNOB := Vector3(-0.0393, 0.0003, -0.2682)
+	var CH := KNOB + Vector3(-0.004, 0.006, 0.0)    # cocking-handle knob (rest-space, rides the handle)
+	var c := {}
+	var gp := [[0.0, Z], [0.09, Vector3(-0.006, -0.014, 0.006), EZ_OUT], [0.26, WP, EZ_SPR], [0.62, WP + Vector3(-0.010, -0.016, 0.004)], [0.84, WP + Vector3(0.004, 0.006, -0.004)], [1.04, WP]]
+	var gr := [[0.0, Z], [0.09, Vector3(-0.05, 0.0, 0.05), EZ_OUT], [0.26, WR, EZ_SPR], [0.62, WR + Vector3(-0.04, 0.03, 0.06)], [0.84, WR + Vector3(0.02, -0.01, -0.02)], [1.04, WR]]
+	if empty:
+		gp.append_array([[1.16, WP], [1.36, HP, EZ_SPR], [1.47, HP + Vector3(0.0, 0.006, 0.004)], [1.60, HP], [1.98, Vector3(0.0, -0.006, 0.004), EZ_OUT], [2.12, Z]])
+		gr.append_array([[1.16, WR], [1.36, HR, EZ_SPR], [1.47, HR + Vector3(0.03, 0.0, 0.02)], [1.60, HR], [1.98, Vector3(-0.02, 0.0, 0.01), EZ_OUT], [2.12, Z]])
+	else:
+		gp.append_array([[1.20, WP + Vector3(0.0, 0.004, 0.0)], [1.48, Vector3(0.0, -0.006, 0.004), EZ_OUT], [1.60, Z]])
+		gr.append_array([[1.20, WR + Vector3(0.02, 0.0, 0.0)], [1.48, Vector3(-0.02, 0.0, 0.01), EZ_OUT], [1.60, Z]])
+	c["gp"] = gp
+	c["gr"] = gr
+	var piv := Vector3(0.0, 0.006, 0.022)
+	var mp := [[0.0, Z], [0.24, Z, EZ_LIN], [0.28, E * 0.006 + Vector3(0.0, 0.0, -0.002), EZ_OUT], [0.48, E * 0.20, EZ_OUT], [0.62, POUCH, EZ_HOLD], [0.92, E * 0.07 + Vector3(0.0, 0.0, -0.012), EZ_OUT], [0.99, E * 0.045], [1.10, Z, EZ_IN]]
+	var mr := [[0.0, Z], [0.24, Z], [0.28, Vector3(0.10, 0.0, 0.0), EZ_OUT], [0.48, Vector3(0.38, 0.0, -0.06), EZ_OUT], [0.62, Vector3(0.40, 0.0, 0.25), EZ_HOLD], [0.92, Vector3(0.26, 0.0, 0.0), EZ_OUT], [0.99, Vector3(0.16, 0.0, 0.0)], [1.10, Z, EZ_IN]]
+	var parts := {"mag": {"p": mp, "r": mr, "piv": piv, "v": [[0.0, 1.0], [0.50, 0.0, EZ_HOLD], [0.66, 1.0, EZ_HOLD]]}}
+	if empty:
+		parts["charge"] = {"p": [[0.0, Vector3(0.0, 0.0, 0.068)], [1.50, Vector3(0.0, 0.0, 0.068), EZ_LIN], [1.53, Vector3(0.0, 0.0, 0.060), EZ_IN], [1.56, Z, EZ_IN]], "r": [[0.0, Vector3(0.0, 0.0, -0.52)], [1.50, Vector3(0.0, 0.0, -0.52), EZ_LIN], [1.53, Z, EZ_IN]]}
+	c["parts"] = parts
+	var lp := [[0.0, RL], [0.09, RL + Vector3(-0.010, -0.030, 0.030), EZ_OUT], [0.20, MG, EZ_OUT], [0.48, MG + E * 0.20, EZ_OUT], [0.62, MG + POUCH], [0.99, MG + E * 0.045], [1.05, MB + E * 0.03], [1.10, MB, EZ_IN], [1.16, MB + Vector3(-0.010, -0.030, 0.020), EZ_OUT]]
+	var aw := [[0.0, 0.0], [0.15, 0.0], [0.20, 1.0], [0.48, 1.0], [0.51, 0.0], [0.62, 0.0], [0.65, 1.0], [1.03, 1.0], [1.055, 0.0]]
+	var ld := [[0.0, Z], [0.20, DL_MAG, EZ_OUT], [0.48, DL_MAG], [0.62, DL_POUCH], [0.92, DL_MAG], [1.12, DL_MAG]]
+	var ln := [[0.0, Z], [0.20, N_MAG, EZ_OUT], [1.03, N_MAG], [1.07, N_UP], [1.16, N_UP]]
+	var hand := {"p": lp, "d": ld, "n": ln, "att": [["mag", MG, aw]]}
+	if empty:
+		var hov := CH + Vector3(-0.010, 0.050, 0.010)
+		lp.append_array([[1.36, hov, EZ_OUT], [1.45, hov + Vector3(-0.004, 0.022, 0.010), EZ_IO], [1.50, hov], [1.64, CH + Vector3(-0.02, 0.05, 0.03), EZ_OUT], [1.95, RL], [2.12, RL]])
+		ld.append_array([[1.36, Vector3(-0.58, -0.68, 0.45)], [1.62, Vector3(-0.58, -0.68, 0.45)], [1.95, Z], [2.12, Z]])
+		ln.append_array([[1.36, N_DOWN], [1.62, N_DOWN], [1.95, Z], [2.12, Z]])
+		hand["att"].append(["charge", CH, [[0.0, 0.0], [1.465, 0.0], [1.50, 1.0, EZ_IN], [1.565, 1.0], [1.61, 0.0]]])
+	else:
+		lp.append_array([[1.30, RL + Vector3(-0.010, -0.030, 0.020)], [1.50, RL], [1.60, RL]])
+		ld.append_array([[1.34, Z], [1.60, Z]])
+		ln.append_array([[1.34, Z], [1.60, Z]])
+	c["arm_left"] = hand
+	var imps := [[0.27, 0.30, 0, Vector3(0.006, 0.010, 0.002), Vector3(0.03, -0.02, -0.06)], [1.10, 0.36, 0, Vector3(0.0, 0.028, -0.012), Vector3(0.09, 0.0, 0.06)], [1.10, 0.32, 1, Z, Vector3(0.0, 0.04, -0.05)]]
+	if empty:
+		imps.append_array([[1.50, 0.38, 0, Vector3(0.020, -0.036, 0.008), Vector3(-0.10, -0.03, -0.18)], [1.50, 0.36, 1, Z, Vector3(0.0, 0.07, -0.10)], [1.42, 0.14, 0, Vector3(0.0, 0.005, 0.003), Vector3(0.03, 0.0, 0.0)]])
+	c["imp"] = imps
+	return c
+
+
+func _update_reload_mp5() -> void:
+	var t := reload_elapsed
+	var empty := reload_was_empty
+	if _reload_event(0.24, 1):
+		_play_reload_sfx(_sfx_mag_out, 1.12)
+		_rl_cam(-1.4, 0.4, 0.8)
+	if _reload_event(0.50, 32):
+		_spawn_dropped_mag(5)
+	if _reload_event(0.62, 64):
+		_rl_snd("cloth", null, 1.08)
+	if _reload_event(1.10, 2):
+		_play_reload_sfx(_sfx_mag_in, 1.14)
+		_rl_cam(2.4, -0.6, -1.2, -1.0)
+	if _reload_event(1.16, 4):
+		_commit_mag_ammo()
+		if not empty:
+			weapon_chambered[5] = true
+		trauma = minf(1.0, trauma + 0.08)
+	if empty and _reload_event(1.50, 8):
+		# THE HK SLAP: palm drives the cocking handle down out of its notch, the bolt slams home
+		weapon_chambered[5] = true
+		_rl_snd("hk_slap", _sfx_bolt, 1.0)
+		_rl_cam(-3.6, -1.0, 2.4, -1.6, 0.16)
+	_mw_play(_mw_clip("mp5_e" if empty else "mp5_t"), t)
+	if empty and t > 1.50 and t < 1.80:
+		var sh := sin((t - 1.50) * 74.0) * exp(-(t - 1.50) * 15.0)
+		reload_pos_off += Vector3(0.0020, 0.0030, 0.0010) * sh
+		reload_rot_off += Vector3(0.014, 0.004, 0.020) * sh
+	_mw_end(t)
+
+
+# --------------------------------------------------------------------------------------------------- AK-74M
+func _mw_clip_ak(empty: bool) -> Dictionary:
+	var Z := Vector3.ZERO
+	var RL: Vector3 = _mw_arm("arm_left")[5]
+	var WP := Vector3(-0.070, 0.130, -0.170)
+	var WR := Vector3(0.26, 0.30, -0.40)
+	var RP := Vector3(-0.070, 0.130, -0.170)
+	var RR := Vector3(0.22, 0.30, 0.36)
+	var MG := Vector3(0.000, -0.105, -0.232)    # grip point on the plum mag body (thumb on the paddle)
+	var POUCH := Vector3(-0.10, -0.36, 0.08)
+	var KNOB := Vector3(0.0390, 0.0374, -0.2558)
+	var KC := KNOB                                 # charging-handle knob (rides the carrier); overhand grip
+	var c := {}
+	var gp := [[0.0, Z], [0.09, Vector3(-0.006, -0.016, 0.006), EZ_OUT], [0.26, WP, EZ_SPR], [0.40, WP + Vector3(0.004, 0.008, 0.0)], [0.70, WP + Vector3(-0.010, -0.018, 0.006)], [0.98, WP + Vector3(0.004, 0.006, -0.004)], [1.24, WP + Vector3(0.0, 0.004, 0.0)], [1.36, WP]]
+	var gr := [[0.0, Z], [0.09, Vector3(-0.05, 0.0, -0.04), EZ_OUT], [0.26, WR, EZ_SPR], [0.40, WR + Vector3(0.03, 0.0, -0.03)], [0.70, WR + Vector3(-0.04, 0.03, 0.05)], [0.98, WR + Vector3(0.02, -0.01, -0.02)], [1.24, WR + Vector3(0.012, 0.0, 0.0)], [1.36, WR]]
+	if empty:
+		gp.append_array([[1.56, RP, EZ_SPR], [1.66, RP + Vector3(0.004, 0.0, 0.0)], [1.78, RP + Vector3(0.006, -0.004, 0.008)], [1.92, RP], [2.26, Vector3(0.0, -0.006, 0.004), EZ_OUT], [2.40, Z]])
+		gr.append_array([[1.56, RR, EZ_SPR], [1.66, RR], [1.78, RR + Vector3(0.0, -0.04, 0.06)], [1.92, RR], [2.26, Vector3(-0.02, 0.0, 0.01), EZ_OUT], [2.40, Z]])
+	else:
+		gp.append_array([[1.50, WP + Vector3(0.0, 0.004, 0.0)], [1.76, Vector3(0.0, -0.006, 0.004), EZ_OUT], [1.88, Z]])
+		gr.append_array([[1.50, WR + Vector3(0.02, 0.0, 0.0)], [1.76, Vector3(-0.02, 0.0, 0.01), EZ_OUT], [1.88, Z]])
+	c["gp"] = gp
+	c["gr"] = gr
+	# Mag pivots on its front lug (node origin): rock FORWARD (bottom forward) off the latch, then rip it clear
+	var mp := [[0.0, Z], [0.24, Z], [0.34, Vector3(0.0, -0.004, -0.004), EZ_OUT], [0.54, Vector3(0.0, -0.20, -0.07), EZ_OUT], [0.66, POUCH, EZ_HOLD], [1.04, Vector3(0.0, -0.012, -0.010), EZ_OUT], [1.08, Vector3(0.0, -0.003, -0.002), EZ_IN], [1.24, Z]]
+	var mr := [[0.0, Z], [0.24, Z], [0.34, Vector3(0.44, 0.0, 0.0), EZ_SPR], [0.54, Vector3(0.50, 0.0, -0.06)], [0.66, Vector3(0.6, 0.0, 0.3), EZ_HOLD], [1.04, Vector3(0.44, 0.0, 0.0), EZ_OUT], [1.24, Vector3(0.42, 0.0, 0.0)], [1.36, Z, EZ_IN]]
+	var parts := {"mag": {"p": mp, "r": mr, "v": [[0.0, 1.0], [0.56, 0.0, EZ_HOLD], [0.76, 1.0, EZ_HOLD]]}}
+	if empty:
+		parts["bolt"] = {"p": [[0.0, Z], [1.64, Z], [1.70, Vector3(0.0, 0.0, 0.050), EZ_OUT], [1.76, Vector3(0.0, 0.0, 0.078), EZ_IO], [1.79, Vector3(0.0, 0.0, 0.078)], [1.82, Z, EZ_IN]]}
+	c["parts"] = parts
+	var lp := [[0.0, RL], [0.09, RL + Vector3(-0.010, -0.030, 0.030), EZ_OUT], [0.22, MG, EZ_OUT], [0.54, MG + Vector3(0.0, -0.20, -0.07)], [0.70, MG + POUCH], [1.24, MG], [1.30, MG + Vector3(0.0, -0.012, 0.0)], [1.36, MG + Vector3(0.0, 0.004, 0.0), EZ_IN], [1.44, MG + Vector3(-0.012, -0.03, 0.02), EZ_OUT]]
+	var aw := [[0.0, 0.0], [0.17, 0.0], [0.22, 1.0], [0.54, 1.0], [0.57, 0.0], [0.72, 0.0], [0.76, 1.0], [1.30, 1.0], [1.36, 0.0]]
+	var ld := [[0.0, Z], [0.22, DL_MAG, EZ_OUT], [0.54, DL_MAG], [0.70, DL_POUCH], [1.00, DL_MAG], [1.40, DL_MAG]]
+	var ln := [[0.0, Z], [0.22, N_MAG, EZ_OUT], [1.30, N_MAG], [1.40, N_UP]]
+	var hand := {"p": lp, "d": ld, "n": ln, "att": [["mag", MG, aw]]}
+	if empty:
+		ln.append_array([[1.56, Vector3(-0.6, -0.8, 0.0)], [1.90, Vector3(-0.6, -0.8, 0.0)], [2.16, Z], [2.40, Z]])
+		lp.append_array([[1.58, KC + Vector3(0.0, 0.03, -0.01), EZ_OUT], [1.64, KC], [1.90, KC + Vector3(0.0, 0.01, 0.10)], [2.16, RL], [2.40, RL]])
+		ld.append_array([[1.58, DL_HIGH], [1.90, DL_HIGH], [2.16, Z], [2.40, Z]])
+		hand["att"].append(["bolt", KC, [[0.0, 0.0], [1.60, 0.0], [1.64, 1.0, EZ_OUT], [1.79, 1.0], [1.80, 0.0, EZ_LIN]]])
+	else:
+		lp.append_array([[1.60, RL], [1.88, RL]])
+		ld.append_array([[1.60, Z], [1.88, Z]])
+		ln.append_array([[1.60, Z], [1.88, Z]])
+	c["arm_left"] = hand
+	var imps := [[0.34, 0.30, 0, Vector3(0.004, 0.010, 0.002), Vector3(0.04, 0.0, -0.05)], [1.08, 0.20, 0, Vector3(0.0, 0.004, 0.0), Vector3(0.012, 0.0, 0.0)], [1.36, 0.38, 0, Vector3(0.0, 0.028, -0.012), Vector3(0.10, 0.0, 0.07)], [1.36, 0.34, 1, Z, Vector3(0.03, 0.0, -0.06)]]
+	if empty:
+		imps.append_array([[1.66, 0.26, 1, Z, Vector3(0.0, -0.06, 0.08)], [1.82, 0.36, 0, Vector3(0.012, -0.012, 0.008), Vector3(-0.05, 0.0, 0.10)], [1.82, 0.32, 1, Z, Vector3(0.02, 0.07, -0.10)]])
+	c["imp"] = imps
+	return c
+
+
+func _update_reload_ak74() -> void:
+	var t := reload_elapsed
+	var empty := reload_was_empty
+	if _reload_event(0.24, 1):
+		_play_reload_sfx(_sfx_mag_out, 0.94)
+		_rl_cam(-1.6, 0.6, -1.0)
+	if _reload_event(0.56, 32):
+		_spawn_dropped_mag(8)
+	if _reload_event(0.70, 64):
+		_rl_snd("cloth", null, 0.96)
+	if _reload_event(1.08, 16):
+		# Front lug hooks into the magwell: dull metal tick and a micro-pause before the rock
+		_play_reload_sfx(_sfx_shell_in, 0.80)
+		_rl_cam(0.8, 0.0, 0.3)
+	if _reload_event(1.36, 2):
+		_play_reload_sfx(_sfx_mag_in, 0.92)
+		_rl_cam(2.8, -0.8, 1.6, -1.2)
+	if _reload_event(1.40, 4):
+		_commit_mag_ammo()
+		if not empty:
+			weapon_chambered[8] = true
+		trauma = minf(1.0, trauma + 0.10)
+	if empty and _reload_event(1.66, 128):
+		_rl_snd("ak_bolt", _sfx_bolt, 1.0)
+		_rl_cam(0.6, -1.4, -1.2)
+	if empty and _reload_event(1.82, 8):
+		weapon_chambered[8] = true
+		if not _sfx_cod.has("ak_bolt"):
+			_play_reload_sfx(_sfx_bolt, 0.92)
+		_rl_cam(-2.2, 2.8, 3.0, -1.0, 0.12)
+	_mw_play(_mw_clip("ak_e" if empty else "ak_t"), t)
+	_mw_end(t)
+
+
+# --------------------------------------------------------------------------------------------------- FAMAS F1
+func _mw_clip_famas(empty: bool) -> Dictionary:
+	var Z := Vector3.ZERO
+	var RL: Vector3 = _mw_arm("arm_left")[5]
+	var E := Vector3(0.0, -0.95, 0.30).normalized()
+	var WP := Vector3(-0.140, 0.140, -0.160)
+	var WR := Vector3(0.15, 0.95, -0.40)
+	var CP := Vector3(-0.060, 0.080, -0.070)
+	var CR := Vector3(0.10, 0.30, -0.10)
+	var MG := Vector3(0.001, -0.118, 0.070)    # grip point on the rear bullpup mag body
+	var MB := Vector3(0.001, -0.157, 0.077)    # floorplate
+	var POUCH := E * 0.26 + Vector3(-0.12, -0.10, 0.06)
+	var LEVER := Vector3(0.000, 0.040, -0.070)    # charging lever under the carry handle (hooked from above)
+	var c := {}
+	var gp := [[0.0, Z], [0.10, Vector3(-0.006, -0.014, 0.006), EZ_OUT], [0.30, WP, EZ_SPR], [0.64, WP + Vector3(-0.010, -0.016, 0.004)], [0.90, WP + Vector3(0.004, 0.006, -0.004)], [1.16, WP]]
+	var gr := [[0.0, Z], [0.10, Vector3(0.04, 0.0, -0.04), EZ_OUT], [0.30, WR, EZ_SPR], [0.64, WR + Vector3(-0.03, 0.03, 0.05)], [0.90, WR + Vector3(0.02, -0.01, -0.02)], [1.16, WR]]
+	if empty:
+		gp.append_array([[1.42, CP, EZ_SPR], [1.58, CP + Vector3(0.0, 0.004, 0.0)], [1.78, CP], [2.10, Vector3(0.0, -0.006, 0.004), EZ_OUT], [2.25, Z]])
+		gr.append_array([[1.42, CR, EZ_SPR], [1.58, CR + Vector3(0.02, 0.0, 0.0)], [1.78, CR], [2.10, Vector3(-0.02, 0.0, 0.01), EZ_OUT], [2.25, Z]])
+	else:
+		gp.append_array([[1.34, WP + Vector3(0.0, 0.004, 0.0)], [1.66, Vector3(0.0, -0.006, 0.004), EZ_OUT], [1.78, Z]])
+		gr.append_array([[1.34, WR + Vector3(0.02, 0.0, 0.0)], [1.66, Vector3(-0.02, 0.0, 0.01), EZ_OUT], [1.78, Z]])
+	c["gp"] = gp
+	c["gr"] = gr
+	var mp := [[0.0, Z], [0.24, Z], [0.28, E * 0.008, EZ_OUT], [0.50, E * 0.24, EZ_OUT], [0.66, POUCH, EZ_HOLD], [1.00, E * 0.07, EZ_OUT], [1.08, E * 0.045], [1.18, Z, EZ_IN]]
+	var mr := [[0.0, Z], [0.28, Z], [0.50, Vector3(0.18, 0.0, 0.0), EZ_OUT], [0.66, Vector3(0.40, 0.0, 0.2), EZ_HOLD], [1.00, Vector3(0.14, 0.0, 0.0), EZ_OUT], [1.08, Vector3(0.08, 0.0, 0.0)], [1.18, Z, EZ_IN]]
+	c["parts"] = {"mag": {"p": mp, "r": mr, "piv": Vector3(0.0, -0.05, 0.06), "v": [[0.0, 1.0], [0.54, 0.0, EZ_HOLD], [0.72, 1.0, EZ_HOLD]]}}
+	var lp := [[0.0, RL], [0.10, RL + Vector3(-0.010, -0.030, 0.040), EZ_OUT], [0.24, MG, EZ_OUT], [0.50, MG + E * 0.24, EZ_OUT], [0.66, MG + POUCH], [1.08, MG + E * 0.045], [1.13, MB + E * 0.03], [1.18, MB, EZ_IN], [1.24, MB + Vector3(-0.010, -0.030, 0.010), EZ_OUT]]
+	var aw := [[0.0, 0.0], [0.19, 0.0], [0.24, 1.0], [0.50, 1.0], [0.53, 0.0], [0.68, 0.0], [0.72, 1.0], [1.11, 1.0], [1.135, 0.0]]
+	var ld := [[0.0, Z], [0.24, DL_MAG, EZ_OUT], [0.50, DL_MAG], [0.66, DL_POUCH], [1.00, DL_MAG], [1.20, DL_MAG]]
+	if empty:
+		lp.append_array([[1.42, LEVER + Vector3(-0.006, 0.020, -0.010), EZ_OUT], [1.52, LEVER, EZ_IO], [1.62, LEVER + Vector3(0.0, 0.004, 0.062), EZ_SNAP], [1.66, LEVER + Vector3(0.0, 0.004, 0.064)], [1.72, LEVER + Vector3(-0.01, 0.03, 0.06), EZ_OUT], [2.02, RL], [2.25, RL]])
+		ld.append_array([[1.42, DL_HIGH], [1.72, DL_HIGH], [2.02, Z], [2.25, Z]])
+	else:
+		lp.append_array([[1.40, RL + Vector3(-0.01, -0.03, 0.02)], [1.60, RL], [1.78, RL]])
+		ld.append_array([[1.44, Z], [1.78, Z]])
+	var ln := [[0.0, Z], [0.24, N_MAG, EZ_OUT], [1.11, N_MAG], [1.15, N_UP], [1.26, N_UP]]
+	if empty:
+		ln.append_array([[1.42, N_DOWN], [1.72, N_DOWN], [2.02, Z], [2.25, Z]])
+	else:
+		ln.append_array([[1.44, Z], [1.78, Z]])
+	c["arm_left"] = {"p": lp, "d": ld, "n": ln, "att": [["mag", MG, aw]]}
+	var imps := [[0.28, 0.30, 0, Vector3(0.006, 0.010, 0.002), Vector3(0.03, -0.02, -0.06)], [1.18, 0.36, 0, Vector3(0.0, 0.026, -0.010), Vector3(0.09, 0.0, 0.06)], [1.18, 0.32, 1, Z, Vector3(0.0, 0.04, -0.05)]]
+	if empty:
+		imps.append_array([[1.60, 0.30, 1, Z, Vector3(0.0, -0.05, 0.07)], [1.66, 0.34, 0, Vector3(0.0, -0.010, 0.016), Vector3(-0.05, 0.0, -0.06)]])
+	c["imp"] = imps
+	return c
+
+
+func _update_reload_famas() -> void:
+	var t := reload_elapsed
+	var empty := reload_was_empty
+	if _reload_event(0.24, 1):
+		_play_reload_sfx(_sfx_mag_out, 1.06)
+		_rl_cam(-1.4, 0.4, 0.8)
+	if _reload_event(0.54, 32):
+		_spawn_dropped_mag(12)
+	if _reload_event(0.66, 64):
+		_rl_snd("cloth", null, 1.04)
+	if _reload_event(1.18, 2):
+		_play_reload_sfx(_sfx_mag_in, 1.06)
+		_rl_cam(2.4, -0.6, -1.2, -1.0)
+	if _reload_event(1.24, 4):
+		_commit_mag_ammo()
+		if not empty:
+			weapon_chambered[12] = true
+		trauma = minf(1.0, trauma + 0.09)
+	if empty and _reload_event(1.66, 8):
+		weapon_chambered[12] = true
+		_play_reload_sfx(_sfx_bolt, 1.08)
+		_rl_cam(-1.8, 1.6, 2.2, -0.8, 0.11)
+	_mw_play(_mw_clip("famas_e" if empty else "famas_t"), t)
+	_mw_end(t)
+
+
+# --------------------------------------------------------------------------------------------------- M249 SAW
+func _mw_clip_m249() -> Dictionary:
+	var Z := Vector3.ZERO
+	var RL: Vector3 = _mw_arm("arm_left")[5]
+	var WP := Vector3(-0.100, 0.070, -0.160)
+	var WR := Vector3(0.0, 0.70, -0.30)
+	var KP := Vector3(-0.090, 0.070, -0.160)
+	var KR := Vector3(0.04, 0.55, 0.35)
+	var LID_OPEN := Vector3(-1.15, 0.0, 0.0)
+	var LATCH := Vector3(0.000, 0.072, -0.060)     # TopCover rear half (rest space, rides the cover)
+	var BOX := Vector3(-0.040, -0.098, -0.228)     # box left face
+	var BOXB := Vector3(0.000, -0.164, -0.228)     # box underside (heave)
+	var BELT := Vector3(-0.006, 0.050, -0.196)     # belt lying on the feed tray
+	var KNOB := Vector3(0.0393, 0.014, -0.230)
+	var KC := KNOB
+	var c := {}
+	c["gp"] = [[0.0, Z], [0.14, Vector3(-0.008, -0.022, 0.008), EZ_OUT], [0.46, WP, EZ_SPR], [0.62, WP + Vector3(0.0, -0.004, 0.0)], [1.02, WP + Vector3(-0.004, -0.010, 0.004)], [1.10, WP + Vector3(0.0, 0.010, 0.0), EZ_OUT], [1.40, WP + Vector3(-0.006, -0.012, 0.004)], [1.86, WP + Vector3(0.0, -0.026, 0.006)], [2.00, WP + Vector3(0.0, 0.004, 0.0), EZ_OUT], [2.40, WP], [2.56, WP + Vector3(0.0, 0.012, 0.0)], [2.66, WP], [2.86, KP, EZ_SPR], [3.08, KP + Vector3(0.006, -0.008, 0.008)], [3.18, KP], [3.40, Z, EZ_IO]]
+	c["gr"] = [[0.0, Z], [0.14, Vector3(-0.06, 0.0, 0.05), EZ_OUT], [0.46, WR, EZ_SPR], [0.62, WR], [1.02, WR + Vector3(-0.03, 0.02, 0.04)], [1.10, WR + Vector3(0.03, 0.0, 0.0), EZ_OUT], [1.40, WR + Vector3(-0.03, 0.02, 0.03)], [1.86, WR + Vector3(-0.07, 0.02, 0.04)], [2.00, WR + Vector3(0.02, 0.0, 0.0), EZ_OUT], [2.40, WR], [2.56, WR + Vector3(0.04, 0.0, 0.0)], [2.66, WR], [2.86, KR, EZ_SPR], [3.08, KR + Vector3(0.0, -0.04, 0.06)], [3.18, KR], [3.40, Z, EZ_IO]]
+	var parts := {}
+	parts["top_cover"] = {"r": [[0.0, Z], [0.28, Z, EZ_LIN], [0.46, LID_OPEN, EZ_SPR], [2.50, LID_OPEN], [2.54, LID_OPEN * 0.92, EZ_OUT], [2.60, Z, EZ_IN]]}
+	parts["mag"] = {"p": [[0.0, Z], [0.70, Z], [0.80, Vector3(0.0, -0.012, 0.0), EZ_OUT], [1.00, Vector3(-0.03, -0.26, 0.02), EZ_IN], [1.30, Vector3(-0.06, -0.34, 0.10), EZ_HOLD], [1.70, Vector3(-0.012, -0.05, 0.0), EZ_OUT], [1.86, Vector3(0.0, -0.014, 0.0)], [1.94, Z, EZ_IN]], "v": [[0.0, 1.0], [1.00, 0.0, EZ_HOLD], [1.36, 1.0, EZ_HOLD]]}
+	parts["ammo_belt"] = {"p": [[0.0, Z], [0.56, Z], [0.74, Vector3(-0.07, -0.12, 0.0), EZ_OUT], [1.96, Vector3(-0.06, -0.12, 0.0), EZ_HOLD], [2.16, Vector3(-0.006, -0.004, 0.0), EZ_OUT], [2.22, Z]], "r": [[0.0, Z], [0.56, Z], [0.74, Vector3(0.0, 0.0, 0.50), EZ_OUT], [1.96, Vector3(0.0, 0.0, 0.50), EZ_HOLD], [2.16, Vector3(0.0, 0.0, 0.05), EZ_OUT], [2.22, Z]], "v": [[0.0, 1.0], [0.74, 0.0, EZ_HOLD], [1.98, 1.0, EZ_HOLD]]}
+	parts["charge"] = {"p": [[0.0, Z], [2.92, Z], [3.04, Vector3(0.0, 0.0, 0.072), EZ_IO], [3.065, Vector3(0.0, 0.0, 0.072)], [3.09, Z, EZ_IN]]}
+	c["parts"] = parts
+	var lp := [[0.0, RL], [0.14, RL + Vector3(-0.010, -0.030, 0.030), EZ_OUT], [0.26, LATCH + Vector3(0.0, 0.02, 0.0), EZ_OUT], [0.30, LATCH], [0.48, LATCH + Vector3(-0.02, 0.10, -0.02)], [0.62, BELT + Vector3(-0.02, 0.0, 0.0), EZ_OUT], [0.74, BELT + Vector3(-0.08, -0.10, 0.0), EZ_OUT], [0.82, BOX], [1.00, BOX + Vector3(-0.03, -0.26, 0.02), EZ_IN], [1.30, BOXB + Vector3(-0.06, -0.34, 0.10)], [1.70, BOXB + Vector3(-0.012, -0.05, 0.0)], [1.94, BOXB], [2.04, BOXB + Vector3(-0.02, -0.03, 0.03), EZ_OUT], [2.10, BELT + Vector3(-0.04, -0.06, 0.0)], [2.18, BELT + Vector3(0.0, 0.012, 0.0)], [2.24, BELT, EZ_IN], [2.29, BELT + Vector3(0.0, 0.014, 0.0)], [2.34, BELT, EZ_IN], [2.44, LATCH + Vector3(0.0, 0.03, 0.0)], [2.62, LATCH], [2.70, LATCH + Vector3(-0.01, 0.03, 0.02), EZ_OUT], [2.86, KC + Vector3(0.0, 0.03, -0.01), EZ_OUT], [2.92, KC], [3.14, KC + Vector3(0.0, 0.01, 0.10)], [3.40, RL]]
+	var w_lid := [[0.0, 0.0], [0.26, 0.0], [0.30, 1.0], [0.36, 1.0], [0.42, 0.0], [2.44, 0.0], [2.50, 1.0], [2.64, 1.0], [2.68, 0.0]]
+	var w_ch := [[0.0, 0.0], [2.88, 0.0], [2.92, 1.0, EZ_OUT], [3.065, 1.0], [3.075, 0.0, EZ_LIN]]
+	var ld := [[0.0, Z], [0.26, DL_HIGH, EZ_OUT], [0.62, DL_HIGH], [0.82, DL_SIDE], [1.20, DL_POUCH], [1.60, DL_MAG], [1.98, DL_MAG], [2.14, DL_HIGH], [2.80, DL_HIGH], [3.16, DL_HIGH], [3.40, Z]]
+	var ln := [[0.0, Z], [0.26, N_DOWN, EZ_OUT], [0.62, N_DOWN], [0.80, N_IN], [1.00, N_IN], [1.30, N_UP], [1.96, N_UP], [2.10, N_DOWN], [2.70, N_DOWN], [2.86, Vector3(-1.0, -0.2, 0.0)], [3.14, Vector3(-1.0, -0.2, 0.0)], [3.40, Z]]
+	c["arm_left"] = {"p": lp, "d": ld, "n": ln, "att": [["top_cover", LATCH, w_lid], ["mag", BOXB, [[0.0, 0.0], [1.34, 0.0], [1.38, 1.0], [1.94, 1.0], [1.98, 0.0]]], ["mag", BOX, [[0.0, 0.0], [0.78, 0.0], [0.82, 1.0], [0.98, 1.0], [1.01, 0.0]]], ["charge", KC, w_ch]]}
+	c["imp"] = [[0.30, 0.36, 0, Vector3(0.0, -0.008, 0.0), Vector3(-0.03, 0.0, 0.0)], [1.00, 0.36, 0, Vector3(0.0, 0.014, 0.0), Vector3(0.04, 0.0, 0.0)], [1.94, 0.40, 0, Vector3(0.0, 0.024, -0.008), Vector3(0.07, 0.0, 0.05)], [1.94, 0.40, 1, Z, Vector3(0.0, 0.03, -0.05)], [2.24, 0.16, 0, Vector3(0.0, -0.004, 0.0), Vector3(-0.012, 0.0, 0.0)], [2.34, 0.16, 0, Vector3(0.0, -0.004, 0.0), Vector3(-0.012, 0.0, 0.0)], [2.60, 0.42, 0, Vector3(0.0, -0.036, 0.006), Vector3(-0.11, 0.0, 0.03)], [2.60, 0.40, 1, Z, Vector3(0.02, -0.04, 0.07)], [2.94, 0.26, 1, Z, Vector3(0.0, -0.05, 0.07)], [3.09, 0.32, 0, Vector3(0.012, -0.012, 0.010), Vector3(-0.04, 0.0, 0.08)], [3.09, 0.32, 1, Z, Vector3(0.02, 0.05, -0.08)]]
+	return c
+
+
+func _update_reload_m249() -> void:
+	var t := reload_elapsed
+	if _reload_event(0.30, 1):
+		_rl_snd("lmg_cover_open", _sfx_bolt, 1.0)
+		_rl_cam(1.4, -0.6, -1.0)
+	if _reload_event(0.66, 2):
+		_rl_snd("lmg_belt", _sfx_mag_out, 0.96)
+	if _reload_event(1.00, 32):
+		_spawn_dropped_mag(10)
+		_play_reload_sfx(_sfx_mag_out, 0.78)
+		_rl_cam(0.8, 0.6, 0.6)
+	if _reload_event(1.20, 128):
+		_rl_snd("cloth", null, 0.9)
+	if _reload_event(1.94, 4):
+		_play_reload_sfx(_sfx_mag_in, 0.76)
+		_rl_cam(2.6, -1.0, -1.4, -1.0, 0.08)
+	if _reload_event(2.16, 16):
+		_rl_snd("lmg_belt", _sfx_shell_in, 1.04)
+	if _reload_event(2.60, 8):
+		_commit_mag_ammo()
+		_rl_snd("lmg_cover_slam", _sfx_bolt, 1.0)
+		_rl_cam(-3.8, 0.8, -1.6, -1.8, 0.20)
+	if _reload_event(2.96, 256):
+		_rl_snd("bolt_open", _sfx_bolt, 0.84)
+		_rl_cam(0.6, -1.2, -1.0)
+	if _reload_event(3.09, 64):
+		weapon_chambered[10] = true
+		_play_reload_sfx(_sfx_bolt, 0.88)
+		_rl_cam(-1.8, 2.2, 2.4, -0.8, 0.10)
+	_mw_play(_mw_clip("m249"), t)
+	var lid_rot: Vector3 = _kf(_mw_clip("m249")["parts"]["top_cover"]["r"], t)
+	_pose_optic_hood(Vector3.ZERO, lid_rot, Vector3(0.0, 0.0371, -0.3087))
+	if t > 2.60 and t < 2.90:
+		var sh := sin((t - 2.60) * 66.0) * exp(-(t - 2.60) * 13.0)
+		reload_pos_off += Vector3(0.0016, 0.0030, 0.0008) * sh
+		reload_rot_off += Vector3(0.012, 0.003, 0.016) * sh
+	_mw_end(t)
+
+
+# --------------------------------------------------------------------------------------------------- SAWED-OFF DB
+func _mw_clip_db() -> Dictionary:
+	var Z := Vector3.ZERO
+	var RL: Vector3 = _mw_arm("arm_left")[5]
+	var WP := Vector3(-0.050, 0.095, -0.180)
+	var WR := Vector3(0.30, 0.40, -0.55)
+	var BRE := Vector3(-0.008, 0.028, -0.030)   # rear face of the two fresh shells (rest space; rides them into the chambers)
+	var FORE := RL + Vector3(-0.004, 0.010, 0.040)
+	var c := {}
+	c["gp"] = [[0.0, Z], [0.12, Vector3(-0.004, 0.010, 0.0), EZ_OUT], [0.22, Vector3(-0.020, 0.030, -0.010), EZ_IN], [0.36, WP, EZ_SPR], [0.60, WP + Vector3(-0.008, -0.014, 0.004)], [0.86, WP + Vector3(0.004, 0.006, -0.004)], [1.30, WP], [1.46, WP + Vector3(0.0, -0.016, 0.006), EZ_IO], [1.58, Vector3(-0.020, 0.040, -0.020), EZ_SNAP], [1.80, Vector3(0.0, -0.006, 0.004), EZ_OUT], [1.95, Z]]
+	c["gr"] = [[0.0, Z], [0.12, Vector3(0.06, 0.0, 0.0), EZ_OUT], [0.22, Vector3(-0.08, 0.10, -0.12), EZ_IN], [0.36, WR, EZ_SPR], [0.60, WR + Vector3(-0.04, 0.03, 0.06)], [0.86, WR + Vector3(0.02, -0.01, -0.02)], [1.30, WR], [1.46, WR + Vector3(-0.12, 0.0, 0.02), EZ_IO], [1.58, Vector3(0.10, 0.10, -0.12), EZ_SNAP], [1.80, Vector3(-0.02, 0.0, 0.01), EZ_OUT], [1.95, Z]]
+	c["arm_left"] = {"p": [[0.0, RL], [0.20, RL + Vector3(-0.008, -0.020, 0.020)], [0.32, RL + Vector3(-0.04, -0.12, 0.10), EZ_OUT], [0.56, BRE + Vector3(-0.10, -0.26, 0.20)], [0.86, BRE + Vector3(0.0, 0.0, 0.09), EZ_OUT], [1.32, BRE], [1.40, FORE + Vector3(0.0, -0.02, 0.0), EZ_OUT], [1.95, RL]], "d": [[0.0, Z], [0.30, DL_POUCH], [0.86, DL_MAG], [1.32, DL_MAG], [1.50, Z], [1.95, Z]], "n": [[0.0, Z], [0.32, Z], [0.86, Vector3(0.65, 0.30, -0.70)], [1.32, Vector3(0.65, 0.30, -0.70)], [1.50, Z]], "att": [["mag", BRE, [[0.0, 0.0], [0.80, 0.0], [0.86, 1.0], [1.30, 1.0], [1.34, 0.0]]]]}
+	c["imp"] = [[0.22, 0.30, 0, Vector3(0.0, -0.020, 0.006), Vector3(-0.10, 0.0, 0.03)], [0.22, 0.28, 1, Z, Vector3(0.0, 0.04, -0.06)], [0.98, 0.22, 0, Vector3(0.0, 0.008, -0.004), Vector3(0.03, 0.0, 0.02)], [1.24, 0.22, 0, Vector3(0.0, 0.008, -0.004), Vector3(0.03, 0.0, 0.02)], [1.58, 0.34, 0, Vector3(0.0, 0.022, 0.006), Vector3(0.14, 0.0, -0.05)], [1.58, 0.32, 1, Z, Vector3(0.02, -0.05, 0.08)]]
+	return c
+
+
+func _update_reload_sawed_off() -> void:
+	# Break-action DB: downward wrist-flick cracks the barrels open (hulls kicked back past the lens) -> two punchy
+	# staggered thumb shoves -> violent upward wrist-whip snaps the breech shut
+	var t := reload_elapsed
 	if _reload_event(0.24, 1):
 		weapon_chambered[11] = false
-		_play_reload_sfx(_sfx_bolt, 0.84)
-		_reload_cam_kick(-0.014, 0.008, 0.006, 0.0)
+		_rl_snd("db_open", _sfx_bolt, 1.0)
+		_rl_cam(-2.4, 0.6, 1.4, 0.0, 0.04)
 		for _hi in range(maxi(1, _magnum_spent_count)):
 			_eject_brass_casing(WEAPONS[11], true)
+	if _reload_event(0.56, 64):
+		_rl_snd("cloth", null, 1.0)
 	if _reload_event(0.98, 2):
 		_play_reload_sfx(_sfx_shell_in, 0.96)
-		_reload_cam_kick(0.006, -0.004, 0.004, 0.0)
-	if _reload_event(1.26, 4):
+		_rl_cam(1.0, -0.4, 0.6)
+	if _reload_event(1.24, 4):
 		_play_reload_sfx(_sfx_shell_in, 1.04)
-		_reload_cam_kick(0.006, 0.004, 0.004, 0.0)
+		_rl_cam(1.0, 0.4, 0.6)
 		_commit_mag_ammo()
-	if _reload_event(1.60, 8):
+	if _reload_event(1.58, 8):
 		weapon_chambered[11] = true
-		_play_reload_sfx(_sfx_bolt, 1.12)
-		_reload_cam_kick(0.018, -0.012, 0.010, 0.14)
-	# Break open is a quick flick (eased-out), the shut is an accelerating whip (eased-in)
-	# Barrels drop hard onto the hinge stop and bounce back a touch
-	var open_u := _cod_ease_out((t - 0.16) / 0.12) - 0.07 * maxf(0.0, _cod_punch(t, 0.27, 0.20))
-	var shut_u := pow(smoothstep(1.48, 1.60, t), 2.0)
+		_rl_snd("db_shut", _sfx_bolt, 1.0)
+		_rl_cam(3.4, -1.2, -2.0, -1.4, 0.14)
+	var open_u := _cod_ease_out((t - 0.20) / 0.10) - 0.07 * maxf(0.0, _cod_punch(t, 0.30, 0.20))
+	var shut_u := pow(smoothstep(1.48, 1.58, t), 2.0)
 	var hinge := open_u * (1.0 - shut_u)
-	var env_u := _cod_ease_out(t / 0.22) * (1.0 - smoothstep(1.70, reload_dur, t))
-	reload_pos_off = cant_p * env_u
-	reload_rot_off = cant_r * env_u
 	var hinge_piv := Vector3(0.0, 0.004, -0.032)
 	var hinge_rot := Vector3(-0.62 * hinge, 0.0, 0.0)
 	_pose_part("barrel", Vector3.ZERO, hinge_rot, hinge_piv)
 	_pose_optic_hood(Vector3.ZERO, hinge_rot, hinge_piv)
-	# Staggered dual-shell feed: first thumb shove seats shell #1 halfway, second shove drives both home
-	var shell_vis := t < 0.42 or t >= 0.85
-	var shell_slide := 0.0
-	if t >= 0.85:
-		var s1 := _cod_ease_out((t - 0.90) / 0.10)
-		var s2 := _cod_ease_out((t - 1.18) / 0.10)
-		shell_slide = lerpf(lerpf(0.09, 0.042, s1), 0.0, s2)
-	else:
-		shell_slide = 0.11 * smoothstep(0.24, 0.42, t)
-	var aligned_slide := Basis.from_euler(hinge_rot) * Vector3(0.0, 0.0, shell_slide)
-	_pose_part("mag", aligned_slide, hinge_rot, hinge_piv, shell_vis)
-	var lh_in := sin(smoothstep(0.75, 1.45, t) * PI)
-	var thumb := maxf(0.0, _cod_punch(t, 0.92, 0.18)) + maxf(0.0, _cod_punch(t, 1.20, 0.18))
-	_pose_part("arm_left", Vector3(0.02 * lh_in, -0.04 * lh_in, 0.10 * lh_in - 0.012 * thumb), Vector3(-0.35 * lh_in, 0.25 * lh_in, 0.22 * lh_in), PIVOT_AR_HAND)
-	# Impulses: muzzle-down break flick, two thumb-shove bumps, upward wrist-whip on shut
-	var pk_break := _cod_punch(t, 0.20, 0.30)
-	var pk_s1 := _cod_punch(t, 0.94, 0.22)
-	var pk_s2 := _cod_punch(t, 1.22, 0.22)
-	var pk_shut := _cod_punch(t, 1.58, 0.34)
-	reload_pos_off += Vector3(0.0, -0.020, 0.006) * pk_break + Vector3(0.0, 0.008, -0.004) * (pk_s1 + pk_s2) + Vector3(0.0, 0.022, 0.006) * pk_shut
-	reload_rot_off += Vector3(-0.10, 0.0, 0.03) * pk_break + Vector3(0.03, 0.0, 0.02) * (pk_s1 + pk_s2) + Vector3(0.14, 0.0, -0.05) * pk_shut
-	reload_rot_off += Vector3(0.0, 0.04, -0.06) * _cod_torque(t, 0.22, 0.28) + Vector3(0.02, -0.05, 0.08) * _cod_torque(t, 1.59, 0.32)
-	_reload_settle(t)
-	if t >= reload_dur:
-		is_reloading = false
-		_reset_weapon_parts()
+	# Shells ride along the tilted bore: out with the extractor, back in from the fingers, two staggered shoves home
+	var shell_slide := 0.11 * smoothstep(0.24, 0.40, t)
+	if t >= 0.56:
+		shell_slide = lerpf(0.30, 0.09, _cod_ease_out((t - 0.56) / 0.30))
+	if t >= 0.86:
+		shell_slide = lerpf(lerpf(0.09, 0.046, pow(smoothstep(0.90, 0.98, t), 2.0)), 0.0, pow(smoothstep(1.16, 1.24, t), 2.0))
+	var drop := Vector3(-0.10, -0.26, 0.20) * (1.0 - _cod_ease_out((t - 0.56) / 0.30)) if (t >= 0.56 and t < 0.86) else Vector3.ZERO
+	var shell_vis := t < 0.40 or t >= 0.62
+	_pose_part("mag", Basis.from_euler(hinge_rot) * Vector3(0.0, 0.0, shell_slide) + drop, hinge_rot, hinge_piv, shell_vis)
+	_mw_play(_mw_clip("db"), t)
+	_mw_end(t)
 
 
-func _update_reload_famas() -> void:
-	# Bullpup rear magazine swap -> on empty a visible sweep up to the carry-handle charging lever & sharp pull
+# --------------------------------------------------------------------------------------------------- .44 MAGNUM
+func _mw_clip_magnum() -> Dictionary:
+	var Z := Vector3.ZERO
+	var RL: Vector3 = _mw_arm("arm_left")[5]
+	var HP := Vector3(-0.030, 0.090, -0.170)
+	var HR := Vector3(0.22, 0.28, -0.36)
+	var LP := Vector3(-0.030, 0.080, -0.170)
+	var LR := Vector3(0.12, 0.30, -0.50)
+	var OPEN := Vector3(0.0, 0.0, 1.32)
+	var PUSH := Vector3(-0.034, 0.004, -0.128)    # cylinder flank (fingers push it out through the frame window)
+	var ROD := Vector3(-0.015, 0.002, -0.172)     # ejector rod head ahead of the cylinder (rest space, rides the crane)
+	var SL := Vector3(-0.015, 0.004, -0.100)      # speedloader rear face / knob (rest space, rides the loader)
+	var c := {}
+	c["gp"] = [[0.0, Z], [0.10, Vector3(-0.004, -0.010, 0.004), EZ_OUT], [0.26, HP, EZ_SPR], [0.30, HP], [0.38, HP + Vector3(0.0, 0.012, 0.022), EZ_SNAP], [0.62, HP + Vector3(0.0, 0.010, 0.018)], [0.74, HP], [0.90, LP, EZ_OUT], [1.20, LP + Vector3(0.0, -0.004, 0.0)], [1.50, LP], [1.58, LP + Vector3(-0.016, 0.004, 0.0), EZ_IN], [1.66, LP + Vector3(-0.010, 0.0, 0.0), EZ_OUT], [2.06, Vector3(0.0, -0.006, 0.004), EZ_OUT], [2.24, Z]]
+	c["gr"] = [[0.0, Z], [0.10, Vector3(-0.04, 0.0, 0.06), EZ_OUT], [0.26, HR, EZ_SPR], [0.30, HR], [0.38, HR + Vector3(0.52, 0.0, -0.06), EZ_SNAP], [0.62, HR + Vector3(0.48, 0.0, -0.06)], [0.74, HR], [0.90, LR, EZ_OUT], [1.20, LR + Vector3(0.02, 0.0, 0.0)], [1.50, LR], [1.58, LR + Vector3(0.10, 0.0, 0.40), EZ_IN], [1.66, LR + Vector3(0.06, 0.0, 0.30), EZ_OUT], [2.06, Vector3(-0.02, 0.0, 0.01), EZ_OUT], [2.24, Z]]
+	var crane_piv := Vector3(-0.006, -0.020, 0.0)
+	var parts := {}
+	parts["crane"] = {"piv": crane_piv, "r": [[0.0, Z], [0.12, Z], [0.21, OPEN * 1.04, EZ_SNAP], [0.27, OPEN, EZ_IO], [1.56, OPEN], [1.62, Z, EZ_IN]]}
+	parts["speed_loader"] = {"p": [[0.0, Vector3(0.0, 0.0, 0.11)], [0.86, Vector3(-0.04, -0.10, 0.22)], [1.04, Vector3(0.0, 0.0, 0.040), EZ_OUT], [1.10, Vector3(0.0, 0.0, 0.030)], [1.20, Z, EZ_IN], [1.34, Z], [1.50, Vector3(-0.02, -0.04, 0.16), EZ_OUT]], "r": [[0.0, Z], [1.24, Z], [1.32, Vector3(0.0, 0.0, -0.55), EZ_SNAP], [1.50, Vector3(0.0, 0.0, -0.30)]], "v": [[0.0, 0.0], [0.86, 1.0, EZ_HOLD], [1.48, 0.0, EZ_HOLD]]}
+	c["parts"] = parts
+	var lp := [[0.0, RL], [0.08, RL], [0.14, PUSH + Vector3(-0.012, 0.0, 0.0), EZ_OUT], [0.21, PUSH + Vector3(-0.030, 0.0, 0.0), EZ_SNAP], [0.30, PUSH + Vector3(-0.034, -0.02, 0.0)], [0.38, ROD + Vector3(0.0, -0.01, -0.03), EZ_OUT], [0.42, ROD, EZ_IN], [0.47, ROD + Vector3(0.0, 0.0, -0.016), EZ_OUT], [0.54, ROD, EZ_IN], [0.62, ROD + Vector3(-0.02, -0.03, -0.03), EZ_OUT], [0.80, SL + Vector3(-0.04, -0.10, 0.24)], [1.46, SL + Vector3(-0.02, -0.04, 0.16)], [1.56, RL + Vector3(-0.03, -0.04, 0.06), EZ_OUT], [1.80, RL], [2.24, RL]]
+	var ld := [[0.0, Z], [0.14, DL_SIDE, EZ_OUT], [0.36, DL_MAG], [0.62, DL_MAG], [0.86, DL_POUCH], [1.10, DL_MAG], [1.46, DL_MAG], [1.80, Z], [2.24, Z]]
+	c["arm_left"] = {"p": lp, "d": ld, "n": [[0.0, Z], [0.14, Vector3(1.0, 0.2, 0.0)], [0.30, Vector3(1.0, 0.2, 0.0)], [0.38, Vector3(0.0, 0.2, 1.0)], [0.62, Vector3(0.0, 0.2, 1.0)], [0.86, Vector3(0.0, 0.2, -1.0)], [1.46, Vector3(0.0, 0.2, -1.0)], [1.80, Z], [2.24, Z]], "tw": [[0.0, 0.0], [1.24, 0.0], [1.32, -0.45, EZ_SNAP], [1.46, -0.30], [1.80, 0.0]], "att": [["crane", ROD, [[0.0, 0.0], [0.38, 0.0], [0.42, 1.0, EZ_IN], [0.45, 1.0], [0.48, 0.3], [0.52, 0.3], [0.54, 1.0, EZ_IN], [0.58, 1.0], [0.62, 0.0]]], ["speed_loader", SL, [[0.0, 0.0], [0.86, 1.0, EZ_HOLD], [1.44, 1.0], [1.48, 0.0]]]]}
+	c["imp"] = [[0.21, 0.24, 0, Vector3(-0.004, 0.004, 0.0), Vector3(0.02, 0.0, 0.05)], [0.42, 0.14, 0, Vector3(0.0, 0.008, 0.0), Vector3(0.05, 0.0, 0.0)], [0.54, 0.14, 0, Vector3(0.0, 0.008, 0.0), Vector3(0.05, 0.0, 0.0)], [1.20, 0.28, 0, Vector3(0.0, 0.014, -0.006), Vector3(0.05, 0.0, 0.0)], [1.28, 0.22, 1, Z, Vector3(0.0, 0.0, -0.05)], [1.62, 0.36, 0, Vector3(-0.010, 0.006, 0.0), Vector3(0.02, 0.0, 0.12)], [1.62, 0.34, 1, Z, Vector3(0.02, -0.05, 0.10)]]
+	return c
+
+
+func _update_reload_magnum() -> void:
 	var t := reload_elapsed
-	var cant_p := Vector3(-0.045, 0.068, -0.18)
-	var cant_r := Vector3(0.22, 0.62, -0.42)
-	var eject_dir := Vector3(0.0, -0.95, 0.30).normalized()
-	# Charging lever sits under the carry handle: roll the rifle back toward upright so the pull stays in frame
-	var rack_p := Vector3(-0.060, 0.072, -0.120)
-	var rack_r := Vector3(0.20, 0.30, -0.18)
-	var hand_ch_p := Vector3(0.020, 0.085, -0.035)
-	var hand_ch_r := Vector3(-0.30, 0.20, 0.30)
-	if _reload_event(0.24, 1):
-		_play_reload_sfx(_sfx_mag_out, 1.06)
-		_reload_cam_kick(-0.008, 0.006, 0.0, 0.0)
-	if _reload_event(0.56, 32):
-		_spawn_dropped_mag(12)
-	if _reload_event(1.18, 2):
-		_play_reload_sfx(_sfx_mag_in, 1.06)
-		_reload_cam_kick(0.014, -0.008, 0.008, 0.0)
-	if _reload_event(1.26, 4):
+	if _reload_event(0.14, 1):
+		_rl_snd("revolver_open", _sfx_mag_out, 1.0)
+		_rl_cam(-1.0, 1.2, -1.6)
+	if _reload_event(0.42, 2):
+		var cyl_w := weapon_pivot.to_global(Vector3(-0.045, 0.015, -0.130))
+		if _w_parts.has("cylinder") and not (_w_parts["cylinder"] as Array).is_empty():
+			var cn := _w_parts["cylinder"][0] as Node3D
+			if is_instance_valid(cn) and cn.is_inside_tree():
+				cyl_w = cn.global_position
+		for _c in range(maxi(1, _magnum_spent_count)):
+			_eject_brass_casing(WEAPONS[6], false, cyl_w)
+		_rl_cam(2.0, 0.0, 0.6)
+	if _reload_event(0.54, 16):
+		_play_reload_sfx(_sfx_shell_in, 0.70)
+		_rl_cam(1.6, 0.0, 0.4)
+	if _reload_event(0.86, 64):
+		_rl_snd("cloth", null, 1.1)
+	if _reload_event(1.20, 4):
+		_play_reload_sfx(_sfx_shell_in, 0.88)
+		_rl_cam(1.4, -0.4, 0.4)
+	if _reload_event(1.30, 128):
+		_play_reload_sfx(_sfx_mag_in, 1.30)
+	if _reload_event(1.62, 8):
 		_commit_mag_ammo()
-		if not reload_was_empty:
-			weapon_chambered[12] = true
-		trauma = minf(1.0, trauma + 0.09)
-	if reload_was_empty and _reload_event(1.72, 8):
-		weapon_chambered[12] = true
-		_play_reload_sfx(_sfx_bolt, 1.08)
-		_reload_cam_kick(-0.012, 0.012, 0.008, 0.11)
-	var tail0 := 1.86 if reload_was_empty else reload_dur - 0.35
-	var env_u := _cod_ease_out(t / 0.22) * (1.0 - smoothstep(tail0, reload_dur, t))
-	var rack_u := 0.0
-	if reload_was_empty:
-		rack_u = smoothstep(1.36, 1.54, t) * (1.0 - smoothstep(1.80, 2.05, t))
-	reload_pos_off = cant_p.lerp(rack_p, rack_u) * env_u if rack_u > 0.0 else cant_p * env_u
-	reload_rot_off = cant_r.lerp(rack_r, rack_u) * env_u if rack_u > 0.0 else cant_r * env_u
-	if not reload_was_empty or t < 1.36:
-		# Lively shoulder drift during the pouch fetch
-		var fdip := sin(smoothstep(0.60, 0.92, t) * PI)
-		reload_pos_off += Vector3(-0.008, -0.022, 0.006) * fdip
-		reload_rot_off += Vector3(-0.04, 0.03, 0.05) * fdip
-	var hand_mag_p := Vector3(0.015, -0.085, 0.14)
-	var hand_mag_r := Vector3(-0.46, 0.24, 0.36)
-	if t < 0.62:
-		var u := 0.12 * smoothstep(0.24, 0.29, t) + 0.88 * _cod_ease_out((t - 0.29) / 0.27)
-		var mp := eject_dir * (0.24 * u)
-		_pose_part("mag", mp, Vector3(0.18 * u, 0.0, 0.0), Vector3.ZERO, t < 0.56)
-		_pose_part("arm_left", hand_mag_p * _cod_ease_out(t / 0.22) + mp, hand_mag_r * _cod_ease_out(t / 0.22), PIVOT_AR_HAND)
-	elif t < 0.90:
-		var fu := sin(smoothstep(0.62, 0.90, t) * PI)
-		var fam_arm := hand_mag_p + eject_dir * (0.28 + 0.04 * fu)
-		# Fresh mag already in the fingers on the way back up from the pouch
-		_pose_part("mag", fam_arm - hand_mag_p, Vector3(0.18, 0.0, 0.0), Vector3.ZERO, t >= 0.76)
-		_pose_part("arm_left", fam_arm, hand_mag_r + Vector3(-0.12, 0.06, 0.08) * fu, PIVOT_AR_HAND)
-	elif t < 1.30:
-		# Two-stage: align the lip to the rear magwell, then a crisp punch-up seat
-		# Travel up to the rear magwell, index on the lip, accelerating punch-up seat landing at 1.18s
-		var k := _cod_index(t, 0.90, 1.02, 1.11, 1.18)
-		var dist := 0.28 * (1.0 - k)
-		var mp := eject_dir * dist
-		_pose_part("mag", mp, Vector3(0.18 * (1.0 - k), 0.0, 0.0), Vector3.ZERO, true)
-		var hs := maxf(0.0, sin(smoothstep(1.14, 1.28, t) * PI))
-		_pose_part("arm_left", hand_mag_p + mp + Vector3(0.0, 0.016 * hs, 0.0), hand_mag_r, PIVOT_AR_HAND)
-	elif reload_was_empty and t < 2.05:
-		_pose_part("mag", Vector3.ZERO)
-		# Support hand sweeps up the receiver to the charging lever, rips it back, lets it fly home at 1.72s
-		var reach := _cod_ease_out((t - 1.30) / 0.22)
-		var pull := 0.0
-		if t < 1.70:
-			pull = _cod_ease_out((t - 1.58) / 0.10)
-		else:
-			pull = 1.0 - smoothstep(1.70, 1.74, t)
-		var back := smoothstep(1.82, 2.05, t)
-		var ap := hand_mag_p.lerp(hand_ch_p, reach).lerp(Vector3.ZERO, back) + Vector3(0.0, 0.0, 0.060 * pull)
-		var ar := hand_mag_r.lerp(hand_ch_r, reach).lerp(Vector3.ZERO, back)
-		_pose_part("arm_left", ap, ar, PIVOT_AR_HAND)
-	else:
-		_pose_part("mag", Vector3.ZERO)
-		if reload_was_empty:
-			_pose_part("arm_left", Vector3.ZERO, Vector3.ZERO, PIVOT_AR_HAND)
-		else:
-			var ret := _cod_ease_out((t - 1.30) / maxf(reload_dur - 1.30, 0.05))
-			_pose_part("arm_left", hand_mag_p.lerp(Vector3.ZERO, ret), hand_mag_r.lerp(Vector3.ZERO, ret), PIVOT_AR_HAND)
-	var pk_seat := _cod_punch(t, 1.18, 0.36)
-	var tq_seat := _cod_torque(t, 1.18, 0.32)
-	reload_pos_off += Vector3(0.0, 0.026, -0.010) * pk_seat
-	reload_rot_off += Vector3(0.09, 0.0, 0.06) * pk_seat + Vector3(0.0, 0.04, -0.05) * tq_seat
-	if reload_was_empty:
-		var pk_ch := _cod_punch(t, 1.71, 0.34)
-		var tq_ch := _cod_torque(t, 1.60, 0.30)
-		reload_pos_off += Vector3(0.0, -0.010, 0.016) * pk_ch
-		reload_rot_off += Vector3(-0.05, 0.0, -0.06) * pk_ch + Vector3(0.0, -0.05, 0.07) * tq_ch
-	_reload_settle(t)
-	if t >= reload_dur:
-		is_reloading = false
-		_reset_weapon_parts()
+		weapon_chambered[6] = true
+		_rl_snd("revolver_snap", _sfx_mag_in, 1.0)
+		_rl_cam(0.8, -1.6, 3.6, -1.2, 0.12)
+	_mw_play(_mw_clip("magnum"), t)
+	var twist := smoothstep(1.24, 1.32, t)
+	_pose_part("cylinder", Vector3.ZERO, Vector3(0.0, 0.0, _revolver_cyl_angle + twist * (TAU / 24.0)))
+	_mw_end(t)
+
+
+# --------------------------------------------------------------------------------------------------- M1 GARAND
+func _mw_clip_garand() -> Dictionary:
+	# Authored on the empty timeline (1.90 s); the tactical reload runs it 0.24 s late after the op-rod yank + PING
+	var Z := Vector3.ZERO
+	var RR: Vector3 = _mw_arm("arm_right")[5]
+	var GP := Vector3(-0.030, 0.110, -0.240)
+	var GR := Vector3(0.06, 0.26, 0.44)
+	var CL := Vector3(0.000, 0.045, -0.068)    # top round of the en-bloc clip (rest space, rides the clip); thumb on top
+	var CLEAR := Vector3(0.060, 0.150, 0.020)
+	var c := {}
+	c["gp"] = [[0.0, Z], [0.12, Vector3(-0.006, -0.012, 0.006), EZ_OUT], [0.30, GP, EZ_SPR], [0.62, GP + Vector3(0.0, -0.004, 0.0)], [0.78, GP + Vector3(0.0, -0.010, 0.0), EZ_OUT], [0.92, GP + Vector3(0.0, 0.002, 0.0)], [1.06, GP + Vector3(0.0, -0.012, 0.0), EZ_OUT], [1.19, GP], [1.48, GP + Vector3(0.0, -0.004, 0.004)], [1.78, Vector3(0.0, -0.006, 0.004), EZ_OUT], [1.90, Z]]
+	c["gr"] = [[0.0, Z], [0.12, Vector3(-0.04, 0.0, -0.05), EZ_OUT], [0.30, GR, EZ_SPR], [0.62, GR], [0.78, GR + Vector3(-0.04, 0.0, 0.0), EZ_OUT], [0.92, GR], [1.06, GR + Vector3(-0.05, 0.0, 0.0), EZ_OUT], [1.19, GR], [1.48, GR + Vector3(0.0, 0.0, -0.04)], [1.78, Vector3(-0.02, 0.0, 0.01), EZ_OUT], [1.90, Z]]
+	c["parts"] = {"mag": {"p": [[0.0, Vector3(0.10, -0.22, 0.14)], [0.40, Vector3(0.03, 0.12, 0.0), EZ_OUT], [0.46, Vector3(0.0, 0.085, 0.0), EZ_IO], [0.62, Vector3(0.0, 0.040, 0.0), EZ_OUT], [0.76, Vector3(0.0, 0.034, 0.0)], [0.92, Vector3(0.0, 0.032, 0.0)], [1.06, Vector3(0.0, -0.015, 0.0), EZ_IN]], "r": [[0.0, Vector3(0.0, 0.0, 0.5)], [0.40, Vector3(0.10, 0.0, 0.0), EZ_OUT], [0.46, Z]], "v": [[0.0, 0.0], [0.30, 1.0, EZ_HOLD], [1.22, 0.0, EZ_HOLD]]}}
+	var rp := [[0.0, RR], [0.12, RR + Vector3(0.010, -0.010, 0.020), EZ_OUT], [0.28, CL + Vector3(0.10, -0.22, 0.14)], [0.40, CL + Vector3(0.03, 0.12, 0.0)], [1.06, CL], [1.10, CL + Vector3(0.004, 0.02, 0.0), EZ_OUT], [1.18, CLEAR, EZ_SNAP], [1.30, CLEAR + Vector3(0.0, -0.01, 0.02)], [1.62, RR, EZ_IO], [1.90, RR]]
+	var w := [[0.0, 0.0], [0.26, 0.0], [0.32, 1.0], [0.76, 1.0], [0.84, 0.6], [0.88, 0.6], [0.92, 1.0, EZ_IN], [1.07, 1.0], [1.10, 0.0, EZ_LIN]]
+	c["arm_left"] = {"d": [[0.0, Z], [0.30, DL_HOLD], [1.54, DL_HOLD], [1.90, Z]]}
+	c["arm_right"] = {"p": rp, "d": [[0.0, Z], [0.24, DR_LOW], [0.40, DR_FLAT], [1.12, DR_FLAT], [1.30, DR_SIDE], [1.62, Z], [1.90, Z]], "n": [[0.0, Z], [0.24, Z], [0.40, N_DOWN], [1.10, N_DOWN], [1.30, Z]], "att": [["mag", CL, w]]}
+	c["imp"] = [[0.76, 0.24, 0, Vector3(0.0, -0.010, 0.0), Vector3(-0.04, 0.0, 0.0)], [1.06, 0.22, 0, Vector3(0.0, -0.010, 0.0), Vector3(-0.04, 0.0, 0.0)], [1.19, 0.38, 0, Vector3(0.0, -0.016, 0.024), Vector3(-0.08, 0.02, 0.09)], [1.19, 0.34, 1, Z, Vector3(0.02, 0.06, -0.08)]]
+	return c
 
 
 func _update_reload_garand() -> void:
-	# M1 Garand: (tactical) yank op-rod & PING the part-spent clip free -> top en-bloc 8-round clip,
-	# two-stage thumb press -> quick thumb-pull clear -> violent op-rod/bolt slam home
 	var t := reload_elapsed
 	var o := 0.0 if reload_was_empty else 0.24
-	var cant_p := Vector3(-0.042, 0.095, -0.055)
-	var cant_r := Vector3(0.24, 0.34, -0.32)
 	if not reload_was_empty and _reload_event(0.20, 16):
 		# Tactical top-off: rounds still in the ejected clip go back to the bandolier
 		ammo_reserve[13] += ammo_in_mag[13]
@@ -4862,144 +5535,138 @@ func _update_reload_garand() -> void:
 			sfx_casing.pitch_scale = randf_range(0.98, 1.04)
 			sfx_casing.play()
 		_spawn_garand_clip_eject()
-		_reload_cam_kick(-0.010, 0.010, 0.006, 0.04)
-	if _reload_event(0.22 + o, 1):
+		_rl_cam(-1.6, 1.4, 1.8, 0.0, 0.04)
+	if _reload_event(0.18 + o, 1):
 		weapon_chambered[13] = false
-		_play_reload_sfx(_sfx_bolt, 0.95)
-	if _reload_event(0.80 + o, 2):
+		_rl_snd("cloth", null, 1.0)
+	if _reload_event(0.76 + o, 2):
 		_play_reload_sfx(_sfx_mag_in, 1.10)
-		_reload_cam_kick(0.006, -0.004, 0.004, 0.0)
+		_rl_cam(-1.2, 0.0, 0.4)
 	if _reload_event(1.06 + o, 32):
 		_play_reload_sfx(_sfx_mag_in, 1.22)
-		_reload_cam_kick(0.010, -0.006, 0.006, 0.0)
-	if _reload_event(1.20 + o, 4):
+		_rl_cam(-1.6, 0.0, 0.6)
+	if _reload_event(1.19 + o, 4):
 		_commit_mag_ammo()
 		weapon_chambered[13] = true
-		_play_reload_sfx(_sfx_bolt, 1.06)
-		_reload_cam_kick(-0.022, 0.014, 0.012, 0.14)
-	var env_u := _cod_ease_out(t / 0.24) * (1.0 - smoothstep(1.50 + o, reload_dur, t))
-	reload_pos_off = cant_p * env_u
-	reload_rot_off = cant_r * env_u
+		_rl_snd("bolt_close", _sfx_bolt, 1.06)
+		_rl_cam(-2.8, 1.6, 2.6, -1.4, 0.14)
 	var tt := t - o
-	# Two-stage press: thumb drives the clip halfway, re-sets, then drives it fully home under the bolt
-	var clip_vis := tt >= 0.42 and tt < 1.22
-	var p1 := _cod_ease_out((tt - 0.46) / 0.30)
-	var p2 := _cod_ease_out((tt - 0.92) / 0.14)
-	var press_u := lerpf(0.0, 0.55, p1) + 0.45 * p2
-	var clip_drop := lerpf(0.085, -0.015, press_u)
-	_pose_part("mag", Vector3(0.0, clip_drop, 0.0), Vector3.ZERO, Vector3.ZERO, clip_vis)
-	# Right hand fetches the clip and is already holding it over the breech when it appears (never floats)
-	var rh := _cod_ease_out((tt - 0.16) / 0.26) * (1.0 - smoothstep(1.30, 1.50, tt))
-	# Thumb lifts for the re-set between presses, then snaps up & right clear of the bolt face
-	var reset_lift := sin(smoothstep(0.78, 0.92, tt) * PI) * 0.018
-	var clear := _cod_ease_out((tt - 1.10) / 0.09) * (1.0 - smoothstep(1.30, 1.50, tt))
-	# Thumb rides the clip 1:1 (clip_drop) so there is never daylight between glove and brass
-	var rh_p := Vector3(0.025 * rh, (0.060 + clip_drop) * rh + reset_lift + 0.045 * clear, -0.075 * rh)
-	rh_p += Vector3(0.030, 0.0, 0.020) * clear
-	if not reload_was_empty and t < o + 0.26:
-		# Tactical: right hand yanks the op-rod handle rearward to pop the clip
-		var yank := sin(smoothstep(0.04, o + 0.22, t) * PI)
-		rh_p = Vector3(0.030, 0.030, 0.060) * yank
-	_pose_part("arm_right", rh_p, Vector3(0.28 * rh, -0.22 * rh, -0.32 * rh) + Vector3(0.0, 0.0, -0.20) * clear)
-	var pk_p1 := _cod_punch(tt, 0.74, 0.24)
-	var pk_p2 := _cod_punch(tt, 1.04, 0.22)
-	var pk_slam := _cod_punch(tt, 1.19, 0.38)
-	# Op-rod slams the bolt home: violent forward jolt plus a rotational snap through the stock
-	var tq_slam := _cod_torque(tt, 1.19, 0.34)
-	reload_pos_off += Vector3(0.0, -0.010, 0.0) * (pk_p1 + pk_p2) + Vector3(0.0, -0.016, 0.022) * pk_slam
-	reload_rot_off += Vector3(-0.04, 0.0, 0.0) * (pk_p1 + pk_p2) + Vector3(-0.08, 0.02, 0.09) * pk_slam + Vector3(0.02, 0.06, -0.08) * tq_slam
-	if not reload_was_empty:
-		var pk_pop := _cod_punch(t, 0.18, 0.32)
-		reload_pos_off += Vector3(0.0, 0.012, 0.014) * pk_pop
-		reload_rot_off += Vector3(0.05, 0.0, -0.04) * pk_pop
+	_mw_play(_mw_clip("garand"), tt)
+	if not reload_was_empty and t < o + 0.30:
+		# Tactical: the rifle rolls breech-up, the firing hand snaps forward onto the op-rod handle and yanks it
+		# rearward to PING the part-spent clip out; the clip timeline then takes over from this pose
+		var reach := _cod_ease_out(t / 0.12)
+		var w_clip := smoothstep(o, o + 0.30, t)
+		var yp := Vector3(-0.044, 0.070, -0.024) * reach + Vector3(0.0, 0.012, 0.014) * _cod_punch(t, 0.18, 0.32)
+		var yr := Vector3(0.12, 0.22, 0.40) * reach + Vector3(0.05, 0.0, -0.04) * _cod_punch(t, 0.18, 0.32)
+		reload_pos_off = yp.lerp(reload_pos_off, w_clip)
+		reload_rot_off = yr.lerp(reload_rot_off, w_clip)
+		if t < o + 0.10:
+			var RR: Vector3 = _mw_arm("arm_right")[5]
+			var OP := Vector3(0.034, 0.002, -0.180)
+			var yank := _cod_ease_out((t - 0.13) / 0.06) * (1.0 - smoothstep(0.22, 0.30, t))
+			var u_ret := smoothstep(0.22, o + 0.10, t)
+			var to_rod := RR.lerp(OP + Vector3(0.0, 0.0, 0.055 * yank), reach)
+			_mw_hand_set("arm_right", to_rod.lerp(RR + Vector3(0.010, -0.010, 0.020), u_ret), DR_SIDE.lerp(DR_LOW, u_ret))
 	_reload_settle(t)
 	if t >= reload_dur:
 		is_reloading = false
 		_reset_weapon_parts()
 
 
+# --------------------------------------------------------------------------------------------------- KAR98K
+func _mw_clip_kar() -> Dictionary:
+	var Z := Vector3.ZERO
+	var RR: Vector3 = _mw_arm("arm_right")[5]
+	var KP := Vector3(-0.030, 0.110, -0.240)
+	var KR := Vector3(0.06, 0.26, 0.40)
+	var KNOB := Vector3(0.0272, -0.0561, -0.0033)
+	var KH := KNOB                                    # bolt knob (rest space, rides the bolt)
+	var FRC := Vector3(0.000, 0.021, -0.056)          # stripper clip's top round (rest space, rides the clip)
+	var c := {}
+	var s0 := 0.66
+	var sl := 0.13
+	var gp := [[0.0, Z], [0.10, Vector3(-0.006, -0.012, 0.006), EZ_OUT], [0.30, KP, EZ_SPR]]
+	var gr := [[0.0, Z], [0.10, Vector3(-0.04, 0.0, -0.05), EZ_OUT], [0.30, KR, EZ_SPR]]
+	var fr_p := [[0.0, Vector3(0.10, -0.20, 0.14)], [0.50, Vector3(0.02, 0.15, 0.0), EZ_OUT], [0.60, Vector3(0.0, 0.120, 0.0), EZ_IO]]
+	for k in range(5):
+		var ta := s0 + sl * float(k)
+		var y0 := 0.120 - 0.022 * float(k)
+		fr_p.append([ta + 0.03, Vector3(0.0, y0 - 0.004, 0.0), EZ_IO])
+		fr_p.append([ta + 0.08, Vector3(0.0, y0 - 0.022, 0.0), EZ_IN])
+		gp.append([ta + 0.08, KP + Vector3(0.0, -0.007, 0.0), EZ_IN])
+		gp.append([ta + sl, KP, EZ_OUT])
+		gr.append([ta + 0.08, KR + Vector3(-0.025, 0.0, 0.0), EZ_IN])
+		gr.append([ta + sl, KR, EZ_OUT])
+	fr_p.append_array([[1.36, Vector3(0.06, 0.12, 0.02), EZ_OUT]])
+	gp.append_array([[1.52, KP], [1.60, KP + Vector3(0.0, 0.0, -0.010), EZ_IN], [1.67, KP + Vector3(0.0, -0.006, 0.0)], [2.04, Vector3(0.0, -0.006, 0.004), EZ_OUT], [2.20, Z]])
+	gr.append_array([[1.52, KR], [1.60, KR], [1.67, KR + Vector3(-0.02, 0.0, -0.04)], [2.04, Vector3(-0.02, 0.0, 0.01), EZ_OUT], [2.20, Z]])
+	c["gp"] = gp
+	c["gr"] = gr
+	c["parts"] = {
+		"bolt": {"p": [[0.0, Z], [0.24, Z], [0.38, Vector3(0.0, 0.0, 0.082), EZ_OUT], [1.52, Vector3(0.0, 0.0, 0.082)], [1.60, Z, EZ_IN]], "r": [[0.0, Z], [0.14, Z], [0.24, Vector3(0.0, 0.0, 1.05), EZ_SNAP], [1.60, Vector3(0.0, 0.0, 1.05)], [1.67, Z, EZ_IN]]},
+		"feed_round": {"p": fr_p, "r": [[0.0, Vector3(0.3, 0.0, 0.4)], [0.50, Vector3(0.10, 0.0, 0.0), EZ_OUT], [0.60, Z], [1.30, Z], [1.38, Vector3(0.0, 0.0, -0.9), EZ_OUT]], "v": [[0.0, 0.0], [0.44, 1.0, EZ_HOLD], [1.38, 0.0, EZ_HOLD]]},
+	}
+	var rp := [[0.0, RR], [0.06, RR + Vector3(0.0, -0.008, 0.010), EZ_OUT], [0.14, KH, EZ_OUT], [0.40, KH + Vector3(0.0, 0.06, 0.08)], [0.48, FRC + Vector3(0.10, -0.20, 0.14), EZ_OUT], [0.50, FRC + Vector3(0.02, 0.15, 0.0)], [1.30, FRC + Vector3(0.0, 0.01, 0.0)], [1.38, FRC + Vector3(0.07, 0.15, 0.03), EZ_OUT], [1.48, KH + Vector3(0.01, 0.06, 0.09)], [1.80, KH], [2.04, RR, EZ_IO], [2.20, RR]]
+	c["arm_left"] = {"d": [[0.0, Z], [0.30, DL_HOLD], [1.84, DL_HOLD], [2.20, Z]]}
+	c["arm_right"] = {"p": rp, "d": [[0.0, Z], [0.14, DR_SIDE, EZ_OUT], [0.42, DR_SIDE], [0.50, DR_FLAT], [1.32, DR_FLAT], [1.44, DR_SIDE], [1.82, DR_SIDE], [2.06, Z], [2.20, Z]], "n": [[0.0, Z], [0.14, Vector3(-1.0, 0.3, 0.0)], [0.42, Vector3(-1.0, 0.3, 0.0)], [0.50, N_DOWN], [1.32, N_DOWN], [1.46, Vector3(-1.0, 0.3, 0.0)], [1.82, Vector3(-1.0, 0.3, 0.0)], [2.06, Z]], "att": [["bolt", KH, [[0.0, 0.0], [0.11, 0.0], [0.14, 1.0, EZ_OUT], [0.38, 1.0], [0.42, 0.0]]], ["feed_round", FRC, [[0.0, 0.0], [0.46, 0.0], [0.50, 1.0], [1.30, 1.0], [1.34, 0.0]]], ["bolt", KH, [[0.0, 0.0], [1.46, 0.0], [1.51, 1.0, EZ_OUT], [1.76, 1.0], [1.82, 0.0]]]]}
+	c["imp"] = [[0.14, 0.22, 1, Z, Vector3(0.0, 0.03, -0.07)], [0.36, 0.26, 0, Vector3(0.0, 0.0, 0.010), Vector3(0.02, 0.0, 0.03)], [1.60, 0.36, 0, Vector3(0.0, -0.012, -0.016), Vector3(-0.07, 0.0, 0.08)], [1.66, 0.30, 1, Z, Vector3(0.02, -0.04, 0.08)]]
+	return c
+
+
 func _update_reload_kar98k() -> void:
-	# Kar98k Mauser: crisp bolt lift & pull -> stripper clip aligned in the charger guide -> five stepped
-	# thumb-strip pulses -> clip flicked clear -> authoritative bolt slam & lock
 	var t := reload_elapsed
-	var cant_p := Vector3(-0.046, 0.105, -0.058)
-	var cant_r := Vector3(0.26, 0.38, -0.36)
-	if _reload_event(0.24, 1):
+	if _reload_event(0.18, 1):
 		weapon_chambered[14] = false
 		if _sniper_pending_eject:
 			_sniper_pending_eject = false
 			_eject_brass_casing(WEAPONS[14], false)
-		_play_reload_sfx(_sfx_bolt, 0.80)
-		_reload_cam_kick(-0.008, 0.008, 0.006, 0.0)
-	var step_t0 := 0.66
-	var step_len := 0.13
+		_rl_snd("bolt_open", _sfx_bolt, 1.0)
+		_rl_cam(-1.0, 1.0, -2.0)
+	if _reload_event(0.36, 2):
+		_rl_cam(0.8, -0.6, 0.8)
 	for k in range(5):
-		if _reload_event(step_t0 + step_len * float(k) + 0.07, 64 << k):
+		if _reload_event(0.66 + 0.13 * float(k) + 0.08, 64 << k):
 			_play_reload_sfx(_sfx_shell_in, 1.02 + 0.04 * float(k))
-			_reload_cam_kick(0.004, -0.002, 0.002, 0.0)
+			_rl_cam(-0.7, 0.0, 0.2)
 	if _reload_event(1.32, 4):
 		_commit_mag_ammo()
-	if _reload_event(1.64, 8):
+	if _reload_event(1.60, 8):
 		weapon_chambered[14] = true
-		_play_reload_sfx(_sfx_bolt, 0.92)
-		_reload_cam_kick(-0.020, 0.014, 0.012, 0.11)
-	var env_u := _cod_ease_out(t / 0.25) * (1.0 - smoothstep(1.80, reload_dur, t))
-	reload_pos_off = cant_p * env_u
-	reload_rot_off = cant_r * env_u
-	# Bolt: snappy lift then pull open; on close it is thrown forward and slammed down into lock
-	var lift := _cod_ease_out((t - 0.14) / 0.10)
-	var pullb := _cod_ease_out((t - 0.22) / 0.14)
-	var fwd_u := pow(smoothstep(1.50, 1.60, t), 1.6)
-	var lock_u := smoothstep(1.60, 1.67, t)
-	var bolt_open := pullb * (1.0 - fwd_u)
-	var bolt_lift := lift * (1.0 - lock_u)
-	_pose_part("bolt", Vector3(0.0, 0.0, 0.082 * bolt_open), Vector3(0.0, 0.0, 1.05 * bolt_lift))
-	# Stripper clip: aligned into the charger guide, then stepped down one round per thumb pulse
-	var fr_vis := t >= 0.46 and t < 1.38
-	var align_u := _cod_ease_out((t - 0.46) / 0.16)
-	var steps := 0.0
-	for k in range(5):
-		steps += smoothstep(step_t0 + step_len * float(k) + 0.02, step_t0 + step_len * float(k) + 0.08, t)
-	var press_u := steps / 5.0
-	var fr_drop := lerpf(0.12, 0.085, align_u) - 0.11 * press_u
-	_pose_part("feed_round", Vector3(0.0, fr_drop, 0.0), Vector3(0.10 * (1.0 - align_u), 0.0, 0.0), Vector3.ZERO, fr_vis)
-	# Right hand is already on the clip when it appears in the charger guide (never a floating clip)
-	var rh := _cod_ease_out((t - 0.12) / 0.30) * (1.0 - smoothstep(1.62, 1.80, t))
-	var pulse := 0.0
-	for k in range(5):
-		pulse += maxf(0.0, sin(clampf((t - (step_t0 + step_len * float(k))) / step_len, 0.0, 1.0) * PI))
-	pulse = clampf(pulse, 0.0, 1.0) if (t >= step_t0 and t < step_t0 + step_len * 5.0) else 0.0
-	var flick := sin(smoothstep(1.30, 1.44, t) * PI)
-	# Thumb tracks the stripper clip 1:1 through alignment and every stepped strip (no air gap above the rounds)
-	_pose_part("arm_right", Vector3(0.032 * rh + 0.02 * flick, (0.050 + fr_drop) * rh - 0.010 * pulse + 0.03 * flick, -0.055 * rh), Vector3(0.22 * rh, -0.22 * rh, -0.30 * rh - 0.12 * flick))
-	var pk_open := _cod_punch(t, 0.33, 0.26)
-	var pk_slam := _cod_punch(t, 1.60, 0.36)
-	# Two-stage bolt: the lift twists the rifle against the hand, the back-pull rocks it, the lock slams it back
-	var tq_lift := _cod_torque(t, 0.14, 0.22)
-	var tq_lock := _cod_torque(t, 1.62, 0.30)
-	reload_pos_off += Vector3(0.0, 0.0, 0.008) * pk_open + Vector3(0.0, -0.012, -0.016) * pk_slam
-	reload_rot_off += Vector3(0.02, 0.0, 0.03) * pk_open + Vector3(-0.07, 0.0, 0.08) * pk_slam + Vector3(0.0, 0.03, -0.06) * tq_lift + Vector3(0.02, -0.04, 0.08) * tq_lock
-	if t >= step_t0 and t < step_t0 + step_len * 5.0:
-		var ph := fmod(t - step_t0, step_len) / step_len
-		var bump := sin(ph * PI) * (1.0 - ph)
-		reload_pos_off += Vector3(0.0, -0.006, 0.0) * bump
-		reload_rot_off += Vector3(-0.022, 0.0, 0.0) * bump
-	_reload_settle(t)
-	if t >= reload_dur:
-		is_reloading = false
-		_reset_weapon_parts()
+		_rl_snd("bolt_close", _sfx_bolt, 1.0)
+		_rl_cam(-2.6, 1.4, 2.8, -1.2, 0.12)
+	_mw_play(_mw_clip("kar"), t)
+	_mw_end(t)
+
+
+# --------------------------------------------------------------------------------------------------- HEAVY CROSSBOW
+func _mw_clip_xbow() -> Dictionary:
+	var Z := Vector3.ZERO
+	var RR: Vector3 = _mw_arm("arm_right")[5]
+	var STR0 := Vector3(0.000, 0.026, -0.400)    # slack bowstring out by the limbs (fingers hook it from above)
+	var LATCH := Vector3(0.000, 0.026, -0.110)   # string drawn back into the trigger latch
+	var NK := Vector3(0.000, 0.016, -0.095)      # bolt shaft just ahead of the nock (rest space, rides it)
+	var c := {}
+	c["gp"] = [[0.0, Z], [0.20, Vector3(-0.030, 0.030, -0.040), EZ_OUT], [0.50, Vector3(-0.036, 0.024, -0.034)], [0.56, Vector3(-0.030, 0.034, -0.050), EZ_OUT], [0.76, Vector3(-0.060, 0.075, -0.130), EZ_SPR], [1.04, Vector3(-0.060, 0.072, -0.128)], [1.30, Vector3(0.0, -0.006, 0.004), EZ_OUT], [1.52, Z]]
+	c["gr"] = [[0.0, Z], [0.20, Vector3(-0.18, 0.22, -0.16), EZ_OUT], [0.50, Vector3(-0.22, 0.22, -0.18)], [0.56, Vector3(-0.12, 0.20, -0.14), EZ_OUT], [0.76, Vector3(0.28, 0.50, -0.40), EZ_SPR], [1.04, Vector3(0.30, 0.52, -0.40)], [1.30, Vector3(-0.02, 0.0, 0.01), EZ_OUT], [1.52, Z]]
+	c["parts"] = {"bow_arrow": {"p": [[0.0, Vector3(0.0, 0.12, 0.10)], [0.62, Vector3(0.06, -0.10, 0.16)], [0.80, Vector3(0.0, 0.055, -0.12), EZ_OUT], [0.88, Vector3(0.0, 0.002, -0.12), EZ_IO], [0.95, Vector3(0.0, 0.0, -0.04), EZ_OUT], [0.99, Vector3(0.0, 0.0, -0.032)], [1.04, Z, EZ_IN]], "r": [[0.0, Z], [0.62, Vector3(0.5, 0.0, 0.0)], [0.80, Vector3(0.10, 0.0, 0.0), EZ_OUT], [0.88, Z]], "v": [[0.0, 0.0], [0.64, 1.0, EZ_HOLD]]}}
+	var rp := [[0.0, RR], [0.10, STR0, EZ_OUT], [0.16, STR0 + Vector3(0.0, 0.0, 0.010)], [0.50, LATCH, EZ_IO], [0.54, LATCH + Vector3(0.02, 0.02, 0.02), EZ_OUT], [0.62, NK + Vector3(0.06, -0.10, 0.16), EZ_OUT], [1.04, NK], [1.10, NK + Vector3(0.02, 0.03, 0.02), EZ_OUT], [1.36, RR, EZ_IO], [1.52, RR]]
+	c["arm_left"] = {"d": [[0.0, Z], [0.20, DL_HOLD], [1.20, DL_HOLD], [1.52, Z]]}
+	c["arm_right"] = {"p": rp, "d": [[0.0, Z], [0.10, DR_LOW, EZ_OUT], [0.50, Vector3(0.40, -0.55, 0.73)], [0.62, DR_LOW], [1.10, DR_SIDE], [1.36, Z], [1.52, Z]], "n": [[0.0, Z], [0.10, N_DOWN], [0.54, N_DOWN], [0.66, N_DOWN], [1.10, N_DOWN], [1.36, Z]], "att": [["bow_arrow", NK, [[0.0, 0.0], [0.62, 0.0], [0.66, 1.0], [1.04, 1.0], [1.08, 0.0]]]]}
+	c["imp"] = [[0.49, 0.30, 0, Vector3(0.0, 0.018, 0.014), Vector3(0.07, 0.0, 0.03)], [0.88, 0.22, 0, Vector3(0.0, -0.006, 0.0), Vector3(-0.02, 0.0, 0.0)], [1.04, 0.28, 0, Vector3(0.0, 0.0, 0.010), Vector3(0.02, 0.0, 0.03)]]
+	return c
 
 
 func _update_reload_crossbow() -> void:
-	# Heavy Crossbow: straining bowstring pull into the trigger latch (click) -> cant to a 3/4 view of the rail
-	# -> fresh broadhead bolt dropped onto the rail and slid home under the retention spring (nock)
 	var t := reload_elapsed
 	if _reload_event(0.10, 1):
 		if _sfx_bow_draw:
 			_play_reload_sfx(_sfx_bow_draw, 1.15)
 	if _reload_event(0.50, 2):
 		_play_reload_sfx(_sfx_bolt, 1.36)
-		_reload_cam_kick(-0.016, 0.010, 0.010, 0.08)
+		_rl_cam(-2.2, 1.0, 1.6, -0.8, 0.08)
+	if _reload_event(0.88, 16):
+		_rl_cam(-0.6, 0.0, 0.2)
 	if _reload_event(1.04, 4):
 		if _sfx_bow_nock:
 			_play_reload_sfx(_sfx_bow_nock, randf_range(0.97, 1.04))
@@ -5007,448 +5674,145 @@ func _update_reload_crossbow() -> void:
 			_play_reload_sfx(_sfx_shell_in, 1.2)
 		_commit_mag_ammo()
 		weapon_chambered[15] = true
-		_reload_cam_kick(0.006, -0.004, 0.004, 0.0)
-	# Phase A (0.06..0.52): strain. Muzzle tips down & stock comes in while the right hand hauls the string
-	var strain := _cod_ease_out((t - 0.04) / 0.20) * (1.0 - smoothstep(0.50, 0.66, t))
+		_rl_cam(1.2, -0.6, 0.6)
+	_mw_play(_mw_clip("xbow"), t)
+	# Draw strain: a micro-tremor that builds to the latch
 	var effort := smoothstep(0.16, 0.48, t) * (1.0 - smoothstep(0.48, 0.52, t))
 	var tremble := (sin(t * 57.0) * 0.6 + sin(t * 83.0) * 0.4) * effort
-	var pull := smoothstep(0.08, 0.50, t) * (1.0 - smoothstep(0.52, 0.64, t))
-	# Phase B (0.52..1.20): 3/4 cant so the rail, latch and bolt are read clearly
-	var cant := _cod_ease_out((t - 0.52) / 0.18) * (1.0 - smoothstep(1.16, reload_dur, t))
-	var strain_p := Vector3(-0.03, -0.025, 0.04)
-	var strain_r := Vector3(-0.15, 0.18, -0.14)
-	var cant_p := Vector3(-0.060, 0.060, -0.020)
-	var cant_r := Vector3(0.30, 0.52, -0.40)
-	reload_pos_off = strain_p * strain + cant_p * cant + Vector3(0.0015, 0.0012, 0.0) * tremble
-	reload_rot_off = strain_r * strain + cant_r * cant + Vector3(0.006, 0.0, 0.008) * tremble
-	# Bolt: carried in by the right hand, laid on the rail, indexed against the retention spring, slid home
-	var bolt_vis := t >= 0.70
-	var drop_u := _cod_ease_out((t - 0.70) / 0.16)
-	var k_slide := _cod_index(t, 0.86, 0.94, 0.99, 1.04)
-	var by := lerpf(0.055, 0.0, drop_u)
-	var bz := lerpf(-0.12, 0.0, k_slide)
-	_pose_part("bow_arrow", Vector3(0.0, by, bz), Vector3(lerpf(0.12, 0.0, drop_u), 0.0, 0.0), Vector3.ZERO, bolt_vis)
-	# Right hand: hauls the string (0.08..0.52), dips to the quiver, comes up pinching the bolt just behind its nock
-	# and rides it 1:1 down onto the rail and home (0.70..1.05), then returns to the grip. At rest the nock sits
-	# ~15 cm above and ~8 cm ahead of the closed fist; the fingers pinch it from behind-right
-	var nock_off := Vector3(0.017, 0.140, -0.062)
-	var dip := _cod_ease_out((t - 0.54) / 0.10) * (1.0 - smoothstep(0.62, 0.70, t))
-	var carry := smoothstep(0.62, 0.70, t) * (1.0 - smoothstep(1.05, 1.20, t))
-	var rh_p := Vector3(0.0, 0.06 * pull, 0.14 * pull) + Vector3(0.0008, 0.0008, 0.0) * tremble + Vector3(0.025, -0.05, 0.05) * dip
-	rh_p = rh_p.lerp(nock_off + Vector3(0.0, by, bz), carry)
-	var rh_r := Vector3(-0.22 * pull, 0.0, 0.0).lerp(Vector3(-0.18, 0.10, -0.20), carry)
-	_pose_part("arm_right", rh_p, rh_r)
-	var pk_latch := _cod_punch(t, 0.49, 0.30)
-	var pk_drop := _cod_punch(t, 0.85, 0.22)
-	var pk_seat := _cod_punch(t, 1.03, 0.28)
-	reload_pos_off += Vector3(0.0, 0.018, 0.014) * pk_latch + Vector3(0.0, -0.006, 0.0) * pk_drop + Vector3(0.0, 0.0, 0.010) * pk_seat
-	reload_rot_off += Vector3(0.07, 0.0, 0.03) * pk_latch + Vector3(-0.02, 0.0, 0.0) * pk_drop + Vector3(0.02, 0.0, 0.03) * pk_seat
-	_reload_settle(t)
-	if t >= reload_dur:
-		is_reloading = false
-		_reset_weapon_parts()
+	reload_pos_off += Vector3(0.0015, 0.0012, 0.0) * tremble
+	reload_rot_off += Vector3(0.006, 0.0, 0.008) * tremble
+	_mw_end(t)
+
+
+# --------------------------------------------------------------------------------------------------- RPG-7
+func _mw_clip_rpg() -> Dictionary:
+	var Z := Vector3.ZERO
+	var RL: Vector3 = _mw_arm("arm_left")[5]
+	var LP := Vector3(-0.060, 0.080, -0.260)
+	var LR := Vector3(0.28, 1.00, 0.08)
+	var GRIP := Vector3(-0.001, -0.018, -0.560)  # warhead motor body behind the nose (rest space); palm on its left/under side
+	var c := {}
+	c["gp"] = [[0.0, Z], [0.18, Vector3(0.0, -0.024, 0.010), EZ_OUT], [0.48, LP, EZ_SPR], [0.70, LP + Vector3(0.0, 0.004, 0.0)], [0.96, LP + Vector3(0.0, -0.020, 0.004)], [1.20, LP + Vector3(0.0, -0.006, 0.0)], [1.40, LP + Vector3(0.0, 0.0, 0.010)], [1.64, LP], [1.90, Vector3(0.0, -0.020, 0.010), EZ_IO], [2.12, Vector3(0.0, 0.004, -0.002), EZ_OUT], [2.35, Z]]
+	c["gr"] = [[0.0, Z], [0.18, Vector3(-0.06, 0.0, 0.04), EZ_OUT], [0.48, LR, EZ_SPR], [0.70, LR], [0.96, LR + Vector3(-0.07, 0.0, 0.02)], [1.20, LR + Vector3(-0.02, 0.0, 0.0)], [1.40, LR], [1.64, LR], [1.90, Vector3(-0.06, 0.0, 0.02), EZ_IO], [2.12, Vector3(0.01, 0.0, 0.0), EZ_OUT], [2.35, Z]]
+	c["parts"] = {"warhead": {"p": [[0.0, Vector3(0.06, -0.24, -0.10)], [0.62, Vector3(0.06, -0.24, -0.10)], [0.92, Vector3(0.0, -0.012, -0.17), EZ_OUT], [1.00, Vector3(0.0, 0.0, -0.16)], [1.24, Vector3(0.0, 0.0, -0.040), EZ_IO], [1.32, Z, EZ_IN]], "r": [[0.0, Vector3(0.4, 0.0, 0.0)], [0.62, Vector3(0.4, 0.0, 0.0)], [0.92, Vector3(0.04, 0.0, 0.0), EZ_OUT], [1.00, Z], [1.32, Z], [1.40, Vector3(0.0, 0.0, 0.42), EZ_SNAP], [1.90, Vector3(0.0, 0.0, 0.42)], [2.20, Z]], "v": [[0.0, 0.0], [0.60, 1.0, EZ_HOLD]]}}
+	var lp := [[0.0, RL], [0.18, RL + Vector3(-0.010, -0.030, 0.030), EZ_OUT], [0.40, GRIP + Vector3(0.10, -0.30, 0.10), EZ_OUT], [0.60, GRIP + Vector3(0.06, -0.24, -0.10)], [1.44, GRIP], [1.50, GRIP + Vector3(-0.02, -0.03, 0.04), EZ_OUT], [1.90, RL], [2.35, RL]]
+	c["arm_left"] = {"p": lp, "d": [[0.0, Z], [0.40, DL_POUCH], [0.92, DL_MAG], [1.30, DL_SIDE], [1.48, DL_SIDE], [1.90, Z], [2.35, Z]], "n": [[0.0, Z], [0.40, Z], [0.62, Vector3(0.8, 0.6, 0.0)], [1.46, Vector3(0.8, 0.6, 0.0)], [1.90, Z]], "tw": [[0.0, 0.0], [1.32, 0.0], [1.40, 0.40, EZ_SNAP], [1.50, 0.40], [1.80, 0.0]], "att": [["warhead", GRIP, [[0.0, 0.0], [0.56, 0.0], [0.62, 1.0], [1.42, 1.0], [1.47, 0.0]]]]}
+	c["imp"] = [[0.48, 0.40, 0, Vector3(0.0, -0.010, 0.0), Vector3(-0.03, 0.0, 0.02)], [0.92, 0.40, 0, Vector3(0.0, -0.016, 0.0), Vector3(-0.05, 0.0, 0.0)], [1.32, 0.30, 0, Vector3(0.0, 0.004, 0.018), Vector3(0.02, 0.0, 0.0)], [1.40, 0.40, 0, Vector3(0.0, 0.006, 0.024), Vector3(0.04, 0.0, -0.06)], [1.40, 0.40, 1, Z, Vector3(0.0, 0.03, -0.05)]]
+	return c
 
 
 func _update_reload_rpg7() -> void:
-	# RPG-7: weighty launcher cant -> heavy PG-7V heave up from the pack -> nose-first insertion
-	# down the muzzle -> firm palm twist & shove until the locating lug clicks home
 	var t := reload_elapsed
-	# Launcher comes off the shoulder, muzzle swung in toward screen centre so the warhead insertion reads clearly
-	var cant_p := Vector3(0.050, -0.020, -0.150)
-	var cant_r := Vector3(0.25, 0.90, 0.10)
-	if _reload_event(0.32, 1):
-		_play_reload_sfx(_sfx_mag_out, 0.72)
+	if _reload_event(0.30, 1):
+		_rl_snd("cloth", _sfx_mag_out, 0.9)
+	if _reload_event(0.92, 16):
+		_rl_cam(1.8, 0.0, -0.6)
+	if _reload_event(1.32, 32):
+		_play_reload_sfx(_sfx_mag_out, 0.70)
 	if _reload_event(1.40, 2):
-		_play_reload_sfx(_sfx_mag_in, 0.68)
+		_rl_snd("rpg_lock", _sfx_mag_in, 1.0)
 		_commit_mag_ammo()
 		weapon_chambered[17] = true
-		_reload_cam_kick(0.012, -0.012, 0.014, 0.14)
-	# Heavy tube: slower ease-in with an inertial overshoot as it settles onto the shoulder
-	var env_u := smoothstep(0.0, 0.40, t) * (1.0 - smoothstep(1.82, reload_dur, t))
-	reload_pos_off = cant_p * env_u
-	reload_rot_off = cant_r * env_u
-	var wh_vis := t >= 0.62
-	var heave := _cod_ease_out((t - 0.62) / 0.26)
-	var ins := smoothstep(0.88, 1.28, t)
-	var shove := _cod_ease_out((t - 1.30) / 0.10)
-	var wh_y := lerpf(-0.10, 0.0, heave)
-	var wh_z := lerpf(-0.15, lerpf(-0.045, 0.0, shove), ins)
-	var twist := sin(smoothstep(1.26, 1.42, t) * PI) * 0.42
-	_pose_part("warhead", Vector3(0.0, wh_y, wh_z), Vector3(0.10 * (1.0 - heave), 0.0, twist), Vector3.ZERO, wh_vis)
-	# Support hand dips to the pack, then grips the warhead body behind the exposed motor and carries it 1:1 through
-	# the heave, the nose-first insertion and the palm twist (seated grip point measured ~30 cm ahead of the rest palm)
-	var grip_seat := Vector3(-0.036, 0.046, -0.300)
-	var lh_fetch := _cod_ease_out((t - 0.40) / 0.18) * (1.0 - smoothstep(0.58, 0.66, t))
-	var lh_carry := smoothstep(0.58, 0.66, t) * (1.0 - smoothstep(1.48, 1.72, t))
-	var lh_p := Vector3(0.03, -0.10, 0.06) * lh_fetch + (grip_seat + Vector3(0.0, wh_y, wh_z)) * lh_carry
-	# The further the warhead is held ahead of the muzzle, the steeper the forearm drops so the sleeve always runs
-	# down out of frame (never a floating cuff)
-	var reach_fwd := clampf(-wh_z / 0.15, 0.0, 1.0)
-	var lh_r := Vector3(-0.30, 0.20, 0.25) * lh_fetch + Vector3(-0.42 + 0.60 * reach_fwd, 0.24, 0.32 + twist * 0.6) * lh_carry
-	_pose_part("arm_left", lh_p, lh_r, PIVOT_AR_HAND)
-	# Weight: the launcher dips as the warhead's mass comes onto it, then jolts with the lock-in shove
-	var weight := sin(smoothstep(0.62, 1.10, t) * PI)
-	var pk_settle := _cod_punch(t, 0.36, 0.40)
-	var pk_lock := _cod_punch(t, 1.39, 0.40)
-	reload_pos_off += Vector3(0.0, -0.014, 0.0) * weight + Vector3(0.0, -0.010, 0.0) * pk_settle + Vector3(0.0, 0.006, 0.024) * pk_lock
-	reload_rot_off += Vector3(-0.05, 0.0, 0.0) * weight + Vector3(-0.03, 0.0, 0.02) * pk_settle + Vector3(0.04, 0.0, -0.06) * pk_lock
-	reload_rot_off += Vector3(0.0, 0.03, -0.05) * _cod_torque(t, 1.39, 0.40)
-	_reload_settle(t)
-	if t >= reload_dur:
-		is_reloading = false
-		_reset_weapon_parts()
+		_rl_cam(-2.4, -1.6, -2.4, -1.2, 0.14)
+	_mw_play(_mw_clip("rpg"), t)
+	_mw_end(t)
 
 
-func _update_reload_mp5() -> void:
-	var t := reload_elapsed
-	var cant_p := Vector3(-0.056, 0.148, -0.068)
-	var cant_r := Vector3(0.30, 0.46, -0.52)
-	var eject_dir := Vector3(-0.04, -0.94, -0.33).normalized()
-	# Exact palm-to-mag wrap using PIVOT_AR_HAND (+0.034 X hugs curved 9mm mag with zero daylight!)
-	var hand_mag_p := Vector3(0.034, -0.098, 0.088)
-	var hand_mag_r := Vector3(-0.46, 0.24, 0.36)
-	var hand_drop_r := Vector3(-0.58, 0.30, 0.44)
-	var hand_extract_end := hand_mag_p + eject_dir * 0.24
-	var hand_pouch_p := hand_extract_end + Vector3(-0.035, -0.055, 0.025)
-	# Keep forearm rolled +Z and pitched -X like M16 bolt-catch slap -> ZERO sleeve bloat in camera!
-	var slap_gun_p := Vector3(-0.040, 0.050, -0.135)
-	var slap_gun_r := Vector3(0.22, 0.20, -0.36)
-	var hand_slap_hi := Vector3(-0.036, 0.050, 0.012)
-	var hand_slap_hit := Vector3(-0.016, 0.004, 0.016)
-	# Positive pitch about the palm keeps the elbow DOWN out of the lens while the palm strikes
-	var hand_slap_r := Vector3(0.10, 0.22, 0.32)
-
-	if _reload_event(0.24, 1):
-		_play_reload_sfx(_sfx_mag_out, 1.12)
-		_reload_cam_kick(-0.008, 0.006, 0.0, 0.0)
-	if _reload_event(0.56, 32):
-		_spawn_dropped_mag(5)
-	if _reload_event(1.14, 2):
-		_play_reload_sfx(_sfx_mag_in, 1.14)
-		_reload_cam_kick(0.014, -0.008, 0.008, 0.0)
-	if _reload_event(1.22, 4):
-		_commit_mag_ammo()
-		if not reload_was_empty:
-			weapon_chambered[5] = true
-		trauma = minf(1.0, trauma + 0.08)
-	if reload_was_empty and _reload_event(1.56, 8):
-		# The iconic HK slap: palm strikes the cocking handle down out of its notch at 1.56s
-		weapon_chambered[5] = true
-		_play_reload_sfx(_sfx_bolt, 1.18)
-		_reload_cam_kick(-0.018, 0.022, 0.012, 0.14)
-
-	if reload_was_empty:
-		var ch_u := 1.0 if t < 1.56 else (1.0 - smoothstep(1.56, 1.60, t))
-		_pose_part("charge", Vector3(0.0, 0.0, 0.068 * ch_u), Vector3(0.0, 0.0, -0.52 * ch_u))
-	else:
-		_pose_part("charge", Vector3.ZERO)
-
-	if t < 0.22:
-		var u := _cod_ease_out(t / 0.22)
-		reload_pos_off = cant_p * u
-		reload_rot_off = cant_r * u
-		_pose_part("mag", Vector3.ZERO)
-		_pose_part("arm_left", hand_mag_p * u, hand_mag_r * u, PIVOT_AR_HAND)
-	elif t < 0.64:
-		# Paddle release pops the mag a few mm, then the hand strips it out
-		var u := 0.12 * smoothstep(0.24, 0.29, t) + 0.88 * _cod_ease_out((t - 0.29) / 0.27)
-		var sw := sin(smoothstep(0.22, 0.62, t) * PI)
-		reload_pos_off = cant_p + Vector3(0, -0.020 * sw, 0)
-		reload_rot_off = cant_r + Vector3(0.05 * sw, 0, -0.06 * sw)
-		var mp := eject_dir * (0.24 * u)
-		_pose_part("mag", mp, Vector3(0.24 * u, 0.0, -0.08 * u), Vector3.ZERO, t < 0.56)
-		_pose_part("arm_left", hand_mag_p + mp, hand_mag_r.lerp(hand_drop_r, u), PIVOT_AR_HAND)
-	elif t < 0.94:
-		# Empty magwell beat while the support hand dips to the pouch; the shoulder rolls with it
-		var u := smoothstep(0.64, 0.94, t)
-		var dip := sin(u * PI)
-		reload_pos_off = cant_p + Vector3(-0.010 * dip, -0.026 * dip, 0.010 * dip)
-		reload_rot_off = cant_r + Vector3(-0.04 * dip, 0.03 * dip, 0.06 * dip)
-		var arm_p := hand_extract_end.lerp(hand_pouch_p, smoothstep(0.0, 0.45, u)) if u < 0.5 else hand_pouch_p.lerp(hand_mag_p + eject_dir * 0.22, smoothstep(0.5, 1.0, u))
-		# Fresh curved mag comes up from the pouch already in the fingers
-		_pose_part("mag", arm_p - hand_mag_p, Vector3(0.22, 0.0, 0.0), Vector3.ZERO, u >= 0.5)
-		_pose_part("arm_left", arm_p, hand_drop_r.lerp(hand_mag_r, smoothstep(0.5, 1.0, u)), PIVOT_AR_HAND)
-	elif t < 1.30:
-		# Two-stage: angle the mag into the well, then a hard punch-up seat
-		# Quick travel to the well, indexing hesitation on the lip, accelerating punch-up seat landing at 1.15s
-		var k := _cod_index(t, 0.94, 1.04, 1.10, 1.15)
-		var dist := 0.22 * (1.0 - k)
-		reload_pos_off = cant_p
-		reload_rot_off = cant_r
-		var mp := eject_dir * dist
-		_pose_part("mag", mp, Vector3(0.22 * (1.0 - k), 0.0, 0.0), Vector3.ZERO, true)
-		var hs := maxf(0.0, sin(smoothstep(1.12, 1.26, t) * PI))
-		_pose_part("arm_left", hand_mag_p + mp + Vector3(0.0, 0.018 * hs, 0.0), hand_mag_r, PIVOT_AR_HAND)
-	elif reload_was_empty and t < 1.80:
-		# Palm winds up high over the cocking tube, then strikes DOWN hard at 1.56s
-		var u := smoothstep(1.30, 1.80, t)
-		var wind := _cod_ease_out((t - 1.30) / 0.16)
-		var strike := pow(smoothstep(1.47, 1.56, t), 1.8)
-		reload_pos_off = cant_p.lerp(slap_gun_p, u)
-		reload_rot_off = cant_r.lerp(slap_gun_r, u)
-		_pose_part("mag", Vector3.ZERO)
-		var arm_p := hand_mag_p.lerp(hand_slap_hi, wind) if t < 1.47 else hand_slap_hi.lerp(hand_slap_hit, strike)
-		_pose_part("arm_left", arm_p, hand_mag_r.lerp(hand_slap_r, wind), PIVOT_AR_HAND)
-	else:
-		var s0 := 1.80 if reload_was_empty else 1.30
-		var u := _cod_ease_out((t - s0) / maxf(reload_dur - s0, 0.05))
-		var prev_p := slap_gun_p if reload_was_empty else cant_p
-		var prev_r := slap_gun_r if reload_was_empty else cant_r
-		reload_pos_off = prev_p.lerp(Vector3.ZERO, u)
-		reload_rot_off = prev_r.lerp(Vector3.ZERO, u)
-		_pose_part("mag", Vector3.ZERO)
-		var prev_arm := hand_slap_hit if reload_was_empty else hand_mag_p
-		var prev_ar := hand_slap_r if reload_was_empty else hand_mag_r
-		_pose_part("arm_left", prev_arm.lerp(Vector3.ZERO, u), prev_ar.lerp(Vector3.ZERO, u), PIVOT_AR_HAND)
-	var pk_seat := _cod_punch(t, 1.15, 0.36)
-	var tq_seat := _cod_torque(t, 1.15, 0.32)
-	reload_pos_off += Vector3(0.0, 0.028, -0.012) * pk_seat
-	reload_rot_off += Vector3(0.09, 0.0, 0.06) * pk_seat + Vector3(0.0, 0.04, -0.05) * tq_seat
-	if reload_was_empty:
-		# HK slap: the strike drives the whole gun down and rolls it, then the receiver shudders as the bolt slams
-		var pk_slap := _cod_punch(t, 1.555, 0.36)
-		var tq_slap := _cod_torque(t, 1.555, 0.36)
-		reload_pos_off += Vector3(0.018, -0.028, 0.006) * pk_slap
-		reload_rot_off += Vector3(0.02, 0.0, -0.17) * pk_slap + Vector3(0.0, 0.07, -0.10) * tq_slap
-		if t > 1.56 and t < 1.86:
-			var sh := sin((t - 1.56) * 74.0) * exp(-(t - 1.56) * 15.0)
-			reload_pos_off += Vector3(0.0020, 0.0030, 0.0010) * sh
-			reload_rot_off += Vector3(0.014, 0.004, 0.020) * sh
-	_reload_settle(t)
-	if t >= reload_dur:
-		is_reloading = false
-		_reset_weapon_parts()
-
-
-func _update_reload_ak74() -> void:
-	var t := reload_elapsed
-	var cant_p := Vector3(-0.058, 0.150, -0.072)
-	var cant_r := Vector3(0.30, 0.46, -0.50)
-	# Exact palm contact wrapping AK-74M curved plum mag using PIVOT_AR_HAND!
-	var hand_mag_p := Vector3(0.040, -0.088, 0.078)
-	var hand_mag_r := Vector3(-0.48, 0.24, 0.36)
-	var hand_drop_r := Vector3(-0.62, 0.32, 0.46)
-	var extract_end_mp := Vector3(-0.015, -0.25, -0.055)
-	var hand_extract_end := hand_mag_p + extract_end_mp
-	var hand_pouch_p := hand_extract_end + Vector3(-0.04, -0.06, 0.025)
-	# 3/4 view exposing right-side AK charging handle so gloved hand pulling bolt back is unmistakable!
-	var rack_pos := Vector3(-0.090, 0.102, -0.055)
-	var rack_rot := Vector3(0.24, -0.56, 0.56)
-	var hand_bolt_p := Vector3(0.042, 0.046, 0.095)
-	var hand_bolt_r := Vector3(-0.40, 0.30, 0.48)
-
-	if _reload_event(0.24, 1):
-		_play_reload_sfx(_sfx_mag_out, 0.94)
-		_reload_cam_kick(-0.008, 0.006, 0.0, 0.0)
-	if _reload_event(0.66, 32):
-		_spawn_dropped_mag(8)
-	if _reload_event(1.26, 16):
-		# Front lug hooks into the magwell: a dull metal tick before the rock
-		_play_reload_sfx(_sfx_shell_in, 0.80)
-		_reload_cam_kick(0.004, 0.0, 0.002, 0.0)
-	if _reload_event(1.42, 2):
-		_play_reload_sfx(_sfx_mag_in, 0.92)
-		_reload_cam_kick(0.014, -0.010, 0.008, 0.0)
-	if _reload_event(1.44, 4):
-		_commit_mag_ammo()
-		if not reload_was_empty:
-			weapon_chambered[8] = true
-		trauma = minf(1.0, trauma + 0.10)
-	if reload_was_empty and _reload_event(1.82, 8):
-		weapon_chambered[8] = true
-		_play_reload_sfx(_sfx_bolt, 0.92)
-		_reload_cam_kick(-0.016, 0.016, 0.010, 0.12)
-
-	if t < 0.24:
-		var u := _cod_ease_out(t / 0.24)
-		reload_pos_off = cant_p * u
-		reload_rot_off = cant_r * u
-		_pose_part("mag", Vector3.ZERO)
-		_pose_part("bolt", Vector3.ZERO)
-		_pose_part("arm_left", hand_mag_p * u, hand_mag_r * u, PIVOT_AR_HAND)
-	elif t < 0.72:
-		# Thumb on the paddle, mag rocked FORWARD off the rear latch, then stripped down & out
-		# Forceful forward rock-out: snaps past the release angle and springs back before the strip
-		var u_rock := _cod_spring_over((t - 0.24) / 0.15)
-		var u_pull := _cod_ease_out((t - 0.36) / 0.28)
-		var sw := sin(smoothstep(0.24, 0.66, t) * PI)
-		reload_pos_off = cant_p + Vector3(0.0, -0.022 * sw, 0.010 * sw)
-		reload_rot_off = cant_r + Vector3(0.07 * sw, 0.0, -0.07 * sw)
-		var mp := extract_end_mp * u_pull
-		var mr := Vector3(0.52 * u_rock, 0.0, 0.0)
-		_pose_part("mag", mp, mr, Vector3.ZERO, t < 0.66)
-		_pose_part("bolt", Vector3.ZERO)
-		_pose_part("arm_left", hand_mag_p + mp, hand_mag_r.lerp(hand_drop_r, u_pull), PIVOT_AR_HAND)
-	elif t < 1.04:
-		# EMPTY MAGWELL beat; the shoulder rolls toward the pouch and never freezes
-		var u := smoothstep(0.72, 1.04, t)
-		var dip := sin(u * PI)
-		reload_pos_off = cant_p + Vector3(-0.010 * dip, -0.026 * dip, 0.010 * dip)
-		reload_rot_off = cant_r + Vector3(-0.05 * dip, 0.03 * dip, 0.06 * dip)
-		_pose_part("bolt", Vector3.ZERO)
-		var arm_p := hand_extract_end.lerp(hand_pouch_p, smoothstep(0.0, 0.45, u)) if u < 0.5 else hand_pouch_p.lerp(hand_mag_p + extract_end_mp, smoothstep(0.5, 1.0, u))
-		# Fresh plum mag comes up out of the pouch in the fingers, already nose-tilted for the front-lug hook
-		_pose_part("mag", arm_p - hand_mag_p, Vector3(0.52, 0.0, 0.0), Vector3.ZERO, u >= 0.5)
-		_pose_part("arm_left", arm_p, hand_drop_r.lerp(hand_mag_r, smoothstep(0.5, 1.0, u)), PIVOT_AR_HAND)
-	elif t < 1.52:
-		# ROCK-AND-LOCK: mag comes up nose-tilted, front lug HOOKS (beat), then rocks back into the latch CLICK
-		var u_up := _cod_ease_out((t - 1.04) / 0.20)
-		# Violent rear rock-in: accelerates through the arc and lands on the latch click at 1.42s
-		var u_rock := pow(clampf((t - 1.32) / 0.10, 0.0, 1.0), 2.2)
-		var hook_hold := smoothstep(1.22, 1.26, t) * (1.0 - smoothstep(1.32, 1.36, t))
-		reload_pos_off = cant_p + Vector3(0.0, 0.004 * hook_hold, 0.0)
-		reload_rot_off = cant_r + Vector3(0.012 * hook_hold, 0.0, 0.0)
-		var mp := extract_end_mp.lerp(Vector3.ZERO, u_up)
-		var mr := Vector3(lerpf(0.52, 0.0, u_rock), 0.0, 0.0)
-		_pose_part("mag", mp, mr, Vector3.ZERO, true)
-		_pose_part("bolt", Vector3.ZERO)
-		var hs := maxf(0.0, sin(smoothstep(1.38, 1.52, t) * PI))
-		_pose_part("arm_left", hand_mag_p + mp + Vector3(0.0, 0.016 * hs, 0.0), hand_mag_r, PIVOT_AR_HAND)
-	elif reload_was_empty and t < 2.06:
-		# Roll the rifle onto its left side; overhand grab of the right-side charging handle, rip it back, let it slam
-		var reach := _cod_ease_out((t - 1.52) / 0.16)
-		var pull := 0.0
-		if t < 1.80:
-			pull = _cod_ease_out((t - 1.69) / 0.09)
-		else:
-			pull = 1.0 - smoothstep(1.80, 1.84, t)
-		var hold := smoothstep(1.86, 2.06, t)
-		reload_pos_off = cant_p.lerp(rack_pos, reach)
-		reload_rot_off = cant_r.lerp(rack_rot, reach)
-		_pose_part("mag", Vector3.ZERO)
-		_pose_part("bolt", Vector3(0.0, 0.0, 0.078 * pull))
-		_pose_part("arm_left", hand_mag_p.lerp(hand_bolt_p, reach) + Vector3(0.0, 0.0, 0.072 * pull) + Vector3(0.0, 0.006, 0.0) * hold, hand_mag_r.lerp(hand_bolt_r, reach), PIVOT_AR_HAND)
-	else:
-		var s0 := 2.06 if reload_was_empty else 1.52
-		var u := _cod_ease_out((t - s0) / maxf(reload_dur - s0, 0.05))
-		var prev_p := rack_pos if reload_was_empty else cant_p
-		var prev_r := rack_rot if reload_was_empty else cant_r
-		var prev_ap := (hand_bolt_p + Vector3(0.0, 0.006, 0.0)) if reload_was_empty else hand_mag_p
-		var prev_ar := hand_bolt_r if reload_was_empty else hand_mag_r
-		reload_pos_off = prev_p.lerp(Vector3.ZERO, u)
-		reload_rot_off = prev_r.lerp(Vector3.ZERO, u)
-		_pose_part("mag", Vector3.ZERO)
-		_pose_part("bolt", Vector3.ZERO)
-		_pose_part("arm_left", prev_ap.lerp(Vector3.ZERO, u), prev_ar.lerp(Vector3.ZERO, u), PIVOT_AR_HAND)
-	var pk_lock := _cod_punch(t, 1.42, 0.38)
-	var tq_lock := _cod_torque(t, 1.42, 0.34)
-	reload_pos_off += Vector3(0.0, 0.026, -0.012) * pk_lock
-	reload_rot_off += Vector3(0.10, 0.0, 0.07) * pk_lock + Vector3(0.03, 0.0, -0.06) * tq_lock
-	if reload_was_empty:
-		# Aggressive rack: counter-torque as the handle is ripped back, then the carrier slams the gun the other way
-		var tq_yank := _cod_torque(t, 1.69, 0.26)
-		var pk_bolt := _cod_punch(t, 1.81, 0.36)
-		var tq_bolt := _cod_torque(t, 1.81, 0.32)
-		reload_pos_off += Vector3(0.012, -0.012, 0.008) * pk_bolt
-		reload_rot_off += Vector3(-0.04, 0.0, 0.09) * pk_bolt + Vector3(0.0, -0.06, 0.08) * tq_yank + Vector3(0.02, 0.07, -0.10) * tq_bolt
-	_reload_settle(t)
-	if t >= reload_dur:
-		is_reloading = false
-		_reset_weapon_parts()
-
-
+# --------------------------------------------------------------------------------------------------- BENELLI M4
 func _update_reload_benelli(delta: float) -> void:
-	# Interruptible shell-by-shell: brisk rhythmic thumb shoves with an upward receiver bump; empty = fast side-bolt rack
+	# Interruptible shell-by-shell: brisk rhythmic thumb shoves into the underside port (palm rides the shell), a
+	# receiver bump per shell; empty = roll onto the left side and an overhand rack of the right-side bolt handle
 	reload_shell_timer += delta
-	# Push Benelli forward (-0.088 Z) & counter-roll arm_left (+0.85 Z) so elbow stays tucked down-left (ZERO sleeve bloat!)
-	var cant_p := Vector3(-0.044, 0.118, -0.088)
-	var cant_r := Vector3(0.22, 0.34, -0.82)
-	var hand_caddy_p := Vector3(-0.025, -0.140, 0.045)
-	var hand_caddy_r := Vector3(-0.26, 0.14, 0.88)
-	var hand_port_p := Vector3(0.012, -0.052, 0.040)
-	var hand_port_r := Vector3(-0.22, 0.12, 0.85)
-	var hand_push_p := Vector3(0.016, -0.020, 0.018)
-	var hand_push_r := Vector3(-0.18, 0.10, 0.82)
-	var rack_p := Vector3(-0.080, 0.088, -0.055)
-	var rack_r := Vector3(0.18, -0.52, 0.48)
-	var hand_bolt_p := Vector3(0.036, 0.036, 0.075)
-	var hand_bolt_r := Vector3(-0.38, 0.30, 0.46)
+	var Z := Vector3.ZERO
+	var RL: Vector3 = _mw_arm("arm_left")[5]
+	var cant_p := Vector3(-0.034, 0.100, -0.060)
+	var cant_r := Vector3(0.22, 0.30, -0.96)
+	var rack_p := Vector3(-0.056, 0.080, -0.046)
+	var rack_r := Vector3(0.16, 0.26, 0.62)
+	var CADDY := Vector3(-0.160, -0.450, 0.050)
+	var SH_OFF := Vector3(0.0, -0.004, 0.028)       # shell base (thumb drives it from below-behind)
+	var N_SH := Vector3(0.25, 1.0, -0.35)
+	var N_KN := Vector3(-0.6, -0.8, 0.0)
+	var KNOB := Vector3(0.0349, 0.0272, -0.1679)
+	var KC := KNOB
 	var mag_cap := get_weapon_mag_size(9)
-
 	var p_start := Vector3(0.0, -0.145, -0.105)
 	var p_port := Vector3(0.0, -0.042, -0.128)
 	var p_enter := Vector3(0.0, -0.016, -0.158)
 	var p_seat := Vector3(0.0, -0.008, -0.195)
-
 	if reload_shell_phase == 0:
 		if is_instance_valid(_benelli_shell_rig):
 			_benelli_shell_rig.visible = false
 		_pose_part("lifter", Vector3.ZERO)
+		var u := _cod_ease_out(reload_shell_timer / 0.24)
 		if reload_cancel_req and ammo_in_mag[9] > 0:
 			reload_shell_phase = 2
 			reload_shell_timer = 0.0
 			reload_flags = 0
-			_shotgun_exit_arm_p = hand_caddy_p * smoothstep(0.0, 0.24, reload_shell_timer)
-			_shotgun_exit_arm_r = hand_caddy_r * smoothstep(0.0, 0.24, reload_shell_timer)
+			_shotgun_exit_arm_p = RL.lerp(CADDY, u)
+			_shotgun_exit_arm_r = Vector3.ZERO
 			return
-		var u := _cod_ease_out(reload_shell_timer / 0.24)
-		reload_pos_off = cant_p * u
-		reload_rot_off = cant_r * u
-		_pose_part("arm_left", hand_caddy_p * u, hand_caddy_r * u, PIVOT_AR_HAND)
+		var antic := sin(clampf(reload_shell_timer / 0.12, 0.0, 1.0) * PI)
+		reload_pos_off = cant_p * _cod_spring_over(reload_shell_timer / 0.24) + Vector3(0.0, -0.010, 0.004) * antic
+		reload_rot_off = cant_r * _cod_spring_over(reload_shell_timer / 0.24)
+		_mw_hand_set("arm_left", RL.lerp(CADDY, u), DL_POUCH * u + _mw_gun_basis() * (_mw_arm("arm_left")[2] as Vector3) * (1.0 - u))
 		if reload_shell_timer >= 0.24:
 			reload_shell_phase = 1
 			reload_shell_timer = 0.0
 			reload_flags = 0
 	elif reload_shell_phase == 1:
 		var st := reload_shell_timer
-		# Upward receiver bump on every thumb shove (spring-damped), plus a light rhythmic shoulder bob
-		var bump := _cod_punch(st, 0.25, 0.14) if st < 0.39 else 0.0
+		var bump := _cod_punch(st, 0.27, 0.14) if st < 0.41 else 0.0
 		var bob := sin(clampf(st / 0.38, 0.0, 1.0) * PI)
-		var tq_sh := _cod_torque(st, 0.27, 0.16) if st < 0.43 else 0.0
-		reload_pos_off = cant_p + Vector3(0.0, 0.020 * bump - 0.004 * bob, -0.010 * bump)
-		reload_rot_off = cant_r + Vector3(-0.06 * bump, 0.025 * tq_sh, 0.08 * bump + 0.02 * bob - 0.03 * tq_sh)
+		var tq_sh := _cod_torque(st, 0.28, 0.16) if st < 0.44 else 0.0
+		reload_pos_off = cant_p + Vector3(0.0, 0.020 * bump - 0.006 * bob, -0.010 * bump)
+		reload_rot_off = cant_r + Vector3(-0.06 * bump, 0.025 * tq_sh, 0.08 * bump + 0.03 * bob - 0.03 * tq_sh)
 		var lift_u := sin(smoothstep(0.13, 0.31, st) * PI) if (st >= 0.13 and st < 0.31) else 0.0
 		_pose_part("lifter", Vector3(0.0, 0.012 * lift_u, 0.0), Vector3(0.24 * lift_u, 0.0, 0.0))
-
-		var cur_ap := hand_caddy_p
-		var cur_ar := hand_caddy_r
+		var sp := p_start
+		var sr := Vector3(0.38, 0.18, 0.14)
+		var vis := true
 		if st < 0.14:
 			var a := _cod_ease_out(st / 0.14)
-			cur_ap = hand_caddy_p.lerp(hand_port_p, a)
-			cur_ar = hand_caddy_r.lerp(hand_port_r, a)
-			if is_instance_valid(_benelli_shell_rig):
-				_benelli_shell_rig.visible = true
-				_benelli_shell_rig.position = p_start.lerp(p_port, a)
-				_benelli_shell_rig.rotation = Vector3(0.38, 0.18, 0.14).lerp(Vector3(0.22, 0.0, 0.0), a)
+			sp = p_start.lerp(p_port, a)
+			sr = Vector3(0.38, 0.18, 0.14).lerp(Vector3(0.22, 0.0, 0.0), a)
 		elif st < 0.22:
 			var b := smoothstep(0.14, 0.22, st)
-			cur_ap = hand_port_p.lerp(hand_push_p, b * 0.55)
-			cur_ar = hand_port_r.lerp(hand_push_r, b * 0.55)
-			if is_instance_valid(_benelli_shell_rig):
-				_benelli_shell_rig.visible = true
-				_benelli_shell_rig.position = p_port.lerp(p_enter, b)
-				_benelli_shell_rig.rotation = Vector3(lerpf(0.22, 0.08, b), 0.0, 0.0)
+			sp = p_port.lerp(p_enter, b)
+			sr = Vector3(lerpf(0.22, 0.08, b), 0.0, 0.0)
 		elif st < 0.30:
-			# Hard thumb shove: accelerates into the tube
-			var c := pow(smoothstep(0.22, 0.29, st), 1.5)
-			cur_ap = hand_port_p.lerp(hand_push_p, lerpf(0.55, 1.0, c))
-			cur_ar = hand_port_r.lerp(hand_push_r, lerpf(0.55, 1.0, c))
-			if is_instance_valid(_benelli_shell_rig):
-				_benelli_shell_rig.visible = c < 0.90
-				_benelli_shell_rig.position = p_enter.lerp(p_seat, c)
-				_benelli_shell_rig.rotation = Vector3(lerpf(0.08, 0.0, c), 0.0, 0.0)
+			var cc := pow(smoothstep(0.22, 0.29, st), 1.5)
+			sp = p_enter.lerp(p_seat, cc)
+			sr = Vector3(lerpf(0.08, 0.0, cc), 0.0, 0.0)
+			vis = cc < 0.90
 		else:
-			var d := _cod_ease_out((st - 0.30) / 0.08)
-			cur_ap = hand_push_p.lerp(hand_caddy_p, d)
-			cur_ar = hand_push_r.lerp(hand_caddy_r, d)
-			if is_instance_valid(_benelli_shell_rig):
-				_benelli_shell_rig.visible = false
-		_pose_part("arm_left", cur_ap, cur_ar, PIVOT_AR_HAND)
-
-		# Single unified shell-commit event at seating (0.28s) so sound, visual vanish, and ammo count match 100%!
+			vis = false
+			sp = p_seat
+		if is_instance_valid(_benelli_shell_rig):
+			_benelli_shell_rig.visible = vis
+			_benelli_shell_rig.position = sp
+			_benelli_shell_rig.rotation = sr
+		# Palm rides the shell base 1:1 up to the port and through the shove, then snaps back down to the caddy
+		var palm := sp + Vector3(0.0, 0.0, 0.024) + SH_OFF
+		var dl := DL_MAG
+		if st < 0.06:
+			palm = CADDY.lerp(palm, _cod_ease_out(st / 0.06))
+		elif st >= 0.30:
+			palm = (p_seat + Vector3(0.0, 0.0, 0.024) + SH_OFF).lerp(CADDY, _cod_ease_out((st - 0.30) / 0.08))
+			dl = DL_MAG.lerp(DL_POUCH, smoothstep(0.30, 0.38, st))
+		_mw_hand_set("arm_left", palm, dl, 0.0, N_SH)
 		if st >= 0.28 and not (reload_flags & 1):
 			reload_flags |= 1
 			_play_reload_sfx(_sfx_shell_in, randf_range(1.00, 1.08))
-			_reload_cam_kick(0.006, -0.004, 0.004, 0.0)
+			_rl_cam(1.2, -0.4, 0.8)
 			if ammo_in_mag[9] < mag_cap and ammo_reserve[9] > 0:
 				ammo_in_mag[9] += 1
 				ammo_reserve[9] -= 1
 				trauma = minf(1.0, trauma + 0.05)
-
 		if st >= 0.38 or (reload_cancel_req and ammo_in_mag[9] > 0 and (st >= 0.30 or (st < 0.14 and not reload_was_empty))):
 			if reload_cancel_req or ammo_in_mag[9] >= mag_cap or ammo_reserve[9] <= 0:
-				_shotgun_exit_arm_p = cur_ap
-				_shotgun_exit_arm_r = cur_ar
+				_shotgun_exit_arm_p = palm
+				_shotgun_exit_arm_r = Vector3.ZERO
 				reload_shell_phase = 2
 				reload_shell_timer = 0.0
 				reload_flags = 0
@@ -5463,34 +5827,44 @@ func _update_reload_benelli(delta: float) -> void:
 			_benelli_shell_rig.visible = false
 		_pose_part("lifter", Vector3.ZERO)
 		var et := reload_shell_timer
-		var exit_dur := 0.50 if reload_was_empty else (0.14 if reload_cancel_req else 0.24)
-		var u := _cod_ease_out(et / exit_dur)
+		var exit_dur := 0.56 if reload_was_empty else (0.14 if reload_cancel_req else 0.26)
+		var start_palm: Vector3 = _shotgun_exit_arm_p if _shotgun_exit_arm_p != Vector3.ZERO else CADDY
 		if reload_was_empty:
-			var roll_in := _cod_ease_out(et / 0.14)
-			var roll_out := smoothstep(0.34, exit_dur, et)
-			# Fast side-bolt rack: snatch back (0.14..0.21), release slams forward (0.23..0.26)
+			# Roll onto the left side, overhand grab of the bolt handle, snatch back (0.20..0.27), release slams it home
+			var roll_in := _cod_spring_over(et / 0.18)
+			var roll_out := smoothstep(0.38, exit_dur, et)
 			var rack := 0.0
-			if et < 0.23:
-				rack = _cod_ease_out((et - 0.14) / 0.07)
+			if et < 0.29:
+				rack = _cod_ease_out((et - 0.20) / 0.07)
 			else:
-				rack = 1.0 - smoothstep(0.23, 0.26, et)
-			var pk_r := _cod_punch(et, 0.245, 0.26)
-			var tq_r := _cod_torque(et, 0.245, 0.26)
+				rack = 1.0 - pow(smoothstep(0.29, 0.32, et), 2.0)
+			var pk_r := _cod_punch(et, 0.31, 0.26)
+			var tq_r := _cod_torque(et, 0.31, 0.26)
+			var tq_y := _cod_torque(et, 0.20, 0.20)
 			reload_pos_off = cant_p.lerp(rack_p, roll_in).lerp(Vector3.ZERO, roll_out) + Vector3(0.010, -0.010, 0.008) * pk_r
-			reload_rot_off = cant_r.lerp(rack_r, roll_in).lerp(Vector3.ZERO, roll_out) + Vector3(-0.03, 0.0, 0.08) * pk_r + Vector3(0.02, 0.06, -0.08) * tq_r
+			reload_rot_off = cant_r.lerp(rack_r, roll_in).lerp(Vector3.ZERO, roll_out) + Vector3(-0.03, 0.0, 0.08) * pk_r + Vector3(0.02, 0.06, -0.08) * tq_r + Vector3(0.0, -0.05, 0.07) * tq_y
 			_pose_part("bolt", Vector3(0.0, 0.0, 0.068 * rack))
-			var arm_p := _shotgun_exit_arm_p.lerp(hand_bolt_p, roll_in).lerp(Vector3.ZERO, roll_out) + Vector3(0.0, 0.0, 0.064 * rack)
-			var arm_r := _shotgun_exit_arm_r.lerp(hand_bolt_r, roll_in).lerp(Vector3.ZERO, roll_out)
-			_pose_part("arm_left", arm_p, arm_r, PIVOT_AR_HAND)
-			if et >= 0.24 and not (reload_flags & 4):
+			var reach := _cod_ease_out(et / 0.18)
+			var on_knob := KC + Vector3(0.0, 0.0, 0.068 * rack)
+			var palm := start_palm.lerp(on_knob, reach)
+			if et > 0.30:
+				palm = (KC + Vector3(0.0, 0.01, 0.068)).lerp(RL, smoothstep(0.30, exit_dur, et))
+			var dl := DL_MAG.lerp(DL_HIGH, reach).lerp(_mw_gun_basis() * (_mw_arm("arm_left")[2] as Vector3), smoothstep(0.34, exit_dur, et))
+			_mw_hand_set("arm_left", palm, dl, 0.0, N_KN.lerp(_mw_arm("arm_left")[3] as Vector3, smoothstep(0.34, exit_dur, et)))
+			if et >= 0.20 and not (reload_flags & 2):
+				reload_flags |= 2
+				_rl_snd("bolt_open", _sfx_bolt, 1.12)
+				_rl_cam(0.6, -1.0, -1.0)
+			if et >= 0.31 and not (reload_flags & 4):
 				reload_flags |= 4
 				weapon_chambered[9] = true
 				_play_reload_sfx(_sfx_bolt, 0.96)
-				_reload_cam_kick(-0.014, 0.014, 0.010, 0.10)
+				_rl_cam(-2.0, 2.4, 2.6, -1.0, 0.10)
 		else:
+			var u := _cod_ease_out(et / exit_dur)
 			reload_pos_off = cant_p.lerp(Vector3.ZERO, u)
 			reload_rot_off = cant_r.lerp(Vector3.ZERO, u)
-			_pose_part("arm_left", _shotgun_exit_arm_p.lerp(Vector3.ZERO, u), _shotgun_exit_arm_r.lerp(Vector3.ZERO, u), PIVOT_AR_HAND)
+			_mw_hand_set("arm_left", start_palm.lerp(RL, u), DL_MAG.lerp(_mw_gun_basis() * (_mw_arm("arm_left")[2] as Vector3), u))
 		if reload_shell_timer >= exit_dur:
 			weapon_chambered[9] = true
 			is_reloading = false
@@ -5498,278 +5872,45 @@ func _update_reload_benelli(delta: float) -> void:
 			_reset_weapon_parts()
 
 
-func _update_reload_m249() -> void:
-	# Weighty LMG: TopCover pops up (optic rides with it) -> heavy box swap -> belt draped & patted onto the tray
-	# -> brutal downward TopCover slam -> heavy charging-handle pull
-	var t := reload_elapsed
-	var cant_p := Vector3(-0.048, 0.095, -0.055)
-	var cant_r := Vector3(0.20, 0.30, -0.26)
-	var hand_lid_p := Vector3(-0.024, 0.022, 0.012)
-	var hand_lid_r := Vector3(-0.28, 0.16, 0.26)
-	var hand_box_p := Vector3(0.006, -0.092, 0.078)
-	var hand_box_r := Vector3(-0.50, 0.22, 0.34)
-	var hand_belt_p := Vector3(-0.020, 0.044, 0.068)
-	var hand_belt_r := Vector3(-0.40, 0.18, 0.28)
-	var rack_p := Vector3(-0.082, 0.088, -0.055)
-	var rack_r := Vector3(0.18, -0.52, 0.50)
-	var hand_charge_p := Vector3(0.045, 0.032, 0.068)
-	var hand_charge_r := Vector3(-0.36, 0.30, 0.48)
-
-	if _reload_event(0.24, 1):
-		_play_reload_sfx(_sfx_bolt, 0.72)
-		_reload_cam_kick(0.008, -0.006, 0.0, 0.0)
-	if _reload_event(0.62, 2):
-		_play_reload_sfx(_sfx_mag_out, 0.78)
-	if _reload_event(1.02, 32):
-		_spawn_dropped_mag(10)
-		_reload_cam_kick(0.006, 0.006, 0.0, 0.0)
-	if _reload_event(1.94, 4):
-		_play_reload_sfx(_sfx_mag_in, 0.76)
-		_reload_cam_kick(0.014, -0.010, 0.008, 0.10)
-	if _reload_event(2.26, 16):
-		_play_reload_sfx(_sfx_shell_in, 0.84)
-	if _reload_event(2.60, 8):
-		_commit_mag_ammo()
-		_play_reload_sfx(_sfx_bolt, 0.76)
-		_reload_cam_kick(-0.024, 0.008, 0.012, 0.16)
-	if _reload_event(3.07, 64):
-		weapon_chambered[10] = true
-		_play_reload_sfx(_sfx_bolt, 0.88)
-		_reload_cam_kick(-0.016, 0.016, 0.012, 0.10)
-
-	var lid_piv := Vector3(0.0, 0.0371, -0.3087)
-	if t < 0.48:
-		# Heavy gun: slower ease into the cant; TopCover springs UP off its latch at 0.24s
-		var u := smoothstep(0.0, 0.48, t)
-		# Spring-loaded TopCover pops past its stop and bounces back (the optic hood rides the same hinge)
-		var lid_u := _cod_spring_over((t - 0.20) / 0.18)
-		reload_pos_off = cant_p * u
-		reload_rot_off = cant_r * u
-		var lid_rot := Vector3(-1.15 * lid_u, 0.0, 0.0)
-		_pose_part("top_cover", Vector3.ZERO, lid_rot)
-		_pose_optic_hood(Vector3.ZERO, lid_rot, lid_piv)
-		_pose_part("ammo_belt", Vector3.ZERO)
-		_pose_part("arm_left", hand_lid_p * _cod_ease_out(t / 0.22) + Vector3(0.0, 0.032 * lid_u, -0.016 * lid_u), hand_lid_r * _cod_ease_out(t / 0.22), PIVOT_AR_HAND)
-	elif t < 1.15:
-		# Sweep old belt off tray and pull 100-rd box down & drop it
-		var u := _cod_ease_out((t - 0.55) / 0.50)
-		var sw := sin(smoothstep(0.50, 1.15, t) * PI)
-		reload_pos_off = cant_p + Vector3(-0.006, -0.016, 0.004) * sw
-		reload_rot_off = cant_r + Vector3(-0.03, 0.02, 0.04) * sw
-		_pose_part("top_cover", Vector3.ZERO, Vector3(-1.15, 0.0, 0.0))
-		_pose_optic_hood(Vector3.ZERO, Vector3(-1.15, 0.0, 0.0), lid_piv)
-		var mp := Vector3(-0.04 * u, -0.24 * u, 0.0)
-		_pose_part("mag", mp, Vector3.ZERO, Vector3.ZERO, t < 1.02)
-		_pose_part("ammo_belt", Vector3(-0.08 * u, -0.14 * u, 0.0), Vector3(0.0, 0.0, 0.45 * u), Vector3.ZERO, t < 0.92)
-		var to_box := smoothstep(0.48, 0.62, t)
-		var arm_to_box := (hand_lid_p + Vector3(0.0, 0.032, -0.016)).lerp(hand_box_p, to_box)
-		_pose_part("arm_left", arm_to_box + mp, hand_lid_r.lerp(hand_box_r, to_box), PIVOT_AR_HAND)
-	elif t < 2.08:
-		# Heavy fresh 200-rd box hauled up: gun sags under the load, then locks with a jolt at 1.94s
-		var u := smoothstep(1.32, 1.96, t)
-		var haul := sin(smoothstep(1.15, 1.94, t) * PI)
-		reload_pos_off = cant_p + Vector3(0.0, -0.018, 0.006) * haul
-		reload_rot_off = cant_r + Vector3(-0.05, 0.02, 0.03) * haul
-		_pose_part("top_cover", Vector3.ZERO, Vector3(-1.15, 0.0, 0.0))
-		_pose_optic_hood(Vector3.ZERO, Vector3(-1.15, 0.0, 0.0), lid_piv)
-		var mp := Vector3(lerpf(-0.04, 0.0, u), lerpf(-0.24, 0.0, u), 0.0)
-		_pose_part("mag", mp, Vector3.ZERO, Vector3.ZERO, t >= 1.28)
-		_pose_part("ammo_belt", Vector3(-0.06, -0.12, 0.0), Vector3(0.0, 0.0, 0.55), Vector3.ZERO, false)
-		_pose_part("arm_left", hand_box_p + mp, hand_box_r, PIVOT_AR_HAND)
-	elif t < 2.46:
-		# Belt drawn up and draped across the steel FeedTray, then patted flat twice
-		var u := _cod_ease_out((t - 2.08) / 0.18)
-		reload_pos_off = cant_p
-		reload_rot_off = cant_r
-		_pose_part("top_cover", Vector3.ZERO, Vector3(-1.15, 0.0, 0.0))
-		_pose_optic_hood(Vector3.ZERO, Vector3(-1.15, 0.0, 0.0), lid_piv)
-		_pose_part("mag", Vector3.ZERO)
-		var bp := Vector3(lerpf(-0.06, 0.0, u), lerpf(-0.08, 0.0, u), 0.0)
-		_pose_part("ammo_belt", bp, Vector3(0.0, 0.0, lerpf(0.48, 0.0, u)), Vector3.ZERO, true)
-		var pat := maxf(0.0, sin(clampf((t - 2.26) / 0.08, 0.0, 1.0) * PI)) + maxf(0.0, sin(clampf((t - 2.36) / 0.08, 0.0, 1.0) * PI))
-		_pose_part("arm_left", hand_box_p.lerp(hand_belt_p, u) + Vector3(0.0, -0.010 * pat, 0.0), hand_box_r.lerp(hand_belt_r, u), PIVOT_AR_HAND)
-	elif t < 2.76:
-		# BRUTAL slam: the cover accelerates down (eased-in) and hits at 2.60s
-		var close_u := pow(smoothstep(2.48, 2.60, t), 2.2)
-		reload_pos_off = cant_p
-		reload_rot_off = cant_r
-		var close_rot := Vector3(-1.15 * (1.0 - close_u), 0.0, 0.0)
-		_pose_part("top_cover", Vector3.ZERO, close_rot)
-		_pose_optic_hood(Vector3.ZERO, close_rot, lid_piv)
-		_pose_part("mag", Vector3.ZERO)
-		_pose_part("ammo_belt", Vector3.ZERO)
-		var raise := sin(smoothstep(2.46, 2.52, t) * PI) * 0.012
-		_pose_part("arm_left", hand_belt_p.lerp(hand_lid_p + Vector3(0.0, 0.015, 0.0), close_u) + Vector3(0.0, raise, 0.0), hand_belt_r.lerp(hand_lid_r, close_u), PIVOT_AR_HAND)
-	elif t < 3.16:
-		# Roll 3/4 right-side-up: heavy two-stage charge pull, release lets the bolt slam forward at 3.07s
-		var reach := _cod_ease_out((t - 2.76) / 0.16)
-		var pull := 0.0
-		if t < 3.05:
-			pull = smoothstep(2.90, 3.04, t)
-		else:
-			pull = 1.0 - smoothstep(3.05, 3.09, t)
-		reload_pos_off = cant_p.lerp(rack_p, reach) + Vector3(0.0, -0.006, 0.006) * pull
-		reload_rot_off = cant_r.lerp(rack_r, reach)
-		_pose_part("top_cover", Vector3.ZERO)
-		_pose_optic_hood(Vector3.ZERO)
-		_pose_part("charge", Vector3(0.0, 0.0, 0.072 * pull))
-		_pose_part("arm_left", hand_lid_p.lerp(hand_charge_p, reach) + Vector3(0.0, 0.0, 0.068 * pull), hand_lid_r.lerp(hand_charge_r, reach), PIVOT_AR_HAND)
-	else:
-		var u := smoothstep(3.16, reload_dur, t)
-		reload_pos_off = rack_p.lerp(Vector3.ZERO, u)
-		reload_rot_off = rack_r.lerp(Vector3.ZERO, u)
-		_pose_part("top_cover", Vector3.ZERO)
-		_pose_optic_hood(Vector3.ZERO)
-		_pose_part("charge", Vector3.ZERO)
-		_pose_part("mag", Vector3.ZERO)
-		_pose_part("ammo_belt", Vector3.ZERO)
-		_pose_part("arm_left", hand_charge_p.lerp(Vector3.ZERO, u), hand_charge_r.lerp(Vector3.ZERO, u), PIVOT_AR_HAND)
-	var pk_pop := _cod_punch(t, 0.24, 0.34)
-	var pk_drop := _cod_punch(t, 1.02, 0.36)
-	var pk_lock := _cod_punch(t, 1.94, 0.40)
-	var pk_slam := _cod_punch(t, 2.59, 0.42)
-	var pk_bolt := _cod_punch(t, 3.07, 0.32)
-	reload_pos_off += Vector3(0.0, -0.008, 0.0) * pk_pop + Vector3(0.0, 0.014, 0.0) * pk_drop + Vector3(0.0, 0.024, -0.008) * pk_lock
-	reload_pos_off += Vector3(0.0, -0.034, 0.006) * pk_slam + Vector3(0.012, -0.012, 0.010) * pk_bolt
-	reload_rot_off += Vector3(-0.03, 0.0, 0.0) * pk_pop + Vector3(0.04, 0.0, 0.0) * pk_drop + Vector3(0.07, 0.0, 0.05) * pk_lock
-	reload_rot_off += Vector3(-0.10, 0.0, 0.03) * pk_slam + Vector3(-0.04, 0.0, 0.08) * pk_bolt
-	# Heavy-gun counter-torque: the box heave twists it, the cover slam and the charging pull rock it
-	reload_rot_off += Vector3(0.0, 0.03, -0.05) * _cod_torque(t, 1.94, 0.40) + Vector3(0.02, -0.04, 0.07) * _cod_torque(t, 2.59, 0.40)
-	reload_rot_off += Vector3(0.0, -0.05, 0.07) * _cod_torque(t, 2.92, 0.26) + Vector3(0.02, 0.05, -0.08) * _cod_torque(t, 3.07, 0.32)
-	_reload_settle(t)
-	if t >= reload_dur:
-		is_reloading = false
-		_reset_weapon_parts()
-
-
-func _update_reload_magnum() -> void:
-	# .44: thumb the latch, crane swings out -> sharp upward wrist-whip with a double ejector-rod tap dumping brass
-	# -> SpeedLoader pressed home & twisted to release -> classic wrist-flick snaps the cylinder shut
-	var t := reload_elapsed
-	# Held forward & high with modest yaw so the shooting forearm drops below the lens instead of sweeping across it
-	var cant_p := Vector3(-0.048, 0.128, -0.075)
-	var cant_r := Vector3(0.34, 0.30, -0.44)
-	var load_p := Vector3(-0.050, 0.045, 0.070)
-	# Load muzzle-UP (muzzle-down would pivot the forearm up into the lens); loader comes in from below-rear
-	var load_r := Vector3(0.20, 0.30, -0.46)
-	var hand_clear_p := Vector3(-0.10, -0.32, 0.16)
-	var hand_clear_r := Vector3(-0.30, 0.25, 0.22)
-	# Fingers support the SpeedLoader from below-left so all 6 gleaming brass .44 rounds & chrome cylinder stay 100% unobstructed!
-	var hand_load_p := Vector3(-0.034, 0.028, -0.070)
-	var hand_load_r := Vector3(-0.18, 0.20, 0.18)
-
-	if _reload_event(0.14, 1):
-		_play_reload_sfx(_sfx_mag_out, 0.90)
-		_reload_cam_kick(-0.006, 0.010, 0.0, 0.0)
-	if _reload_event(0.44, 2):
-		var cyl_w := weapon_pivot.to_global(Vector3(-0.045, 0.015, -0.130))
-		if _w_parts.has("cylinder") and not (_w_parts["cylinder"] as Array).is_empty():
-			var cn := _w_parts["cylinder"][0] as Node3D
-			if is_instance_valid(cn) and cn.is_inside_tree():
-				cyl_w = cn.global_position
-		for _c in range(maxi(1, _magnum_spent_count)):
-			_eject_brass_casing(WEAPONS[6], false, cyl_w)
-		_reload_cam_kick(0.010, 0.0, 0.004, 0.0)
-	if _reload_event(0.56, 16):
-		_play_reload_sfx(_sfx_shell_in, 0.70)
-		_reload_cam_kick(0.006, 0.0, 0.002, 0.0)
-	if _reload_event(1.20, 4):
-		_play_reload_sfx(_sfx_shell_in, 0.88)
-		_reload_cam_kick(0.008, -0.004, 0.004, 0.0)
-	if _reload_event(1.66, 8):
-		_commit_mag_ammo()
-		weapon_chambered[6] = true
-		_play_reload_sfx(_sfx_mag_in, 0.92)
-		_reload_cam_kick(0.004, 0.024, 0.008, 0.12)
-
-	if t < 0.28:
-		var u := _cod_ease_out(t / 0.24)
-		reload_pos_off = cant_p * u
-		reload_rot_off = cant_r * u
-		# Thumb latch, then the cylinder flicks out hard against its stop and rebounds a few degrees
-		_pose_part("crane", Vector3.ZERO, Vector3(0.0, 0.0, 1.32 * (_cod_ease_out((t - 0.10) / 0.10) - 0.06 * maxf(0.0, _cod_punch(t, 0.20, 0.16)))))
-		_pose_part("speed_loader", Vector3.ZERO, Vector3.ZERO, Vector3.ZERO, false)
-		_pose_part("arm_left", hand_clear_p * u, hand_clear_r * u)
-	elif t < 0.74:
-		# Sharp whip UP (fast attack, held), two ejector taps punch the brass out, then a cushioned drop
-		var whip := _cod_ease_out((t - 0.28) / 0.10) * (1.0 - smoothstep(0.62, 0.74, t))
-		var tap := maxf(0.0, _cod_punch(t, 0.42, 0.12)) + maxf(0.0, _cod_punch(t, 0.54, 0.12))
-		# Muzzle-up dump kept compact: steep enough for the brass to fall, low enough that the forearm stays out of the lens
-		reload_pos_off = cant_p + Vector3(0.0, 0.010 * whip, 0.024 * whip)
-		reload_rot_off = cant_r + Vector3(0.50 * whip, 0.0, -0.10 * whip)
-		_pose_part("crane", Vector3.ZERO, Vector3(0.0, 0.0, 1.32))
-		_pose_part("speed_loader", Vector3.ZERO, Vector3.ZERO, Vector3.ZERO, false)
-		_pose_part("arm_left", hand_clear_p + Vector3(-0.02 * whip, -0.02 * whip, 0.02 * whip + 0.016 * tap), hand_clear_r)
-	elif t < 1.54:
-		# Muzzle DOWN: SpeedLoader aligned, pressed home (1.20s), knob twisted to release, loader pulled away
-		var u_tilt := _cod_ease_out((t - 0.74) / 0.18)
-		var u_in := _cod_ease_out((t - 0.84) / 0.30)
-		var twist := smoothstep(1.24, 1.32, t)
-		var u_out := smoothstep(1.34, 1.52, t)
-		reload_pos_off = cant_p.lerp(load_p, u_tilt)
-		reload_rot_off = cant_r.lerp(load_r, u_tilt)
-		_pose_part("crane", Vector3.ZERO, Vector3(0.0, 0.0, 1.32))
-		_pose_part("cylinder", Vector3.ZERO, Vector3(0.0, 0.0, _revolver_cyl_angle + twist * (TAU / 24.0)))
-		var sl_z := lerpf(0.11, 0.0, u_in) + 0.14 * u_out
-		_pose_part("speed_loader", Vector3(0.0, 0.0, sl_z), Vector3(0.0, 0.0, -0.55 * twist + u_out * 0.40), Vector3.ZERO, t < 1.48)
-		var arm_in := hand_clear_p.lerp(hand_load_p + Vector3(0.0, 0.0, sl_z), _cod_ease_out((t - 0.74) / 0.20))
-		_pose_part("arm_left", arm_in + Vector3(0.0, -0.04 * u_out, 0.0), hand_clear_r.lerp(hand_load_r, u_tilt) + Vector3(0.0, 0.0, -0.30 * twist))
-	else:
-		# Wrist-flick: the gun rolls hard right as the crane snaps shut at 1.62s, then settles back
-		var u := _cod_ease_out((t - 1.62) / maxf(reload_dur - 1.62, 0.05))
-		var snap := pow(smoothstep(1.56, 1.63, t), 1.6)
-		var flick := sin(smoothstep(1.54, 1.80, t) * PI)
-		reload_pos_off = load_p.lerp(Vector3.ZERO, u) + Vector3(-0.025 * flick, 0.0, 0.0)
-		reload_rot_off = load_r.lerp(Vector3.ZERO, u) + Vector3(0.0, 0.0, 0.38 * flick)
-		_pose_part("crane", Vector3.ZERO, Vector3(0.0, 0.0, 1.32 * (1.0 - snap)))
-		_pose_part("speed_loader", Vector3.ZERO, Vector3.ZERO, Vector3.ZERO, false)
-		var hb := smoothstep(1.50, 1.68, t)
-		_pose_part("arm_left", (hand_load_p + Vector3(0.0, -0.04, 0.14)).lerp(Vector3.ZERO, hb), hand_load_r.lerp(Vector3.ZERO, hb))
-	var pk_seat := _cod_punch(t, 1.19, 0.28)
-	var pk_shut := _cod_punch(t, 1.62, 0.36)
-	# SpeedLoader twist torques the frame; the one-handed snap-shut flicks it back the other way
-	var tq_twist := _cod_torque(t, 1.24, 0.22)
-	var tq_shut := _cod_torque(t, 1.62, 0.34)
-	reload_pos_off += Vector3(0.0, 0.016, -0.006) * pk_seat + Vector3(-0.010, 0.006, 0.0) * pk_shut
-	reload_rot_off += Vector3(0.05, 0.0, 0.0) * pk_seat + Vector3(0.02, 0.0, 0.12) * pk_shut + Vector3(0.0, 0.0, -0.05) * tq_twist + Vector3(0.02, -0.05, 0.10) * tq_shut
-	if t >= 0.28 and t < 0.74:
-		var tapk := _cod_punch(t, 0.43, 0.14) + _cod_punch(t, 0.55, 0.14)
-		reload_pos_off += Vector3(0.0, 0.008, 0.0) * tapk
-		reload_rot_off += Vector3(0.05, 0.0, 0.0) * tapk
-	_reload_settle(t)
-	if t >= reload_dur:
-		is_reloading = false
-		_reset_weapon_parts()
-
-
+# --------------------------------------------------------------------------------------------------- SPRINGFIELD M1903
 func _update_reload_hunting(delta: float) -> void:
-	# Interruptible per-round Springfield M1903 — sharp bolt lift/pull, a tactile thumb-press bump per .30-06 round,
-	# forceful bolt slam & lock. 3/4 yaw (-0.62 Y) & roll (+0.72 Z) keep the open breech in view
+	# Interruptible per-round bolt-action: 90-degree lift with a rifle counter-roll, forceful pull, each .30-06 thumbed
+	# from the fingers into the open breech with a tactile dip, then a forceful bolt throw and 90-degree lock-down
 	reload_shell_timer += delta
-	var cant_p := Vector3(-0.115, 0.114, -0.026)
-	var cant_r := Vector3(0.24, -0.62, 0.72)
-	var hand_bolt_p := Vector3(0.056, 0.068, -0.015)
-	var hand_bolt_r := Vector3(0.16, -0.18, -0.28)
-	var hand_feed_p := Vector3(0.068, 0.024, -0.052)
-	var hand_feed_r := Vector3(0.08, -0.20, -0.20)
+	var RR: Vector3 = _mw_arm("arm_right")[5]
+	var cant_p := Vector3(-0.040, 0.110, -0.220)
+	var cant_r := Vector3(0.20, 0.26, 0.42)
+	var KNOB := Vector3(0.0366, 0.0248, -0.0520)
+	var KH := KNOB
+	var FR := Vector3(0.000, 0.053, -0.140)   # the round's case head over the open breech (thumb presses it down)
+	var N_KN := Vector3(-1.0, 0.3, 0.0)
 	var mag_cap := get_weapon_mag_size(7)
-
+	var lw := 1.0
+	if reload_shell_phase == 0:
+		lw = _cod_ease_out(reload_shell_timer / 0.30)
+	elif reload_shell_phase == 2:
+		lw = 1.0 - smoothstep(0.26, 0.52, reload_shell_timer)
+	_mw_hand_set("arm_left", _mw_arm("arm_left")[5], (_mw_gun_basis() * (_mw_arm("arm_left")[2] as Vector3)).lerp(DL_HOLD, lw))
 	if reload_shell_phase == 0:
 		var st := reload_shell_timer
-		var u := _cod_ease_out(st / 0.30)
-		var lift := _cod_ease_out((st - 0.04) / 0.10)
-		var pull := _cod_ease_out((st - 0.15) / 0.14)
-		var pk_open := _cod_punch(st, 0.28, 0.20)
-		var tq_lift := _cod_torque(st, 0.04, 0.22)
+		var u := _cod_spring_over(st / 0.30)
+		var reach := _cod_ease_out(st / 0.08)
+		var lift := _cod_ease_out((st - 0.08) / 0.08)
+		var pull := _cod_ease_out((st - 0.17) / 0.12)
+		var pk_open := _cod_punch(st, 0.29, 0.20)
+		var tq_lift := _cod_torque(st, 0.08, 0.22)
 		reload_pos_off = cant_p * u + Vector3(0.0, 0.0, 0.010) * pk_open
-		reload_rot_off = cant_r * u + Vector3(0.03, 0.0, -0.04) * pk_open + Vector3(0.0, 0.03, -0.06) * tq_lift
+		reload_rot_off = cant_r * u + Vector3(0.03, 0.0, -0.04) * pk_open + Vector3(0.0, 0.03, -0.08) * tq_lift
 		_pose_part("bolt", Vector3(0.0, 0.0, 0.085 * pull), Vector3(0.0, 0.0, 1.05 * lift))
 		_pose_part("feed_round", Vector3.ZERO, Vector3.ZERO, Vector3.ZERO, false)
-		_pose_part("arm_right", hand_bolt_p * lift + Vector3(0.0, 0.0, 0.085 * pull), hand_bolt_r * lift)
-		if st >= 0.16 and not (reload_flags & 1):
+		_mw_hand_set("arm_right", RR.lerp(_mw_part_pt("bolt", KH), reach), (_mw_gun_basis() * (_mw_arm("arm_right")[2] as Vector3)).lerp(DR_SIDE, reach), 0.0, (_mw_arm("arm_right")[3] as Vector3).lerp(N_KN, reach))
+		if st >= 0.09 and not (reload_flags & 8):
+			reload_flags |= 8
+			_rl_cam(-0.8, 0.8, -1.8)
+		if st >= 0.18 and not (reload_flags & 1):
 			reload_flags |= 1
-			_play_reload_sfx(_sfx_bolt, 0.78)
-			_reload_cam_kick(-0.008, 0.008, 0.006, 0.0)
+			_rl_snd("bolt_open", _sfx_bolt, 1.04)
+			_rl_cam(0.8, -0.6, 0.6)
 			if _sniper_pending_eject:
 				_sniper_pending_eject = false
 				_eject_brass_casing(WEAPONS[7], false)
@@ -5779,20 +5920,24 @@ func _update_reload_hunting(delta: float) -> void:
 			reload_flags = 0
 	elif reload_shell_phase == 1:
 		var st := reload_shell_timer
-		# Tactile thumb press: round driven down past the feed lips with a crisp downward bump
 		var press := _cod_punch(st, 0.23, 0.13) if st < 0.36 else 0.0
 		var bob := sin(clampf(st / 0.36, 0.0, 1.0) * PI)
 		reload_pos_off = cant_p + Vector3(0.0, -0.012 * press + 0.006 * bob, 0.0)
-		reload_rot_off = cant_r + Vector3(-0.04 * press, 0.0, 0.02 * bob)
+		reload_rot_off = cant_r + Vector3(-0.05 * press, 0.0, 0.03 * bob)
 		_pose_part("bolt", Vector3(0.0, 0.0, 0.085), Vector3(0.0, 0.0, 1.05))
-		var u_in := _cod_ease_out(st / 0.24)
-		var fp := Vector3(lerpf(0.088, 0.0, u_in), lerpf(0.048, -0.014, u_in), lerpf(0.008, 0.0, u_in))
-		_pose_part("feed_round", fp, Vector3(-0.14 * (1.0 - u_in), 0.18 * (1.0 - u_in), -0.32 * (1.0 - u_in)), Vector3.ZERO, st < 0.28)
-		_pose_part("arm_right", hand_feed_p + fp + Vector3(0.0, -0.006 * maxf(0.0, press), 0.0), hand_feed_r)
+		# Round comes up from the bandolier in the fingers, aligns over the breech, then is thumbed down past the lips
+		var u_up := _cod_ease_out(st / 0.14)
+		var u_in := pow(smoothstep(0.16, 0.24, st), 1.6)
+		var fp := Vector3(0.06, -0.16, 0.10).lerp(Vector3(0.0, 0.020, 0.010), u_up).lerp(Vector3(0.0, -0.014, 0.0), u_in)
+		_pose_part("feed_round", fp, Vector3(0.30, 0.0, 0.40).lerp(Vector3.ZERO, u_up), Vector3.ZERO, st < 0.26 and st > 0.02)
+		var palm := FR + fp + Vector3(0.0, -0.004 * maxf(0.0, press), 0.0)
+		if st >= 0.26:
+			palm = (FR + Vector3(0.0, -0.014, 0.0)).lerp(FR + Vector3(0.06, -0.16, 0.10), _cod_ease_out((st - 0.26) / 0.10))
+		_mw_hand_set("arm_right", palm, DR_LOW.lerp(DR_FLAT, u_up), 0.0, N_DOWN)
 		if st >= 0.25 and not (reload_flags & 2):
 			reload_flags |= 2
 			_play_reload_sfx(_sfx_shell_in, randf_range(1.06, 1.16))
-			_reload_cam_kick(0.005, -0.003, 0.002, 0.0)
+			_rl_cam(-0.9, 0.0, 0.3)
 			if ammo_in_mag[7] < mag_cap and ammo_reserve[7] > 0:
 				ammo_in_mag[7] += 1
 				ammo_reserve[7] -= 1
@@ -5809,153 +5954,31 @@ func _update_reload_hunting(delta: float) -> void:
 	elif reload_shell_phase == 2:
 		var st := reload_shell_timer
 		var exit_dur := 0.52
-		# Bolt thrown forward (accelerating), slammed down into lock at 0.22s
-		var close_u := pow(smoothstep(0.04, 0.18, st), 1.5)
-		var lock_u := smoothstep(0.18, 0.26, st)
-		var back := smoothstep(0.24, exit_dur, st)
-		var pk_slam := _cod_punch(st, 0.21, 0.30)
+		var reach := _cod_ease_out(st / 0.07)
+		var close_u := pow(smoothstep(0.08, 0.18, st), 1.5)
+		var lock_u := pow(smoothstep(0.18, 0.24, st), 1.4)
+		var back := smoothstep(0.26, exit_dur, st)
+		var pk_slam := _cod_punch(st, 0.18, 0.30)
 		var tq_lock := _cod_torque(st, 0.22, 0.30)
 		var stl := _cod_punch(st, exit_dur - 0.24, 0.24)
 		reload_pos_off = cant_p.lerp(Vector3.ZERO, back) + Vector3(0.0, -0.010, -0.014) * pk_slam + Vector3(0.0, -0.006, 0.004) * stl
-		reload_rot_off = cant_r.lerp(Vector3.ZERO, back) + Vector3(-0.06, 0.0, -0.07) * pk_slam + Vector3(0.02, -0.04, 0.08) * tq_lock + Vector3(-0.02, 0.0, 0.0) * stl
+		reload_rot_off = cant_r.lerp(Vector3.ZERO, back) + Vector3(-0.06, 0.0, -0.07) * pk_slam + Vector3(0.02, -0.04, 0.10) * tq_lock + Vector3(-0.02, 0.0, 0.0) * stl
 		_pose_part("bolt", Vector3(0.0, 0.0, 0.085 * (1.0 - close_u)), Vector3(0.0, 0.0, 1.05 * (1.0 - lock_u)))
 		_pose_part("feed_round", Vector3.ZERO, Vector3.ZERO, Vector3.ZERO, false)
-		var ret := smoothstep(0.30, exit_dur, st)
-		_pose_part("arm_right", (hand_bolt_p + Vector3(0.0, 0.0, 0.085 * (1.0 - close_u))).lerp(Vector3.ZERO, ret), hand_bolt_r.lerp(Vector3.ZERO, ret))
-		if st >= 0.21 and not (reload_flags & 4):
+		var knob := _mw_part_pt("bolt", KH)
+		var palm := (FR + Vector3(0.06, -0.16, 0.10)).lerp(knob, reach)
+		var ret := smoothstep(0.28, exit_dur, st)
+		_mw_hand_set("arm_right", palm.lerp(RR, ret), DR_SIDE.lerp(_mw_gun_basis() * (_mw_arm("arm_right")[2] as Vector3), ret), 0.0, N_KN.lerp(_mw_arm("arm_right")[3] as Vector3, ret))
+		if st >= 0.18 and not (reload_flags & 4):
 			reload_flags |= 4
 			weapon_chambered[7] = true
-			_play_reload_sfx(_sfx_bolt, 0.88)
-			_reload_cam_kick(-0.016, 0.012, 0.010, 0.10)
+			_rl_snd("bolt_close", _sfx_bolt, 1.0)
+			_rl_cam(-2.4, 1.2, 2.6, -1.0, 0.10)
 		if st >= exit_dur:
 			weapon_chambered[7] = true
 			is_reloading = false
 			reload_cancel_req = false
 			_reset_weapon_parts()
-
-
-func _update_reload_rifle() -> void:
-	var t := reload_elapsed
-	var base_cant_p := Vector3(-0.056, 0.152, -0.088)
-	var base_cant_r := Vector3(0.34, 0.48, -0.52)
-	var hand_mag_p := Vector3(0.008, -0.172, 0.168)
-	var hand_mag_r := Vector3(-0.64, 0.34, 0.52)
-	var hand_drop_r := Vector3(-0.78, 0.42, 0.62)
-	var hand_extract_end := hand_mag_p + EJECT_AR * 0.25
-	var hand_pouch_p := hand_extract_end + Vector3(-0.035, -0.065, 0.030)
-	var hand_catch_p := Vector3(-0.025, 0.015, 0.145)
-	var hand_catch_r := Vector3(-0.24, 0.22, 0.28)
-	var round_vis := (not reload_was_empty) if t < 0.80 else true
-	_pose_part("dust_cover", Vector3.ZERO, Vector3.ZERO if (_m16_dust_open or reload_was_empty) else Vector3(0.0, 0.0, 1.48), PIVOT_AR_DUST)
-	_pose_part("mag_bullet", Vector3.ZERO, Vector3.ZERO, Vector3.ZERO, round_vis)
-
-	if _reload_event(0.24, 1):
-		_play_reload_sfx(_sfx_mag_out, 1.0)
-		_reload_cam_kick(-0.008, 0.006, 0.0, 0.0)
-	if _reload_event(0.58, 32):
-		_spawn_dropped_mag(1)
-	if _reload_event(1.18, 2):
-		_play_reload_sfx(_sfx_mag_in, 1.0)
-		_reload_cam_kick(0.014, -0.008, 0.008, 0.0)
-	if _reload_event(1.28, 4):
-		_commit_mag_ammo()
-		if not reload_was_empty:
-			weapon_chambered[1] = true
-		trauma = minf(1.0, trauma + 0.09)
-	if reload_was_empty and _reload_event(1.66, 8):
-		# Clean single M16 bolt-release paddle slap!
-		weapon_chambered[1] = true
-		_m16_dust_open = true
-		_play_reload_sfx(_sfx_bolt, 1.04)
-		_reload_cam_kick(-0.012, 0.012, 0.006, 0.11)
-
-	# Keep bolt locked back cleanly until bolt-catch slap at 1.66s!
-	if reload_was_empty:
-		var bolt_u := 1.0 if t < 1.66 else (1.0 - smoothstep(1.66, 1.70, t))
-		_pose_part("slide", Vector3(0.0, 0.0, 0.052 * bolt_u))
-	else:
-		_pose_part("slide", Vector3.ZERO)
-
-	if t < 0.22:
-		var u := _cod_ease_out(t / 0.22)
-		reload_pos_off = base_cant_p * u
-		reload_rot_off = base_cant_r * u
-		_pose_part("mag", Vector3.ZERO)
-		_pose_part("arm_left", hand_mag_p * u, hand_mag_r * u, PIVOT_AR_HAND)
-	elif t < 0.66:
-		# Mag-release pop (a few mm drop), then the hand strips it out with an energetic pull
-		var u := 0.12 * smoothstep(0.24, 0.29, t) + 0.88 * _cod_ease_out((t - 0.29) / 0.29)
-		var sw := sin(smoothstep(0.22, 0.62, t) * PI)
-		# Tight mag ripped free: the whole rifle tugs down and twists toward the pulling hand, then springs back
-		var tug := _cod_punch(t, 0.28, 0.30)
-		reload_pos_off = base_cant_p + Vector3(0.0, -0.022 * sw, 0.012 * smoothstep(0.22, 0.34, t)) + Vector3(0.0, -0.012, 0.004) * tug
-		reload_rot_off = base_cant_r + Vector3(0.06 * sw, 0.0, -0.08 * sw) + Vector3(-0.045, 0.02, -0.03) * tug
-		var mp := EJECT_AR * (0.25 * u)
-		_pose_part("mag", mp, Vector3(-0.22 * u, 0.0, 0.0), PIVOT_AR_MAG, t < 0.58)
-		_pose_part("arm_left", hand_mag_p + mp, hand_mag_r.lerp(hand_drop_r, u), PIVOT_AR_HAND)
-	elif t < 0.92:
-		# Continuous hand dip to the pouch; the shoulder rolls with it so the frame is never dead still
-		var u := smoothstep(0.66, 0.92, t)
-		var dip := sin(u * PI)
-		reload_pos_off = base_cant_p + Vector3(-0.010 * dip, -0.026 * dip, 0.012)
-		reload_rot_off = base_cant_r + Vector3(-0.05 * dip, 0.035 * dip, 0.06 * dip)
-		var fetch_p := hand_extract_end.lerp(hand_pouch_p, smoothstep(0.0, 0.45, u)) if u < 0.5 else hand_pouch_p.lerp(hand_mag_p + EJECT_AR * 0.24, smoothstep(0.5, 1.0, u))
-		# The fresh mag rides up out of the pouch already in the fingers (never an empty hand returning)
-		_pose_part("mag", fetch_p - hand_mag_p, Vector3(-0.22, 0.0, 0.0), PIVOT_AR_MAG, u >= 0.5)
-		_pose_part("arm_left", fetch_p, hand_drop_r, PIVOT_AR_HAND)
-	elif t < 1.40:
-		var mp := Vector3.ZERO
-		var mrot := Vector3.ZERO
-		# Fast travel to the magwell lip, a deliberate indexing hesitation, then an accelerating palm-slap seat at 1.19s
-		var k := _cod_index(t, 0.92, 1.05, 1.13, 1.19)
-		mp = EJECT_AR * (0.24 * (1.0 - k))
-		mrot = Vector3(-0.22 * (1.0 - k), 0.0, 0.0)
-		var hs := maxf(0.0, sin(smoothstep(1.18, 1.34, t) * PI))
-		var u_align := clampf(k / 0.72, 0.0, 1.0)
-		_pose_part("arm_left", hand_mag_p + mp + Vector3(0.0, 0.018 * hs, 0.0), hand_drop_r.lerp(hand_mag_r, u_align), PIVOT_AR_HAND)
-		reload_pos_off = base_cant_p + Vector3(0.0, 0.0, 0.012 * (1.0 - smoothstep(0.92, 1.12, t)))
-		reload_rot_off = base_cant_r
-		_pose_part("mag", mp, mrot, PIVOT_AR_MAG, true)
-	elif reload_was_empty and t < 1.88:
-		# Clean single bolt-catch paddle slap
-		var u := smoothstep(1.40, 1.88, t)
-		var reach := _cod_ease_out((t - 1.40) / 0.20)
-		# Palm cocks back off the paddle, then a crisp ping-pong slap: explosive strike landing at 1.66s, quick rebound
-		var slap := -0.35 * smoothstep(1.52, 1.60, t) * (1.0 - smoothstep(1.60, 1.63, t)) + _cod_ease_out((t - 1.60) / 0.06) * (1.0 - smoothstep(1.68, 1.78, t))
-		reload_pos_off = base_cant_p.lerp(Vector3(-0.02, 0.03, -0.02), u)
-		reload_rot_off = base_cant_r.lerp(Vector3(0.10, 0.16, -0.22), u)
-		_pose_part("mag", Vector3.ZERO)
-		_pose_part("bolt_catch", Vector3.ZERO, Vector3(0.0, 0.0, 0.28 * slap), PIVOT_AR_CATCH)
-		var h_eff_start := hand_mag_p + (PIVOT_AR_HAND - Basis.from_euler(hand_mag_r) * PIVOT_AR_HAND)
-		_pose_part("arm_left", h_eff_start.lerp(hand_catch_p, reach) + Vector3(0.025 * slap, 0.0, 0.0), hand_mag_r.lerp(hand_catch_r, reach))
-	else:
-		var start_s := 1.88 if reload_was_empty else 1.40
-		var u := _cod_ease_out((t - start_s) / maxf(reload_dur - start_s, 0.05))
-		var prev_p := Vector3(-0.02, 0.03, -0.02) if reload_was_empty else base_cant_p
-		var prev_r := Vector3(0.10, 0.16, -0.22) if reload_was_empty else base_cant_r
-		reload_pos_off = prev_p.lerp(Vector3.ZERO, u)
-		reload_rot_off = prev_r.lerp(Vector3.ZERO, u)
-		_pose_part("bolt_catch", Vector3.ZERO)
-		_pose_part("mag", Vector3.ZERO)
-		if reload_was_empty:
-			_pose_part("arm_left", hand_catch_p.lerp(Vector3.ZERO, u), hand_catch_r.lerp(Vector3.ZERO, u))
-		else:
-			_pose_part("arm_left", hand_mag_p.lerp(Vector3.ZERO, u), hand_mag_r.lerp(Vector3.ZERO, u), PIVOT_AR_HAND)
-	# Seat slap: punchy upward kick plus a twist of counter-torque away from the slapping palm
-	var pk_seat := _cod_punch(t, 1.19, 0.38)
-	var tq_seat := _cod_torque(t, 1.19, 0.34)
-	reload_pos_off += Vector3(0.0, 0.030, -0.012) * pk_seat
-	reload_rot_off += Vector3(0.10, 0.0, 0.07) * pk_seat + Vector3(0.0, 0.045, -0.055) * tq_seat
-	if reload_was_empty:
-		# Bolt carrier slams home: sharp jolt and a rotational snap through the receiver
-		var pk_b := _cod_punch(t, 1.66, 0.32)
-		var tq_b := _cod_torque(t, 1.66, 0.30)
-		reload_pos_off += Vector3(0.012, -0.012, 0.004) * pk_b
-		reload_rot_off += Vector3(-0.03, 0.0, -0.08) * pk_b + Vector3(0.02, -0.05, 0.09) * tq_b
-	_reload_settle(t)
-	if t >= reload_dur:
-		is_reloading = false
-		_reset_weapon_parts()
 
 
 func _update_reload_pistol() -> void:

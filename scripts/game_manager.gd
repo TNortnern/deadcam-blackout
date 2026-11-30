@@ -42,6 +42,10 @@ var _recent_spawns: Array[int] = []
 var feedback: FeedbackManagerScript = null
 var _fb_open_on_finish: bool = true
 var _wave_intro_done: Dictionary = {}
+## Set while the web shader warmup aims the camera itself, so the title-screen idle sway does not override it
+var _warmup_view_lock: bool = false
+var _objective_cache: Dictionary = {}
+var _objective_cache_t: float = 0.0
 static var _spawn_cue_streams: Array[AudioStream] = []
 
 
@@ -163,8 +167,12 @@ func _sync_hud_graphics_state() -> void:
 	var up_lbl: String = UPSCALER_NAMES[upscaler_mode_idx]
 	var is_web_or_compat := OS.has_feature("web") or RenderingServer.get_current_rendering_method() == "gl_compatibility"
 	if is_web_or_compat:
-		var web_aa := ["AUTO (MSAA)", "MSAA 4X + FXAA", "MSAA 2X + FXAA", "FXAA ONLY"]
+		var web_aa := ["AUTO (MSAA 2X + RCAS)", "MSAA 4X + RCAS", "MSAA 2X + RCAS", "FXAA + RCAS"]
 		up_lbl = web_aa[upscaler_mode_idx]
+		if upscaler_mode_idx == 0:
+			# AUTO follows the preset: Performance = FXAA, High = MSAA 2X, Ultra = MSAA 4X
+			var auto_aa := "FXAA + RCAS" if render_vp.msaa_3d == Viewport.MSAA_DISABLED else ("MSAA 4X + RCAS" if render_vp.msaa_3d == Viewport.MSAA_4X else "MSAA 2X + RCAS")
+			up_lbl = "AUTO (%s)" % auto_aa
 	elif OS.get_name() != "macOS":
 		var win_upscalers := ["AUTO", "FSR 2.2", "FSR 1.0", "NATIVE 100%"]
 		up_lbl = win_upscalers[upscaler_mode_idx]
@@ -275,6 +283,10 @@ func _close_all_overlays() -> void:
 			hud.dev_panel.visible = false
 		if hud.feedback_panel:
 			hud.feedback_panel.visible = false
+		hud.feedback_release_focus()
+	if feedback:
+		# The held pre-pause frame is stale once play resumes; the next ESC grabs a fresh one
+		feedback.invalidate_pre_pause()
 	get_tree().paused = false
 	if game_active and player and not player.dead and (hud == null or not hud.title_panel.visible):
 		player.input_enabled = true
@@ -444,12 +456,20 @@ func _apply_viewport_perf() -> void:
 	if win_vp == null or render_vp == null:
 		return
 	var win_size := Vector2(win_vp.size)
-	render_vp.mesh_lod_threshold = 1.5
+	if OS.has_feature("web"):
+		# The browser canvas can be resized after boot (CSS layout, HiDPI): trust the larger of the two reports so
+		# render_vp is never left at the 1280x720 project default
+		var ds := Vector2(DisplayServer.window_get_size())
+		if ds.x * ds.y > win_size.x * win_size.y:
+			win_size = ds
+	# Web: distant meshes drop to coarser LODs sooner (lower vertex cost per draw); desktop keeps 1.5
+	render_vp.mesh_lod_threshold = 2.6 if OS.has_feature("web") else 1.5
 	render_vp.use_occlusion_culling = not OS.has_feature("web")
 	var is_web_or_compat := OS.has_feature("web") or RenderingServer.get_current_rendering_method() == "gl_compatibility"
 	if deterministic_mode:
 		render_vp.positional_shadow_atlas_size = 2048 if is_web_or_compat else 4096
 		render_vp.size = win_vp.size
+		_set_post_web_fxaa()
 		render_vp.scaling_3d_mode = Viewport.SCALING_3D_MODE_BILINEAR
 		render_vp.scaling_3d_scale = 1.0
 		render_vp.use_taa = false
@@ -461,7 +481,9 @@ func _apply_viewport_perf() -> void:
 
 	render_vp.positional_shadow_atlas_size = 2048 if (is_web_or_compat or quality_preset < 2) else 4096
 	if is_web_or_compat:
-		var base_cap := 900.0 if quality_preset == 0 else (1200.0 if quality_preset == 1 else 1440.0)
+		# The bodycam barrel lens magnifies the centre of render_vp ~1.42x, so a low render height reads as chunky
+		# pixels right where the player aims: render native up to 1080p / 1440p / 2160p (Performance / High / Ultra)
+		var base_cap := 1080.0 if quality_preset == 0 else (1440.0 if quality_preset == 1 else 2160.0)
 		var manual_sc: float = 1.0 if RES_SCALE_VALS[res_scale_idx] < 0.0 else float(RES_SCALE_VALS[res_scale_idx])
 		var web_ratio := clampf((base_cap * manual_sc) / maxf(win_size.y, 1.0), 0.1, 1.0)
 		render_vp.size = Vector2i(maxi(320, int(round(win_size.x * web_ratio))), maxi(180, int(round(win_size.y * web_ratio))))
@@ -475,6 +497,7 @@ func _apply_viewport_perf() -> void:
 			render_vp.msaa_3d = Viewport.MSAA_2X
 		else:
 			render_vp.msaa_3d = Viewport.MSAA_DISABLED
+		_set_post_web_fxaa()
 		if world:
 			world.set_quality_preset(quality_preset)
 		_sync_hud_graphics_state()
@@ -532,6 +555,29 @@ func _apply_viewport_perf() -> void:
 	if world:
 		world.set_quality_preset(quality_preset)
 	_sync_hud_graphics_state()
+
+
+## Compatibility / WebGL2 post pass: FXAA only when no hardware MSAA resolved the frame, otherwise RCAS sharpening
+## alone (blurring MSAA'd pixels with 9 more taps would just soften them). Forward+ ignores the uniform.
+func _set_post_web_fxaa() -> void:
+	if hud == null or hud.post_mat == null or render_vp == null:
+		return
+	hud.post_mat.set_shader_parameter("web_fxaa_enabled", 1.0 if render_vp.msaa_3d == Viewport.MSAA_DISABLED else 0.0)
+
+
+## Browsers often size the canvas after the first frames (CSS layout, devicePixelRatio, fullscreen), sometimes
+## without a size_changed the engine sees in time. Re-run the viewport sizing a few times early on.
+func _web_canvas_resize_rechecks() -> void:
+	if not OS.has_feature("web"):
+		return
+	var tree := get_tree()
+	await tree.process_frame
+	_apply_viewport_perf()
+	for wait_s in [0.5, 1.5, 4.0]:
+		await tree.create_timer(wait_s, true).timeout
+		if render_vp == null or not is_instance_valid(render_vp):
+			return
+		_apply_viewport_perf()
 
 
 func request_attack_token(z: ZombieAI) -> bool:
@@ -637,11 +683,24 @@ func _unhandled_input(event: InputEvent) -> void:
 	var any_overlay := _is_any_overlay_open()
 	var inv_open := (hud != null and hud.inventory_panel != null and hud.inventory_panel.visible)
 	var dev_open := (hud != null and hud.dev_panel != null and hud.dev_panel.visible)
+	# While a report is being written (or any text field has focus) the keyboard belongs to the text box: no
+	# I / ` / F3 / F8 / F9 / movement / weapon hotkeys. ESC is the only key that acts, and it closes the panel.
+	var fb_open := (hud != null and hud.feedback_panel != null and hud.feedback_panel.visible)
+	var focus_owner := get_viewport().gui_get_focus_owner()
+	var typing := focus_owner is TextEdit or focus_owner is LineEdit
+	if (fb_open or typing) and event is InputEventKey:
+		if event.pressed and not event.echo and event.physical_keycode == KEY_ESCAPE:
+			if typing:
+				focus_owner.release_focus()
+			if any_overlay:
+				_close_all_overlays()
+		get_viewport().set_input_as_handled()
+		return
 	if event is InputEventKey and event.pressed and not event.echo:
 		if feedback and feedback.is_recording() and (event.physical_keycode == KEY_F9 or event.physical_keycode == KEY_ESCAPE):
-			# F9 / ESC end a live feedback recording and reopen the report with the clip attached
-			_fb_open_on_finish = true
-			feedback.stop_live_recording(false)
+			# F9 / ESC end a live feedback recording and reopen the report with the clip attached. On the web the
+			# browser eats the first ESC to release pointer lock; the second ESC, F9 or the HUD STOP REC button work.
+			_stop_feedback_recording()
 			return
 		if event.physical_keycode == KEY_F3 and hud and hud.perf_label and render_vp:
 			hud.perf_label.visible = not hud.perf_label.visible
@@ -676,8 +735,12 @@ func _unhandled_input(event: InputEvent) -> void:
 				return
 			elif hud and hud.settings_panel:
 				# Grab the clean gameplay frame before the pause overlay is drawn (Report Feedback screenshot)
-				if feedback and game_active:
-					feedback.capture_pre_pause()
+				if feedback:
+					if game_active:
+						feedback.capture_pre_pause()
+					else:
+						# Title / defeat screen: no gameplay frame to keep, the screenshot falls back to the clean world view
+						feedback.invalidate_pre_pause()
 				_open_overlay("settings")
 				return
 	elif event is InputEventMouseButton and event.pressed and game_active and not player.dead:
@@ -970,7 +1033,16 @@ func _process(delta: float) -> void:
 	if game_active and not deterministic_mode:
 		if wave_pause_timer > 0.0:
 			hud_ctx["intermission"] = maxf(0.0, wave_intermission_dur - wave_pause_timer)
-		var obj := get_objective()
+		var obj: Dictionary
+		if OS.has_feature("web"):
+			# Web: the objective (interactable scans + string formatting) refreshes at 10 Hz instead of every frame
+			_objective_cache_t -= delta
+			if _objective_cache_t <= 0.0:
+				_objective_cache_t = 0.1
+				_objective_cache = get_objective()
+			obj = _objective_cache
+		else:
+			obj = get_objective()
 		if not obj.is_empty():
 			hud_ctx["objective"] = obj["text"]
 			if obj.has("pos"):
@@ -989,7 +1061,7 @@ func _process(delta: float) -> void:
 				hud_ctx["evac_msg"] = "WARDEN DOWN — HOLD THE LZ FOR EVAC"
 	hud.update_hud(delta, player, wave, points, living_z + zombies_to_spawn, living_z, hud_ctx)
 	if feedback:
-		hud.set_feedback_recording(feedback.is_recording(), feedback.live_elapsed())
+		hud.set_feedback_recording(feedback.is_recording(), feedback.live_elapsed(), feedback.is_finishing_recording())
 	if hud.perf_label and hud.perf_label.visible and render_vp:
 		_perf_accum += delta
 		if _perf_accum >= 0.25:
@@ -1032,7 +1104,7 @@ func _process(delta: float) -> void:
 		world.lightning_light.light_energy = 0.0
 
 	_update_low_health_audio()
-	if hud.title_panel.visible and not deterministic_mode and not bench_mode:
+	if hud.title_panel.visible and not deterministic_mode and not bench_mode and not _warmup_view_lock:
 		_title_t += delta
 		player.rotation.y = -0.55 + sin(_title_t * 0.09) * 0.42
 		player.head.rotation.x = 0.04 + sin(_title_t * 0.13) * 0.03
@@ -1145,6 +1217,7 @@ func _run_web_async_boot() -> void:
 
 	_apply_viewport_perf()
 	get_viewport().size_changed.connect(_apply_viewport_perf)
+	_web_canvas_resize_rechecks()
 	world.update_zone_culling(player.camera)
 	await _run_web_shader_warmup()
 
@@ -1157,10 +1230,13 @@ func _run_web_shader_warmup() -> void:
 	var saved_lock := world.debug_lock_env
 	world.debug_lock_env = true
 
-	var warmup_weapons := [1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 0]
+	# Weapon 3 is the melee slot: its rig plus every melee GLB (knife, axe, machete, bats, crowbar) compile here too
+	var warmup_weapons := [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 0]
+	var melee_nodes_v: Variant = player.get("_melee_nodes")
+	var melee_keys: Array = (melee_nodes_v as Dictionary).keys() if melee_nodes_v is Dictionary else []
 	var step := 0
 	var variant_count := ZombieAI.Variant.size()
-	var total_steps := variant_count + warmup_weapons.size() + 4
+	var total_steps := variant_count + warmup_weapons.size() + melee_keys.size() + 4 + WEB_WARM_FOREST_STEPS
 	var _render_step := func(label: String) -> void:
 		step += 1
 		if hud:
@@ -1189,6 +1265,27 @@ func _run_web_shader_warmup() -> void:
 		player._equip_weapon(w_idx, true)
 		_render_step.call("WEAPON %d/%d" % [wi_pos + 1, warmup_weapons.size()])
 		await tree.process_frame
+	# Every melee weapon model in hand once (only the equipped one is visible during the weapon-3 step above)
+	if not melee_keys.is_empty():
+		var melee_nodes: Dictionary = melee_nodes_v
+		var saved_melee := str(player.equipped_melee_id)
+		player._equip_weapon(3, true)
+		for mk in melee_keys:
+			for k2 in melee_keys:
+				var mn := melee_nodes.get(k2) as Node3D
+				if mn != null and is_instance_valid(mn):
+					mn.visible = (k2 == mk)
+			if player.has_method("_sync_melee_left_grip"):
+				player.call("_sync_melee_left_grip")
+			_render_step.call("MELEE %s" % str(mk).to_upper())
+			await tree.process_frame
+		for k3 in melee_keys:
+			var mn3 := melee_nodes.get(k3) as Node3D
+			if mn3 != null and is_instance_valid(mn3):
+				mn3.visible = (str(k3) == saved_melee)
+		if player.has_method("_sync_melee_left_grip"):
+			player.call("_sync_melee_left_grip")
+		player._equip_weapon(0, true)
 	player.muzzle_light.visible = false
 	player.muzzle_light.light_energy = 0.0
 	player.muzzle_vm_light.visible = false
@@ -1203,7 +1300,13 @@ func _run_web_shader_warmup() -> void:
 		combat.spawn_acid_pool(Vector3(-1.2, 0.05, 1.6), 1.2, 1.0)
 		combat.spawn_acid_glob(Vector3(-1.2, 1.4, 1.2), Vector3(-1.2, 0.05, 2.4))
 	_warm_grenade_and_shock_fx(warm_z)
-	if not warm_z.is_empty() and is_instance_valid(warm_z[2]):
+	if not warm_z.is_empty() and is_instance_valid(warm_z[0]) and not warm_z[0].dead:
+		# Burning zombie: fire plume, ember and char shaders plus the orange status light (zero damage, shriek muted)
+		warm_z[0].apply_burn(1.0, 0.0)
+		var gp: Variant = warm_z[0].get("growl_player")
+		if gp is Node and is_instance_valid(gp) and bool((gp as Node).get("playing")):
+			(gp as Node).call("stop")
+	if warm_z.size() > 2 and is_instance_valid(warm_z[2]):
 		warm_z[2].apply_shot([{"zone": "HEAD", "pos": warm_z[2].face_focus_position(), "dir": Vector3.FORWARD, "dmg": 400.0, "dist": 3.0}], 2)
 	_render_step.call("COMBAT VFX")
 	await tree.process_frame
@@ -1240,6 +1343,16 @@ func _run_web_shader_warmup() -> void:
 		if inter.kind == InteractableObject.Kind.TRAP and inter.trap_fx_node and is_instance_valid(inter.trap_fx_node):
 			inter.trap_fx_node.visible = false
 
+	# Steps 11-16: the 3.4x North Forest and its three buildings, outside and in (terrain, roads, creek ice, fences,
+	# lantern posts, signposts, timber/roof/canvas/paper materials, flicker desk lamps, the barn's swinging work lamp).
+	# Without this each one compiled the first time it entered the frustum mid-run.
+	_warmup_view_lock = true
+	for fs in _web_forest_warm_views():
+		_warm_aim(fs[1], fs[2])
+		_render_step.call(str(fs[0]))
+		await tree.process_frame
+	_warmup_view_lock = false
+
 	# Restore clean initial lobby state
 	clear_zombies()
 	if player and player.has_method("clear_grenade_fx_warmup"):
@@ -1265,6 +1378,46 @@ func _run_web_shader_warmup() -> void:
 	await tree.process_frame
 	if hud and hud.loading_overlay:
 		hud.loading_overlay.visible = false
+
+
+const WEB_WARM_FOREST_STEPS := 6
+
+
+## [label, player feet position, look-at point] for the web warmup's North Forest pass
+func _web_forest_warm_views() -> Array:
+	var out: Array = []
+	var fc := WorldBuilder.FARMHOUSE_C
+	var rc := WorldBuilder.RANGER_C
+	var bc := WorldBuilder.BARN_C
+	out.append(["NORTH FOREST & CARETAKER FARMHOUSE", _warm_ground(-16.0, -125.0), Vector3(fc.x, _warm_ground(fc.x, fc.z).y + 2.0, fc.z)])
+	out.append(["RANGER OUTPOST & EAST ROAD", _warm_ground(16.0, -131.0), Vector3(rc.x, _warm_ground(rc.x, rc.z).y + 2.5, rc.z)])
+	out.append(["LOGGING BARN & CREEK", _warm_ground(0.0, -140.0), Vector3(bc.x, _warm_ground(bc.x, bc.z).y + 2.0, bc.z)])
+	for b in [[world.farmhouse_group, "FARMHOUSE INTERIOR", Vector3(0.0, 0.05, 0.0), Vector3(-2.9, 0.8, -1.3)],
+			[world.ranger_group, "RANGER OUTPOST INTERIOR", Vector3(0.0, 0.05, 0.6), Vector3(-1.9, 0.9, -2.7)],
+			[world.barn_group, "LOGGING BARN INTERIOR", Vector3(0.0, 0.05, 3.5), Vector3(0.0, 2.2, -2.0)]]:
+		var g := b[0] as Node3D
+		if g != null and is_instance_valid(g):
+			out.append([b[1], g.global_transform * (b[2] as Vector3), g.global_transform * (b[3] as Vector3)])
+	return out
+
+
+func _warm_ground(x: float, z: float) -> Vector3:
+	var y := 0.05
+	if world and world.has_method("_snow_height_at"):
+		y = float(world.call("_snow_height_at", x, z)) + 0.05
+	return Vector3(x, y, z)
+
+
+## Places the (input-disabled) player and points the camera straight at a target for a warmup render
+func _warm_aim(pos: Vector3, look: Vector3) -> void:
+	player.global_position = pos
+	var d := look - (pos + Vector3(0.0, 1.6, 0.0))
+	player.yaw = atan2(-d.x, -d.z)
+	player.pitch = clampf(atan2(d.y, Vector2(d.x, d.z).length()), -0.5, 0.5)
+	player.rotation.y = player.yaw
+	if player.head:
+		player.head.rotation = Vector3(player.pitch, 0.0, 0.0)
+	world.update_zone_culling(player.camera)
 
 
 ## Grenade / Shock Grenade pipelines (frag ring + fireball + crater, electric_field.gdshader corona, EMP dome,
@@ -1513,6 +1666,7 @@ func _post_player_setup() -> void:
 		add_child(feedback)
 		feedback.setup(render_vp.get_texture(), hud.post_mat if hud else null)
 		feedback.live_recording_finished.connect(_on_live_recording_finished)
+		feedback.upload_finished.connect(_on_feedback_upload_finished)
 	_setup_world_audio()
 	ZombieAI.preload_kits()
 	_load_settings()
@@ -1623,6 +1777,7 @@ func _reset_run_state() -> void:
 			_fb_open_on_finish = false
 			feedback.stop_live_recording(false)
 		feedback.clear_buffer()
+		feedback.invalidate_pre_pause()
 	for c in zombies_root.get_children():
 		c.queue_free()
 	_active_attackers.clear()
@@ -2188,7 +2343,11 @@ func _refresh_feedback_ui() -> void:
 		hud.feedback_set_media({}, "NO MEDIA ATTACHED", null)
 	else:
 		hud.feedback_set_media(pm, feedback.media_badge(pm), feedback.load_thumbnail(str(pm.get("thumbnail_path", ""))))
-	if feedback.buffered_seconds() < 1.0 and pm.is_empty():
+	if not feedback.replay_buffer_enabled():
+		if pm.is_empty():
+			var rec_kind := "BROWSER VIDEO" if feedback.web_native_recording_available() else "3 FPS CLIP"
+			hud.feedback_set_status("WEB: ATTACH A SCREENSHOT OR START A LIVE RECORDING (%s). REPORTS ARE SENT TO THE DEV SERVER." % rec_kind, true)
+	elif feedback.buffered_seconds() < 1.0 and pm.is_empty():
 		hud.feedback_set_status("REPLAY BUFFER: %.0fs OF GAMEPLAY READY" % feedback.buffered_seconds(), true)
 
 
@@ -2217,11 +2376,20 @@ func _on_feedback_action(action: String, arg: Variant) -> void:
 			if not game_active or player == null or player.dead:
 				hud.feedback_set_status("START OR RESUME A RUN TO RECORD LIVE GAMEPLAY", false)
 				return
+			if feedback.is_finishing_recording():
+				hud.feedback_set_status("STILL SAVING THE LAST RECORDING - TRY AGAIN IN A MOMENT", false)
+				return
 			_close_all_overlays()
 			if feedback.start_live_recording():
-				hud.show_toast("RECORDING - PRESS F9 OR ESC TO STOP", 3.5)
+				if OS.has_feature("web"):
+					hud.show_toast("RECORDING - PRESS F9 TO STOP (OR ESC TWICE / CLICK STOP REC)", 4.0)
+				else:
+					hud.show_toast("RECORDING - PRESS F9 OR ESC TO STOP", 3.5)
 			else:
 				hud.show_toast("LIVE RECORDING IS UNAVAILABLE ON THIS DISPLAY")
+		"stop_record":
+			if feedback.is_recording():
+				_stop_feedback_recording()
 		"remove_media":
 			feedback.pending_media = {}
 			hud.feedback_set_media({}, "NO MEDIA ATTACHED", null)
@@ -2236,14 +2404,24 @@ func _on_feedback_action(action: String, arg: Variant) -> void:
 			var md := feedback.collect_metadata(self, player)
 			var t := feedback.submit_ticket(str(form.get("category", "BUG")), desc, feedback.pending_media, md)
 			var ok := bool(t.get("saved", false))
-			var msg := "SAVED TICKET %s (%s) -> %s" % [str(t["id"]), str(t["status"]), feedback.get_db_path()]
+			var msg := "TICKET %s SAVED LOCALLY -> %s" % [str(t["id"]), feedback.get_db_path()]
+			if bool(t.get("uploading", false)):
+				msg = "TICKET %s SAVED - SENDING TO DEV SERVER..." % str(t["id"])
+			elif OS.has_feature("web"):
+				msg = "TICKET %s SAVED LOCALLY (DEV SERVER UNREACHABLE)" % str(t["id"])
 			if not ok:
 				msg = "COULD NOT WRITE %s" % feedback.get_db_path()
+				# Keep the form and attachment so nothing the player typed is lost
+				hud.feedback_set_status(msg, false)
+				hud.show_toast(msg, 4.5)
+				hud.play_ui("ui_deny")
+				return
 			feedback.pending_media = {}
 			hud.feedback_reset_form()
-			hud.feedback_set_status(msg, ok)
-			hud.show_toast(msg, 4.5)
-			hud.play_ui("ui_buy" if ok else "ui_deny")
+			hud.feedback_set_status(msg, true)
+			hud.feedback_flash(msg, true)
+			hud.show_toast(msg, 4.5, true)
+			hud.play_ui("ui_buy")
 			hud.feedback_set_tickets(feedback.list_tickets(), feedback.get_db_path())
 		"cycle_status":
 			var ns := feedback.cycle_ticket_status(str(arg))
@@ -2257,6 +2435,28 @@ func _on_feedback_action(action: String, arg: Variant) -> void:
 			_refresh_feedback_ui()
 		"back":
 			_open_overlay("settings")
+
+
+func _stop_feedback_recording() -> void:
+	if feedback == null or not feedback.is_recording():
+		return
+	_fb_open_on_finish = true
+	var res := feedback.stop_live_recording(false)
+	if bool(res.get("pending", false)) and hud:
+		hud.show_toast("SAVING RECORDING...", 1.5)
+
+
+## Web: the dev server answered (or failed to) for a submitted ticket
+func _on_feedback_upload_finished(ticket_id: String, ok: bool, message: String) -> void:
+	if hud == null:
+		return
+	var msg := ("TICKET %s SAVED & SENT TO DEV SERVER (%s)" % [ticket_id, message]) if ok else ("TICKET %s SAVED LOCALLY - NOT SENT (%s)" % [ticket_id, message.to_upper().substr(0, 70)])
+	var fb_visible := hud.feedback_panel != null and hud.feedback_panel.visible
+	if fb_visible:
+		hud.feedback_set_status(msg, ok)
+		hud.feedback_flash(msg, ok)
+		hud.feedback_set_tickets(feedback.list_tickets(), feedback.get_db_path())
+	hud.show_toast(msg, 4.5, ok)
 
 
 func _on_live_recording_finished(res: Dictionary) -> void:

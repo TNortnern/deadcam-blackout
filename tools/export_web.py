@@ -4,8 +4,11 @@
 Why a copy: texture import settings are shared by every platform, and the desktop build must keep its full-resolution
 maps. The copy gets web-only treatment before it is imported and exported:
   * models and textures that nothing loads are removed (tools/list_unused_assets.gd works out the real set)
-  * prop textures are capped at 512 px; hero surfaces (weapons, zombies, floors, stairs, new props) keep 1024 px
+  * hero surfaces (weapons, zombies, floors, stairs, new props) and architectural surfaces (walls, doors, windows,
+    plaster, brick, stone, siding, stairs, the forest buildings) keep 1024 px; wood / bark / metal / crate / barrel
+    props get 768 px; the remaining small props are capped at 512 px
   * only the S3TC texture variant is imported, matching what desktop browsers consume
+  * the page gets a zero-scrollbar dark viewport and asks the browser for the high-performance GPU
 export_presets.cfg is written inside the copy only, so it can never be left behind in the repository.
 
 Usage: python tools/export_web.py <godot console exe> <output dir> [--keep-temp] [--reuse]
@@ -27,8 +30,48 @@ KEEP_FULL_RES = (
     "reception_desk_aaa", "cabin_facade", "tunnel_", "landing_portal", "sawmill_shed_aaa", "evidence_chest_aaa",
     "upgrade_bench_aaa", "diesel_generator_aaa", "watchtower_aaa", "fp_",
 )
+# Architectural / environment surfaces fill the screen at close range, so they keep full resolution on the web too
+ARCH_FULL_RES_KEYWORDS = (
+    "farmhouse", "ranger", "barn", "cabin", "sawmill", "morgue", "boiler", "snow", "plaster", "brick", "concrete",
+    "stone", "floor", "wall", "roof", "door", "window", "archway", "siding", "spandrel", "dado", "threshold", "porch",
+    "baluster", "stair",
+)
+# Medium props: big enough to read soft at 512 px when the player walks up to them
+MEDIUM_RES_KEYWORDS = ("wood", "bark", "metal", "crate", "barrel")
 SKIP_DIRS = {".git", ".godot", "reference_frames", ".hill-climb", "checks", "tools", "__pycache__"}
 PROP_TEXTURE_LIMIT = 512
+MEDIUM_TEXTURE_LIMIT = 768
+FULL_TEXTURE_LIMIT = 1024
+
+# Injected into <head> before the engine boots:
+#  * zero scrollbars, dark background behind the canvas
+#  * WebGL2 contexts ask for the high-performance GPU, so dual-GPU laptops do not run the game on the integrated
+#    chip. Emscripten always passes powerPreference 'default', which counts as unspecified here; an explicit
+#    'low-power' or 'high-performance' request is left alone. Other context types are passed through untouched.
+HEAD_INCLUDE = (
+    "<style>html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#000;}"
+    "#canvas{display:block;outline:none;}</style>"
+    "<script>(function(){var P=HTMLCanvasElement.prototype,g=P.getContext;"
+    "P.getContext=function(t,a){if(t==='webgl2'){var o=Object.assign({},a||{});"
+    "if(!o.powerPreference||o.powerPreference==='default'){o.powerPreference='high-performance';}"
+    "if(o.desynchronized===undefined){o.desynchronized=false;}"
+    "return g.call(this,t,o);}return g.apply(this,arguments);};})();</script>"
+)
+
+
+def web_texture_limit(import_name: str) -> int:
+    """Web size cap for a texture under assets/models (assets/textures always keep 1024 px)."""
+    low = import_name.lower()
+    if import_name.startswith(KEEP_FULL_RES) or any(k in low for k in ARCH_FULL_RES_KEYWORDS):
+        return FULL_TEXTURE_LIMIT
+    if any(k in low for k in MEDIUM_RES_KEYWORDS):
+        return MEDIUM_TEXTURE_LIMIT
+    return PROP_TEXTURE_LIMIT
+
+
+def cfg_string(value: str) -> str:
+    """Escapes a value for a double-quoted Godot ConfigFile string."""
+    return value.replace("\\", "\\\\").replace('"', '\\"')
 
 PRESET = """[preset.0]
 
@@ -60,7 +103,7 @@ vram_texture_compression/for_desktop=true
 vram_texture_compression/for_mobile=false
 html/export_icon=true
 html/custom_html_shell=""
-html/head_include=""
+html/head_include="{head}"
 html/canvas_resize_policy=2
 html/focus_canvas_on_start=true
 html/experimental_virtual_keyboard=false
@@ -129,22 +172,20 @@ def main():
                 continue
             # BC7 is not guaranteed in WebGL2; S3TC is, so the web copy drops the high-quality flag
             new = txt.replace("compress/high_quality=true", "compress/high_quality=false")
-            limit = 1024
-            if folder == "models" and not name.startswith(KEEP_FULL_RES):
-                limit = PROP_TEXTURE_LIMIT
+            limit = web_texture_limit(name) if folder == "models" else FULL_TEXTURE_LIMIT
             new = re.sub(r"process/size_limit=\d+", f"process/size_limit={limit}", new)
             if new != txt:
                 imp.write_text(new, encoding="utf-8")
                 capped += 1
     pg = proj / "project.godot"
     pg.write_text(pg.read_text(encoding="utf-8").replace("textures/vram_compression/import_etc2_astc=true", "textures/vram_compression/import_etc2_astc=false"), encoding="utf-8")
-    print(f"[3/6] web texture budget applied to {capped} imports (props {PROP_TEXTURE_LIMIT}px, hero 1024px, S3TC only)")
+    print(f"[3/6] web texture budget applied to {capped} imports (props {PROP_TEXTURE_LIMIT}px, wood/metal props {MEDIUM_TEXTURE_LIMIT}px, hero + architecture {FULL_TEXTURE_LIMIT}px, S3TC only)")
 
     # 4. Import, then export
     out_dir.mkdir(parents=True, exist_ok=True)
     for old in out_dir.glob("index.*"):
         old.unlink()
-    (proj / "export_presets.cfg").write_text(PRESET.format(out=str(out_dir).replace("\\", "/")), encoding="utf-8")
+    (proj / "export_presets.cfg").write_text(PRESET.format(out=str(out_dir).replace("\\", "/"), head=cfg_string(HEAD_INCLUDE)), encoding="utf-8")
     rc, log, secs = run([godot, "--headless", "--path", str(proj), "--import"])
     print(f"[4/6] import rc={rc} in {secs:.0f}s")
     rc, log, secs = run([godot, "--headless", "--path", str(proj), "--export-release", "Web", str(out_dir / "index.html")])

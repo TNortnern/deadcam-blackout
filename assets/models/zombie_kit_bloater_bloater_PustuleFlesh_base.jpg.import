@@ -3,15 +3,20 @@
 importer="texture"
 type="CompressedTexture2D"
 uid="uid://kpspitaet0jo"
-path="res://.godot/imported/zombie_kit_bloater_bloater_PustuleFlesh_base.jpg-a280b4ad7fa94d7011f11abc195be5ee.ctex"
+path.s3tc="res://.godot/imported/zombie_kit_bloater_bloater_PustuleFlesh_base.jpg-a280b4ad7fa94d7011f11abc195be5ee.s3tc.ctex"
+path.etc2="res://.godot/imported/zombie_kit_bloater_bloater_PustuleFlesh_base.jpg-a280b4ad7fa94d7011f11abc195be5ee.etc2.ctex"
 metadata={
-"vram_texture": false
+"imported_formats": ["s3tc_bptc", "etc2_astc"],
+"vram_texture": true
+}
+generator_parameters={
+"md5": "58f10b55669ce55df8723987c237f38b"
 }
 
 [deps]
 
 source_file="res://assets/models/zombie_kit_bloater_bloater_PustuleFlesh_base.jpg"
-dest_files=["res://.godot/imported/zombie_kit_bloater_bloater_PustuleFlesh_base.jpg-a280b4ad7fa94d7011f11abc195be5ee.ctex"]
+dest_files=["res://.godot/imported/zombie_kit_bloater_bloater_PustuleFlesh_base.jpg-a280b4ad7fa94d7011f11abc195be5ee.s3tc.ctex", "res://.godot/imported/zombie_kit_bloater_bloater_PustuleFlesh_base.jpg-a280b4ad7fa94d7011f11abc195be5ee.etc2.ctex"]
 
 [params]
 

@@ -5,11 +5,18 @@ class_name FeedbackManager
 ##  * A rolling 30 s replay buffer: 480x270 JPEG frames at 4 fps from a tiny GPU-downscaled capture viewport
 ##    (async readback on Forward+, ~1.5-3 MB RAM), sliced into 10 / 20 / 30 s clips on demand.
 ##  * Live recording (6 fps, 60 s cap) while the game keeps running.
+##  * Web build: no replay ring (no readbacks at all during play). Live recording uses the browser's own encoder
+##    (canvas.captureStream + MediaRecorder -> WebM/MP4, zero glReadPixels per frame); browsers without
+##    MediaRecorder fall back to the GDScript Motion-JPEG path at 3 fps.
 ##  * A pure-GDScript Motion-JPEG writer: RIFF AVI (MJPG + idx1) everywhere, QuickTime .mov (Photo-JPEG) on macOS so
 ##    the clip opens natively in QuickTime Player. Plus a crisp PNG thumbnail.
 ##  * Rich debug metadata and a persistent JSON ticket database: user://feedback/tickets.json + user://feedback/media/.
+##  * Web build: every submitted ticket (plus its media) is also POSTed asynchronously to the page's own origin at
+##    /api/feedback (serve_web.py), so playtesters' reports reach the dev machine instead of only their IndexedDB.
 
 signal live_recording_finished(result: Dictionary)
+## Web upload result for a local ticket id: ok = the dev server stored it; message = server id or the error
+signal upload_finished(ticket_id: String, ok: bool, message: String)
 
 const DB_DIR := "user://feedback"
 const MEDIA_DIR := "user://feedback/media"
@@ -18,6 +25,10 @@ const RING_FPS := 4.0
 const RING_SECONDS := 30
 const RING_FRAMES := 120
 const LIVE_FPS := 6.0
+## Web: every capture is a synchronous glReadPixels (a GPU-process round trip that can freeze the browser for tens of
+## milliseconds) followed by a single-threaded WASM JPEG encode, so the passive replay ring is off and live recording
+## only reads back 3 frames a second, and only while the player has explicitly started a recording.
+const WEB_LIVE_FPS := 3.0
 const LIVE_MAX_S := 60.0
 const CAP_W := 480
 const CAP_H := 270
@@ -25,6 +36,97 @@ const JPG_QUALITY := 0.72
 const MAX_EVENTS := 12
 const STATUSES := ["open", "in_progress", "resolved"]
 const CATEGORIES := ["BUG", "BALANCE", "ANIMATION", "MAP", "OTHER"]
+## Web MediaRecorder: 12 fps at 1.2 Mbit/s keeps a full 60 s recording near 9 MB (server cap 25 MB)
+const WEB_REC_FPS := 12
+const WEB_REC_BPS := 1200000
+## Web WebM mode still grabs one tiny 480x270 frame now and then for the ticket thumbnail
+const WEB_THUMB_EVERY_S := 4.0
+const WEB_STOP_TIMEOUT_S := 10.0
+const UPLOAD_MAX_MEDIA_BYTES := 25 * 1024 * 1024
+## Byte / char chunk sizes for moving media across the JS bridge: 3-byte-aligned raw slices encode to base64 pieces
+## that concatenate into the exact base64 of the whole file, and 4-char-aligned base64 slices decode independently.
+const JS_RAW_CHUNK := 786432
+const JS_B64_CHUNK := 1048576
+const JS_HELPER := """
+(function () {
+  if (window.__deadcamFB) return;
+  var fb = { rec: null, chunks: [], b64: '', parts: [], mime: '', done: null };
+  function canvasEl() { return document.getElementById('canvas') || document.querySelector('canvas'); }
+  fb.recMime = function () {
+    try {
+      var cv = canvasEl();
+      if (typeof MediaRecorder === 'undefined' || !cv || !cv.captureStream || !MediaRecorder.isTypeSupported) return '';
+      var types = ['video/webm;codecs=vp8', 'video/webm;codecs=vp9', 'video/webm', 'video/mp4'];
+      for (var i = 0; i < types.length; i++) { if (MediaRecorder.isTypeSupported(types[i])) return types[i]; }
+    } catch (e) {}
+    return '';
+  };
+  fb.start = function (fps, bps) {
+    var mime = fb.recMime();
+    if (!mime) return '';
+    try {
+      var stream = canvasEl().captureStream(fps);
+      var r = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: bps });
+      fb.chunks = []; fb.b64 = ''; fb.mime = mime.split(';')[0];
+      r.ondataavailable = function (e) { if (e.data && e.data.size) fb.chunks.push(e.data); };
+      r.onstop = function () {
+        stream.getTracks().forEach(function (t) { t.stop(); });
+        var blob = new Blob(fb.chunks, { type: fb.mime });
+        fb.chunks = [];
+        var cb = fb.done; fb.done = null;
+        if (!blob.size) { if (cb) cb('', 0, 0); return; }
+        var rd = new FileReader();
+        rd.onload = function () {
+          var s = String(rd.result); fb.b64 = s.substring(s.indexOf(',') + 1);
+          if (cb) cb(fb.mime, fb.b64.length, blob.size);
+        };
+        rd.onerror = function () { if (cb) cb('', 0, 0); };
+        rd.readAsDataURL(blob);
+      };
+      r.onerror = function () { try { r.stop(); } catch (e) {} };
+      r.start(1000);
+      fb.rec = r;
+      return mime;
+    } catch (e) { fb.rec = null; return ''; }
+  };
+  fb.stop = function (cb) {
+    fb.done = cb;
+    if (fb.rec && fb.rec.state !== 'inactive') { var r = fb.rec; fb.rec = null; r.stop(); return true; }
+    fb.rec = null; fb.done = null; return false;
+  };
+  fb.chunk = function (i, n) { return fb.b64.substr(i * n, n); };
+  fb.release = function () { fb.b64 = ''; };
+  fb.uploadBegin = function () { fb.parts = []; };
+  fb.uploadPart = function (s) { fb.parts.push(s); };
+  function post(path, body, cb) {
+    var ctl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    var to = setTimeout(function () { if (ctl) ctl.abort(); }, 120000);
+    fetch(window.location.origin + path, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: body, signal: ctl ? ctl.signal : undefined, credentials: 'same-origin' })
+      .then(function (r) { return r.text().then(function (t) { return { code: r.status, text: t }; }); })
+      .then(function (res) {
+        clearTimeout(to);
+        var j = null; try { j = JSON.parse(res.text); } catch (e) {}
+        if (res.code === 200 && j && j.ok) cb(true, res.code, String(j.id || ''));
+        else cb(false, res.code, (j && j.error) ? String(j.error) : ('HTTP ' + res.code));
+      })
+      .catch(function (e) { clearTimeout(to); cb(false, 0, String((e && e.message) || e || 'network error')); });
+  }
+  fb.uploadSend = function (ticketJson, mediaName, mediaMime, thumbB64, cb) {
+    var body;
+    try {
+      body = { ticket: JSON.parse(ticketJson) };
+      if (fb.parts.length) { body.media_b64 = fb.parts.join(''); body.media_filename = mediaName; body.media_mime = mediaMime; }
+      if (thumbB64) body.thumb_b64 = thumbB64;
+      body = JSON.stringify(body);
+    } catch (e) { fb.parts = []; cb(false, 0, 'could not build request'); return; }
+    fb.parts = [];
+    post('/api/feedback', body, cb);
+  };
+  fb.setStatus = function (id, status, cb) { post('/api/feedback/status', JSON.stringify({ id: id, status: status }), cb); };
+  window.__deadcamFB = fb;
+})();
+"""
 
 var game_manager: Node = null
 ## Media attached to the report currently being written ({} = none)
@@ -45,6 +147,30 @@ var _cap_active: bool = false
 var _rd: RenderingDevice = null
 var _async_busy: bool = false
 var _async_failed: bool = false
+var _web: bool = OS.has_feature("web")
+var _web_grab_pending: bool = false
+var _world_tex: Texture2D = null
+## Web live recording: "webm" = browser MediaRecorder, "mjpeg" = GDScript frame capture fallback
+var _web_rec_mode: String = ""
+var _web_thumb_jpg: PackedByteArray = PackedByteArray()
+var _web_thumb_t: float = 0.0
+var _web_stop_pending: bool = false
+var _web_stop_wait: float = 0.0
+var _web_stop_hit_cap: bool = false
+var _web_stop_secs: float = 0.0
+## window.__deadcamFB (JavaScriptObject) and the live JS callbacks, which must stay referenced until they fire
+var _js = null
+var _js_cbs: Dictionary = {}
+var _js_cb_seq: int = 0
+
+
+## False on the web build: the passive 4 fps replay ring would stall the browser four times a second during combat.
+func replay_buffer_enabled() -> bool:
+	return not _web
+
+
+func live_fps() -> float:
+	return WEB_LIVE_FPS if _web else LIVE_FPS
 
 
 func _ready() -> void:
@@ -52,11 +178,45 @@ func _ready() -> void:
 	_ensure_dirs()
 
 
+## window.__deadcamFB, installed on first use (web only). null on desktop or if the JS bridge is unavailable.
+func _js_fb():
+	if not _web:
+		return null
+	if _js == null:
+		JavaScriptBridge.eval(JS_HELPER, true)
+		_js = JavaScriptBridge.get_interface("__deadcamFB")
+	return _js
+
+
+## Wraps a GDScript callable as a JS function and keeps it alive until it has fired once.
+func _js_callback(fn: Callable):
+	_js_cb_seq += 1
+	var key := _js_cb_seq
+	var wrapped := func(args: Array) -> void:
+		# Run inside the engine's own frame, never re-entrantly from a browser event handler
+		fn.call_deferred(args)
+		_release_js_cb.call_deferred(key)
+	var cb = JavaScriptBridge.create_callback(wrapped)
+	_js_cbs[key] = [cb, wrapped]
+	return cb
+
+
+func _release_js_cb(key: int) -> void:
+	_js_cbs.erase(key)
+
+
+## True when this browser can record the canvas natively (MediaRecorder + captureStream).
+func web_native_recording_available() -> bool:
+	var fb = _js_fb()
+	return fb != null and str(fb.recMime()) != ""
+
+
 ## Builds the 480x270 capture viewport. The world texture is drawn through the same bodycam post material the HUD
 ## uses, so clips carry the lens/grain look; the GPU does the downscale and the CPU only ever reads 0.5 MB.
 func setup(world_tex: Texture2D, post_material: Material) -> void:
 	if _cap_vp != null:
 		return
+	_world_tex = world_tex
 	_cap_vp = SubViewport.new()
 	_cap_vp.name = "FeedbackCapture"
 	_cap_vp.size = Vector2i(CAP_W, CAP_H)
@@ -103,10 +263,22 @@ func _set_cap_active(on: bool) -> void:
 
 
 func _process(delta: float) -> void:
+	if _web_stop_pending:
+		# The browser encoder normally hands the file back within a frame or two; never leave the UI waiting forever
+		_web_stop_wait += delta
+		if _web_stop_wait >= WEB_STOP_TIMEOUT_S:
+			_web_stop_pending = false
+			if _js != null:
+				_js.release()
+			live_recording_finished.emit({"ok": false, "error": "BROWSER RECORDER DID NOT RETURN THE VIDEO"})
 	var live_game := _capture_possible() and bool(game_manager.get("game_active"))
 	var paused := get_tree().paused
 	if not live_game or paused:
 		_set_cap_active(false)
+		_web_grab_pending = false
+		return
+	if _web:
+		_process_web(delta)
 		return
 	_set_cap_active(true)
 	if _live:
@@ -124,6 +296,40 @@ func _process(delta: float) -> void:
 	if _ring_accum >= ring_step:
 		_ring_accum = fmod(_ring_accum, ring_step)
 		_grab_frame("ring")
+
+
+## Web capture path: the capture viewport never renders during normal play (zero readbacks, zero extra post pass).
+## While a live recording runs, it renders exactly one frame per capture tick (UPDATE_ONCE) and that frame is read
+## back on the next tick, so the 480x270 post pass and the readback both happen only 3 times a second.
+## In WebM mode the browser records the canvas itself; this only renders + reads back one 480x270 thumbnail frame
+## every few seconds.
+func _process_web(delta: float) -> void:
+	_set_cap_active(false)
+	if not _live:
+		_web_grab_pending = false
+		return
+	_live_t += delta
+	var webm := _web_rec_mode == "webm"
+	if _web_grab_pending:
+		_web_grab_pending = false
+		_grab_frame("thumb" if webm else "live")
+	if webm:
+		_web_thumb_t += delta
+		if _web_thumb_t >= WEB_THUMB_EVERY_S and _cap_vp != null:
+			_web_thumb_t = 0.0
+			_cap_vp.render_target_update_mode = SubViewport.UPDATE_ONCE
+			_web_grab_pending = true
+		if _live_t >= LIVE_MAX_S:
+			stop_live_recording(true)
+		return
+	_live_accum += delta
+	var step := 1.0 / WEB_LIVE_FPS
+	if _live_accum >= step and _cap_vp != null:
+		_live_accum = fmod(_live_accum, step)
+		_cap_vp.render_target_update_mode = SubViewport.UPDATE_ONCE
+		_web_grab_pending = true
+	if _live_t >= LIVE_MAX_S:
+		stop_live_recording(true)
 
 
 func _grab_frame(target: String) -> void:
@@ -156,7 +362,7 @@ func _on_async_frame(data: PackedByteArray, target: String) -> void:
 
 
 func _store_frame(img: Image, target: String) -> void:
-	if target == "live" and not _live:
+	if (target == "live" or target == "thumb") and not _live:
 		return
 	if img.get_format() != Image.FORMAT_RGB8:
 		img.convert(Image.FORMAT_RGB8)
@@ -167,6 +373,8 @@ func _store_frame(img: Image, target: String) -> void:
 		return
 	if target == "live":
 		_live_frames.append(jpg)
+	elif target == "thumb":
+		_web_thumb_jpg = jpg
 	else:
 		_ring.append(jpg)
 		while _ring.size() > RING_FRAMES:
@@ -196,11 +404,35 @@ func _grab_root_image() -> Image:
 	return img
 
 
-## Call BEFORE the pause overlay becomes visible (ESC): keeps a clean full-resolution gameplay frame.
+## Call BEFORE the pause overlay becomes visible (ESC): keeps a clean full-resolution gameplay frame. Every pause
+## replaces (or clears) the previous frame, so a screenshot can never come from an earlier pause or an earlier run.
 func capture_pre_pause() -> void:
+	_pre_pause_image = null
 	if not _capture_possible():
 		return
 	_pre_pause_image = _grab_root_image()
+
+
+## Call when the game resumes or the run resets: the held frame no longer matches what the player is reporting.
+func invalidate_pre_pause() -> void:
+	_pre_pause_image = null
+
+
+## The 3D world render target on its own (no HUD, no pause overlay): the clean fallback when no pre-pause frame
+## exists, e.g. Report Feedback opened from the title screen or the pre-pause readback failed.
+func _grab_world_image() -> Image:
+	if DisplayServer.get_name() == "headless" or _world_tex == null:
+		return null
+	var img := _world_tex.get_image()
+	if img == null or img.is_empty():
+		return null
+	if img.get_format() != Image.FORMAT_RGB8:
+		img.convert(Image.FORMAT_RGB8)
+	return img
+
+
+func _overlay_open() -> bool:
+	return game_manager != null and is_instance_valid(game_manager) and game_manager.has_method("_is_any_overlay_open") and bool(game_manager.call("_is_any_overlay_open"))
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -209,9 +441,12 @@ func capture_pre_pause() -> void:
 
 func capture_screenshot() -> Dictionary:
 	var img: Image = null
-	if _pre_pause_image != null and get_tree().paused:
+	if _pre_pause_image != null and not _pre_pause_image.is_empty():
 		img = _pre_pause_image
-	else:
+	elif _overlay_open() or get_tree().paused:
+		# A menu is on screen: never photograph the dark pause overlay, use the clean world frame instead
+		img = _grab_world_image()
+	if img == null or img.is_empty():
 		img = _grab_root_image()
 	if img == null or img.is_empty():
 		return {"ok": false, "error": "SCREENSHOT UNAVAILABLE ON THIS DISPLAY"}
@@ -231,6 +466,8 @@ func capture_screenshot() -> Dictionary:
 
 
 func clip_last_seconds(sec: int) -> Dictionary:
+	if not replay_buffer_enabled():
+		return {"ok": false, "error": "REPLAY CLIPS ARE OFF ON WEB FOR SMOOTH 60 FPS - USE SCREENSHOT OR LIVE RECORD"}
 	sec = clampi(sec, 1, RING_SECONDS)
 	var n := mini(_ring.size(), int(round(float(sec) * RING_FPS)))
 	if n <= 0:
@@ -254,18 +491,32 @@ func clip_last_seconds(sec: int) -> Dictionary:
 
 
 func start_live_recording() -> bool:
-	if _live or not _capture_possible():
+	if _live or _web_stop_pending or not _capture_possible():
 		return false
+	_web_rec_mode = ""
+	if _web:
+		# Browser-native capture first: smooth video, zero per-frame readbacks; MJPEG frames only as the fallback
+		var fb = _js_fb()
+		var mime := str(fb.start(WEB_REC_FPS, WEB_REC_BPS)) if fb != null else ""
+		_web_rec_mode = "webm" if mime != "" else "mjpeg"
+		_web_thumb_jpg = PackedByteArray()
+		_web_thumb_t = WEB_THUMB_EVERY_S - 0.5
 	_live = true
 	_live_t = 0.0
-	_live_accum = 1.0 / LIVE_FPS
+	_live_accum = 1.0 / live_fps()
+	_web_grab_pending = false
 	_live_frames.clear()
-	log_event("LIVE RECORDING STARTED")
+	log_event("LIVE RECORDING STARTED%s" % (" (BROWSER VIDEO)" if _web_rec_mode == "webm" else ""))
 	return true
 
 
 func is_recording() -> bool:
 	return _live
+
+
+## True between F9 and the browser encoder handing the finished WebM back (web only, usually under a second)
+func is_finishing_recording() -> bool:
+	return _web_stop_pending
 
 
 func live_elapsed() -> float:
@@ -276,6 +527,10 @@ func stop_live_recording(hit_cap := false) -> Dictionary:
 	if not _live:
 		return {"ok": false, "error": "NOT RECORDING"}
 	_live = false
+	_web_grab_pending = false
+	if _web and _web_rec_mode == "webm":
+		return _stop_web_native(hit_cap)
+	var rec_fps := live_fps()
 	var frames: Array[PackedByteArray] = _live_frames.duplicate()
 	_live_frames.clear()
 	var res: Dictionary
@@ -285,22 +540,75 @@ func stop_live_recording(hit_cap := false) -> Dictionary:
 		_ensure_dirs()
 		var base := "%s/FB_live_%s" % [MEDIA_DIR, _stamp()]
 		var t0 := Time.get_ticks_usec()
-		var path := _write_video(frames, LIVE_FPS, base)
+		var path := _write_video(frames, rec_fps, base)
 		last_encode_ms = float(Time.get_ticks_usec() - t0) / 1000.0
 		if path == "":
 			res = {"ok": false, "error": "RECORDING ENCODE FAILED"}
 		else:
-			var shot := _grab_root_image()
+			# Web: no full-canvas readback when F9 stops a recording mid-fight; the last captured frame is the thumbnail
+			var shot := _grab_root_image() if not _web else null
 			var thumb := _save_thumb(shot, base + "_thumb.png") if shot != null else ""
 			if thumb == "":
 				thumb = _save_thumb_from_jpg(frames[frames.size() - 1], base + "_thumb.png")
 			res = {"ok": true, "media_type": "live_recording", "media_path": path, "thumbnail_path": thumb,
-				"clip_duration_s": snappedf(float(frames.size()) / LIVE_FPS, 0.01), "clip_frames": frames.size(),
+				"clip_duration_s": snappedf(float(frames.size()) / rec_fps, 0.01), "clip_frames": frames.size(),
 				"encode_ms": snappedf(last_encode_ms, 0.1), "hit_cap": hit_cap}
 			pending_media = res
 	log_event("LIVE RECORDING STOPPED (%.1fs)" % _live_t)
 	live_recording_finished.emit(res)
 	return res
+
+
+## Stops the browser MediaRecorder. The finished file arrives asynchronously (_on_web_video), which then emits
+## live_recording_finished exactly like the MJPEG path does.
+func _stop_web_native(hit_cap: bool) -> Dictionary:
+	var fb = _js_fb()
+	_web_stop_hit_cap = hit_cap
+	_web_stop_secs = _live_t
+	log_event("LIVE RECORDING STOPPED (%.1fs)" % _live_t)
+	if fb == null or not bool(fb.stop(_js_callback(_on_web_video))):
+		var res := {"ok": false, "error": "BROWSER RECORDER WAS NOT RUNNING"}
+		live_recording_finished.emit(res)
+		return res
+	_web_stop_pending = true
+	_web_stop_wait = 0.0
+	return {"ok": true, "pending": true}
+
+
+func _on_web_video(args: Array) -> void:
+	if not _web_stop_pending:
+		return  # timed out already
+	_web_stop_pending = false
+	var mime := str(args[0]) if args.size() > 0 else ""
+	var b64_len := int(args[1]) if args.size() > 1 else 0
+	var res: Dictionary
+	if mime == "" or b64_len <= 0:
+		res = {"ok": false, "error": "RECORDING TOO SHORT"}
+	else:
+		# Pull the base64 across the bridge in 1 MB slices (no single giant string allocation in the WASM heap)
+		var bytes := PackedByteArray()
+		var n := int(ceil(float(b64_len) / float(JS_B64_CHUNK)))
+		for i in range(n):
+			bytes.append_array(Marshalls.base64_to_raw(str(_js.chunk(i, JS_B64_CHUNK))))
+		_js.release()
+		var ext := ".mp4" if mime.contains("mp4") else ".webm"
+		_ensure_dirs()
+		var base := "%s/FB_live_%s" % [MEDIA_DIR, _stamp()]
+		var path := base + ext
+		var fa := FileAccess.open(path, FileAccess.WRITE)
+		if bytes.is_empty() or fa == null:
+			res = {"ok": false, "error": "COULD NOT SAVE THE BROWSER RECORDING"}
+		else:
+			fa.store_buffer(bytes)
+			fa.close()
+			var thumb := _save_thumb_from_jpg(_web_thumb_jpg, base + "_thumb.png") if not _web_thumb_jpg.is_empty() else ""
+			res = {"ok": true, "media_type": "live_recording", "media_path": path, "thumbnail_path": thumb,
+				"media_mime": mime, "media_bytes": bytes.size(), "video_codec": ext.trim_prefix(".").to_upper(),
+				"clip_duration_s": snappedf(_web_stop_secs, 0.01), "clip_frames": int(round(_web_stop_secs * float(WEB_REC_FPS))),
+				"encode_ms": 0.0, "hit_cap": _web_stop_hit_cap}
+			pending_media = res
+	_web_thumb_jpg = PackedByteArray()
+	live_recording_finished.emit(res)
 
 
 func load_thumbnail(path: String) -> Texture2D:
@@ -321,6 +629,8 @@ func media_badge(media: Dictionary) -> String:
 		"screenshot":
 			return "SCREENSHOT  ·  %dx%d  ·  %s" % [int(media.get("width", 0)), int(media.get("height", 0)), file]
 		"live_recording":
+			if media.has("video_codec"):
+				return "LIVE REC %.1fs  ·  %s %d FPS  ·  %.1f MB  ·  %s" % [float(media.get("clip_duration_s", 0.0)), str(media["video_codec"]), WEB_REC_FPS, float(media.get("media_bytes", 0)) / 1048576.0, file]
 			return "LIVE REC %.1fs  ·  %d frames  ·  %s" % [float(media.get("clip_duration_s", 0.0)), int(media.get("clip_frames", 0)), file]
 	return "CLIP %ds  ·  %d frames  ·  %s" % [int(round(float(media.get("clip_duration_s", 0.0)))), int(media.get("clip_frames", 0)), file]
 
@@ -331,8 +641,9 @@ func open_media(path: String) -> bool:
 		return false
 	if OS.has_feature("web"):
 		var bytes := FileAccess.get_file_as_bytes(path)
-		var mime := "image/png" if path.ends_with(".png") else ("video/quicktime" if path.ends_with(".mov") else "video/x-msvideo")
-		JavaScriptBridge.download_buffer(bytes, path.get_file(), mime)
+		if bytes.is_empty():
+			return false
+		JavaScriptBridge.download_buffer(bytes, path.get_file(), _mime_for(path))
 		return true
 	return OS.shell_open(ProjectSettings.globalize_path(path)) == OK
 
@@ -490,13 +801,95 @@ func submit_ticket(category: String, description: String, media: Dictionary = {}
 		"clip_frames": int(media.get("clip_frames", 0)) if mt != "none" else 0,
 		"metadata": metadata,
 	}
+	if mt != "none" and media.has("media_mime"):
+		ticket["media_mime"] = str(media["media_mime"])
+	# Web: "pending" until the dev server answers, then "sent" or "local_only". Desktop tickets stay on this machine.
+	ticket["server_upload"] = "pending" if _web else "local"
 	arr.append(ticket)
 	var ok := _save_db(arr)
 	log_event("TICKET %s SAVED" % ticket["id"])
 	var out := ticket.duplicate()
 	out["saved"] = ok
 	out["db_path"] = DB_PATH
+	out["uploading"] = false
+	if _web:
+		out["uploading"] = _web_upload(ticket)
+		if not bool(out["uploading"]):
+			_update_ticket(str(ticket["id"]), {"server_upload": "local_only", "server_error": "JS BRIDGE UNAVAILABLE"})
 	return out
+
+
+func _mime_for(path: String) -> String:
+	match path.get_extension().to_lower():
+		"png":
+			return "image/png"
+		"jpg", "jpeg":
+			return "image/jpeg"
+		"webm":
+			return "video/webm"
+		"mp4":
+			return "video/mp4"
+		"mov":
+			return "video/quicktime"
+	return "video/x-msvideo"
+
+
+## Non-blocking upload of one ticket (+ media + thumbnail) to <page origin>/api/feedback via the browser's fetch().
+## The media bytes cross the JS bridge as base64 slices; the request itself runs entirely in the browser and the
+## answer comes back through upload_finished. Returns false if the request could not even be started.
+func _web_upload(ticket: Dictionary) -> bool:
+	var fb = _js_fb()
+	if fb == null:
+		return false
+	var local_id := str(ticket.get("id", ""))
+	var media_path := str(ticket.get("media_path", ""))
+	var media_name := ""
+	var media_mime := ""
+	var note := ""
+	fb.uploadBegin()
+	if media_path != "" and FileAccess.file_exists(media_path):
+		var bytes := FileAccess.get_file_as_bytes(media_path)
+		if bytes.size() > UPLOAD_MAX_MEDIA_BYTES:
+			note = "MEDIA OVER %d MB KEPT LOCAL" % (UPLOAD_MAX_MEDIA_BYTES >> 20)
+		elif not bytes.is_empty():
+			media_name = media_path.get_file()
+			media_mime = str(ticket.get("media_mime", _mime_for(media_path)))
+			var off := 0
+			while off < bytes.size():
+				fb.uploadPart(Marshalls.raw_to_base64(bytes.slice(off, mini(off + JS_RAW_CHUNK, bytes.size()))))
+				off += JS_RAW_CHUNK
+	var thumb_b64 := ""
+	var thumb_path := str(ticket.get("thumbnail_path", ""))
+	if thumb_path != "" and FileAccess.file_exists(thumb_path):
+		thumb_b64 = Marshalls.raw_to_base64(FileAccess.get_file_as_bytes(thumb_path))
+	var head := ticket.duplicate(true)
+	head["upload_note"] = note
+	fb.uploadSend(JSON.stringify(head), media_name, media_mime, thumb_b64, _js_callback(_on_upload_done.bind(local_id, note)))
+	log_event("TICKET %s UPLOADING" % local_id)
+	return true
+
+
+func _on_upload_done(args: Array, local_id: String, note: String) -> void:
+	var ok := args.size() > 0 and bool(args[0])
+	var detail := str(args[2]) if args.size() > 2 else ""
+	if ok:
+		_update_ticket(local_id, {"server_upload": "sent", "server_id": detail, "server_error": note})
+		log_event("TICKET %s SENT AS %s" % [local_id, detail])
+	else:
+		var code := int(args[1]) if args.size() > 1 else 0
+		var err := ("HTTP %d: %s" % [code, detail]) if code > 0 else detail
+		_update_ticket(local_id, {"server_upload": "local_only", "server_error": err.substr(0, 160)})
+		log_event("TICKET %s NOT SENT (%s)" % [local_id, err.substr(0, 60)])
+	upload_finished.emit(local_id, ok, detail if ok else (detail if detail != "" else "OFFLINE"))
+
+
+func _update_ticket(id: String, fields: Dictionary) -> bool:
+	var arr := _load_db()
+	for t in arr:
+		if t is Dictionary and str((t as Dictionary).get("id", "")) == id:
+			(t as Dictionary).merge(fields, true)
+			return _save_db(arr)
+	return false
 
 
 func set_ticket_status(id: String, new_status: String) -> bool:
@@ -506,6 +899,14 @@ func set_ticket_status(id: String, new_status: String) -> bool:
 	for t in arr:
 		if t is Dictionary and str((t as Dictionary).get("id", "")) == id:
 			(t as Dictionary)["status"] = new_status
+			var sid := str((t as Dictionary).get("server_id", ""))
+			if _web and sid != "":
+				# Mirror the status on the dev server too (fire and forget; the local DB stays authoritative here)
+				var fb = _js_fb()
+				if fb != null:
+					fb.setStatus(sid, new_status, _js_callback(func(r: Array) -> void:
+						if r.size() > 0 and not bool(r[0]):
+							log_event("STATUS SYNC FAILED FOR %s" % sid)))
 			return _save_db(arr)
 	return false
 

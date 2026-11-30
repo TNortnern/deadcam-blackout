@@ -316,6 +316,13 @@ var _fb_rec_badge: PanelContainer
 var _fb_rec_lbl: Label
 var _fb_rec_sec: int = -1
 var _fb_rec_blink: bool = false
+var _fb_rec_stop_btn: Button
+var _fb_rec_unlocked: bool = false
+var _fb_rec_finishing: bool = false
+var _fb_thumb_lbl: Label
+var _fb_flash: PanelContainer
+var _fb_flash_lbl: Label
+var _fb_flash_tw: Tween
 var _surge_dur: float = 1.2
 var _fx_was_active: bool = false
 
@@ -1399,7 +1406,8 @@ func set_capture_mode(clean: bool) -> void:
 	post_mat.set_shader_parameter("hit_ca_boost", 0.0)
 
 
-func show_toast(msg: String, dur := 3.2) -> void:
+## good = true draws a green confirmation toast (ticket saved / sent) instead of the amber info style
+func show_toast(msg: String, dur := 3.2, good := false) -> void:
 	if msg == "":
 		return
 	toast_label.text = msg
@@ -1409,8 +1417,9 @@ func show_toast(msg: String, dur := 3.2) -> void:
 		if str(t["text"]) == msg:
 			t["age"] = 0.0
 			t["dur"] = dur
+			t["good"] = good
 			return
-	_toasts.push_front({"text": msg, "age": 0.0, "dur": dur})
+	_toasts.push_front({"text": msg, "age": 0.0, "dur": dur, "good": good})
 	while _toasts.size() > 3:
 		_toasts.pop_back()
 	if _banners:
@@ -1942,6 +1951,28 @@ func _draw_reticle(ci: CanvasItem) -> void:
 					ci.draw_line(c + dir * g, c + dir * (g + 7.0), sh, 3.2)
 					ci.draw_line(c + dir * g, c + dir * (g + 7.0), wc, 1.4)
 				ci.draw_circle(c, 1.2, wc)
+		# ---- ADS precision pip: fades in as the hip crosshair fades out, so aiming in never leaves the screen blank.
+		# Hidden for melee and under the sniper scope (its optical reticle is the aim point there). Plain canvas draws,
+		# identical on Forward+ and Compatibility / WebGL2.
+		if not _is_melee and _ads > 0.05:
+			var k := smoothstep(0.05, 1.0, _ads)
+			var ads_a := smoothstep(0.05, 0.55, _ads) * lerpf(1.0, 0.35, _sprint) * (0.35 if _reloading else 1.0)
+			if ads_a > 0.02:
+				# Snap to the pixel grid so the 1 px ticks and the dot edge stay razor sharp at any resolution
+				var pc := c.floor() + Vector2(0.5, 0.5)
+				# Red-orange illuminated dot: a dark ring keeps it legible on white snow, the hot core on black interiors
+				ci.draw_circle(pc, 4.4, Color(1.0, 0.30, 0.16, 0.16 * ads_a), true, -1.0, true)
+				ci.draw_circle(pc, 3.0, Color(0.0, 0.0, 0.0, 0.72 * ads_a), true, -1.0, true)
+				ci.draw_circle(pc, 1.75, Color(1.0, 0.36, 0.20, ads_a), true, -1.0, true)
+				ci.draw_circle(pc, 0.8, Color(1.0, 0.88, 0.78, ads_a), true, -1.0, true)
+				# Four micro ticks that close in from a loose bracket to a 3.5 px gap off the ring as ADS completes
+				var gap := 3.0 + lerpf(9.0, 3.5, k)
+				var tick_a := 0.45 * ads_a
+				for dir: Vector2 in [Vector2(1, 0), Vector2(-1, 0), Vector2(0, 1), Vector2(0, -1)]:
+					var p0 := pc + dir * gap
+					var p1 := pc + dir * (gap + 3.5)
+					ci.draw_line(p0, p1, Color(0.0, 0.0, 0.0, tick_a * 0.8), 2.4)
+					ci.draw_line(p0, p1, Color(1.0, 0.94, 0.86, tick_a), 1.0)
 
 	# ---- Reload progress ring ----
 	if _reloading:
@@ -2047,9 +2078,10 @@ func _draw_banners(ci: CanvasItem) -> void:
 		var txt := str(t["text"])
 		var tw := _tw(_font_b, txt, 13)
 		var r := Rect2(cx - tw * 0.5 - 14.0, ty - 15.0, tw + 28.0, 22.0)
-		ci.draw_rect(r, Color(0.02, 0.025, 0.03, 0.62 * al), true)
-		ci.draw_rect(Rect2(r.position.x, r.position.y, 2.0, r.size.y), Color(COL_AMBER, 0.9 * al), true)
-		_txt(ci, _font_b, Vector2(cx - tw * 0.5, ty), txt, 13, Color(0.96, 0.90, 0.74, al))
+		var good := bool(t.get("good", false))
+		ci.draw_rect(r, Color(0.02, 0.06, 0.035, 0.80 * al) if good else Color(0.02, 0.025, 0.03, 0.62 * al), true)
+		ci.draw_rect(Rect2(r.position.x, r.position.y, 2.0, r.size.y), Color(COL_GREEN if good else COL_AMBER, 0.9 * al), true)
+		_txt(ci, _font_b, Vector2(cx - tw * 0.5, ty), txt, 13, Color(COL_GREEN, al) if good else Color(0.96, 0.90, 0.74, al))
 		ty += 26.0
 	# ---- Wave banner ----
 	if _banner_age < _banner_dur and _banner_title != "":
@@ -2210,6 +2242,7 @@ func _build_feedback_overlay() -> void:
 		tb.toggle_mode = true
 		tb.custom_minimum_size = Vector2(150, 32)
 		_style_button(tb, false, 13)
+		_style_chip(tb)
 		var cap_t: String = tname
 		tb.pressed.connect(func():
 			show_feedback_tab(cap_t)
@@ -2237,6 +2270,7 @@ func _build_feedback_overlay() -> void:
 		cb.toggle_mode = true
 		cb.custom_minimum_size = Vector2(120, 30)
 		_style_button(cb, false, 12)
+		_style_chip(cb)
 		var cap_c: String = cname
 		cb.pressed.connect(func(): _fb_select_category(cap_c))
 		cats.add_child(cb)
@@ -2260,7 +2294,21 @@ func _build_feedback_overlay() -> void:
 	nr.add_child(_label("ATTACH MEDIA", 11, COL_DIM, true))
 	var media_row := HBoxContainer.new()
 	media_row.add_theme_constant_override("separation", 6)
+	var web_build := OS.has_feature("web")
 	for spec in [["SCREENSHOT", "screenshot", 0], ["CLIP 10s", "clip", 10], ["CLIP 20s", "clip", 20], ["CLIP 30s", "clip", 30], ["● LIVE RECORD", "live_record", 0]]:
+		if web_build and spec[1] == "clip":
+			# Web has no passive replay buffer (its readbacks stall the browser), so one disabled note replaces the 3 clip buttons
+			if int(spec[2]) != 10:
+				continue
+			var off_b := Button.new()
+			off_b.text = "REPLAY OFF (WEB 60FPS)"
+			off_b.tooltip_text = "Use Screenshot or Live Record on Web for smooth 60 FPS"
+			off_b.custom_minimum_size = Vector2(240, 32)
+			_style_button(off_b, false, 12)
+			off_b.disabled = true
+			off_b.focus_mode = Control.FOCUS_NONE
+			media_row.add_child(off_b)
+			continue
 		var mb := Button.new()
 		mb.text = str(spec[0])
 		mb.custom_minimum_size = Vector2(150 if spec[1] != "live_record" else 190, 32)
@@ -2283,6 +2331,11 @@ func _build_feedback_overlay() -> void:
 	_fb_thumb.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 	_fb_thumb.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
 	thumb_frame.add_child(_fb_thumb)
+	_fb_thumb_lbl = _label("NO MEDIA", 12, COL_DIM, true)
+	_fb_thumb_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_fb_thumb_lbl.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_fb_thumb_lbl.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	thumb_frame.add_child(_fb_thumb_lbl)
 	prev.add_child(thumb_frame)
 	var pinfo := VBoxContainer.new()
 	pinfo.add_theme_constant_override("separation", 8)
@@ -2317,7 +2370,9 @@ func _build_feedback_overlay() -> void:
 	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	scroll.custom_minimum_size = Vector2(880, 410)
 	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	scroll.follow_focus = false
 	_fb_list = VBoxContainer.new()
+	_fb_list.mouse_filter = Control.MOUSE_FILTER_PASS
 	_fb_list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_fb_list.add_theme_constant_override("separation", 6)
 	scroll.add_child(_fb_list)
@@ -2357,9 +2412,58 @@ func _build_feedback_overlay() -> void:
 
 	card.add_child(vb)
 	feedback_panel.add_child(card)
+	# Confirmation pill just under the card (the in-run toast stack sits underneath the dark backdrop)
+	_fb_flash = PanelContainer.new()
+	_fb_flash.set_anchors_preset(Control.PRESET_CENTER)
+	_fb_flash.offset_left = -380
+	_fb_flash.offset_right = 380
+	_fb_flash.offset_top = 322
+	_fb_flash.offset_bottom = 352
+	_fb_flash.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_fb_flash_lbl = _label("", 14, COL_GREEN, true)
+	_fb_flash_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_fb_flash_lbl.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_fb_flash_lbl.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_fb_flash_lbl.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_fb_flash.add_child(_fb_flash_lbl)
+	_fb_flash.visible = false
+	feedback_panel.add_child(_fb_flash)
 	add_child(feedback_panel)
 	_fb_select_category("BUG")
 	show_feedback_tab("NEW REPORT")
+
+
+## Toggle chips (category / tab): the selected one is a solid amber pill with dark text, impossible to miss
+func _style_chip(b: Button) -> void:
+	var dark := Color(0.07, 0.055, 0.03)
+	b.add_theme_stylebox_override("pressed", _box(Color(COL_AMBER, 0.94), Color(1.0, 0.90, 0.62), 2, 9.0))
+	b.add_theme_stylebox_override("hover_pressed", _box(Color(COL_AMBER.lightened(0.10), 0.98), Color(1.0, 0.95, 0.80), 2, 9.0))
+	b.add_theme_color_override("font_pressed_color", dark)
+	b.add_theme_color_override("font_hover_pressed_color", dark)
+
+
+## Green (ok) or red confirmation pill across the top of the Report Feedback card, fading after a few seconds
+func feedback_flash(msg: String, ok := true) -> void:
+	if _fb_flash == null:
+		return
+	var col := COL_GREEN if ok else COL_RED
+	_fb_flash.add_theme_stylebox_override("panel", _box(Color(col.darkened(0.82), 0.97), col, 2, 5.0, 4))
+	_fb_flash_lbl.add_theme_color_override("font_color", col)
+	_fb_flash_lbl.text = msg
+	_fb_flash.visible = true
+	_fb_flash.modulate.a = 1.0
+	if _fb_flash_tw and _fb_flash_tw.is_valid():
+		_fb_flash_tw.kill()
+	_fb_flash_tw = create_tween()
+	_fb_flash_tw.tween_interval(3.2)
+	_fb_flash_tw.tween_property(_fb_flash, "modulate:a", 0.0, 0.6)
+	_fb_flash_tw.tween_callback(func(): _fb_flash.visible = false)
+
+
+## Drops keyboard focus from the description box (overlay closed / ESC), so game keys work again immediately
+func feedback_release_focus() -> void:
+	if _fb_desc and _fb_desc.has_focus():
+		_fb_desc.release_focus()
 
 
 func _build_feedback_rec_badge() -> void:
@@ -2369,9 +2473,25 @@ func _build_feedback_rec_badge() -> void:
 	_fb_rec_badge.offset_top = 112
 	_fb_rec_badge.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_fb_rec_badge.add_theme_stylebox_override("panel", _box(Color(0.10, 0.015, 0.012, 0.82), Color(0.95, 0.27, 0.21, 0.95), 1, 7.0, 2))
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 10)
+	row.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_fb_rec_lbl = _label("", 14, Color(1.0, 0.36, 0.30), true)
 	_fb_rec_lbl.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_fb_rec_badge.add_child(_fb_rec_lbl)
+	_fb_rec_lbl.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	row.add_child(_fb_rec_lbl)
+	# Shown only while the mouse is free (web: the browser's first ESC releases pointer lock without reaching the game)
+	_fb_rec_stop_btn = Button.new()
+	_fb_rec_stop_btn.text = "■  STOP REC"
+	_fb_rec_stop_btn.custom_minimum_size = Vector2(118, 28)
+	_style_button(_fb_rec_stop_btn, false, 12)
+	_fb_rec_stop_btn.add_theme_color_override("font_color", Color(1.0, 0.45, 0.38))
+	_fb_rec_stop_btn.add_theme_stylebox_override("normal", _box(Color(0.30, 0.04, 0.03, 0.92), Color(0.95, 0.27, 0.21, 0.95), 1, 6.0, 4))
+	_fb_rec_stop_btn.add_theme_stylebox_override("hover", _box(Color(0.45, 0.06, 0.04, 0.96), Color(1.0, 0.55, 0.45), 1, 6.0, 4))
+	_fb_rec_stop_btn.pressed.connect(func(): emit_signal("feedback_action", "stop_record", null))
+	_fb_rec_stop_btn.visible = false
+	row.add_child(_fb_rec_stop_btn)
+	_fb_rec_badge.add_child(row)
 	_fb_rec_badge.visible = false
 	add_child(_fb_rec_badge)
 
@@ -2392,6 +2512,10 @@ func _fb_select_category(cname: String) -> void:
 func feedback_reset_form() -> void:
 	if _fb_desc:
 		_fb_desc.text = ""
+		_fb_desc.clear_undo_history()
+		_fb_desc.set_caret_line(0)
+		_fb_desc.set_caret_column(0)
+		_fb_desc.scroll_vertical = 0
 	_fb_select_category("BUG")
 	feedback_set_media({}, "NO MEDIA ATTACHED", null)
 
@@ -2399,10 +2523,16 @@ func feedback_reset_form() -> void:
 func feedback_set_media(media: Dictionary, badge: String, thumb: Texture2D) -> void:
 	if _fb_badge:
 		_fb_badge.text = badge
+	var has_media := not media.is_empty() and str(media.get("media_type", "none")) != "none"
 	if _fb_thumb:
 		_fb_thumb.texture = thumb
+	if _fb_thumb_lbl:
+		_fb_thumb_lbl.visible = thumb == null
+		_fb_thumb_lbl.text = "NO PREVIEW" if has_media else "NO MEDIA"
+	if _fb_badge:
+		_fb_badge.add_theme_color_override("font_color", COL_AMBER if has_media else COL_TEXT)
 	if _fb_remove_btn:
-		_fb_remove_btn.disabled = media.is_empty() or str(media.get("media_type", "none")) == "none"
+		_fb_remove_btn.disabled = not has_media
 
 
 func feedback_set_metadata(strip: String) -> void:
@@ -2420,8 +2550,13 @@ func feedback_set_tickets(tickets: Array, db_path: String) -> void:
 	if _fb_list == null:
 		return
 	if _fb_db_lbl:
-		_fb_db_lbl.text = "%d TICKET%s  ·  %s  ·  CLICK A STATUS PILL TO CYCLE OPEN -> IN PROGRESS -> RESOLVED" % [tickets.size(), "" if tickets.size() == 1 else "S", db_path]
+		var where := db_path + ("  (+ DEV SERVER)" if OS.has_feature("web") else "")
+		_fb_db_lbl.text = "%d TICKET%s  ·  %s  ·  CLICK A STATUS PILL TO CYCLE OPEN -> IN PROGRESS -> RESOLVED" % [tickets.size(), "" if tickets.size() == 1 else "S", where]
+	if _fb_tab_btns.has("TICKETS"):
+		(_fb_tab_btns["TICKETS"] as Button).text = ("TICKETS (%d)" % tickets.size()) if not tickets.is_empty() else "TICKETS"
 	for c in _fb_list.get_children():
+		# Detach first so the old rows never share a layout pass with the new ones
+		_fb_list.remove_child(c)
 		c.queue_free()
 	if tickets.is_empty():
 		var e := _label("NO TICKETS YET - FILE ONE FROM THE NEW REPORT TAB.", 13, COL_DIM)
@@ -2437,8 +2572,11 @@ func feedback_set_tickets(tickets: Array, db_path: String) -> void:
 
 func _fb_ticket_row(t: Dictionary) -> Control:
 	var row := PanelContainer.new()
+	# PASS everywhere so the mouse wheel over a row still scrolls the ticket list
+	row.mouse_filter = Control.MOUSE_FILTER_PASS
 	row.add_theme_stylebox_override("panel", _box(Color(0.05, 0.058, 0.066, 0.92), Color(0.24, 0.28, 0.30, 0.9), 1, 8.0, 2))
 	var hb := HBoxContainer.new()
+	hb.mouse_filter = Control.MOUSE_FILTER_PASS
 	hb.add_theme_constant_override("separation", 10)
 	var st := str(t.get("status", "open"))
 	var pill := Button.new()
@@ -2449,10 +2587,12 @@ func _fb_ticket_row(t: Dictionary) -> Control:
 	pill.add_theme_stylebox_override("normal", _box(Color(pc, 0.16), pc, 1, 6.0, 12))
 	pill.add_theme_stylebox_override("hover", _box(Color(pc, 0.28), pc, 1, 6.0, 12))
 	pill.add_theme_color_override("font_color", pc)
+	pill.mouse_filter = Control.MOUSE_FILTER_PASS
 	var tid := str(t.get("id", ""))
 	pill.pressed.connect(func(): emit_signal("feedback_action", "cycle_status", tid))
 	hb.add_child(pill)
 	var info := VBoxContainer.new()
+	info.mouse_filter = Control.MOUSE_FILTER_PASS
 	info.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	info.add_theme_constant_override("separation", 2)
 	var mt := str(t.get("media_type", "none"))
@@ -2464,7 +2604,19 @@ func _fb_ticket_row(t: Dictionary) -> Control:
 	elif mt.begins_with("clip_"):
 		media_s = "CLIP %s" % mt.trim_prefix("clip_")
 	var when := str(t.get("created_at_utc", "")).replace("T", " ").trim_suffix("Z")
-	info.add_child(_label("%s  ·  %s  ·  %s UTC  ·  %s" % [tid, str(t.get("category", "OTHER")), when, media_s], 13, COL_TEXT, true))
+	var up := str(t.get("server_upload", ""))
+	var up_s := ""
+	if up == "sent":
+		up_s = "  ·  SENT %s" % str(t.get("server_id", ""))
+	elif up == "pending":
+		up_s = "  ·  SENDING..."
+	elif up == "local_only":
+		up_s = "  ·  LOCAL ONLY (NOT SENT)"
+	var head_l := _label("%s  ·  %s  ·  %s UTC  ·  %s%s" % [tid, str(t.get("category", "OTHER")), when, media_s, up_s], 13, COL_TEXT, true)
+	if up == "local_only":
+		head_l.tooltip_text = str(t.get("server_error", ""))
+		head_l.mouse_filter = Control.MOUSE_FILTER_PASS
+	info.add_child(head_l)
 	var desc := str(t.get("description", "")).replace("\n", " ")
 	if desc.length() > 110:
 		desc = desc.substr(0, 107) + "..."
@@ -2480,24 +2632,41 @@ func _fb_ticket_row(t: Dictionary) -> Control:
 		ob.text = "OPEN" if not OS.has_feature("web") else "DOWNLOAD"
 		ob.custom_minimum_size = Vector2(104, 30)
 		_style_button(ob, false, 11)
+		ob.mouse_filter = Control.MOUSE_FILTER_PASS
 		ob.pressed.connect(func(): emit_signal("feedback_action", "open_media", mp))
 		hb.add_child(ob)
 	row.add_child(hb)
 	return row
 
 
-func set_feedback_recording(active: bool, elapsed: float) -> void:
+## Live-recording banner. finishing = the browser encoder is still handing the video back (web, under a second).
+func set_feedback_recording(active: bool, elapsed: float, finishing := false) -> void:
 	if _fb_rec_badge == null:
 		return
-	var want := active and not _clean_capture
+	var want := (active or finishing) and not _clean_capture and not (feedback_panel != null and feedback_panel.visible)
 	if _fb_rec_badge.visible != want:
 		_fb_rec_badge.visible = want
 		_fb_rec_sec = -1
+		if want:
+			move_child(_fb_rec_badge, -1)  # topmost, so the STOP REC button is always clickable
 	if not want:
 		return
+	var unlocked := active and Input.get_mouse_mode() != Input.MOUSE_MODE_CAPTURED
+	if _fb_rec_stop_btn and _fb_rec_stop_btn.visible != unlocked:
+		_fb_rec_stop_btn.visible = unlocked
 	var sec := int(elapsed)
 	var blink := fmod(elapsed, 1.0) < 0.6
-	if sec != _fb_rec_sec or blink != _fb_rec_blink:
+	if sec != _fb_rec_sec or blink != _fb_rec_blink or unlocked != _fb_rec_unlocked or finishing != _fb_rec_finishing:
 		_fb_rec_sec = sec
 		_fb_rec_blink = blink
-		_fb_rec_lbl.text = "%s REC %02d:%02d   [F9 / ESC TO STOP]" % ["●" if blink else "○", int(sec / 60.0), sec % 60]
+		_fb_rec_unlocked = unlocked
+		_fb_rec_finishing = finishing
+		if finishing and not active:
+			_fb_rec_lbl.text = "●  SAVING RECORDING..."
+			return
+		var hint := "[F9 TO STOP]"
+		if OS.has_feature("web"):
+			hint = "[F9 / ESC OR CLICK STOP]" if unlocked else "[F9 OR CLICK STOP]"
+		elif unlocked:
+			hint = "[F9 / ESC OR CLICK STOP]"
+		_fb_rec_lbl.text = "%s REC %02d:%02d  %s" % ["●" if blink else "○", int(sec / 60.0), sec % 60, hint]

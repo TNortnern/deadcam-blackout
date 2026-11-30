@@ -135,6 +135,7 @@ func build_world() -> void:
 	_build_extended_logging_yard()
 	_build_expanded_forest()
 	_build_forest_buildings()
+	_web_cull_forest_clutter()
 	_build_occluders()
 	_build_interactables()
 	_build_polish_dressing()
@@ -179,6 +180,7 @@ func build_world_web_async(hud: BodycamHUD = null) -> void:
 	_build_expanded_forest()
 	await tree.process_frame
 	_build_forest_buildings()
+	_web_cull_forest_clutter()
 	await tree.process_frame
 	_build_occluders()
 	_build_interactables()
@@ -210,6 +212,10 @@ func _optimize_lights_recursive(n: Node) -> void:
 			l.distance_fade_length = 12.0
 		if l is OmniLight3D and l.shadow_enabled:
 			# Animated zombies in omni range invalidate dual-paraboloid omni caches (+425 shadow draws/frame); keep SpotLights + flashlight shadowing!
+			l.shadow_enabled = false
+		if l is SpotLight3D and l.shadow_enabled and OS.has_feature("web") and not l.has_meta("hero_shadow"):
+			# WebGL2: each shadowed spot is one more full depth pass per frame. Only the bodycam flashlight (player
+			# scene, not built here) and one tagged hero spot per zone keep shadows; any other accent spot drops them.
 			l.shadow_enabled = false
 		if l.shadow_enabled:
 			# Static hero SpotLights only shadow Layer 1 architecture
@@ -927,6 +933,10 @@ func _setup_environment() -> void:
 
 func set_daylight_mode(enabled: bool) -> void:
 	daylight_mode = enabled
+	# Web forest clutter range follows the fog: clear daylight shows much further than the night fog
+	for gi in _web_forest_clutter:
+		if is_instance_valid(gi):
+			gi.visibility_range_end = WEB_FOREST_CLUTTER_RANGE_DAY if daylight_mode else WEB_FOREST_CLUTTER_RANGE
 	if world_env == null or world_env.environment == null:
 		return
 	var env := world_env.environment
@@ -1507,6 +1517,7 @@ func _build_grand_staircase() -> void:
 	landing_key.spot_angle = 51
 	landing_key.spot_range = 7.5
 	landing_key.shadow_enabled = true
+	landing_key.set_meta("hero_shadow", true) # the staircase zone's one shadowed spot on WebGL2
 	landing_key.light_bake_mode = Light3D.BAKE_STATIC
 	g.add_child(landing_key)
 	landing_key.look_at_from_position(g.to_global(Vector3(-6.94,6.67,-0.83)),g.to_global(Vector3(-4.7,5.26,0.73)))
@@ -2470,6 +2481,7 @@ func _build_cabin() -> void:
 	porch_pool.spot_range = 12.0
 	porch_pool.light_volumetric_fog_energy = 0.72
 	porch_pool.shadow_enabled = true
+	porch_pool.set_meta("hero_shadow", true) # the cabin zone's one shadowed spot on WebGL2
 	porch_pool.light_bake_mode = Light3D.BAKE_STATIC
 	g.add_child(porch_pool)
 	porch_pool.look_at_from_position(g.to_global(Vector3(0.55, 4.67, 4.12)), g.to_global(Vector3(0.42, 0.0, 9.7)))
@@ -6272,6 +6284,39 @@ func _build_expanded_forest() -> void:
 		fl.set_meta("base_energy", 0.55)
 		outdoor_fill_lights.append(fl)
 		g.add_child(fl)
+
+
+const WEB_FOREST_CLUTTER_RANGE := 72.0
+const WEB_FOREST_CLUTTER_RANGE_DAY := 110.0
+const WEB_FOREST_CLUTTER_MAX_EXTENT := 6.0
+var _web_forest_clutter: Array[GeometryInstance3D] = []
+
+
+## WebGL2 only: every small, non-emissive North Forest mesh without its own range (fence posts and rails, lantern
+## posts, signposts, footbridge parts, boulders, fallen logs) stops drawing past 72 m. Night fog has swallowed them
+## well before that, and the forest otherwise submits a few hundred individual draws from anywhere in the valley.
+## Buildings, the boundary palisade, roads and the creek are larger than the size cap and never touched; tree,
+## grass and stone MultiMesh chunks keep their own (already shorter) web ranges. Desktop is unchanged.
+func _web_cull_forest_clutter() -> void:
+	if not OS.has_feature("web") or forest_group == null or not is_instance_valid(forest_group):
+		return
+	_web_forest_clutter.clear()
+	for c in forest_group.find_children("*", "GeometryInstance3D", true, false):
+		var gi := c as GeometryInstance3D
+		if gi == null or gi is MultiMeshInstance3D or not gi.visible:
+			continue
+		if gi.visibility_range_end > 0.0 and gi.visibility_range_end <= WEB_FOREST_CLUTTER_RANGE:
+			continue
+		var bm := gi.material_override as BaseMaterial3D
+		if bm != null and bm.emission_enabled:
+			continue # lantern bulbs stay visible as distant wayfinding glints
+		var ext := gi.get_aabb().size * gi.global_transform.basis.get_scale()
+		if maxf(ext.x, maxf(ext.y, ext.z)) > WEB_FOREST_CLUTTER_MAX_EXTENT:
+			continue
+		gi.visibility_range_end = WEB_FOREST_CLUTTER_RANGE_DAY if daylight_mode else WEB_FOREST_CLUTTER_RANGE
+		gi.visibility_range_end_margin = 8.0
+		gi.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_DISABLED
+		_web_forest_clutter.append(gi)
 
 
 func _set_vis_range(n: Node, vis_end: float) -> void:

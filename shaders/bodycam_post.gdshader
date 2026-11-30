@@ -16,6 +16,8 @@ uniform float fixed_time : hint_range(-1.0, 10000.0) = -1.0;
 uniform float yaw_vel : hint_range(-10.0, 10.0) = 0.0;
 uniform vec2 hit_dir_screen = vec2(0.0);
 uniform float hit_ca_boost : hint_range(0.0, 0.025) = 0.0;
+// Compatibility / WebGL2 only: 1.0 = no hardware MSAA, run FXAA; 0.0 = MSAA 2X/4X already resolved, run RCAS only
+uniform float web_fxaa_enabled : hint_range(0.0, 1.0) = 0.0;
 
 float hash12(vec2 p) {
 	vec3 p3 = fract(vec3(p.xyx) * 0.1031);
@@ -78,43 +80,62 @@ void fragment() {
 		col = mix(col, (col + s1 + s2) / 3.0, sm);
 	} else {
 #if CURRENT_RENDERER == RENDERER_COMPATIBILITY
-		// Fast directional luma-edge FXAA + clamped symmetric CAS for crisp, stair-step-free WebGL2 optics
 		vec2 px = TEXTURE_PIXEL_SIZE;
-		vec3 nw = texture(TEXTURE, clamp(duv + vec2(-px.x, -px.y), vec2(0.001), vec2(0.999))).rgb;
-		vec3 ne = texture(TEXTURE, clamp(duv + vec2( px.x, -px.y), vec2(0.001), vec2(0.999))).rgb;
-		vec3 sw = texture(TEXTURE, clamp(duv + vec2(-px.x,  px.y), vec2(0.001), vec2(0.999))).rgb;
-		vec3 se = texture(TEXTURE, clamp(duv + vec2( px.x,  px.y), vec2(0.001), vec2(0.999))).rgb;
-		vec3 l_w = vec3(0.299, 0.587, 0.114);
-		float l_m  = dot(col, l_w);
-		float l_nw = dot(nw, l_w);
-		float l_ne = dot(ne, l_w);
-		float l_sw = dot(sw, l_w);
-		float l_se = dot(se, l_w);
-		float l_min = min(l_m, min(min(l_nw, l_ne), min(l_sw, l_se)));
-		float l_max = max(l_m, max(max(l_nw, l_ne), max(l_sw, l_se)));
-		float l_range = l_max - l_min;
-		if (l_range > max(0.0312, l_max * 0.125)) {
-			vec2 dir = vec2(-((l_nw + l_ne) - (l_sw + l_se)), ((l_nw + l_sw) - (l_ne + l_se)));
-			float dir_reduce = max((l_nw + l_ne + l_sw + l_se) * 0.03125, 0.0078125);
-			float rcp_min = 1.0 / (min(abs(dir.x), abs(dir.y)) + dir_reduce);
-			dir = clamp(dir * rcp_min, vec2(-4.0), vec2(4.0)) * px;
-			vec3 rgb_a = 0.5 * (
-				texture(TEXTURE, clamp(duv + dir * (1.0 / 3.0 - 0.5), vec2(0.001), vec2(0.999))).rgb +
-				texture(TEXTURE, clamp(duv + dir * (2.0 / 3.0 - 0.5), vec2(0.001), vec2(0.999))).rgb
-			);
-			vec3 rgb_b = rgb_a * 0.5 + 0.25 * (
-				texture(TEXTURE, clamp(duv + dir * -0.5, vec2(0.001), vec2(0.999))).rgb +
-				texture(TEXTURE, clamp(duv + dir *  0.5, vec2(0.001), vec2(0.999))).rgb
-			);
-			float l_b = dot(rgb_b, l_w);
-			col = (l_b < l_min || l_b > l_max) ? rgb_a : rgb_b;
+		if (web_fxaa_enabled <= 0.5) {
+			// Hardware MSAA already resolved the edges: 5-tap FidelityFX RCAS-style contrast-adaptive sharpen only.
+			// The lobe is limited so the result can never leave [min, max] of the cross, so there is no halo or ringing.
+			vec3 cn = texture(TEXTURE, clamp(duv + vec2(0.0, -px.y), vec2(0.001), vec2(0.999))).rgb;
+			vec3 cs = texture(TEXTURE, clamp(duv + vec2(0.0,  px.y), vec2(0.001), vec2(0.999))).rgb;
+			vec3 ce = texture(TEXTURE, clamp(duv + vec2( px.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
+			vec3 cw = texture(TEXTURE, clamp(duv + vec2(-px.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
+			vec3 c0 = clamp(col, vec3(0.0), vec3(1.0));
+			vec3 mn4 = min(min(cn, cs), min(ce, cw));
+			vec3 mx4 = max(max(cn, cs), max(ce, cw));
+			vec3 hit_min = min(mn4, c0) / max(4.0 * mx4, vec3(1e-4));
+			vec3 hit_max = (vec3(1.0) - max(mx4, c0)) / min(4.0 * mn4 - vec3(4.0), vec3(-1e-4));
+			vec3 lobe3 = max(-hit_min, hit_max);
+			float rcas_sharp = clamp(sharpen_strength * 2.4, 0.0, 1.0) * (1.0 - smoothstep(0.30, 0.48, r) * 0.45);
+			float lobe = max(-0.1875, min(max(lobe3.r, max(lobe3.g, lobe3.b)), 0.0)) * rcas_sharp;
+			vec3 sharp_col = (lobe * (cn + cs + ce + cw) + c0) / (4.0 * lobe + 1.0);
+			col = clamp(sharp_col, min(mn4, c0), max(mx4, c0));
 		} else {
-			float center_sharp = sharpen_strength * 0.55 * (1.0 - clamp(r * 1.35, 0.0, 0.90));
-			if (center_sharp > 0.015) {
-				vec3 avg_n = (nw + ne + sw + se) * 0.25;
-				vec3 mn_c = min(col, min(min(nw, ne), min(sw, se)));
-				vec3 mx_c = max(col, max(max(nw, ne), max(sw, se)));
-				col = clamp(col + (col - avg_n) * center_sharp, mn_c, mx_c);
+			// No MSAA (Performance / FXAA mode): fast directional luma-edge FXAA + clamped symmetric CAS
+			vec3 nw = texture(TEXTURE, clamp(duv + vec2(-px.x, -px.y), vec2(0.001), vec2(0.999))).rgb;
+			vec3 ne = texture(TEXTURE, clamp(duv + vec2( px.x, -px.y), vec2(0.001), vec2(0.999))).rgb;
+			vec3 sw = texture(TEXTURE, clamp(duv + vec2(-px.x,  px.y), vec2(0.001), vec2(0.999))).rgb;
+			vec3 se = texture(TEXTURE, clamp(duv + vec2( px.x,  px.y), vec2(0.001), vec2(0.999))).rgb;
+			vec3 l_w = vec3(0.299, 0.587, 0.114);
+			float l_m  = dot(col, l_w);
+			float l_nw = dot(nw, l_w);
+			float l_ne = dot(ne, l_w);
+			float l_sw = dot(sw, l_w);
+			float l_se = dot(se, l_w);
+			float l_min = min(l_m, min(min(l_nw, l_ne), min(l_sw, l_se)));
+			float l_max = max(l_m, max(max(l_nw, l_ne), max(l_sw, l_se)));
+			float l_range = l_max - l_min;
+			if (l_range > max(0.0312, l_max * 0.125)) {
+				vec2 dir = vec2(-((l_nw + l_ne) - (l_sw + l_se)), ((l_nw + l_sw) - (l_ne + l_se)));
+				float dir_reduce = max((l_nw + l_ne + l_sw + l_se) * 0.03125, 0.0078125);
+				float rcp_min = 1.0 / (min(abs(dir.x), abs(dir.y)) + dir_reduce);
+				dir = clamp(dir * rcp_min, vec2(-4.0), vec2(4.0)) * px;
+				vec3 rgb_a = 0.5 * (
+					texture(TEXTURE, clamp(duv + dir * (1.0 / 3.0 - 0.5), vec2(0.001), vec2(0.999))).rgb +
+					texture(TEXTURE, clamp(duv + dir * (2.0 / 3.0 - 0.5), vec2(0.001), vec2(0.999))).rgb
+				);
+				vec3 rgb_b = rgb_a * 0.5 + 0.25 * (
+					texture(TEXTURE, clamp(duv + dir * -0.5, vec2(0.001), vec2(0.999))).rgb +
+					texture(TEXTURE, clamp(duv + dir *  0.5, vec2(0.001), vec2(0.999))).rgb
+				);
+				float l_b = dot(rgb_b, l_w);
+				col = (l_b < l_min || l_b > l_max) ? rgb_a : rgb_b;
+			} else {
+				float center_sharp = sharpen_strength * 0.55 * (1.0 - clamp(r * 1.35, 0.0, 0.90));
+				if (center_sharp > 0.015) {
+					vec3 avg_n = (nw + ne + sw + se) * 0.25;
+					vec3 mn_c = min(col, min(min(nw, ne), min(sw, se)));
+					vec3 mx_c = max(col, max(max(nw, ne), max(sw, se)));
+					col = clamp(col + (col - avg_n) * center_sharp, mn_c, mx_c);
+				}
 			}
 		}
 #else
