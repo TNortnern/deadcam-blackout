@@ -11740,6 +11740,7 @@ func _spawn_hazard_pool(kind: String, pos: Vector3, dur: float, radius: float, f
 	var fire_nodes: Array[MeshInstance3D] = []
 	var fire_base_hs: Array[float] = []
 	var fire_seat_ys: Array[float] = []
+	var fire_base_ints: Array[float] = []
 	var smoke_entries: Array[Dictionary] = []
 	var char_mat: ShaderMaterial = null
 	var ground_mat: ShaderMaterial = null
@@ -11784,8 +11785,8 @@ func _spawn_hazard_pool(kind: String, pos: Vector3, dur: float, radius: float, f
 			ground_mat.set_shader_parameter("has_fire_tex", 0.0)
 			ground_mat.set_shader_parameter("phase_seed", randf_range(0.0, 40.0))
 			ground_mat.set_shader_parameter("flame_speed", randf_range(2.2, 3.0))
-			ground_mat.set_shader_parameter("intensity", 0.58)
-			ground_mat.set_shader_parameter("base_blue", 0.22)
+			ground_mat.set_shader_parameter("intensity", 0.95)
+			ground_mat.set_shader_parameter("base_blue", 0.0)
 			ground_mat.set_shader_parameter("smoke_mix", 0.0)
 			ground_mat.set_shader_parameter("fade_alpha", 1.0)
 			ground_mat.set_shader_parameter("fuel_coverage", 0.18)
@@ -11799,44 +11800,56 @@ func _spawn_hazard_pool(kind: String, pos: Vector3, dur: float, radius: float, f
 			gmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 			root_n.add_child(gmi)
 
-		# Smooth procedural flame tongues rising off the burning fuel: tall dense core, shorter licking rim tongues
+		# Dense brush-fire mass rising off the burning fuel. Every quad is a packed row of licking tongues, layered as a
+		# tall roaring core, a mid ring and low wide ground licks at the rim, so from any angle it reads as one blaze.
 		if _fire_shader != null:
 			var r_sc := clampf(radius / 3.0, 0.58, 1.32)
-			var plume_cnt := (4 if is_web else 7) if from_flamer else (6 if is_web else 11)
-			var core_cnt := 2 if from_flamer else 4
+			var core_cnt := 3 if from_flamer else 5
+			var mid_cnt := 2 if from_flamer else 7
+			var lick_cnt := 2 if from_flamer else 8
 			if satellite:
-				plume_cnt = 3 if is_web else 7
 				core_cnt = 2
-			elif not from_flamer:
-				# A full Molotov spread (5.4 m) needs proportionally more tongues to read as one blaze
-				plume_cnt = int(round(float(plume_cnt) * clampf(radius / 3.6, 1.0, 1.45) * (1.0 if is_web else 1.4)))
+				mid_cnt = 3
+				lick_cnt = 3
+			if is_web:
+				# WebGL2: fewer, wider layers keep the overdraw bounded at 60 FPS while the mass still reads as solid
+				core_cnt = maxi(2, core_cnt - 2)
+				mid_cnt = maxi(1, int(ceil(float(mid_cnt) * 0.5)))
+				lick_cnt = maxi(1, int(ceil(float(lick_cnt) * 0.4)))
+			var plume_cnt := core_cnt + mid_cnt + lick_cnt
+			var snow_seat := _is_snow_floor(root_n.position)
+			var web_w := 1.18 if is_web else 1.0
 			for fi in range(plume_cnt):
 				var sm := ShaderMaterial.new()
 				sm.shader = _fire_shader
-				var is_core := fi < core_cnt
+				var layer := 0 if fi < core_cnt else (1 if fi < core_cnt + mid_cnt else 2)
 				# Procedural fluid flame (no flipbook): mirrored alternately so neighbours never repeat
 				sm.set_shader_parameter("has_fire_tex", 0.0)
 				sm.set_shader_parameter("flip_x", -1.0 if (fi % 2) == 1 else 1.0)
-				sm.set_shader_parameter("base_blue", randf_range(0.35, 0.55))
-				sm.set_shader_parameter("flame_speed", randf_range(2.3, 3.6))
+				sm.set_shader_parameter("base_blue", randf_range(0.30, 0.50))
+				sm.set_shader_parameter("flame_speed", randf_range(2.6, 3.6) if layer < 2 else randf_range(3.2, 4.4))
 				sm.set_shader_parameter("phase_seed", randf_range(0.0, 40.0))
-				sm.set_shader_parameter("intensity", randf_range(1.00, 1.18) if is_core else randf_range(0.82, 1.00))
-				sm.set_shader_parameter("smoke_mix", randf_range(0.40, 0.58) if is_core else randf_range(0.58, 0.82))
+				var f_int: float = [randf_range(1.00, 1.15), randf_range(0.90, 1.05), randf_range(0.82, 0.96)][layer]
+				sm.set_shader_parameter("intensity", f_int)
+				sm.set_shader_parameter("smoke_mix", [randf_range(0.55, 0.75), randf_range(0.40, 0.60), 0.15][layer])
+				sm.set_shader_parameter("low_lick", 1.0 if layer == 2 else 0.0)
 				sm.set_shader_parameter("fade_alpha", 1.0)
 				sm.set_shader_parameter("billboard_y", 1.0)
 				sm.set_shader_parameter("jet_mode", 0.0)
 				sm.set_shader_parameter("blue_core", 0.0)
-				# Layered body: tall dense inner core + shorter licking outer rim tongues
-				var pw := (randf_range(0.82, 1.12) if is_core else randf_range(0.46, 0.82)) * r_sc
-				var ph := (randf_range(1.15, 1.75) if is_core else randf_range(0.50, 1.15)) * r_sc
+				var pw: float = [randf_range(1.05, 1.40), randf_range(0.85, 1.15), randf_range(0.60, 0.90)][layer] * r_sc * web_w
+				var ph: float = [randf_range(1.25, 1.75), randf_range(0.80, 1.20), randf_range(0.42, 0.68)][layer] * r_sc
 				var qm := QuadMesh.new()
 				qm.size = Vector2(pw, ph)
 				qm.material = sm
 				var fmi := MeshInstance3D.new()
 				fmi.mesh = qm
 				var ang := float(fi) * 2.39996 + randf_range(-0.30, 0.30)
-				var rim_max := 0.66 if (radius > 4.0 and not from_flamer) else 0.50
-				var dist := (randf_range(0.0, 0.18) if is_core else randf_range(0.20, rim_max)) * radius
+				var rim_max := 0.62 if (radius > 4.0 and not from_flamer) else 0.50
+				var dist: float = [randf_range(0.0, 0.14), randf_range(0.10, 0.30), randf_range(0.28, rim_max)][layer] * radius
+				# Flames the fuel bed has not reached yet would float on bare floor: keep everything inside its outline
+				dist = minf(dist, radius * 0.86 * 0.80 - pw * 0.30)
+				dist = maxf(dist, 0.0)
 				if clip_walls and clear_rays.size() == 8:
 					# Pull the tongue in so its quad never crosses the nearest wall in that direction
 					var ai := int(round(fposmod(ang, TAU) / TAU * 8.0)) % 8
@@ -11846,6 +11859,10 @@ func _spawn_hazard_pool(kind: String, pos: Vector3, dur: float, radius: float, f
 				# Seat each tongue on the real surface (snow drifts and ruts) so none floats or sinks out of sight
 				var seat_y := _floor_fx_local_y(root_n.position, seat_off)
 				fmi.position = seat_off + Vector3(0.0, ph * 0.49 + seat_y, 0.0)
+				if snow_seat:
+					# The shader re-seats the root on the GPU-rendered snow (the CPU height above is only approximate)
+					sm.set_shader_parameter("seat_conform", 1.0)
+					sm.set_shader_parameter("quad_half_h", ph * 0.5)
 				fire_seat_ys.append(seat_y)
 				fmi.layers = 1
 				fmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
@@ -11853,6 +11870,7 @@ func _spawn_hazard_pool(kind: String, pos: Vector3, dur: float, radius: float, f
 				fire_mats.append(sm)
 				fire_nodes.append(fmi)
 				fire_base_hs.append(ph)
+				fire_base_ints.append(f_int)
 
 		# Rising dark oily soot smoke wisps curling above the gasoline fire
 		if _smoke_wisp_tex != null:
@@ -11955,6 +11973,7 @@ func _spawn_hazard_pool(kind: String, pos: Vector3, dur: float, radius: float, f
 		"fire_nodes": fire_nodes,
 		"fire_base_hs": fire_base_hs,
 		"fire_seat_ys": fire_seat_ys,
+		"fire_base_ints": fire_base_ints,
 		"smoke": smoke_entries,
 		"char_mat": char_mat,
 		"ground_mat": ground_mat,
@@ -12007,11 +12026,14 @@ func _update_hazards(delta: float) -> void:
 		if kind == "fire":
 			var rise_in := clampf(age_f / 0.18, 0.15, 1.0)
 			var h_sc := rise_in * lerpf(0.32, 1.0, fade)
+			var fints: Array = h.get("fire_base_ints", [])
 			for fi in range(fmats.size()):
 				var sm := fmats[fi] as ShaderMaterial
 				if sm:
 					sm.set_shader_parameter("fade_alpha", fade)
-					sm.set_shader_parameter("intensity", lerpf(0.60, 1.04, fade))
+					# Each layer keeps its own heat (core hottest, rim licks cooler) while the blaze dies back
+					var b_int := float(fints[fi]) if fi < fints.size() else 1.0
+					sm.set_shader_parameter("intensity", b_int * lerpf(0.60, 1.0, fade))
 			for fi in range(fnodes.size()):
 				var fn := fnodes[fi] as MeshInstance3D
 				if is_instance_valid(fn):
@@ -12034,11 +12056,12 @@ func _update_hazards(delta: float) -> void:
 			if float(h["ember_t"]) <= 0.0 and fade > 0.2:
 				var web_e := OS.has_feature("web")
 				var sat_k := 2.0 if bool(h.get("satellite", false)) else 1.0
-				h["ember_t"] = (randf_range(0.20, 0.34) if web_e else randf_range(0.07, 0.15)) * sat_k
-				var er := float(h["radius"]) * 0.42
-				var ep: Vector3 = (h["pos"] as Vector3) + Vector3(randf_range(-er, er), randf_range(0.20, 0.75), randf_range(-er, er))
-				var ev := Vector3(randf_range(-0.45, 0.45), randf_range(0.9, 2.1), randf_range(-0.45, 0.45))
-				_spawn_flame_ember(ep, ev, randf_range(0.9, 1.7))
+				h["ember_t"] = (randf_range(0.16, 0.28) if web_e else randf_range(0.04, 0.09)) * sat_k
+				# Sparks race up out of the flame tips on the thermal column (faster near the hot core)
+				var er := float(h["radius"]) * 0.30
+				var ep: Vector3 = (h["pos"] as Vector3) + Vector3(randf_range(-er, er), randf_range(0.55, 1.45), randf_range(-er, er))
+				var ev := Vector3(randf_range(-0.55, 0.55), randf_range(2.0, 3.8), randf_range(-0.55, 0.55))
+				_spawn_flame_ember(ep, ev, randf_range(0.7, 1.4))
 			var sm_arr: Array = h.get("smoke", [])
 			for se: Dictionary in sm_arr:
 				var snode := se.get("node") as MeshInstance3D
