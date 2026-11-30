@@ -1720,6 +1720,7 @@ var opt_fov: float = 94.0
 var opt_volume: int = 100
 var opt_crosshair: bool = true
 var opt_ads_reticle: bool = false
+var opt_hud_immersive: bool = false
 var opt_invert_y: bool = false
 var opt_bodycam: int = 100
 var opt_grain: int = 2
@@ -1822,6 +1823,7 @@ func _load_settings() -> void:
 	opt_volume = clampi(int(cf.get_value("game", "volume", opt_volume)), 0, 100)
 	opt_crosshair = bool(cf.get_value("game", "crosshair", opt_crosshair))
 	opt_ads_reticle = bool(cf.get_value("game", "ads_reticle", opt_ads_reticle))
+	opt_hud_immersive = bool(cf.get_value("game", "hud_immersive", opt_hud_immersive))
 	opt_invert_y = bool(cf.get_value("game", "invert_y", opt_invert_y))
 	opt_bodycam = clampi(int(cf.get_value("game", "bodycam", opt_bodycam)), 0, 100)
 	opt_grain = clampi(int(cf.get_value("game", "grain", opt_grain)), 0, 2)
@@ -1840,6 +1842,7 @@ func _save_settings() -> void:
 	cf.set_value("game", "volume", opt_volume)
 	cf.set_value("game", "crosshair", opt_crosshair)
 	cf.set_value("game", "ads_reticle", opt_ads_reticle)
+	cf.set_value("game", "hud_immersive", opt_hud_immersive)
 	cf.set_value("game", "invert_y", opt_invert_y)
 	cf.set_value("game", "bodycam", opt_bodycam)
 	cf.set_value("game", "grain", opt_grain)
@@ -1865,6 +1868,7 @@ func _apply_options() -> void:
 	if hud:
 		hud.show_crosshair = opt_crosshair
 		hud.show_ads_reticle = opt_ads_reticle
+		hud.immersive_hud = opt_hud_immersive
 		if hud.post_mat and not deterministic_mode:
 			hud.post_mat.set_shader_parameter("grain_strength", float(GRAIN_VALS[opt_grain]))
 			hud.post_mat.set_shader_parameter("ca_strength", 0.0068 * float(opt_bodycam) / 100.0)
@@ -1875,6 +1879,7 @@ func _apply_options() -> void:
 			"volume": ("%d%%" % opt_volume) if opt_volume > 0 else "MUTED",
 			"crosshair": "ON" if opt_crosshair else "OFF",
 			"ads_reticle": "ON" if opt_ads_reticle else "OFF",
+			"hud_mode": "IMMERSIVE" if opt_hud_immersive else "STANDARD",
 			"invert_y": "ON" if opt_invert_y else "OFF",
 			"bodycam": ("%d%%" % opt_bodycam) if opt_bodycam > 0 else "OFF",
 			"grain": GRAIN_NAMES[opt_grain],
@@ -1889,6 +1894,7 @@ func _on_option_action(key: String, dir: int) -> void:
 		"volume": opt_volume = clampi(opt_volume + 10 * dir, 0, 100)
 		"crosshair": opt_crosshair = not opt_crosshair
 		"ads_reticle": opt_ads_reticle = not opt_ads_reticle
+		"hud_mode": opt_hud_immersive = not opt_hud_immersive
 		"invert_y": opt_invert_y = not opt_invert_y
 		"bodycam": opt_bodycam = clampi(opt_bodycam + 20 * dir, 0, 100)
 		"grain": opt_grain = posmod(opt_grain + dir, GRAIN_NAMES.size())

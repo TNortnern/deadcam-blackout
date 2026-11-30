@@ -16,6 +16,8 @@ uniform float fixed_time : hint_range(-1.0, 10000.0) = -1.0;
 uniform float yaw_vel : hint_range(-10.0, 10.0) = 0.0;
 uniform vec2 hit_dir_screen = vec2(0.0);
 uniform float hit_ca_boost : hint_range(0.0, 0.025) = 0.0;
+// Dynamic bodycam CMOS auto-exposure / highlight bloom kick (muzzle flash, explosions, rapid iris shifts)
+uniform float exposure_kick : hint_range(-0.35, 0.55) = 0.0;
 // Compatibility / WebGL2 only: 1.0 = no hardware MSAA, run FXAA; 0.0 = MSAA 2X/4X already resolved, run RCAS only
 uniform float web_fxaa_enabled : hint_range(0.0, 1.0) = 0.0;
 
@@ -151,17 +153,28 @@ void fragment() {
 #endif
 	}
 
-	// Lightweight sensor grain (highlight/shadow scaled) + optical vignette
-	// Tonemapping, AgX curve & shadow split-tone are handled natively in HDR linear space before post!
+	// Dynamic CMOS auto-exposure pulse (muzzle flash / fire flare highlight boost + fast iris recovery)
+	if (abs(exposure_kick) > 0.001) {
+		col *= (1.0 + exposure_kick);
+	}
+
+	// Authentic bodycam glass halation & soft highlight compression (warm red-amber scatter around bright flames/muzzles)
 	float luma = dot(col, vec3(0.299, 0.587, 0.114));
+	float hal = smoothstep(0.76, 1.32, luma);
+	col += vec3(0.11, 0.036, 0.012) * hal * (1.0 - r * 0.45);
+	// Subtle filmic highlight shoulder so intense flashes/fire never hard-clip to flat plastic white
+	col = col / (1.0 + max(col - vec3(0.92), vec3(0.0)) * 0.28);
+
+	// Lightweight CMOS sensor grain (luma + subtle shadow chroma noise, realistic AXON dark-room sensor texture)
 #if CURRENT_RENDERER == RENDERER_COMPATIBILITY
 	vec2 grain_coord = floor(FRAGCOORD.xy);
 #else
 	vec2 grain_coord = floor(uv * vec2(1600.0, 900.0));
 #endif
 	float g_n = hash12(grain_coord + vec2(fract(t * 17.3) * 512.0, fract(t * 29.1) * 512.0)) - 0.5;
-	float shadow_boost = mix(1.55, 0.22, clamp(luma * 2.4, 0.0, 1.0));
-	col += vec3(g_n) * grain_strength * shadow_boost;
+	float g_c = hash12(grain_coord * 0.5 + vec2(fract(t * 13.7) * 384.0, fract(t * 31.9) * 384.0)) - 0.5;
+	float shadow_boost = mix(1.65, 0.20, clamp(luma * 2.4, 0.0, 1.0));
+	col += (vec3(g_n) + vec3(g_c * 0.16, -g_c * 0.08, g_c * 0.20) * smoothstep(0.22, 0.0, luma)) * grain_strength * shadow_boost;
 
 	vec2 vpos = (uv * 2.0 - 1.0) * vec2(0.92, 0.86);
 	float corner_dist = length(vpos + vec2(0.03, -0.02));

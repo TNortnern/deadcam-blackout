@@ -453,10 +453,14 @@ func update_zone_culling(cam_or_pos) -> void:
 	var show_side_trees := show_outdoor
 	if world_env and world_env.environment and not debug_lock_env and not is_compat:
 		var env := world_env.environment
-		var ssao_on := user_ssao_enabled and ((z > -28.0) if quality_preset >= 2 else (z > -10.5))
+		# Keep photoreal SSAO contact shadows active across the ENTIRE playable world (Lobby, Courtyard, Forest & Deadline Mall!)
+		var ssao_on := user_ssao_enabled
 		var ssr_on := user_ssr_enabled and (in_mall or ((z > -27.5) and (quality_preset >= 2 or z > -9.0)))
+		var ssil_on := user_ssao_enabled and quality_preset >= 1
 		if env.ssao_enabled != ssao_on:
 			env.ssao_enabled = ssao_on
+		if env.ssil_enabled != ssil_on:
+			env.ssil_enabled = ssil_on
 		if env.ssr_enabled != ssr_on:
 			env.ssr_enabled = ssr_on
 		var want_ssr_steps := 12 if quality_preset <= 1 else 24
@@ -464,16 +468,11 @@ func update_zone_culling(cam_or_pos) -> void:
 			env.ssr_max_steps = want_ssr_steps
 		if env.volumetric_fog_enabled != user_vol_fog_enabled:
 			env.volumetric_fog_enabled = user_vol_fog_enabled
-		if quality_preset >= 2:
-			var ssao_t := smoothstep(-24.0, -28.0, z)
-			if ssao_on and absf(ssao_t - _last_ssao_t) > 0.01:
-				_last_ssao_t = ssao_t
-				env.ssao_intensity = lerpf(2.05, 1.05, ssao_t)
-		else:
-			var ssao_t := smoothstep(-8.0, -10.5, z)
-			if ssao_on and absf(ssao_t - _last_ssao_t) > 0.01:
-				_last_ssao_t = ssao_t
-				env.ssao_intensity = lerpf(2.05, 0.0, ssao_t)
+		# Rich indoor contact shadows (2.05 Lobby, 1.85 Mall) blending smoothly to grounded outdoor contact AO (1.42)
+		var target_ssao := 2.05 if z > -14.0 else (1.85 if in_mall else 1.42)
+		if ssao_on and absf(target_ssao - _last_ssao_t) > 0.02:
+			_last_ssao_t = target_ssao
+			env.ssao_intensity = target_ssao
 	if not is_compat:
 		var base_gi_on := user_voxel_gi_enabled
 		for gi in voxel_gis:
@@ -930,12 +929,12 @@ func _setup_environment() -> void:
 	env.reflected_light_source = Environment.REFLECTION_SOURCE_SKY
 
 	env.tonemap_mode = Environment.TONE_MAPPER_AGX
-	env.tonemap_exposure = 1.24 if is_compat else 1.06
+	env.tonemap_exposure = 1.24 if is_compat else 1.08
 	env.tonemap_agx_white = 10.5
-	env.tonemap_agx_contrast = 1.28
+	env.tonemap_agx_contrast = 1.30
 	env.adjustment_enabled = true
-	env.adjustment_contrast = 1.08
-	env.adjustment_saturation = 0.94
+	env.adjustment_contrast = 1.11
+	env.adjustment_saturation = 0.90
 	env.adjustment_brightness = 1.0
 	env.sdfgi_enabled = false
 
@@ -945,14 +944,15 @@ func _setup_environment() -> void:
 		env.fog_density = 0.015
 	else:
 		env.ssao_enabled = true
-		env.ssao_radius = 0.65
+		env.ssao_radius = 0.72
 		env.ssao_intensity = 2.05
 		env.ssao_power = 1.65
 		env.ssao_horizon = 0.06
-		env.ssao_light_affect = 0.42
-		env.ssil_enabled = false
-		env.ssil_radius = 2.5
-		env.ssil_intensity = 0.88
+		env.ssao_light_affect = 0.48
+		# Real-time Screen-Space Indirect Lighting on Desktop Forward+ High/Ultra: fire, flashlight & neon signs bounce!
+		env.ssil_enabled = quality_preset >= 1
+		env.ssil_radius = 2.4
+		env.ssil_intensity = 0.72
 		env.ssil_sharpness = 0.88
 		env.ssil_normal_rejection = 0.90
 		env.ssr_enabled = true
@@ -1014,37 +1014,38 @@ func set_daylight_mode(enabled: bool) -> void:
 	var sky_mat := env.sky.sky_material as ProceduralSkyMaterial if (env.sky != null) else null
 	var is_compat := _is_compat_renderer()
 	if daylight_mode:
+		# Raw overcast winter bodycam daylight (cool desaturated slate sky + crisp low-angle winter sun, zero toy CG blue)
 		if sky_mat:
-			sky_mat.sky_top_color = Color(0.18, 0.34, 0.58)
-			sky_mat.sky_horizon_color = Color(0.68, 0.76, 0.86)
-			sky_mat.ground_bottom_color = Color(0.28, 0.32, 0.38)
-			sky_mat.ground_horizon_color = Color(0.56, 0.62, 0.70)
-			sky_mat.sky_curve = 0.16
-			sky_mat.energy_multiplier = 1.15
-			sky_mat.sun_angle_max = 18.0
-		env.background_energy_multiplier = 1.05
+			sky_mat.sky_top_color = Color(0.24, 0.30, 0.38)
+			sky_mat.sky_horizon_color = Color(0.62, 0.66, 0.72)
+			sky_mat.ground_bottom_color = Color(0.24, 0.27, 0.31)
+			sky_mat.ground_horizon_color = Color(0.50, 0.54, 0.60)
+			sky_mat.sky_curve = 0.18
+			sky_mat.energy_multiplier = 1.02
+			sky_mat.sun_angle_max = 14.0
+		env.background_energy_multiplier = 0.95
 		env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
-		env.ambient_light_sky_contribution = 0.78
-		env.ambient_light_energy = 0.78
-		env.tonemap_exposure = 0.80 if not is_compat else 0.94
+		env.ambient_light_sky_contribution = 0.72
+		env.ambient_light_energy = 0.68
+		env.tonemap_exposure = 0.78 if not is_compat else 0.92
 		if is_compat:
 			env.fog_enabled = true
-			env.fog_light_color = Color(0.68, 0.75, 0.84)
-			env.fog_density = 0.005
+			env.fog_light_color = Color(0.60, 0.64, 0.70)
+			env.fog_density = 0.0062
 		else:
-			env.volumetric_fog_density = 0.0032
-			env.volumetric_fog_albedo = Color(0.76, 0.82, 0.90)
+			env.volumetric_fog_density = 0.0044
+			env.volumetric_fog_albedo = Color(0.68, 0.72, 0.78)
 			env.volumetric_fog_length = 68.0
 		if moon_light:
 			moon_light.visible = true
-			moon_light.light_color = Color(1.0, 0.94, 0.84)
-			moon_light.light_energy = 2.45
-			moon_light.light_volumetric_fog_energy = 0.35
+			moon_light.light_color = Color(1.0, 0.95, 0.88)
+			moon_light.light_energy = 2.60
+			moon_light.light_volumetric_fog_energy = 0.42
 			moon_light.shadow_enabled = not is_compat
-			moon_light.shadow_blur = 1.4
+			moon_light.shadow_blur = 1.35
 			moon_light.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_4_SPLITS
 			moon_light.directional_shadow_max_distance = 75.0
-			moon_light.rotation_degrees = Vector3(-34.0, 128.0, 0.0)
+			moon_light.rotation_degrees = Vector3(-28.0, 128.0, 0.0)
 	else:
 		if sky_mat:
 			sky_mat.sky_top_color = Color(0.002, 0.004, 0.008)

@@ -32,6 +32,10 @@ uniform float billboard_y : hint_range(0.0, 1.0) = 1.0;
 uniform float jet_mode : hint_range(0.0, 1.0) = 0.0; // 0 = rising fire plume, 1 = spherical/expanding napalm fireball
 // Rising flames: 0 = tall wall of tongues, 1 = low wide ground-licking flames hugging the fuel
 uniform float low_lick : hint_range(0.0, 1.0) = 0.0;
+// World-anchored 3D crossed-volume fire planes: fade gracefully at grazing angles so strafing has true 3D parallax
+uniform float view_fade : hint_range(0.0, 1.0) = 0.0;
+// Dedicated billowing fire-underlit smoke plume rising above burning pools
+uniform float smoke_plume_mode : hint_range(0.0, 1.0) = 0.0;
 
 // Ground-hugging burning fuel bed (Molotov / napalm pools)
 uniform float ground_fire_mode : hint_range(0.0, 1.0) = 0.0;
@@ -230,6 +234,11 @@ void vertex() {
 			);
 			MODELVIEW_MATRIX = VIEW_MATRIX * bb;
 		}
+	} else if (seat_conform > 0.5) {
+		// World-anchored crossed 3D flame plane on the snowfield: re-seat root cleanly on GPU snow height
+		vec3 wp = MODEL_MATRIX[3].xyz;
+		float root_y = wp.y - length(MODEL_MATRIX[1].xyz) * quad_half_h;
+		VERTEX.y += clamp(snow_height_fast(wp.xz) - 0.02 - root_y, -0.7, 0.7) / max(length(MODEL_MATRIX[1].xyz), 0.001);
 	}
 }
 
@@ -485,10 +494,34 @@ vec4 napalm_sheet(vec2 uv, float t) {
 	return vec4(mix(soot_col, fire_col, clamp(fw, 0.0, 1.0)), a);
 }
 
+// Volumetric rolling smoke plume rising above burning pools: thick oily dark soot on top, fire-underlit orange on bottom!
+vec4 smoke_plume(vec2 uv, float t) {
+	vec2 p_raw = (uv - 0.5) * 2.0;
+	float rad = length(p_raw);
+	float sd = phase_seed;
+	vec2 warp = vec2(
+		fire_fbm2(p_raw * 1.9 + vec2(sd, -t * 0.42)),
+		fire_fbm2(p_raw * 1.9 + vec2(4.7 + sd, t * 0.36))
+	) - 0.5;
+	float n = fire_contrast(fire_fbm(p_raw * 2.4 + vec2(warp.y, -warp.x) * 1.8 - vec2(0.0, t * 0.65)), 2.2);
+	float rad_w = rad + (n - 0.5) * 0.42;
+	float env = 1.0 - smoothstep(0.28, 0.96, rad_w);
+	float a = smoothstep(0.10, 0.62, env * (0.48 + n * 0.85)) * smoke_mix * (1.0 - smoothstep(0.86, 1.0, rad));
+	// Warm firelight scattering on the underside of the rolling smoke cloud facing the flames below
+	float h_inv = clamp(uv.y, 0.0, 1.0); // 1 near bottom of quad (closest to fire), 0 near top
+	float underlit = smoothstep(0.32, 0.95, h_inv) * (0.45 + 0.55 * n) * clamp(intensity, 0.0, 1.5);
+	vec3 dark_soot = mix(vec3(0.022, 0.020, 0.020), vec3(0.055, 0.048, 0.045), n);
+	vec3 lit_soot = vec3(0.42, 0.115, 0.018);
+	vec3 col = mix(dark_soot, lit_soot, clamp(underlit * 0.78, 0.0, 0.88));
+	return vec4(col, a);
+}
+
 void fragment() {
 	float t = TIME * flame_speed * 0.5 + phase_seed * 17.3;
 	vec4 res;
-	if (ground_fire_mode > 0.5) {
+	if (smoke_plume_mode > 0.5) {
+		res = smoke_plume(UV, t);
+	} else if (ground_fire_mode > 0.5) {
 		res = fuel_sheet(UV, t);
 	} else if (jet_mode > 0.5) {
 		res = (has_fire_tex > 0.5) ? napalm_sheet(UV, t) : napalm_ball(UV, t);
@@ -496,6 +529,11 @@ void fragment() {
 		res = flame_tongue(UV, t);
 	}
 	float alpha = res.a * fade_alpha;
+	if (view_fade > 0.5) {
+		// Smooth grazing-angle fade on world-anchored 3D crossed fire planes (eliminates edge slicing when orbiting!)
+		float ndv = abs(dot(normalize(NORMAL), normalize(VIEW)));
+		alpha *= smoothstep(0.14, 0.52, ndv);
+	}
 	if (alpha < 0.012) {
 		discard;
 	}

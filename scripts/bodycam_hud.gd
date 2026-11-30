@@ -207,6 +207,7 @@ var toast_timer: float = 0.0
 var hud_visible_minimal: bool = true
 var show_crosshair: bool = true
 var show_ads_reticle: bool = false
+var immersive_hud: bool = false
 var _clean_capture: bool = false
 
 # --- Snapshot of game state the canvases draw from ---
@@ -1055,7 +1056,7 @@ func _build_settings_overlay() -> void:
 	for spec in [
 		["sens", "MOUSE SENSITIVITY"], ["ads_sens", "AIM-DOWN-SIGHTS SENSITIVITY"], ["fov", "FIELD OF VIEW"],
 		["volume", "MASTER VOLUME"], ["crosshair", "HIP-FIRE CROSSHAIR"], ["ads_reticle", "ADS AIMING DOT"],
-		["invert_y", "INVERT VERTICAL LOOK"], ["bodycam", "BODYCAM LENS DISTORTION"], ["grain", "SENSOR GRAIN"],
+		["hud_mode", "HUD STYLE"], ["invert_y", "INVERT VERTICAL LOOK"], ["bodycam", "BODYCAM LENS DISTORTION"], ["grain", "SENSOR GRAIN"],
 	]:
 		game_tab.add_child(_option_row(str(spec[0]), str(spec[1])))
 	body.add_child(game_tab)
@@ -1693,6 +1694,7 @@ func set_capture_mode(clean: bool) -> void:
 	post_mat.set_shader_parameter("glitch_amount", 0.0)
 	post_mat.set_shader_parameter("yaw_vel", 0.0)
 	post_mat.set_shader_parameter("hit_ca_boost", 0.0)
+	post_mat.set_shader_parameter("exposure_kick", 0.0)
 
 
 ## good = true draws a green confirmation toast (ticket saved / sent) instead of the amber info style
@@ -1771,6 +1773,7 @@ func update_hud(delta: float, player: PlayerBodycam, wave: int, points: int, zom
 	post_mat.set_shader_parameter("yaw_vel", player.yaw_vel)
 	post_mat.set_shader_parameter("hit_ca_boost", player.hit_ca_boost)
 	post_mat.set_shader_parameter("hit_dir_screen", player.hit_dir_screen)
+	post_mat.set_shader_parameter("exposure_kick", 0.0 if (is_paused_now or _clean_capture) else player.exposure_kick)
 	var sa: float = player.sniper_scope_alpha if not player.dead else 0.0
 	if scope_overlay:
 		var ir: float = player.sniper_iris_scale if not player.dead else 1.0
@@ -1778,8 +1781,13 @@ func update_hud(delta: float, player: PlayerBodycam, wave: int, points: int, zom
 		post_mat.set_shader_parameter("fisheye_strength", lerpf(float(ctx.get("fisheye", 0.212)), 0.035, sa))
 
 	var in_run := not _clean_capture and not title_panel.visible and not defeat_panel.visible and not (loading_overlay and loading_overlay.visible) and not (victory_panel and victory_panel.visible)
-	if _panels.visible != in_run:
-		_set_gameplay_layers_visible(in_run)
+	var want_panels := in_run and not immersive_hud
+	if _panels.visible != want_panels:
+		_panels.visible = want_panels
+	if _reticle.visible != in_run:
+		_reticle.visible = in_run
+	if _banners.visible != in_run:
+		_banners.visible = in_run
 	if not in_run:
 		return
 
@@ -2217,7 +2225,7 @@ func _draw_reticle(ci: CanvasItem) -> void:
 	var t_now := Time.get_ticks_msec() * 0.001
 
 	# ---- Crosshair ----
-	if show_crosshair and _scope < 0.05:
+	if show_crosshair and not immersive_hud and _scope < 0.05:
 		var alpha := (1.0 - _ads) * lerpf(1.0, 0.35, _sprint) * (0.45 if _reloading else 0.8)
 		if alpha > 0.02:
 			var sh := Color(0.0, 0.0, 0.0, alpha * 0.6)

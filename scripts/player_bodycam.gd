@@ -994,6 +994,9 @@ var recoil_vel: Vector2 = Vector2.ZERO
 var recoil_z: float = 0.0
 var recoil_roll: float = 0.0
 var recoil_fov: float = 0.0
+var exposure_kick: float = 0.0
+var _harness_roll: float = 0.0
+var _harness_pitch: float = 0.0
 var hit_roll_kick: float = 0.0
 var hit_pitch_kick: float = 0.0
 var trauma: float = 0.0
@@ -3137,7 +3140,14 @@ func _update_flashlight_and_iris(delta: float) -> void:
 		cam_attrs.exposure_multiplier = lerpf(cam_attrs.exposure_multiplier, exp_tgt, 1.0 - exp(-delta * 6.5))
 	if flashlight.position.distance_squared_to(Vector3(0.09, -0.07, -0.44)) > 1e-6:
 		flashlight.position = Vector3(0.09, -0.07, -0.44)
-	var frot := Vector3(lerpf(-0.10, 0.04, _ads_blend), lerpf(0.0, -0.025, _ads_blend), 0.0)
+	# Authentic weapon-mounted tactical flashlight coupling: beam physically swings & jolts with muzzle sway, recoil & reloads!
+	var beam_jolt_x := 0.0
+	var beam_jolt_y := 0.0
+	if not deterministic_camera:
+		var hip_w := lerpf(1.0, 0.25, _ads_blend)
+		beam_jolt_x = recoil_vel.y * 0.68 + reload_rot_off.x * 0.28 - _sprint_blend * 0.14 - sway_offset.y * 1.15 * hip_w
+		beam_jolt_y = -sway_offset.x * 1.45 * hip_w + reload_rot_off.y * 0.24 + _sprint_blend * 0.12
+	var frot := Vector3(lerpf(-0.10, 0.04, _ads_blend) + beam_jolt_x, lerpf(0.0, -0.025, _ads_blend) + beam_jolt_y, 0.0)
 	if flashlight.rotation.distance_squared_to(frot) > 1e-6:
 		flashlight.rotation = frot
 	var sang := lerpf(55.0, 32.0, _ads_blend)
@@ -4555,6 +4565,12 @@ func _process(delta: float) -> void:
 	_land_dip = lerpf(_land_dip, 0.0, 1.0 - exp(-delta * 14.0))
 	recoil_roll = lerpf(recoil_roll, 0.0, 1.0 - exp(-delta * 18.0))
 	recoil_fov = lerpf(recoil_fov, 0.0, 1.0 - exp(-delta * 18.0))
+	exposure_kick = lerpf(exposure_kick, 0.0, 1.0 - exp(-delta * 11.5))
+	# Chest-mount bodycam harness micro-inertia: subtle asymmetric shoulder strap settle during footsteps & quick turns
+	var want_hp := clampf(-velocity.y * 0.004 - absf(sin(bob_phase)) * (0.011 if is_sprinting else 0.004), -0.035, 0.035)
+	var want_hr := clampf(-yaw_vel * 0.0085 + cos(bob_phase) * (0.014 if is_sprinting else 0.005), -0.045, 0.045)
+	_harness_pitch = lerpf(_harness_pitch, want_hp, 1.0 - exp(-delta * 10.0))
+	_harness_roll = lerpf(_harness_roll, want_hr, 1.0 - exp(-delta * 9.0))
 
 	# ADS subtle breathing micro-sway
 	var ads_sway_amp := (0.5 if is_crouching else 1.0) * (1.8 if horiz_spd > 0.4 else 1.0) * (0.6 if perks.has("deadshot") else 1.0)
@@ -4568,10 +4584,10 @@ func _process(delta: float) -> void:
 	head.position.y = lerpf(head.position.y, target_h + sin(bob_phase * 2.0) * bob_amp, 1.0 - exp(-delta * 15.0))
 	_grenade_camera_offsets(_grenade_vis_time())
 	_update_reload_cam_spring(delta)
-	head.rotation.x = clampf(pitch + recoil_vel.y + hit_pitch_kick + shake_p + breath_y - 0.30 * stomp_k - 0.045 * _kick_tilt + _grenade_cam_p + _rl_cam_rot.x, -1.42, 1.42)
+	head.rotation.x = clampf(pitch + recoil_vel.y + hit_pitch_kick + shake_p + breath_y + _harness_pitch - 0.30 * stomp_k - 0.045 * _kick_tilt + _grenade_cam_p + _rl_cam_rot.x, -1.42, 1.42)
 	head.rotation.y = shake_y + breath_x + _rl_cam_rot.y
 	# Smooth base roll separately so hit_roll_kick NEVER accumulates across render frames!
-	_base_head_roll = lerpf(_base_head_roll, -iv.x * 0.048 + sin(bob_phase) * bob_amp * 0.72 + step_roll_impulse, 1.0 - exp(-delta * 12.0))
+	_base_head_roll = lerpf(_base_head_roll, -iv.x * 0.048 + sin(bob_phase) * bob_amp * 0.72 + step_roll_impulse + _harness_roll, 1.0 - exp(-delta * 12.0))
 	head.rotation.z = _base_head_roll + hit_roll_kick + shake_r + 0.055 * _kick_tilt + _grenade_cam_r + _rl_cam_rot.z
 	# Guard brace: a slight protective roll of the view toward the raised weapon
 	camera.rotation.z = lerpf(-0.061, -0.042, _ads_blend) + recoil_roll + 0.022 * (_melee_guard_brace if current_weapon == 3 else 0.0)
@@ -4618,14 +4634,14 @@ func _process(delta: float) -> void:
 		pump_off_r = Vector3(-0.14, 0.08, 0.24) * pulse
 
 	var target_pos := base_pos + reload_pos_off + low_ready_pos + pump_off_p + Vector3(
-		-sway_offset.x * 0.72 * sway_scale + cos(bob_phase) * bob_amp * 0.45 * sway_scale,
-		-sway_offset.y * 0.58 * sway_scale + absf(sin(bob_phase)) * -bob_amp * 0.65 * sway_scale - _land_dip * 0.35,
+		-sway_offset.x * 0.88 * sway_scale + cos(bob_phase) * bob_amp * 0.48 * sway_scale,
+		-sway_offset.y * 0.68 * sway_scale + absf(sin(bob_phase)) * -bob_amp * 0.68 * sway_scale - _land_dip * 0.38,
 		recoil_z
 	)
 	var target_rot := base_rot + reload_rot_off + low_ready_rot + pump_off_r + Vector3(
-		recoil_vel.y * 1.65,
-		-sway_offset.x * 2.8 * sway_scale,
-		sway_offset.x * 2.2 * sway_scale + (-iv.x * 0.06)
+		recoil_vel.y * 1.65 - sway_offset.y * 1.6 * sway_scale,
+		-sway_offset.x * 3.4 * sway_scale,
+		sway_offset.x * 2.6 * sway_scale + (-iv.x * 0.068)
 	)
 	var melee_p := Vector3.ZERO
 	var melee_r := Vector3.ZERO
@@ -11736,7 +11752,8 @@ func _spawn_hazard_pool(kind: String, pos: Vector3, dur: float, radius: float, f
 		light.position = Vector3(0.0, 0.72, 0.0)
 		light.shadow_enabled = false
 		light.light_cull_mask = 0xFFFFD
-		light.light_volumetric_fog_energy = 0.0
+		# Desktop Forward+ only: fire pools illuminate 3D volumetric fog with flickering amber-orange air scatter!
+		light.light_volumetric_fog_energy = 1.55 if (kind == "fire" and not is_web and RenderingServer.get_current_rendering_method() != "gl_compatibility") else 0.0
 		light.omni_range = radius * 2.2
 		if kind == "shock":
 			light.light_color = Color(0.25, 0.82, 1.0)
@@ -11847,7 +11864,10 @@ func _spawn_hazard_pool(kind: String, pos: Vector3, dur: float, radius: float, f
 				sm.set_shader_parameter("smoke_mix", [randf_range(0.68, 0.86), randf_range(0.48, 0.68), 0.24][layer])
 				sm.set_shader_parameter("low_lick", 1.0 if layer == 2 else 0.0)
 				sm.set_shader_parameter("fade_alpha", 1.0)
-				sm.set_shader_parameter("billboard_y", 1.0)
+				# Core inner planes are world-anchored 3D crossed star-planes (true 3D parallax as you strafe around fire!)
+				var is_3d_core := (layer == 0 and fi < 3)
+				sm.set_shader_parameter("billboard_y", 0.0 if is_3d_core else 1.0)
+				sm.set_shader_parameter("view_fade", 1.0 if is_3d_core else 0.0)
 				sm.set_shader_parameter("jet_mode", 0.0)
 				sm.set_shader_parameter("blue_core", 0.0)
 				# Bushy, wide billowing proportions matching real brush/napalm fire instead of tall skinny spikes
@@ -11858,6 +11878,8 @@ func _spawn_hazard_pool(kind: String, pos: Vector3, dur: float, radius: float, f
 				qm.material = sm
 				var fmi := MeshInstance3D.new()
 				fmi.mesh = qm
+				if is_3d_core:
+					fmi.rotation.y = float(fi) * (PI / 3.0) + randf_range(-0.18, 0.18)
 				var ang := float(fi) * 2.39996 + randf_range(-0.30, 0.30)
 				var rim_max := 0.62 if (radius > 4.0 and not from_flamer) else 0.50
 				var dist: float = [randf_range(0.0, 0.14), randf_range(0.10, 0.30), randf_range(0.28, rim_max)][layer] * radius
@@ -11886,27 +11908,30 @@ func _spawn_hazard_pool(kind: String, pos: Vector3, dur: float, radius: float, f
 				fire_base_hs.append(ph)
 				fire_base_ints.append(f_int)
 
-		# Rising dark oily soot smoke wisps curling above the gasoline fire
-		if _smoke_wisp_tex != null:
+		# Dense procedural billowing fire-underlit smoke column rising above every blaze (oily soot top + glowing orange underside!)
+		if _fire_shader != null:
 			var smoke_cnt := (1 if is_web else 2) if from_flamer else (2 if is_web else 4)
 			if satellite:
 				smoke_cnt = 0 if is_web else 1
 			for si in range(smoke_cnt):
-				var smat := StandardMaterial3D.new()
-				smat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-				smat.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
-				smat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-				smat.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
-				smat.albedo_texture = _smoke_wisp_tex
-				smat.albedo_color = Color(0.05, 0.045, 0.042, 0.40)
+				var smat := ShaderMaterial.new()
+				smat.shader = _fire_shader
+				smat.set_shader_parameter("smoke_plume_mode", 1.0)
+				smat.set_shader_parameter("billboard_y", 1.0)
+				smat.set_shader_parameter("jet_mode", 1.0)
+				smat.set_shader_parameter("phase_seed", randf_range(0.0, 50.0))
+				smat.set_shader_parameter("flame_speed", randf_range(1.4, 2.2))
+				smat.set_shader_parameter("intensity", 1.15)
+				smat.set_shader_parameter("smoke_mix", 0.62)
+				smat.set_shader_parameter("fade_alpha", 0.0)
 				var sqm := QuadMesh.new()
-				var sz := randf_range(0.95, 1.55) * clampf(radius / 3.0, 0.65, 1.25)
+				var sz := randf_range(1.25, 1.95) * clampf(radius / 3.0, 0.70, 1.35)
 				sqm.size = Vector2(sz, sz)
 				sqm.material = smat
 				var smi := MeshInstance3D.new()
 				smi.mesh = sqm
 				var base_xz := Vector2(randf_range(-0.35, 0.35), randf_range(-0.35, 0.35)) * radius
-				smi.position = Vector3(base_xz.x, 0.90 + float(si) * 0.36, base_xz.y)
+				smi.position = Vector3(base_xz.x, 1.05 + float(si) * 0.42, base_xz.y)
 				smi.layers = 1
 				smi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 				root_n.add_child(smi)
@@ -11915,8 +11940,8 @@ func _spawn_hazard_pool(kind: String, pos: Vector3, dur: float, radius: float, f
 					"mat": smat,
 					"base_x": base_xz.x,
 					"base_z": base_xz.y,
-					"phase": float(si) / float(smoke_cnt),
-					"speed": randf_range(0.45, 0.72),
+					"phase": float(si) / float(maxi(smoke_cnt, 1)),
+					"speed": randf_range(0.36, 0.58),
 				})
 	elif kind == "frag_flash":
 		# Turbulent expanding blast fireball + dark concussion soot puff for Frag & RPG-7 detonations!
@@ -12105,17 +12130,22 @@ func _update_hazards(delta: float) -> void:
 			var sm_arr: Array = h.get("smoke", [])
 			for se: Dictionary in sm_arr:
 				var snode := se.get("node") as MeshInstance3D
-				var smat := se.get("mat") as StandardMaterial3D
-				if is_instance_valid(snode) and smat:
+				var smat_v = se.get("mat")
+				if is_instance_valid(snode) and smat_v != null:
 					var cyc := fmod(float(se["phase"]) + age_f * float(se["speed"]), 1.0)
 					snode.position = Vector3(
-						float(se["base_x"]) + sin(age_f * 1.4 + float(se["phase"]) * TAU) * 0.24 * cyc,
-						0.78 + cyc * 1.85,
-						float(se["base_z"]) + cos(age_f * 1.1 + float(se["phase"]) * TAU) * 0.22 * cyc
+						float(se["base_x"]) + sin(age_f * 1.4 + float(se["phase"]) * TAU) * 0.32 * cyc,
+						0.95 + cyc * 2.45,
+						float(se["base_z"]) + cos(age_f * 1.1 + float(se["phase"]) * TAU) * 0.28 * cyc
 					)
-					var sc_s := lerpf(0.65, 1.75, cyc)
+					var sc_s := lerpf(0.75, 2.05, cyc)
 					snode.scale = Vector3(sc_s, sc_s, 1.0)
-					smat.albedo_color.a = sin(cyc * PI) * 0.38 * fade
+					if smat_v is ShaderMaterial:
+						var s_sh := smat_v as ShaderMaterial
+						s_sh.set_shader_parameter("fade_alpha", sin(cyc * PI) * 0.78 * fade)
+						s_sh.set_shader_parameter("intensity", lerpf(1.25, 0.15, cyc) * fade)
+					elif smat_v is StandardMaterial3D:
+						(smat_v as StandardMaterial3D).albedo_color.a = sin(cyc * PI) * 0.38 * fade
 		elif kind == "frag_flash":
 			var u := clampf(age_f / maxf(dur, 0.05), 0.0, 1.0)
 			var blast_r := clampf(float(h["radius"]) / 3.0, 0.75, 1.55)
@@ -12853,6 +12883,10 @@ func fire_weapon(is_burst_shot: bool = false) -> bool:
 	recoil_roll += randf_range(-0.018, 0.018) * rec_mult * (0.5 if is_ads else 1.0)
 	recoil_fov = 1.15 * rec_mult
 	trauma = minf(1.0, trauma + (0.28 if (current_weapon == 2 or current_weapon == 9 or current_weapon == 11 or current_weapon == 17) else (0.14 if current_weapon == 1 else 0.11)))
+	# Subtle 1-frame CMOS exposure flash when firing unsuppressed weapons (bodycam auto-iris pulse!)
+	if not is_sup and current_weapon != 4 and current_weapon != 15:
+		var exp_add := 0.20 if (current_weapon == 2 or current_weapon == 9 or current_weapon == 11 or current_weapon == 17) else (0.08 if current_weapon == 16 else 0.11)
+		exposure_kick = minf(0.28, exposure_kick + exp_add)
 	pitch = clamp(pitch + w["recoil_pitch"] * rec_mult * 0.32, -1.35, 1.35)
 
 	# Pooled polyphonic gunshot playback (NEVER swaps stream on an active voice, preserving 100% of reverb tails!)
