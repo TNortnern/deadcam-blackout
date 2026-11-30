@@ -11707,16 +11707,26 @@ func _spawn_hazard_pool(kind: String, pos: Vector3, dur: float, radius: float, f
 	if clip_walls:
 		clear_rays = _wall_clearance(pos, radius, 8)
 	if from_flamer:
-		# Keep the clinging napalm trail bounded: retire the oldest flamethrower pools gracefully (fade, never pop)
-		var flamer_cap := 3 if is_web else 6
+		# If spraying near an existing live flamethrower blaze, refuel & expand it instead of culling earlier fire!
+		for hh: Dictionary in _hazards:
+			if str(hh.get("kind", "")) == "fire" and bool(hh.get("from_flamer", false)):
+				var hpos: Vector3 = hh["pos"]
+				if hpos.distance_to(pos) < 1.35 and absf(hpos.y - pos.y) < 1.2:
+					hh["age"] = minf(float(hh["age"]), 0.40)
+					hh["dur"] = maxf(float(hh["dur"]), dur)
+					hh["radius"] = minf(float(hh["radius"]) + 0.25, 3.6)
+					hh["spread_left"] = maxi(int(hh.get("spread_left", 0)), 1 if not satellite else 0)
+					return
+		# Keep the clinging napalm trail bounded while allowing a huge sweeping fire wall (7 on Web, 14 on Desktop)
+		var flamer_cap := 7 if is_web else 14
 		var live: Array[Dictionary] = []
 		for hh: Dictionary in _hazards:
-			if bool(hh.get("from_flamer", false)) and float(hh["age"]) < float(hh["dur"]) * 0.72:
+			if bool(hh.get("from_flamer", false)) and float(hh["age"]) < float(hh["dur"]) * 0.78:
 				live.append(hh)
 		var excess := live.size() - (flamer_cap - 1)
 		for li in range(maxi(0, excess)):
 			var oh: Dictionary = live[li]
-			oh["age"] = maxf(float(oh["age"]), float(oh["dur"]) * 0.72)
+			oh["age"] = maxf(float(oh["age"]), float(oh["dur"]) * 0.78)
 	var root_n := Node3D.new()
 	root_n.position = pos + Vector3(0.0, 0.02, 0.0)
 	var light: OmniLight3D = null
@@ -11832,16 +11842,17 @@ func _spawn_hazard_pool(kind: String, pos: Vector3, dur: float, radius: float, f
 				sm.set_shader_parameter("base_blue", randf_range(0.30, 0.50))
 				sm.set_shader_parameter("flame_speed", randf_range(2.6, 3.6) if layer < 2 else randf_range(3.2, 4.4))
 				sm.set_shader_parameter("phase_seed", randf_range(0.0, 40.0))
-				var f_int: float = [randf_range(1.00, 1.15), randf_range(0.90, 1.05), randf_range(0.82, 0.96)][layer]
+				var f_int: float = [randf_range(1.06, 1.22), randf_range(0.95, 1.10), randf_range(0.86, 1.00)][layer]
 				sm.set_shader_parameter("intensity", f_int)
-				sm.set_shader_parameter("smoke_mix", [randf_range(0.55, 0.75), randf_range(0.40, 0.60), 0.15][layer])
+				sm.set_shader_parameter("smoke_mix", [randf_range(0.68, 0.86), randf_range(0.48, 0.68), 0.24][layer])
 				sm.set_shader_parameter("low_lick", 1.0 if layer == 2 else 0.0)
 				sm.set_shader_parameter("fade_alpha", 1.0)
 				sm.set_shader_parameter("billboard_y", 1.0)
 				sm.set_shader_parameter("jet_mode", 0.0)
 				sm.set_shader_parameter("blue_core", 0.0)
-				var pw: float = [randf_range(1.05, 1.40), randf_range(0.85, 1.15), randf_range(0.60, 0.90)][layer] * r_sc * web_w
-				var ph: float = [randf_range(1.25, 1.75), randf_range(0.80, 1.20), randf_range(0.42, 0.68)][layer] * r_sc
+				# Bushy, wide billowing proportions matching real brush/napalm fire instead of tall skinny spikes
+				var pw: float = [randf_range(1.40, 1.90), randf_range(1.15, 1.55), randf_range(0.85, 1.25)][layer] * r_sc * web_w
+				var ph: float = [randf_range(1.15, 1.60), randf_range(0.82, 1.22), randf_range(0.48, 0.76)][layer] * r_sc
 				var qm := QuadMesh.new()
 				qm.size = Vector2(pw, ph)
 				qm.material = sm
@@ -11983,6 +11994,8 @@ func _spawn_hazard_pool(kind: String, pos: Vector3, dur: float, radius: float, f
 		"crackle": crackle,
 		"from_flamer": from_flamer,
 		"satellite": satellite,
+		"spread_left": (1 if is_web else 2) if (kind == "fire" and not satellite) else 0,
+		"spread_t": randf_range(0.95, 1.65),
 	})
 
 
@@ -12054,6 +12067,30 @@ func _update_hazards(delta: float) -> void:
 			var crk := h.get("crackle") as AudioStreamPlayer3D
 			if is_instance_valid(crk):
 				crk.volume_db = lerpf(-30.0, -4.0, clampf(fade * rise_in, 0.0, 1.0))
+			# Dynamic creeping fire spread: burning napalm / gasoline ignites adjacent floor patches organically
+			var sp_left := int(h.get("spread_left", 0))
+			if sp_left > 0 and fade > 0.55:
+				h["spread_t"] = float(h.get("spread_t", 1.2)) - delta
+				if float(h["spread_t"]) <= 0.0:
+					h["spread_left"] = sp_left - 1
+					h["spread_t"] = randf_range(1.4, 2.3)
+					var cur_fire_cnt := 0
+					for hh_c: Dictionary in _hazards:
+						if str(hh_c.get("kind", "")) == "fire":
+							cur_fire_cnt += 1
+					var max_total_fire := 10 if OS.has_feature("web") else 22
+					if cur_fire_cnt < max_total_fire:
+						var base_p: Vector3 = h["pos"]
+						var ang_s := randf_range(0.0, TAU)
+						var dist_s := randf_range(1.45, 2.45)
+						var cand_p := _project_to_floor(base_p + Vector3(cos(ang_s) * dist_s, 0.35, sin(ang_s) * dist_s))
+						var clear_from_existing := true
+						for hh_e: Dictionary in _hazards:
+							if str(hh_e.get("kind", "")) == "fire" and (hh_e["pos"] as Vector3).distance_to(cand_p) < 1.15:
+								clear_from_existing = false
+								break
+						if clear_from_existing and absf(cand_p.y - base_p.y) <= 1.2 and _has_aoe_los(base_p, cand_p):
+							_spawn_hazard_pool("fire", cand_p, randf_range(7.2, 9.2), clampf(float(h["radius"]) * 0.78, 1.6, 2.6), bool(h.get("from_flamer", false)), true)
 			# Glowing embers lofted off the burning fuel on the thermal column
 			h["ember_t"] = float(h.get("ember_t", 0.0)) - delta
 			if float(h["ember_t"]) <= 0.0 and fade > 0.2:
@@ -12195,19 +12232,15 @@ func _emit_flame_puff(fr: Dictionary, stagger: float, flip_idx: int) -> void:
 	var space: PhysicsDirectSpaceState3D = fr["space"]
 	var sm := ShaderMaterial.new()
 	sm.shader = _fire_shader
-	if _napalm_puff_tex:
-		sm.set_shader_parameter("fire_tex", _napalm_puff_tex)
-		sm.set_shader_parameter("has_fire_tex", 1.0)
-		sm.set_shader_parameter("flip_x", -1.0 if (flip_idx % 2) == 1 else 1.0)
-	sm.set_shader_parameter("atlas_fps", randf_range(18.0, 26.0))
-	# Napalm fireballs are pure gold-orange: blue lives only on the pilot flame and gas burners
-	# (blue mixed into the orange atlas reads as a magenta/purple tint)
+	# Use procedural billowing turbulent napalm_ball (zero blurry flipbook grid!)
+	sm.set_shader_parameter("has_fire_tex", 0.0)
+	sm.set_shader_parameter("flip_x", -1.0 if (flip_idx % 2) == 1 else 1.0)
 	sm.set_shader_parameter("blue_core", 0.0)
 	sm.set_shader_parameter("age_norm", 0.0)
-	sm.set_shader_parameter("flame_speed", randf_range(3.6, 5.2))
+	sm.set_shader_parameter("flame_speed", randf_range(3.8, 5.4))
 	sm.set_shader_parameter("phase_seed", randf_range(0.0, 50.0))
-	sm.set_shader_parameter("intensity", 1.50)
-	sm.set_shader_parameter("smoke_mix", 0.18)
+	sm.set_shader_parameter("intensity", 1.62)
+	sm.set_shader_parameter("smoke_mix", 0.28)
 	sm.set_shader_parameter("fade_alpha", 1.0)
 	sm.set_shader_parameter("billboard_y", 1.0)
 	sm.set_shader_parameter("jet_mode", 1.0)
@@ -12218,7 +12251,7 @@ func _emit_flame_puff(fr: Dictionary, stagger: float, flip_idx: int) -> void:
 	mi.mesh = qm
 	mi.layers = 1
 	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	var spread_dir := (axis + right * randf_range(-0.012, 0.012) + up * randf_range(-0.010, 0.010)).normalized()
+	var spread_dir := (axis + right * randf_range(-0.015, 0.015) + up * randf_range(-0.012, 0.012)).normalized()
 	var spawn_pt := start_w + spread_dir * stagger
 	var hit_wall := false
 	if space and stagger > 0.01:
@@ -12230,9 +12263,9 @@ func _emit_flame_puff(fr: Dictionary, stagger: float, flip_idx: int) -> void:
 			hit_wall = true
 	_fx_parent().add_child(mi)
 	mi.global_position = spawn_pt
-	var sc0 := 0.26
+	var sc0 := 0.28
 	mi.scale = Vector3(sc0, sc0, 1.0)
-	var dur := randf_range(0.66, 0.86)
+	var dur := randf_range(0.78, 1.06)
 	_flame_jets.append({
 		"node": mi,
 		"mat": sm,
@@ -12300,17 +12333,17 @@ func _advance_flame_jets(delta: float) -> void:
 		else:
 			node.global_position += vel * delta
 		fj["vel"] = vel
-		var sc0 := float(fj.get("sc0", 0.26))
-		var sc := lerpf(sc0, 1.38, pow(u, 0.58))
+		var sc0 := float(fj.get("sc0", 0.28))
+		var sc := lerpf(sc0, 1.72, pow(u, 0.56))
 		if bool(fj["stopped"]):
-			sc = maxf(sc, 0.55)
+			sc = maxf(sc, 0.72)
 		node.scale = Vector3(sc, sc, 1.0)
 		var sm := fj["mat"] as ShaderMaterial
 		if sm:
 			sm.set_shader_parameter("age_norm", u)
-			sm.set_shader_parameter("intensity", lerpf(1.50, 0.38, pow(u, 0.85)))
-			sm.set_shader_parameter("smoke_mix", lerpf(0.18, 0.92, smoothstep(0.30, 0.92, u)))
-			sm.set_shader_parameter("fade_alpha", clampf(1.0 - smoothstep(0.62, 1.0, u), 0.0, 1.0))
+			sm.set_shader_parameter("intensity", lerpf(1.62, 0.42, pow(u, 0.82)))
+			sm.set_shader_parameter("smoke_mix", lerpf(0.28, 0.96, smoothstep(0.26, 0.90, u)))
+			sm.set_shader_parameter("fade_alpha", clampf(1.0 - smoothstep(0.68, 1.0, u), 0.0, 1.0))
 		i -= 1
 
 
@@ -12385,16 +12418,16 @@ func _fire_flamethrower(w: Dictionary) -> void:
 		emit_signal("hit_confirmed", false, false)
 	if not z_hit_set.is_empty():
 		shots_hit += 1
-	# Lay down clinging burning napalm on the floor where the arcing stream lands (never under the player's boots)
+	# Lay down persistent clinging napalm pools where the arcing stream lands, so sweeping creates a roaring spreading fire wall!
 	if _flame_pool_cd <= 0.0 and space:
-		_flame_pool_cd = 0.42
+		_flame_pool_cd = 0.24
 		var sag_dir := (fwd + Vector3(0.0, -0.10, 0.0)).normalized()
 		var fq := PhysicsRayQueryParameters3D.create(origin, origin + sag_dir * reach, 1)
 		fq.exclude = [get_rid()]
 		var fhit := space.intersect_ray(fq)
 		var pool_p := _project_to_floor(fhit["position"] as Vector3) if not fhit.is_empty() else _project_to_floor(origin + sag_dir * 7.5)
-		if pool_p.distance_to(global_position) >= 2.0 and absf(pool_p.y - global_position.y) <= 3.5:
-			_spawn_hazard_pool("fire", pool_p, 3.2, 2.0, true)
+		if pool_p.distance_to(global_position) >= 1.8 and absf(pool_p.y - global_position.y) <= 3.5:
+			_spawn_hazard_pool("fire", pool_p, 11.5, 2.65, true)
 
 
 func _fire_rpg_rocket() -> void:

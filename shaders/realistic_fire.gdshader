@@ -233,184 +233,198 @@ void vertex() {
 	}
 }
 
-// Rising flame mass on a vertical quad: a packed row of licking tongues. Returns HDR colour + alpha.
+// Rising volumetric billowing fire mass: turbulent chaotic flame sheets, tattered wisps, interwoven soot smoke & flying sparks.
 vec4 flame_tongue(vec2 uv, float t) {
 	float x = (uv.x - 0.5) * 2.0 * (flip_x < 0.0 ? -1.0 : 1.0);
 	float h = 1.0 - uv.y; // 0 at the fuel surface, 1 at the top of the quad
 	float sd = phase_seed;
-	float ik = pow(max(intensity, 0.0), 0.6);
+	float ik = pow(max(intensity, 0.0), 0.65);
 
-	// Convective sway that grows toward the tips (the base stays anchored to the fuel)
-	float sway = (fire_gnoise(vec2(h * 1.25 - t * 0.34, sd * 0.73)) - 0.5) * 0.85 * h * h;
+	// Broad convective sway + gusting curl toward the upper body (base stays firmly anchored on fuel)
+	float sway = (fire_gnoise(vec2(h * 1.15 - t * 0.42, sd * 0.73)) - 0.5) * 0.72 * h * (0.4 + 0.6 * h);
 	float xs = x + sway;
 
-	// Upward-advected turbulence, stretched vertically so it tears into tongues; a curl-like two-axis warp rides slower
-	// than the flow so the tongues twist and curl instead of scrolling
-	vec2 P = vec2(xs * mix(3.5, 4.2, low_lick) + sd * 0.31, h * 2.0 - t * 1.55);
-	vec2 w = vec2(
-		fire_fbm2(P * 0.80 + vec2(sd, -t * 0.22)),
-		fire_fbm2(P * 0.80 + vec2(3.7, 1.9 + sd) - vec2(0.0, t * 0.46))
+	// Isotropic billowing turbulence (wider, bushier chaotic masses instead of thin parallel vertical needles)
+	vec2 P = vec2(xs * mix(2.20, 2.85, low_lick) + sd * 0.37, h * 1.85 - t * 1.68);
+	vec2 w1 = vec2(
+		fire_fbm2(P * 0.72 + vec2(sd * 0.9, -t * 0.35)),
+		fire_fbm2(P * 0.72 + vec2(4.3, 2.1 + sd) - vec2(0.0, t * 0.58))
 	) - 0.5;
-	vec2 Q = P + vec2(w.y, -w.x) * 1.55 + w * 1.05;
-	float n = fire_contrast(fire_fbm(Q * vec2(1.0, 0.85) - vec2(0.0, t * 0.55)), 2.3);
-	float rid = fire_ridged(Q * vec2(1.65, 1.10) + vec2(4.1, -t * 0.80));
+	// Curl-advected coordinates + fine billowing eddies so flame masses roll, fold and shred organically
+	vec2 Q = P + vec2(w1.y, -w1.x) * 1.85 + w1 * 1.20;
+	float n_broad = fire_contrast(fire_fbm(Q * vec2(0.95, 0.92) - vec2(0.0, t * 0.55)), 2.55);
+	float n_shred = fire_contrast(fire_fbm(Q * vec2(2.35, 1.90) + vec2(sd * 1.3, -t * 1.35)), 2.40);
+	float rid = fire_ridged(Q * vec2(1.55, 1.25) + vec2(4.1, -t * 0.92));
+	float n = n_broad * 0.68 + n_shred * 0.32;
 
-	// Flame field (> 0 = burning gas): wide fuel dome tapering upward, eaten by the turbulence. Low licks are squat.
-	float top_h = mix(1.0, 0.92, low_lick);
-	float hh = h / top_h;
-	float width = mix(0.60, 0.26, hh) * mix(1.0, 1.15, low_lick);
+	// Bushy, full-bodied fire dome (matches dense billowing brush/napalm fire rather than thin spikes)
+	float top_h = mix(0.96, 0.84, low_lick);
+	float hh = clamp(h / top_h, 0.0, 1.2);
+	float width = mix(0.76, 0.34, pow(clamp(hh, 0.0, 1.0), 0.85)) * mix(1.0, 1.14, low_lick);
 	float ex = abs(xs) / width;
 	float env = 1.0 - ex * ex;
-	float turb = (n - 0.5) * (1.00 + 1.05 * hh) + (rid - 0.45) * (0.16 + 0.26 * hh);
-	float field = 0.55 * env + (0.62 - 1.30 * hh) + turb;
-	// Licks tear off into detached curling blobs near the top
-	field -= smoothstep(0.55, 1.0, hh) * (1.0 - n) * 0.35;
-	// The sides and the root are eaten by the same turbulence, so a quad never shows a straight vertical or floor cut
-	float root_lift = fire_gnoise(vec2(x * 2.6 + sd * 1.3, t * 0.55)) * 0.85 + fire_gnoise(vec2(x * 6.5 - sd, t * 1.1)) * 0.15;
-	float root = h - root_lift * 0.24 - (rid - 0.5) * 0.06 + 0.07;
-	field -= smoothstep(0.50, 0.94, abs(x)) * 1.6;
-	field -= (1.0 - smoothstep(0.0, 0.10, root)) * 1.9;
-	// ...and the tips always tear free before the top of the quad (no flat window cut)
-	field -= smoothstep(0.80, 0.97, h + (n - 0.5) * 0.10) * 1.3;
+	float turb = (n - 0.5) * (1.28 + 1.18 * hh) + (rid - 0.45) * (0.28 + 0.34 * hh);
+	float field = 0.60 * env + (0.58 - 1.26 * hh) + turb;
+	// Detached fluttering fire wisps near the top of the plume
+	float wisp_cut = smoothstep(0.46, 0.98, hh) * (1.0 - n_shred) * 0.46;
+	field -= wisp_cut;
+	// Organic ragged root & side erosion so quad borders are completely invisible
+	float root_lift = fire_gnoise(vec2(x * 2.4 + sd * 1.3, t * 0.62)) * 0.78 + fire_gnoise(vec2(x * 6.2 - sd, t * 1.25)) * 0.22;
+	float root = h - root_lift * 0.20 - (rid - 0.5) * 0.06 + 0.08;
+	field -= smoothstep(0.56, 0.96, abs(x)) * 1.65;
+	field -= (1.0 - smoothstep(0.0, 0.11, root)) * 1.85;
+	field -= smoothstep(0.78, 0.98, h + (n - 0.5) * 0.14) * 1.45;
 
-	// Hard safety window at the quad border
-	float win = (1.0 - smoothstep(0.95, 0.995, abs(x))) * (1.0 - smoothstep(0.92, 0.995, h)) * smoothstep(0.0, 0.015, h);
-	float fire_a = fire_edge(field) * win;
+	float win = (1.0 - smoothstep(0.93, 0.995, abs(x))) * (1.0 - smoothstep(0.90, 0.995, h)) * smoothstep(0.0, 0.02, h);
+	// Soft optically-bloomed ragged flame edge (eliminates flat cel-shaded vector outline!)
+	float fine = fire_gnoise(Q * vec2(5.6, 4.2) + vec2(sd * 1.9, -t * 2.9));
+	float fire_a = smoothstep(-0.075, 0.145, field + (fine - 0.5) * 0.16) * win;
 
-	// Temperature: crimson at the outline, molten orange body, gold pockets, white-yellow crevices deep at the base
-	// (the ridged creases carve bright veins and darker orange folds through the body, like real overlapping sheets)
-	float T = field * 0.80 + 0.28 + (rid - 0.5) * 0.60 * (1.0 - 0.5 * hh);
-	// Root sinks to deep crimson where it meets the charred fuel bed, so its edge melts into the floor glow
-	T -= (1.0 - smoothstep(0.0, 0.20, root)) * 0.30;
-	// Fine fast crackle racing up through the body (keeps the interior from reading as smooth gel)
-	float fine = fire_gnoise(Q * vec2(5.2, 3.0) + vec2(sd * 1.9, -t * 2.6));
-	T += (fine - 0.5) * 0.34 * smoothstep(0.0, 0.25, field);
-	// Dark charred soot pockets curling into the upper body (they keep their alpha: the soot absorbs, it is not a hole)
-	float sn = fire_ridged(Q * vec2(1.30, 0.95) + vec2(sd * 0.5 + 7.0, -t * 0.32));
-	float pocket = smoothstep(0.54, 0.72, sn) * smoothstep(0.14, 0.55, hh) * smoothstep(0.0, 0.30, field);
-	T -= pocket * 0.70;
-	// The deepest pockets tear right through: the scene shows between the tongues like the gaps in a real brush fire
-	fire_a *= 1.0 - smoothstep(0.80, 0.90, sn) * smoothstep(0.30, 0.60, hh) * 0.65;
+	// Photorealistic internal flame structure: deep crimson turbulent edges, rich fiery orange folds, incandescent gold pockets
+	float T = field * 0.78 + 0.24 + (rid - 0.5) * 0.56 * (1.0 - 0.45 * hh) + (n_shred - 0.5) * 0.28;
+	// Keep outer edges & upper tips deeply saturated crimson-orange (prevents pale peach washout at night under AgX)
+	T -= (1.0 - smoothstep(0.04, 0.46, field)) * 0.18;
+	T -= smoothstep(0.45, 0.95, hh) * 0.14;
+	T -= (1.0 - smoothstep(0.0, 0.18, root)) * 0.26;
+	T += (fine - 0.5) * 0.36 * smoothstep(-0.05, 0.25, field);
+
+	// Billowing dark soot/char pockets interwoven through the upper flame body (key hallmark of real brush/gasoline fire)
+	float sn = fire_contrast(fire_fbm(Q * vec2(1.15, 1.05) + vec2(sd * 0.6 + 7.1, -t * 0.42)), 2.2);
+	float pocket = smoothstep(0.50, 0.78, sn) * smoothstep(0.16, 0.58, hh) * smoothstep(-0.05, 0.32, field);
+	T -= pocket * 0.76;
+	// Turbulent openings tear between overlapping flame sheets so background & deeper fire peek through
+	fire_a *= 1.0 - smoothstep(0.78, 0.94, sn) * smoothstep(0.28, 0.65, hh) * 0.55;
+
 	vec3 col = fire_blackbody(T) * ik;
-	// Glow of the fire behind a soot pocket bleeding through its thin rims
-	col += vec3(0.20, 0.025, 0.0) * pocket * (1.0 - smoothstep(0.0, 0.25, -T)) * ik;
+	// Warm subsurface glow where bright fire back-lights a dark curling smoke pocket
+	col += vec3(0.24, 0.036, 0.004) * pocket * (1.0 - smoothstep(0.0, 0.28, -T)) * ik;
 
-	// Faint blue oxygen-rich root right at the fuel surface (pilot / burner flames get a real blue cone)
+	// Tiny incandescent spark flecks breaking free into the smoke above the flames
+	float sp_n = fire_gnoise(Q * vec2(13.5, 9.5) + vec2(sd * 3.7, -t * 4.4));
+	float sp_mask = smoothstep(0.84, 0.94, sp_n) * smoothstep(0.25, 0.82, h) * smoothstep(-0.55, 0.08, field) * (1.0 - fire_a) * win;
+	col += fire_blackbody(0.88) * sp_mask * 1.45 * ik;
+	fire_a = clamp(fire_a + sp_mask * 0.85, 0.0, 1.0);
+
+	// Faint blue oxygen-rich root (pilot flame / gas burner cone)
 	float bz = (1.0 - smoothstep(0.0, 0.09, h)) * (1.0 - smoothstep(0.15, 0.60, ex)) * fire_a;
-	float bw = clamp(bz * (base_blue * 0.18 + blue_core), 0.0, 1.0);
-	col = mix(col, FIRE_BLUE * ik * (0.75 + 0.5 * n), bw * 0.75);
+	float bw = clamp(bz * (base_blue * 0.14 + blue_core), 0.0, 1.0);
+	col = mix(col, FIRE_BLUE * ik * (0.75 + 0.5 * n), bw * 0.72);
 	if (blue_core > 0.01) {
 		float cone = (1.0 - smoothstep(0.05, 0.36, h)) * (1.0 - smoothstep(0.10, 0.55, abs(xs))) * smoothstep(0.1, 0.5, field);
 		col = mix(col, FIRE_BLUE * ik, cone * blue_core * 0.80);
 	}
 
-	// Dark-grey translucent smoke wisps rising off the tips, underlit orange right above the flame
-	float sh = smoothstep(0.30, 0.70, h) * (1.0 - smoothstep(0.86, 0.995, h));
-	float smoke_n = fire_fbm2(Q * 0.65 + vec2(sd * 0.5, -t * 0.20));
-	float smoke_f = smoothstep(0.40, 0.62, smoke_n) * smoothstep(-1.6, -0.05, field) * (1.0 - smoothstep(0.30, 0.85, abs(xs)));
-	float smoke = sh * smoke_f * smoke_mix * win * (1.0 - smoothstep(0.55, 0.95, abs(x))) * (1.0 - fire_a);
-	vec3 soot = mix(vec3(0.034, 0.030, 0.028), vec3(0.16, 0.050, 0.014), smoothstep(-0.30, 0.0, field));
+	// Rich rolling dark soot smoke billowing above and around the tips, underlit glowing orange from the blaze below
+	float sh = smoothstep(0.22, 0.64, h) * (1.0 - smoothstep(0.84, 0.995, h));
+	float smoke_n = fire_contrast(fire_fbm2(Q * 0.68 + vec2(sd * 0.5, -t * 0.28)), 2.1);
+	float smoke_f = smoothstep(0.32, 0.66, smoke_n) * smoothstep(-1.45, 0.05, field) * (1.0 - smoothstep(0.34, 0.92, abs(xs)));
+	float smoke = sh * smoke_f * smoke_mix * win * (1.0 - smoothstep(0.58, 0.96, abs(x))) * (1.0 - fire_a);
+	vec3 soot = mix(vec3(0.026, 0.023, 0.022), vec3(0.22, 0.064, 0.014), smoothstep(-0.38, 0.04, field));
 
-	float a = clamp(max(fire_a, smoke * 0.62), 0.0, 1.0);
+	float a = clamp(max(fire_a, smoke * 0.74), 0.0, 1.0);
 	float fw = fire_a / max(a, 0.001);
 	return vec4(mix(soot, col, clamp(fw, 0.0, 1.0)), a);
 }
 
-// Burning fuel bed on the floor: charred ground laced with molten ember cracks and low ground-licking flame patches.
-// Returns HDR colour + alpha.
+// Burning ground fuel bed: feathered dark scorched soot, dense boiling low flames & fine glowing cinders (ZERO lava cracks!).
 vec4 fuel_sheet(vec2 uv, float t) {
 	vec2 p = (uv - 0.5) * 2.0;
 	float r = length(p);
 	float sd = phase_seed;
-	float ik = pow(max(intensity, 0.0), 0.6);
+	float ik = pow(max(intensity, 0.0), 0.65);
 
-	// Irregular splash outline that runs outward as the fuel spreads and draws in as it burns off
-	float edge_n = fire_fbm2(p * 1.30 + vec2(sd * 1.7, sd));
-	float spread = mix(0.30, 0.86, fuel_coverage) * mix(0.55, 1.0, fade_alpha);
-	float edge_r = spread * (0.80 + (edge_n - 0.5) * 1.10);
-	float pool = 1.0 - smoothstep(edge_r - 0.26, edge_r + 0.02, r);
+	// Irregular splashing fuel perimeter that spreads outward and recedes organically as fuel burns off
+	float edge_n = fire_fbm2(p * 1.45 + vec2(sd * 1.7, sd));
+	float edge_fine = fire_gnoise(p * 3.8 - vec2(sd, sd * 2.1));
+	float spread = mix(0.28, 0.88, fuel_coverage) * mix(0.52, 1.0, fade_alpha);
+	float edge_r = spread * (0.78 + (edge_n - 0.5) * 1.05 + (edge_fine - 0.5) * 0.22);
+	float pool = 1.0 - smoothstep(edge_r - 0.34, edge_r + 0.06, r);
 	if (use_wall_clear > 0.5) {
-		// Each ray hit acts as a wall facing the centre: the burning fuel pools up against it with a ragged edge
 		for (int k = 0; k < 8; k++) {
 			float a = float(k) * 0.78539816;
 			float proj = dot(p, vec2(cos(a), sin(a))) + (edge_n - 0.5) * 0.10;
 			float c = wall_clear[k] - 0.03;
-			pool *= 1.0 - smoothstep(c - 0.14, c + 0.01, proj);
+			pool *= 1.0 - smoothstep(c - 0.16, c + 0.02, proj);
 		}
 	}
-	// Hard sheet border safety (the plane must never show its square)
-	pool *= 1.0 - smoothstep(0.88, 0.99, max(abs(p.x), abs(p.y)));
+	pool *= 1.0 - smoothstep(0.86, 0.99, max(abs(p.x), abs(p.y)));
 	if (pool <= 0.001) {
 		return vec4(0.0);
 	}
 
-	// World-sized coordinates (metres) so patches and cracks keep their size on every pool radius
 	vec2 m = p * sheet_half_m;
-	vec2 q = m * 1.15 + vec2(sd * 0.37, sd * 0.11);
+	vec2 q = m * 1.35 + vec2(sd * 0.37, sd * 0.11);
 	vec2 w = vec2(
-		fire_fbm2(q * 0.55 + vec2(0.0, t * 0.30)),
-		fire_fbm2(q * 0.55 + vec2(5.2, 1.3) - vec2(t * 0.26, 0.0))
+		fire_fbm2(q * 0.60 + vec2(0.0, t * 0.38)),
+		fire_fbm2(q * 0.60 + vec2(5.2, 1.3) - vec2(t * 0.32, 0.0))
 	) - 0.5;
-	float interior = 1.0 - smoothstep(edge_r * 0.20, edge_r * 0.95, r);
+	float interior = 1.0 - smoothstep(edge_r * 0.12, edge_r * 0.90, r);
 
-	// Low licking ground flames: crisp boiling patches that cover part of the bed, densest in the middle
-	float n = fire_contrast(fire_fbm(q + w * 2.4 + vec2(t * 0.14, -t * 0.46)), 2.4);
-	float flick = fire_ridged(m * 2.4 + w * 1.5 - vec2(0.0, t * 1.5));
-	float fl = (n - 0.84 + 0.12 * interior) * 2.3 + (flick - 0.45) * 0.55;
-	fl -= (1.0 - pool) * 1.2 + (1.0 - fade_alpha) * 0.5;
-	float fire_a = fire_edge(fl);
-	vec3 fcol = fire_blackbody(fl * 0.60 + 0.04 + (flick - 0.5) * 0.25) * ik;
+	// Swirling ground-hugging flames licking across the fuel surface
+	float n = fire_contrast(fire_fbm(q + w * 2.6 + vec2(t * 0.18, -t * 0.56)), 2.5);
+	float flick = fire_ridged(m * 2.6 + w * 1.7 - vec2(0.0, t * 1.65));
+	float fl = (n - 0.72 + 0.24 * interior) * 2.2 + (flick - 0.45) * 0.60;
+	fl -= (1.0 - pool) * 1.35 + (1.0 - fade_alpha) * 0.55;
+	float fire_a = smoothstep(-0.10, 0.18, fl);
+	vec3 fcol = fire_blackbody(clamp(fl * 0.58 + 0.08 + (flick - 0.5) * 0.28, 0.0, 1.0)) * ik;
 
-	// Charred bed: dark scorched fuel, underlit by the flames, split by a network of glowing molten ember cracks
-	float near = smoothstep(-0.60, 0.0, fl);
-	vec2 cm = m * 3.0 + w * 2.6 + (vec2(fire_gnoise(m * 4.1), fire_gnoise(m * 4.1 + 7.7)) - 0.5) * 0.9;
-	float cell = fire_cell_edge(cm + vec2(sd * 3.1, 0.0));
-	float crack_w = 0.012 + 0.040 * fire_gnoise(m * 1.7 + vec2(sd, 4.0));
-	float aa_c = max(fwidth(cell), 0.004);
-	float crack = 1.0 - smoothstep(crack_w - aa_c, crack_w + aa_c, cell);
-	// Break the network up: only some seams glow, the rest is dead black char
-	crack *= smoothstep(0.42, 0.62, fire_gnoise(m * 1.1 + vec2(sd * 2.3, 9.0)) + near * 0.25);
-	float pulse = 0.55 + 0.45 * fire_gnoise(m * 1.4 + vec2(t * 0.35, -t * 0.22));
-	float crack_heat = crack * pulse * pool * (0.35 + 0.65 * max(near, interior)) * mix(0.55, 1.0, fade_alpha);
-	vec3 bed = vec3(0.018, 0.013, 0.010) + vec3(0.16, 0.034, 0.006) * near * pool;
-	vec3 ember = fire_blackbody(mix(0.06, 0.40, smoothstep(0.30, 0.95, crack_heat))) * smoothstep(0.0, 0.35, crack_heat);
-	// Scattered molten coals glowing in the char
-	float coal = smoothstep(0.74, 0.86, fire_gnoise(m * 5.5 + vec2(sd, t * 0.06))) * pool * (1.0 - fire_a);
-	ember += fire_blackbody(0.20 + 0.15 * pulse) * coal;
-	float bed_a = pool * 0.92;
+	// Natural scorched soot/ash bed underlit by warm fire bounce + tiny scattered glowing ash cinders (NO magma cracks!)
+	float near = smoothstep(-0.65, 0.08, fl);
+	float soot_var = fire_fbm2(m * 2.2 + vec2(sd * 1.9, 3.3));
+	vec3 bed = mix(vec3(0.016, 0.013, 0.012), vec3(0.042, 0.028, 0.020), soot_var)
+		+ vec3(0.22, 0.048, 0.006) * near * pool * (0.45 + 0.55 * interior);
+
+	// Fine pinprick glowing ash embers scattered naturally through the char
+	float pulse = 0.50 + 0.50 * fire_gnoise(m * 1.8 + vec2(t * 0.45, -t * 0.30));
+	float cinder_big = smoothstep(0.79, 0.91, fire_gnoise(m * 6.8 + vec2(sd, t * 0.08))) * pool * (1.0 - fire_a);
+	float cinder_tiny = smoothstep(0.83, 0.93, fire_gnoise(m * 14.0 - vec2(sd * 2.1, t * 0.14))) * pool * (1.0 - fire_a);
+	vec3 ember = fire_blackbody(0.24 + 0.22 * pulse) * cinder_big * 0.65
+		+ fire_blackbody(0.45 + 0.25 * pulse) * cinder_tiny * 0.90;
+
+	// Softly feathered soot stain so ground edges blend realistically into snow, wood, concrete or carpet
+	float bed_a = smoothstep(0.04, 0.82, pool) * (0.44 + 0.34 * soot_var) * mix(0.60, 1.0, fade_alpha);
 
 	vec3 base_col = mix(bed + ember * ik, fcol, fire_a);
 	float a = clamp(max(fire_a * pool, bed_a), 0.0, 1.0);
 	return vec4(base_col, a);
 }
 
-// Rolling napalm fireball / blast puff. Returns HDR colour + alpha.
+// Rolling procedural turbulent napalm fireball / flamethrower billow (zero flipbook grid!).
 vec4 napalm_ball(vec2 uv, float t) {
 	vec2 p_raw = (uv - 0.5) * 2.0;
-	float ang = phase_seed * 2.4 + t * 0.42;
+	float spin_dir = (fract(phase_seed * 0.37) > 0.5) ? 1.0 : -1.0;
+	float ang = phase_seed * 2.4 + t * 0.62 * spin_dir;
 	float ca = cos(ang);
 	float sa = sin(ang);
 	vec2 p = mat2(vec2(ca, sa), vec2(-sa, ca)) * p_raw;
 	float rad = length(p_raw);
 	vec2 warp = vec2(
-		fire_fbm(p * 2.4 + vec2(t * 0.50, -t * 0.80)),
-		fire_fbm(p * 2.4 + vec2(-t * 0.58, t * 0.68) + 5.2)
+		fire_fbm2(p * 2.2 + vec2(t * 0.58, -t * 0.92)),
+		fire_fbm2(p * 2.2 + vec2(-t * 0.64, t * 0.78) + 5.2)
 	) - 0.5;
-	float n1 = fire_contrast(fire_fbm(p * 3.0 + warp * 2.6 - vec2(0.0, t * 0.95)), 2.3);
-	float n2 = fire_contrast(fire_fbm(p * 6.2 - warp * 1.6 + vec2(t * 0.65, -t * 1.45)), 2.3);
-	float turb = n1 * 0.66 + n2 * 0.34;
-	float shape = clamp(1.0 - rad * (1.02 + 0.10 * age_norm), 0.0, 1.0);
-	float heat = clamp(pow(max(shape * 1.50 - (1.0 - turb) * 0.80, 0.0), 1.05), 0.0, 1.0);
-	heat *= mix(1.0, 0.45, smoothstep(0.35, 0.95, age_norm));
-	float fire_a = smoothstep(0.06, 0.32, heat);
-	vec3 col = fire_blackbody(heat * 1.1) * intensity;
+	float n1 = fire_contrast(fire_fbm(p * 2.8 + vec2(warp.y, -warp.x) * 2.6 + warp * 1.4 - vec2(0.0, t * 1.15)), 2.45);
+	float n2 = fire_contrast(fire_fbm(p * 5.8 - warp * 1.8 + vec2(t * 0.72, -t * 1.65)), 2.40);
+	float rid = fire_ridged(p * 3.4 + warp * 1.9 - vec2(0.0, t * 1.30));
+	float turb = n1 * 0.58 + n2 * 0.26 + rid * 0.16;
+
+	// Distort the radial envelope with turbulence so jet puffs tear into ragged flame plumes instead of round spheres!
+	float rad_w = rad + (n1 - 0.5) * 0.44 + (rid - 0.5) * 0.22;
+	float shape = clamp(1.0 - rad_w * (0.98 + 0.14 * age_norm), 0.0, 1.0);
+	float heat_raw = shape * 1.56 - (1.0 - turb) * 0.82;
+	float heat = clamp(pow(max(heat_raw, 0.0), 1.04), 0.0, 1.0);
+	// Young muzzle napalm burns incandescent gold-orange; ages into deep crimson-orange then thick oily smoke
+	heat *= mix(1.04, 0.22, smoothstep(0.24, 0.92, age_norm));
+	float fire_a = smoothstep(0.05, 0.28, heat);
+	vec3 col = fire_blackbody(clamp(heat * 0.94 + (rid - 0.45) * 0.24, 0.0, 1.0)) * intensity;
 	if (blue_core > 0.01) {
 		float core = (1.0 - smoothstep(0.0, 0.42, rad)) * smoothstep(0.10, 0.65, heat);
 		col = mix(col, FIRE_BLUE * intensity, core * blue_core * 0.82);
 	}
-	float smoke = smoothstep(0.08, 0.50, shape * (0.45 + turb * 0.9)) * smoke_mix * (1.0 - fire_a);
-	vec3 soot = vec3(0.030, 0.027, 0.025);
-	float a = clamp(max(fire_a, smoke * 0.80), 0.0, 1.0) * (1.0 - smoothstep(0.86, 1.0, rad));
+	// Thick dark-brown oily napalm smoke curling around cooling edges & tail
+	float smoke_env = clamp(1.0 - rad * (0.90 + 0.06 * age_norm), 0.0, 1.0);
+	float smoke = smoothstep(0.06, 0.46, smoke_env * (0.42 + turb * 0.95)) * smoke_mix * (1.0 - fire_a * 0.85);
+	vec3 soot = mix(vec3(0.024, 0.021, 0.020), vec3(0.24, 0.065, 0.012), smoothstep(0.0, 0.22, heat));
+	float a = clamp(max(fire_a, smoke * 0.88), 0.0, 1.0) * (1.0 - smoothstep(0.84, 1.0, rad));
 	float fw = fire_a / max(a, 0.001);
 	return vec4(mix(soot, col, clamp(fw, 0.0, 1.0)), a);
 }

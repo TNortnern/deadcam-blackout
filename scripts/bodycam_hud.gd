@@ -206,6 +206,7 @@ var _sfx: Dictionary = {}
 var toast_timer: float = 0.0
 var hud_visible_minimal: bool = true
 var show_crosshair: bool = true
+var show_ads_reticle: bool = false
 var _clean_capture: bool = false
 
 # --- Snapshot of game state the canvases draw from ---
@@ -1050,11 +1051,11 @@ func _build_settings_overlay() -> void:
 	# GAME tab
 	var game_tab := VBoxContainer.new()
 	game_tab.set_anchors_preset(Control.PRESET_FULL_RECT)
-	game_tab.add_theme_constant_override("separation", 7)
+	game_tab.add_theme_constant_override("separation", 5)
 	for spec in [
 		["sens", "MOUSE SENSITIVITY"], ["ads_sens", "AIM-DOWN-SIGHTS SENSITIVITY"], ["fov", "FIELD OF VIEW"],
-		["volume", "MASTER VOLUME"], ["crosshair", "HIP-FIRE CROSSHAIR"], ["invert_y", "INVERT VERTICAL LOOK"],
-		["bodycam", "BODYCAM LENS DISTORTION"], ["grain", "SENSOR GRAIN"],
+		["volume", "MASTER VOLUME"], ["crosshair", "HIP-FIRE CROSSHAIR"], ["ads_reticle", "ADS AIMING DOT"],
+		["invert_y", "INVERT VERTICAL LOOK"], ["bodycam", "BODYCAM LENS DISTORTION"], ["grain", "SENSOR GRAIN"],
 	]:
 		game_tab.add_child(_option_row(str(spec[0]), str(spec[1])))
 	body.add_child(game_tab)
@@ -2239,10 +2240,9 @@ func _draw_reticle(ci: CanvasItem) -> void:
 					ci.draw_line(c + dir * g, c + dir * (g + 7.0), sh, 3.2)
 					ci.draw_line(c + dir * g, c + dir * (g + 7.0), wc, 1.4)
 				ci.draw_circle(c, 1.2, wc)
-		# ---- ADS precision pip: fades in as the hip crosshair fades out, so aiming in never leaves the screen blank.
-		# Hidden for melee and under the sniper scope (its optical reticle is the aim point there). Plain canvas draws,
-		# identical on Forward+ and Compatibility / WebGL2.
-		if not _is_melee and _ads > 0.05:
+		# ---- Optional ADS precision dot: OFF by default for authentic bodycam iron-sight realism;
+		# toggleable in Settings > Game ("ADS AIMING DOT"). Always hidden for melee and under the sniper scope.
+		if show_ads_reticle and not _is_melee and _ads > 0.05:
 			var k := smoothstep(0.05, 1.0, _ads)
 			var ads_a := smoothstep(0.05, 0.55, _ads) * lerpf(1.0, 0.35, _sprint) * (0.35 if _reloading else 1.0)
 			if ads_a > 0.02:
