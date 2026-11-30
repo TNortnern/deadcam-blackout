@@ -420,14 +420,22 @@ func _on_dev_action(action: String, arg: Variant) -> void:
 			elif action == "spawn_runner": sv = ZombieAI.Variant.RUNNER
 			elif action == "spawn_butcher": sv = ZombieAI.Variant.BUTCHER
 			elif action == "spawn_siege_brute": sv = ZombieAI.Variant.SIEGE_BRUTE
+			elif action == "spawn_shield": sv = ZombieAI.Variant.SHIELD_TROOPER
+			elif action == "spawn_hellhound": sv = ZombieAI.Variant.HELLHOUND
+			elif action == "spawn_ravager" or action == "spawn_warden": sv = ZombieAI.Variant.TACTICAL_SOLDIER if action == "spawn_ravager" else ZombieAI.Variant.BRUISER
 			var zs := spawn_zombie_at(spos_s, sv, player.yaw + PI, action != "spawn_crawler")
+			if action == "spawn_ravager":
+				zs.make_boss_ravager()
+			elif action == "spawn_warden":
+				zs.make_boss_warden()
 			if action == "spawn_crawler":
 				zs.crippled_side = -1
 				zs._dismember_zone("LEG_L", spos_s + Vector3(0, 0.4, 0), -fwd_s)
 				zs.enter_crawler()
 			if hud:
-				var lbl_map := {"spawn_zombie": "ZOMBIE", "spawn_bruiser": "RIOT BRUISER", "spawn_exploder": "BLOATER (HEADSHOT DEFUSES)", "spawn_crawler": "CRAWLER", "spawn_spitter": "SPITTER", "spawn_screamer": "SCREAMER", "spawn_runner": "RUNNER", "spawn_butcher": "BUTCHER", "spawn_siege_brute": "SIEGE BRUTE"}
-				hud.show_toast("DEV: SPAWNED %s AHEAD" % lbl_map[action])
+				var lbl_map := {"spawn_zombie": "ZOMBIE", "spawn_bruiser": "RIOT BRUISER", "spawn_exploder": "BLOATER (HEADSHOT DEFUSES)", "spawn_crawler": "CRAWLER", "spawn_spitter": "SPITTER", "spawn_screamer": "SCREAMER", "spawn_runner": "RUNNER", "spawn_butcher": "BUTCHER", "spawn_siege_brute": "SIEGE BRUTE",
+					"spawn_shield": "RIOT SHIELD TROOPER", "spawn_hellhound": "HELLHOUND", "spawn_ravager": "THE RAVAGER", "spawn_warden": "WARDEN JUGGERNAUT"}
+				hud.show_toast("DEV: SPAWNED %s AHEAD" % str(lbl_map.get(action, action.to_upper())))
 		"toggle_daylight":
 			if world:
 				world.set_daylight_mode(not world.daylight_mode)
@@ -755,13 +763,13 @@ func _unhandled_input(event: InputEvent) -> void:
 func _start_wave(w: int) -> void:
 	wave = w
 	if w == 1:
-		zombies_to_spawn = 6
+		zombies_to_spawn = 8
 		spawn_timer = 2.4
 	elif w == 2:
-		zombies_to_spawn = 9
+		zombies_to_spawn = 13
 		spawn_timer = 1.4
 	else:
-		zombies_to_spawn = 7 + w * 2
+		zombies_to_spawn = mini(8 + w * 3 + maxi(0, w - 6) * 2, 90)
 		spawn_timer = 1.1
 	wave_total = zombies_to_spawn
 	_wave_kills = 0
@@ -773,16 +781,25 @@ func _start_wave(w: int) -> void:
 		if w == 2:
 			sub = "SPITTERS, BLOATERS - AND A BUTCHER"
 		elif w == 3:
-			sub = "RUNNERS, A SCREAMER - SIEGE BRUTE INBOUND"
+			sub = "RUNNERS, HELLHOUNDS - SIEGE BRUTE INBOUND"
 		elif w == 4:
-			sub = "RIOT BRUISER ON THE FLOOR"
+			sub = "RIOT SHIELDS AND A BRUISER ON THE FLOOR"
 		elif w > 4:
 			sub = "%d HOSTILES" % zombies_to_spawn
+			var bp := _boss_plan_for_wave(w)
+			if not bp.is_empty() and w % EXTRACTION_AUTO_WAVE != 0:
+				sub = "%d HOSTILES  ·  %s INBOUND" % [zombies_to_spawn, _boss_titles(bp)]
 		hud.show_banner("WAVE %02d" % w, sub, Color(0.95, 0.30, 0.24), 3.4)
 		hud.play_ui("wave_start")
-	# Finale: wave 5 with the lights back on calls the evac chopper (and the Warden) automatically
-	if w == EXTRACTION_AUTO_WAVE and game_active and not deterministic_mode and power_restored and not extraction_active and not extraction_done:
+	# Every 5th wave with the lights back on opens an extraction window: evac chopper + alternating / escalating bosses.
+	# Surviving it offers EXTRACT (victory) or PUSH DEEPER (endless, next window 5 waves on).
+	if w >= EXTRACTION_AUTO_WAVE and w % EXTRACTION_AUTO_WAVE == 0 and w >= _next_extraction_wave and extraction_done:
+		extraction_done = false # the radio channel re-opens for the new window
+	if w >= EXTRACTION_AUTO_WAVE and w % EXTRACTION_AUTO_WAVE == 0 and game_active and not deterministic_mode and power_restored and not extraction_active and not extraction_done:
 		call_deferred("start_extraction")
+	elif game_active and not deterministic_mode and w % EXTRACTION_AUTO_WAVE != 0:
+		for arche in _boss_plan_for_wave(w):
+			call_deferred("_spawn_boss", str(arche))
 
 
 func _pick_fair_spawn_point() -> Dictionary:
@@ -790,6 +807,13 @@ func _pick_fair_spawn_point() -> Dictionary:
 	if pts.is_empty():
 		return {"ok": false}
 	var ppos := player.global_position
+	# Deadline Mall: once its gate has registered the mall spawns, a player inside the plaza is hunted from the mall's own
+	# entrances and upper walkways instead of the asylum grounds
+	var mall_pts := _active_mall_spawns()
+	var in_mall := false
+	if mall_pts.size() >= 3 and ppos.distance_to(_mall_centroid) < 44.0:
+		in_mall = true
+		pts = mall_pts
 	var cam := player.camera
 	# The world SubViewport uses its own copy of World3D, so physics must be queried through a node inside it
 	var space := world.get_world_3d().direct_space_state if world.is_inside_tree() else null
@@ -801,6 +825,11 @@ func _pick_fair_spawn_point() -> Dictionary:
 	var max_d := 58.0 if deep_forest else 46.0
 	var sweet_lo := 18.0 if deep_forest else 13.0
 	var sweet_hi := 34.0 if deep_forest else 25.0
+	if in_mall:
+		min_d = 9.0
+		max_d = 48.0
+		sweet_lo = 12.0
+		sweet_hi = 28.0
 	var cands: Array[Dictionary] = []
 
 	for idx in range(pts.size()):
@@ -872,9 +901,8 @@ func spawn_zombie_at(pos: Vector3, variant: ZombieAI.Variant, yaw_rad := 0.0, wi
 	z.variant = variant
 	z.target = player
 	zombies_root.add_child(z)
-	if game_active and wave > 3:
-		z.max_health *= _wave_hp_scale()
-		z.health = z.max_health
+	if game_active and z.has_method("apply_wave_scaling"):
+		z.apply_wave_scaling(wave) # wave 3+: +10%/wave to wave 8, +14%/wave after, capped; slightly faster aggression
 	if game_active and with_cue and hud and not _hint_shown.has(variant) and THREAT_HINTS.has(variant):
 		_hint_shown[variant] = true
 		hud.show_toast(str(THREAT_HINTS[variant]), 6.5)
@@ -970,6 +998,13 @@ func _on_hit_confirmed(is_headshot: bool, killed: bool) -> void:
 
 func _on_zombie_died(z: ZombieAI, was_headshot: bool) -> void:
 	release_attack_token(z)
+	if z.is_boss and z != warden and not _boss_paid.has(z.get_instance_id()):
+		_boss_paid[z.get_instance_id()] = true
+		var bonus := RAVAGER_BONUS if z.boss_archetype == "ravager" else WARDEN_BONUS
+		add_points(bonus)
+		if hud:
+			hud.push_points(bonus, "%s DOWN" % z.variant_label())
+			hud.show_banner("%s DOWN" % z.variant_label(), "+%d PTS" % bonus, Color(0.96, 0.76, 0.34), 3.0)
 	kills += 1
 	_wave_kills += 1
 	if was_headshot:
@@ -1047,18 +1082,24 @@ func _process(delta: float) -> void:
 			hud_ctx["objective"] = obj["text"]
 			if obj.has("pos"):
 				hud_ctx["objective_pos"] = obj["pos"]
+		var lead_boss := _lead_boss()
 		if extraction_active:
 			hud_ctx["evac_t"] = maxf(0.0, extraction_t)
-			var w_alive := warden != null and is_instance_valid(warden) and not warden.dead
+			var w_alive := lead_boss != null
 			if w_alive:
-				hud_ctx["boss_frac"] = clampf(warden.health / maxf(warden.max_health, 1.0), 0.0, 1.0)
-			elif _warden_spawned:
-				hud_ctx["boss_frac"] = 0.0
-			hud_ctx["boss_name"] = WARDEN_NAME
+				hud_ctx["boss_frac"] = clampf(lead_boss.health / maxf(lead_boss.max_health, 1.0), 0.0, 1.0)
+				hud_ctx["boss_name"] = lead_boss.variant_label() + ("  +%d" % (_alive_bosses() - 1) if _alive_bosses() > 1 else "")
+			else:
+				hud_ctx["boss_name"] = WARDEN_NAME if warden == null else warden.variant_label()
+				if _warden_spawned:
+					hud_ctx["boss_frac"] = 0.0
 			if extraction_t <= 0.0 and w_alive:
-				hud_ctx["evac_msg"] = "EVAC ON STATION — ELIMINATE THE WARDEN"
+				hud_ctx["evac_msg"] = "EVAC ON STATION — ELIMINATE %s" % lead_boss.variant_label()
 			elif _warden_spawned and not w_alive:
-				hud_ctx["evac_msg"] = "WARDEN DOWN — HOLD THE LZ FOR EVAC"
+				hud_ctx["evac_msg"] = "BOSS DOWN — HOLD THE LZ FOR EVAC"
+		elif lead_boss != null:
+			hud_ctx["boss_frac"] = clampf(lead_boss.health / maxf(lead_boss.max_health, 1.0), 0.0, 1.0)
+			hud_ctx["boss_name"] = lead_boss.variant_label() + ("  +%d" % (_alive_bosses() - 1) if _alive_bosses() > 1 else "")
 	hud.update_hud(delta, player, wave, points, living_z + zombies_to_spawn, living_z, hud_ctx)
 	if feedback:
 		hud.set_feedback_recording(feedback.is_recording(), feedback.live_elapsed(), feedback.is_finishing_recording())
@@ -1121,17 +1162,27 @@ func _process(delta: float) -> void:
 		if not game_active:
 			return
 
-	var alive_cap := 4 if wave == 1 else (6 if wave == 2 else mini(11, 5 + wave))
+	var alive_cap := max_alive_for_wave(wave)
 	if zombies_to_spawn > 0:
 		spawn_timer -= delta
 		if spawn_timer <= 0.0 and get_living_zombies() < alive_cap:
 			var pick := _pick_fair_spawn_point()
 			if pick["ok"]:
 				zombies_to_spawn -= 1
-				spawn_timer = 2.9 if wave == 1 else (2.3 if wave == 2 else maxf(0.85, 2.5 - wave * 0.16))
+				spawn_timer = 2.6 if wave == 1 else (1.8 if wave == 2 else maxf(0.42, 2.2 - wave * 0.17))
 				var v := _pick_wave_variant()
 				if wave == 4 and zombies_to_spawn == wave_total - 3 and _alive_of(ZombieAI.Variant.BRUISER) == 0:
 					v = ZombieAI.Variant.BRUISER
+				elif wave == 3 and zombies_to_spawn <= wave_total - 3 and not _wave_intro_done.has("hounds"):
+					v = ZombieAI.Variant.HELLHOUND
+					_wave_intro_done["hounds"] = true
+				elif wave == 4 and zombies_to_spawn <= wave_total - 5 and not _wave_intro_done.has("shield") and _alive_of(ZombieAI.Variant.SHIELD_TROOPER) == 0:
+					v = ZombieAI.Variant.SHIELD_TROOPER
+					_wave_intro_done["shield"] = true
+				elif wave >= 4 and not _wave_intro_done.has("rush") and zombies_to_spawn <= wave_total / 2 and randf() < 0.5:
+					_wave_intro_done["rush"] = true
+					_hellhound_rush(pick)
+					return
 				# Scripted introductions: the Butcher mid-way through wave 2, the Siege Brute mid-way through wave 3
 				elif wave == 2 and zombies_to_spawn <= wave_total - 5 and not _wave_intro_done.has("butcher") and _alive_of(ZombieAI.Variant.BUTCHER) == 0:
 					v = ZombieAI.Variant.BUTCHER
@@ -1140,6 +1191,12 @@ func _process(delta: float) -> void:
 					v = ZombieAI.Variant.SIEGE_BRUTE
 					_wave_intro_done["siege"] = true
 				spawn_zombie_at(pick["pos"], v, float(pick.get("yaw", 0.0)), true)
+				if v == ZombieAI.Variant.HELLHOUND and zombies_to_spawn > 0 and get_living_zombies() < alive_cap + 1:
+					# Hellhounds hunt in pairs: the packmate comes in from a different direction to flank
+					var pick2 := _pick_fair_spawn_point()
+					if pick2.get("ok", false):
+						zombies_to_spawn -= 1
+						spawn_zombie_at(pick2["pos"], ZombieAI.Variant.HELLHOUND, float(pick2.get("yaw", 0.0)), true)
 			else:
 				spawn_timer = 0.45
 	elif get_living_zombies() == 0:
@@ -1236,7 +1293,8 @@ func _run_web_shader_warmup() -> void:
 	var melee_keys: Array = (melee_nodes_v as Dictionary).keys() if melee_nodes_v is Dictionary else []
 	var step := 0
 	var variant_count := ZombieAI.Variant.size()
-	var total_steps := variant_count + warmup_weapons.size() + melee_keys.size() + 4 + WEB_WARM_FOREST_STEPS
+	var mall_views := _web_mall_warm_views()
+	var total_steps := variant_count + WEB_WARM_BOSS_STEPS + warmup_weapons.size() + melee_keys.size() + 4 + WEB_WARM_FOREST_STEPS + mall_views.size()
 	var _render_step := func(label: String) -> void:
 		step += 1
 		if hud:
@@ -1252,6 +1310,18 @@ func _run_web_shader_warmup() -> void:
 		z.deterministic_pose = true
 		warm_z.append(z)
 		_render_step.call("INFECTED %d/%d" % [i + 1, variant_count])
+		await tree.process_frame
+	# Both bosses: the Ravager's bone-carapace kit (on a tactical body) and the Warden's strobe/plate rig
+	for bi in range(WEB_WARM_BOSS_STEPS):
+		var bz := spawn_zombie_at(Vector3(-0.6 + bi * 1.2, 0.05, -0.4), ZombieAI.Variant.TACTICAL_SOLDIER if bi == 0 else ZombieAI.Variant.BRUISER, PI, false)
+		if bi == 0:
+			bz.make_boss_ravager()
+		else:
+			bz.make_boss_warden()
+		bz.move_speed = 0.0
+		bz.deterministic_pose = true
+		warm_z.append(bz)
+		_render_step.call("THE RAVAGER" if bi == 0 else "WARDEN JUGGERNAUT")
 		await tree.process_frame
 
 	# Steps 4-6: Weapons 0/1/2 with muzzle lights + muzzle flash rig visible (compiles dynamic-light + flash shaders!)
@@ -1351,6 +1421,18 @@ func _run_web_shader_warmup() -> void:
 		_warm_aim(fs[1], fs[2])
 		_render_step.call(str(fs[0]))
 		await tree.process_frame
+	# Deadline Mall: plaza + box beacon, atrium, storefronts (wall-buy / perk kiosks), upper gallery, with every
+	# trap's FX (incl. the twin-blade rip-saw sparks) live so their particle and emissive shaders compile too.
+	for inter: InteractableObject in world.interactables:
+		if inter.kind == InteractableObject.Kind.TRAP and inter.trap_fx_node and is_instance_valid(inter.trap_fx_node):
+			inter.trap_fx_node.visible = true
+	for ms in mall_views:
+		_warm_aim(ms[1], ms[2])
+		_render_step.call(str(ms[0]))
+		await tree.process_frame
+	for inter: InteractableObject in world.interactables:
+		if inter.kind == InteractableObject.Kind.TRAP and inter.trap_fx_node and is_instance_valid(inter.trap_fx_node):
+			inter.trap_fx_node.visible = false
 	_warmup_view_lock = false
 
 	# Restore clean initial lobby state
@@ -1381,6 +1463,23 @@ func _run_web_shader_warmup() -> void:
 
 
 const WEB_WARM_FOREST_STEPS := 6
+const WEB_WARM_BOSS_STEPS := 2
+
+
+## [label, player feet position, look-at point] for the web warmup's Deadline Mall pass (mall-local coordinates)
+func _web_mall_warm_views() -> Array:
+	var out: Array = []
+	var mg: Node3D = world.get("mall_group") as Node3D if world else null
+	if mg == null or not is_instance_valid(mg):
+		return out
+	var xf := mg.global_transform
+	for v in [["DEADLINE PLAZA & BOX BEACON", Vector3(0.0, 0.05, 29.0), Vector3(0.0, 12.0, -14.0)],
+			["MALL ATRIUM", Vector3(0.0, 0.05, 20.0), Vector3(0.0, 2.0, -14.0)],
+			["MALL STOREFRONTS WEST", Vector3(-8.0, 0.05, 12.8), Vector3(-27.0, 1.5, 12.8)],
+			["MALL STOREFRONTS EAST", Vector3(8.0, 0.05, -12.8), Vector3(27.0, 1.5, -12.8)],
+			["MALL UPPER GALLERY", Vector3(13.5, 4.45, 18.0), Vector3(-13.5, 3.0, -18.0)]]:
+		out.append([v[0], xf * (v[1] as Vector3), xf * (v[2] as Vector3)])
+	return out
 
 
 ## [label, player feet position, look-at point] for the web warmup's North Forest pass
@@ -1621,6 +1720,8 @@ const THREAT_HINTS := {
 	ZombieAI.Variant.TACTICAL_SOLDIER: "SOLDIER — BODY ARMOUR SOAKS CHEST HITS. AIM FOR THE HEAD OR LEGS.",
 	ZombieAI.Variant.BUTCHER: "BUTCHER - HEAVY CLEAVER SWINGS. BAIT THE WIND-UP, THEN PUNISH THE RECOVERY.",
 	ZombieAI.Variant.SIEGE_BRUTE: "SIEGE BRUTE - ARMOURED BULK THAT SHRUGS OFF BODY SHOTS. KEEP MOVING AND GO FOR THE HEAD.",
+	ZombieAI.Variant.SHIELD_TROOPER: "RIOT SHIELD - FRONTAL ROUNDS RING OFF THE PLATE. SHOOT THE SHINS, FLANK IT, OR BLOW / SHOCK THE SHIELD AWAY.",
+	ZombieAI.Variant.HELLHOUND: "HELLHOUNDS - FAST FLANKING PAIRS. HEADSHOT OR SHOVE THE POUNCE, THEN FINISH THEM ON THE GROUND.",
 }
 
 
@@ -1844,9 +1945,9 @@ func _pick_wave_variant() -> ZombieAI.Variant:
 	elif w == 2:
 		table = [[ZombieAI.Variant.ASYLUM_PATIENT, 52], [ZombieAI.Variant.TACTICAL_SOLDIER, 24], [ZombieAI.Variant.EXPLODER, 9], [ZombieAI.Variant.SPITTER, 9], [ZombieAI.Variant.BUTCHER, 6]]
 	elif w == 3:
-		table = [[ZombieAI.Variant.ASYLUM_PATIENT, 30], [ZombieAI.Variant.TACTICAL_SOLDIER, 20], [ZombieAI.Variant.RUNNER, 17], [ZombieAI.Variant.EXPLODER, 9], [ZombieAI.Variant.SPITTER, 9], [ZombieAI.Variant.SCREAMER, 7], [ZombieAI.Variant.BUTCHER, 5], [ZombieAI.Variant.SIEGE_BRUTE, 3]]
+		table = [[ZombieAI.Variant.ASYLUM_PATIENT, 30], [ZombieAI.Variant.TACTICAL_SOLDIER, 20], [ZombieAI.Variant.RUNNER, 17], [ZombieAI.Variant.EXPLODER, 9], [ZombieAI.Variant.SPITTER, 9], [ZombieAI.Variant.SCREAMER, 7], [ZombieAI.Variant.BUTCHER, 5], [ZombieAI.Variant.SIEGE_BRUTE, 3], [ZombieAI.Variant.HELLHOUND, 6]]
 	else:
-		table = [[ZombieAI.Variant.ASYLUM_PATIENT, 22], [ZombieAI.Variant.TACTICAL_SOLDIER, 18], [ZombieAI.Variant.RUNNER, 19], [ZombieAI.Variant.EXPLODER, 9], [ZombieAI.Variant.SPITTER, 10], [ZombieAI.Variant.SCREAMER, 6], [ZombieAI.Variant.BRUISER, 7], [ZombieAI.Variant.BUTCHER, 6], [ZombieAI.Variant.SIEGE_BRUTE, 4]]
+		table = [[ZombieAI.Variant.ASYLUM_PATIENT, 22], [ZombieAI.Variant.TACTICAL_SOLDIER, 18], [ZombieAI.Variant.RUNNER, 19], [ZombieAI.Variant.EXPLODER, 9], [ZombieAI.Variant.SPITTER, 10], [ZombieAI.Variant.SCREAMER, 6], [ZombieAI.Variant.BRUISER, 7], [ZombieAI.Variant.BUTCHER, 6], [ZombieAI.Variant.SIEGE_BRUTE, 4], [ZombieAI.Variant.SHIELD_TROOPER, 7], [ZombieAI.Variant.HELLHOUND, 8]]
 	var caps := {
 		ZombieAI.Variant.BRUISER: 1 + (1 if w >= 7 else 0),
 		ZombieAI.Variant.SCREAMER: 1,
@@ -1854,6 +1955,8 @@ func _pick_wave_variant() -> ZombieAI.Variant:
 		ZombieAI.Variant.EXPLODER: 2,
 		ZombieAI.Variant.BUTCHER: 1 + (1 if w >= 6 else 0),
 		ZombieAI.Variant.SIEGE_BRUTE: 1 + (1 if w >= 9 else 0),
+		ZombieAI.Variant.SHIELD_TROOPER: 1 + (1 if w >= 6 else 0) + (1 if w >= 10 else 0),
+		ZombieAI.Variant.HELLHOUND: 2 + (2 if w >= 7 else 0) + (2 if w >= 11 else 0),
 	}
 	# The three heavies share one budget so a wave never stacks a Bruiser, a Butcher and a Siege Brute on the player
 	var heavy_alive := _alive_of(ZombieAI.Variant.BRUISER) + _alive_of(ZombieAI.Variant.BUTCHER) + _alive_of(ZombieAI.Variant.SIEGE_BRUTE)
@@ -1884,14 +1987,51 @@ func _pick_variant_for_wave() -> ZombieAI.Variant:
 
 
 func _wave_hp_scale() -> float:
-	return clampf(1.0 + 0.07 * float(maxi(0, wave - 3)), 1.0, 2.2)
+	# Mirror of ZombieAI.apply_wave_scaling (kept for callers that only want the multiplier)
+	if wave < 3:
+		return 1.0
+	return minf(1.0 + 0.10 * float(clampi(wave - 2, 0, 6)) + 0.14 * float(maxi(0, wave - 8)), 2.8)
+
+
+## Simultaneous live-zombie cap. Desktop: 10 (w1) -> 18 (w3) -> 26 (w6) -> 36 (w10+); WebGL2: 8 -> 14 -> 20 -> 24.
+## The far-LOD throttling in ZombieAI (animation / nav / springs past 24 m) is what keeps 24-36 bodies affordable.
+func max_alive_for_wave(w: int) -> int:
+	var keys: Array = [[1, 8.0], [3, 14.0], [6, 20.0], [10, 24.0]] if OS.has_feature("web") else [[1, 10.0], [3, 18.0], [6, 26.0], [10, 36.0]]
+	if w <= int(keys[0][0]):
+		return int(keys[0][1])
+	for i in range(keys.size() - 1):
+		var a: Array = keys[i]
+		var b: Array = keys[i + 1]
+		if w <= int(b[0]):
+			var t := float(w - int(a[0])) / float(int(b[0]) - int(a[0]))
+			return int(round(lerpf(float(a[1]), float(b[1]), t)))
+	return int(keys[keys.size() - 1][1])
+
+
+## HELLHOUND RUSH: a howling burst of hounds with runners in their wake, off the regular spawn clock.
+func _hellhound_rush(first_pick: Dictionary) -> void:
+	var cap := max_alive_for_wave(wave) + 4
+	var n_h := 3 + (1 if wave >= 7 else 0) + (1 if wave >= 11 else 0)
+	var spawned := 0
+	for i in range(n_h + 2):
+		if get_living_zombies() >= cap:
+			break
+		var pk := first_pick if i == 0 else _pick_fair_spawn_point()
+		if not pk.get("ok", false):
+			continue
+		var v := ZombieAI.Variant.HELLHOUND if i < n_h else ZombieAI.Variant.RUNNER
+		var z := spawn_zombie_at(pk["pos"], v, float(pk.get("yaw", 0.0)), true)
+		z.enrage(6.0)
+		spawned += 1
+	if hud and spawned > 0:
+		hud.show_banner("HELLHOUND RUSH", "THE PACK IS LOOSE — WATCH YOUR FLANKS", Color(0.95, 0.42, 0.18), 2.6)
 
 
 func spawn_reinforcements(_caller: ZombieAI, count: int) -> void:
 	# A scream calls a few extra bodies out of the dark. They do not count against the wave total.
 	if not game_active or player == null or player.dead:
 		return
-	var cap := (4 if wave == 1 else (6 if wave == 2 else mini(11, 5 + wave))) + 2
+	var cap := max_alive_for_wave(wave) + 2
 	for _i in range(count):
 		if get_living_zombies() >= cap:
 			return
@@ -2100,8 +2240,103 @@ const EXTRACTION_DURATION := 60.0
 const EXTRACTION_AUTO_WAVE := 5
 const CHOPPER_APPROACH_T := 25.0
 const WARDEN_NAME := "WARDEN JUGGERNAUT"
+const RAVAGER_NAME := "THE RAVAGER"
 const WARDEN_BONUS := 1000
+const RAVAGER_BONUS := 1200
 const EXTRACTION_BONUS := 1500
+var bosses: Array[ZombieAI] = []
+var _boss_paid: Dictionary = {}
+var _next_extraction_wave: int = EXTRACTION_AUTO_WAVE
+var _mall_centroid: Vector3 = Vector3.INF
+
+
+## Bosses per wave. Extraction windows (every 5th wave) alternate Warden / Ravager (both from wave 11 on);
+## wave 8 brings the Ravager, and from wave 13 every 5th wave in between is a dual-boss wave.
+func _boss_plan_for_wave(w: int) -> Array:
+	if w >= EXTRACTION_AUTO_WAVE and w % EXTRACTION_AUTO_WAVE == 0:
+		if w >= 11:
+			return ["warden", "ravager"] if (w / EXTRACTION_AUTO_WAVE) % 2 == 1 else ["ravager", "warden"]
+		return ["warden"] if (w / EXTRACTION_AUTO_WAVE) % 2 == 1 else ["ravager"]
+	if w == 8:
+		return ["ravager"]
+	if w >= 13 and w % EXTRACTION_AUTO_WAVE == 3:
+		return ["ravager", "warden"]
+	return []
+
+
+func _boss_title(arche: String) -> String:
+	return RAVAGER_NAME if arche == "ravager" else WARDEN_NAME
+
+
+func _boss_titles(plan: Array) -> String:
+	var parts := PackedStringArray()
+	for a in plan:
+		parts.append(_boss_title(str(a)))
+	return " + ".join(parts)
+
+
+func _alive_bosses() -> int:
+	var n := 0
+	for b in bosses:
+		if b != null and is_instance_valid(b) and not b.dead:
+			n += 1
+	return n
+
+
+func _lead_boss() -> ZombieAI:
+	if warden != null and is_instance_valid(warden) and not warden.dead:
+		return warden
+	for b in bosses:
+		if b != null and is_instance_valid(b) and not b.dead:
+			return b
+	return null
+
+
+func _spawn_boss(arche: String) -> ZombieAI:
+	if not game_active or player == null or player.dead:
+		return null
+	var pos := Vector3.ZERO
+	var yaw := 0.0
+	var pick := _pick_fair_spawn_point()
+	if pick.get("ok", false):
+		pos = pick["pos"]
+		yaw = float(pick.get("yaw", 0.0))
+	elif world and not world.spawn_points.is_empty():
+		pos = world.spawn_points[0]
+	else:
+		return null
+	var z: ZombieAI = null
+	if arche == "ravager":
+		z = spawn_zombie_at(pos, ZombieAI.Variant.TACTICAL_SOLDIER, yaw, true)
+		z.make_boss_ravager()
+	else:
+		z = spawn_zombie_at(pos, ZombieAI.Variant.BRUISER, yaw, true)
+		z.make_boss_warden()
+	bosses.append(z)
+	if hud:
+		hud.show_banner("%s INBOUND" % _boss_title(arche), "LEAPING BONE-SCYTHE PREDATOR — KEEP MOVING" if arche == "ravager" else "ARMOURED JUGGERNAUT — KNOCK THE HELMET OFF", Color(0.95, 0.30, 0.24), 3.6)
+	if _sfx_sting and _stream_horn:
+		_sfx_sting.stream = _stream_horn
+		_sfx_sting.play()
+	return z
+
+
+func _active_mall_spawns() -> Array[Vector3]:
+	var out: Array[Vector3] = []
+	if world == null:
+		return out
+	var raw: Variant = world.get("mall_spawns")
+	if not (raw is Array) or (raw as Array).is_empty():
+		return out
+	if not _mall_centroid.is_finite():
+		var c := Vector3.ZERO
+		for p in raw:
+			c += p as Vector3
+		_mall_centroid = c / float((raw as Array).size())
+	for p in raw:
+		if world.spawn_points.has(p):
+			out.append(p as Vector3)
+	return out
 
 var extraction_active: bool = false
 var extraction_done: bool = false
@@ -2194,6 +2429,9 @@ func on_prop_broken(prop: DestructibleProp, at_pos: Vector3) -> void:
 func start_extraction() -> bool:
 	if extraction_active or extraction_done or not game_active or player == null or player.dead:
 		return false
+	var plan := _boss_plan_for_wave(maxi(wave, EXTRACTION_AUTO_WAVE) if wave % EXTRACTION_AUTO_WAVE == 0 else EXTRACTION_AUTO_WAVE)
+	if plan.is_empty():
+		plan = ["warden"]
 	extraction_active = true
 	extraction_t = EXTRACTION_DURATION
 	if feedback:
@@ -2204,7 +2442,7 @@ func start_extraction() -> bool:
 		_sfx_sting.stream = _stream_horn
 		_sfx_sting.play()
 	if hud:
-		hud.show_banner("WARDEN JUGGERNAUT INBOUND", "HOLD EXTRACTION ZONE (60s)", Color(0.95, 0.30, 0.24), 4.2)
+		hud.show_banner("%s INBOUND" % _boss_titles(plan), "HOLD EXTRACTION ZONE (60s) — THEN EXTRACT OR PUSH DEEPER", Color(0.95, 0.30, 0.24), 4.2)
 	if _chopper_audio and _chopper_audio.stream:
 		_chopper_audio.volume_db = -34.0
 		_chopper_audio.play()
@@ -2213,7 +2451,17 @@ func start_extraction() -> bool:
 		for inter: InteractableObject in world.interactables:
 			if is_instance_valid(inter) and inter.kind == InteractableObject.Kind.EXFIL_RADIO:
 				inter.activated = true
-	_spawn_warden()
+	warden = null
+	_warden_spawned = false
+	for i in range(plan.size()):
+		var arche := str(plan[i])
+		if arche == "warden" and warden == null:
+			_spawn_warden()
+		else:
+			var zb := _spawn_boss_raw(arche)
+			if warden == null and zb != null:
+				warden = zb
+				_warden_spawned = true
 	return true
 
 
@@ -2240,17 +2488,40 @@ func _spawn_warden() -> void:
 		z.kill_points = 600
 	warden = z
 	_warden_spawned = true
+	if not bosses.has(z):
+		bosses.append(z)
+
+
+## Extraction-window boss without the stand-alone banner (start_extraction shows its own).
+func _spawn_boss_raw(arche: String) -> ZombieAI:
+	var pick := _pick_fair_spawn_point()
+	if not pick.get("ok", false):
+		return null
+	var z: ZombieAI = null
+	if arche == "ravager":
+		z = spawn_zombie_at(pick["pos"], ZombieAI.Variant.TACTICAL_SOLDIER, float(pick.get("yaw", 0.0)), true)
+		z.make_boss_ravager()
+	else:
+		z = spawn_zombie_at(pick["pos"], ZombieAI.Variant.BRUISER, float(pick.get("yaw", 0.0)), true)
+		z.make_boss_warden()
+	bosses.append(z)
+	return z
 
 
 func _update_extraction(delta: float) -> void:
 	extraction_t = maxf(0.0, extraction_t - delta)
-	var w_alive := warden != null and is_instance_valid(warden) and not warden.dead
-	if _warden_spawned and not w_alive and not _warden_paid:
+	var lead_alive := warden != null and is_instance_valid(warden) and not warden.dead
+	if _warden_spawned and not lead_alive and not _warden_paid:
 		_warden_paid = true
-		add_points(WARDEN_BONUS)
+		var lead_bonus := RAVAGER_BONUS if (warden != null and is_instance_valid(warden) and warden.boss_archetype == "ravager") else WARDEN_BONUS
+		var lead_name := warden.variant_label() if (warden != null and is_instance_valid(warden)) else WARDEN_NAME
+		if warden != null and is_instance_valid(warden):
+			_boss_paid[warden.get_instance_id()] = true
+		add_points(lead_bonus)
 		if hud:
-			hud.push_points(WARDEN_BONUS, "WARDEN DOWN")
-			hud.show_banner("WARDEN JUGGERNAUT DOWN", "HOLD THE LZ — EVAC T-%02d" % ceili(extraction_t), Color(0.96, 0.76, 0.34), 3.0)
+			hud.push_points(lead_bonus, "%s DOWN" % lead_name)
+			hud.show_banner("%s DOWN" % lead_name, "HOLD THE LZ — EVAC T-%02d" % ceili(extraction_t), Color(0.96, 0.76, 0.34), 3.0)
+	var w_alive := _alive_bosses() > 0 or lead_alive
 	if extraction_t <= CHOPPER_APPROACH_T and not _chopper_close:
 		_chopper_close = true
 		if world:
@@ -2269,6 +2540,7 @@ func _update_extraction(delta: float) -> void:
 func _complete_extraction() -> void:
 	extraction_active = false
 	extraction_done = true
+	_next_extraction_wave = (wave / EXTRACTION_AUTO_WAVE + 1) * EXTRACTION_AUTO_WAVE
 	if feedback:
 		feedback.log_event("EXTRACTION COMPLETE")
 	add_points(EXTRACTION_BONUS)
@@ -2304,7 +2576,7 @@ func continue_endless() -> void:
 		player.input_enabled = true
 		Input.set_mouse_mode(Input.MOUSE_MODE_CAPTURED)
 	if hud:
-		hud.show_banner("ENDLESS", "THE CHOPPER IS GONE — SURVIVE AS LONG AS YOU CAN", Color(0.95, 0.30, 0.24), 3.6)
+		hud.show_banner("PUSHING DEEPER", "NEXT EXTRACTION WINDOW: WAVE %d  ·  THE BOSSES GROW BOLDER" % _next_extraction_wave, Color(0.95, 0.30, 0.24), 3.6)
 
 
 func _stop_evac_fx() -> void:
@@ -2320,6 +2592,9 @@ func _reset_extraction() -> void:
 	extraction_done = false
 	extraction_t = 0.0
 	warden = null
+	bosses.clear()
+	_boss_paid.clear()
+	_next_extraction_wave = EXTRACTION_AUTO_WAVE
 	_warden_spawned = false
 	_warden_paid = false
 	_chopper_close = false

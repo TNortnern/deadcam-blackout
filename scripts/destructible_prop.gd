@@ -10,12 +10,13 @@ class_name DestructibleProp
 
 signal broken(prop: DestructibleProp)
 
-const HP_BY_TYPE := {"lamp": 15.0, "crate": 45.0, "bottle": 8.0, "frame": 20.0}
-const SURFACE_BY_TYPE := {"lamp": "metal", "crate": "wood", "bottle": "tile", "frame": "wood"}
+const HP_BY_TYPE := {"lamp": 15.0, "crate": 45.0, "bottle": 8.0, "frame": 20.0, "glass": 14.0, "furniture": 35.0, "planter": 25.0}
+const SURFACE_BY_TYPE := {"lamp": "metal", "crate": "wood", "bottle": "tile", "frame": "wood", "glass": "tile", "furniture": "wood", "planter": "tile"}
 
 ## Set by GameManager so broken crates can pay out salvage and drops.
 static var game_manager: Node = null
 static var _sfx_glass: AudioStream = null
+static var _sfx_heavy: AudioStream = null
 static var _sfx_wood: AudioStream = null
 static var _shard_mesh: BoxMesh = null
 static var _shard_mat: StandardMaterial3D = null
@@ -58,6 +59,8 @@ var _flick_timer: float = 0.0
 var _flick_burst: float = 0.0
 var _flick_dim: bool = false
 var _captured: bool = false
+var _charge_boxes: Array[CollisionShape3D] = []
+var _charge_extent := 0.0
 
 
 func _ready() -> void:
@@ -80,6 +83,11 @@ func _capture_base() -> void:
 	if _captured:
 		return
 	_captured = true
+	for child in get_children():
+		if child is CollisionShape3D and child.shape is BoxShape3D:
+			_charge_boxes.append(child)
+			var scaled_size: Vector3 = child.shape.size * child.global_basis.get_scale().abs()
+			_charge_extent = maxf(_charge_extent, center_global().distance_to(child.global_position) + scaled_size.length() * 0.5)
 	_light_base.clear()
 	for l in linked_lights:
 		_light_base.append(l.light_energy if is_instance_valid(l) else 0.0)
@@ -93,6 +101,8 @@ func _capture_base() -> void:
 static func _ensure_shared() -> void:
 	if _sfx_glass == null and ResourceLoader.exists("res://assets/audio/glass_shatter.wav"):
 		_sfx_glass = load("res://assets/audio/glass_shatter.wav")
+	if _sfx_heavy == null and ResourceLoader.exists("res://assets/audio/prop_smash_heavy.wav"):
+		_sfx_heavy = load("res://assets/audio/prop_smash_heavy.wav")
 	if _sfx_wood == null and ResourceLoader.exists("res://assets/audio/wood_splinter.wav"):
 		_sfx_wood = load("res://assets/audio/wood_splinter.wav")
 	if _shard_mesh == null:
@@ -156,6 +166,28 @@ func apply_blast(blast_pos: Vector3, radius: float, dmg: float) -> void:
 	take_prop_damage(dmg * (0.35 + 0.65 * f) + 4.0, c, (dir + Vector3.UP * 0.35).normalized(), "blast")
 
 
+## Measure to the nearest point on the collider so wide storefront panes break at their edges.
+func smash_by_charge(origin: Vector3, radius: float, charge_dir: Vector3) -> bool:
+	if is_broken or radius <= 0.0:
+		return false
+	if not _captured:
+		_capture_base()
+	var hit := center_global()
+	var reach := radius + _charge_extent
+	if origin.distance_squared_to(hit) > reach * reach:
+		return false
+	for box in _charge_boxes:
+		var half_size: Vector3 = (box.shape as BoxShape3D).size * 0.5
+		var nearest := box.to_global(box.to_local(origin).clamp(-half_size, half_size))
+		if origin.distance_squared_to(nearest) < origin.distance_squared_to(hit):
+			hit = nearest
+	if origin.distance_squared_to(hit) > radius * radius:
+		return false
+	var dir := charge_dir.normalized() if not charge_dir.is_zero_approx() else Vector3.FORWARD
+	_break(hit, dir, "charge")
+	return true
+
+
 func _on_partial_hit(_hit_pos: Vector3, hit_dir: Vector3) -> void:
 	# Frames knock askew on their nail; lamps buzz; crates just take the hole (the weapon spawns the decal)
 	if prop_type == "frame" and visual and is_instance_valid(visual):
@@ -177,13 +209,15 @@ func _break(hit_pos: Vector3, hit_dir: Vector3, kind: String) -> void:
 	if not _captured:
 		_capture_base()
 	var dir := hit_dir.normalized() if hit_dir.length_squared() > 0.0001 else Vector3.DOWN
+	if kind == "charge" and _sfx_heavy:
+		_play_at(_sfx_heavy, hit_pos, randf_range(0.94, 1.04), 0.0)
 	match prop_type:
 		"lamp":
 			_break_lamp(dir)
-		"crate":
+		"crate", "furniture":
 			_break_crate(dir, kind)
-		"bottle":
-			_break_bottle(dir)
+		"bottle", "glass", "planter":
+			_break_bottle(dir, kind)
 		"frame":
 			_break_frame(dir, kind)
 		_:
@@ -245,17 +279,18 @@ func _break_crate(dir: Vector3, kind: String) -> void:
 		vfx.spawn_tinted_mist(c + Vector3(0.0, -0.15, 0.0), (dir + Vector3.UP).normalized(), Color(0.52, 0.46, 0.38, 0.45), 0.6)
 	var is_web := OS.has_feature("web")
 	var count := randi_range(5, 6) if is_web else randi_range(6, 9)
-	var force := 1.0 if kind != "blast" else 1.8
+	var force := 1.8 if kind in ["blast", "charge"] else 1.0
 	for i in range(count):
 		_spawn_splinter(c, dir, force, i)
 
 
-func _break_bottle(dir: Vector3) -> void:
+func _break_bottle(dir: Vector3, kind: String) -> void:
 	var c := center_global()
 	if visual:
 		visual.visible = false
 	_play_at(_sfx_glass, c, randf_range(1.22, 1.42), -4.0)
-	_spawn_glass_burst(c, (Vector3.UP * 0.7 - dir * 0.3).normalized(), 1.3)
+	var spray := dir + Vector3.UP * 0.3 if kind == "charge" else Vector3.UP * 0.7 - dir * 0.3
+	_spawn_glass_burst(c, spray.normalized(), 1.3)
 	_scatter_floor_glass(c, 14)
 	var vfx := VFXManager.instance
 	if vfx and liquid_tint.a > 0.01:

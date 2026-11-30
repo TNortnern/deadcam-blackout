@@ -189,14 +189,21 @@ func _run() -> void:
 	_assert("cannot buy ammo refills" in rpg_crate_msg.to_lower(), "Ammo Crate refilled no-refill RPG-7! msg=" + rpg_crate_msg)
 	print("RPG7_OK")
 
-	# 7. Verify Armory Upgrade Bench Modular Attachments (MK-II -> OPTIC -> SUPPRESSOR) + Restart Cleanup!
+	# 7. Verify Armory Upgrade Bench Modular Attachments (MK-II -> the FAMAS's tailored path, which ends in
+	#    SUPPRESSOR then the optional OPTIC) + Restart Cleanup!
 	p.acquire_weapon(12, true)
+	gm.points = 20000
 	var m1 := bench.interact(gm, p) # MK-II
 	_assert(p.is_weapon_upgraded(12), "MK-II upgrade failed: " + m1)
-	var m2 := bench.interact(gm, p) # OPTIC
-	_assert(p.has_attachment(12, "optic") and p.holo_quad.visible, "Optic attachment failed: " + m2)
-	var m3 := bench.interact(gm, p) # SUPPRESSOR
-	_assert(p.has_attachment(12, "suppressor"), "Suppressor attachment failed: " + m3)
+	var famas_path := PlayerBodycam.get_upgrade_path(12)
+	for step_id: String in famas_path:
+		var want_next := p.get_next_workbench_upgrade(12)
+		_assert(want_next == step_id, "Bench offered %s out of order (expected %s)" % [want_next, step_id])
+		var ms := bench.interact(gm, p)
+		_assert(p.has_attachment(12, step_id), "%s attachment failed: %s" % [step_id, ms])
+	_assert(p.has_attachment(12, "optic") and p.holo_quad.visible, "Optic attachment failed (path %s)" % str(famas_path))
+	_assert(p.has_attachment(12, "suppressor"), "Suppressor attachment failed (path %s)" % str(famas_path))
+	_assert(p.get_next_workbench_upgrade(12) == "", "FAMAS upgrade path not complete after the bench walk")
 	p.heal_full(true)
 	_assert(p.weapon_attachments.is_empty() and p._rockets.is_empty() and p.upgraded_weapons.size() == PlayerBodycam.WEAPONS.size() and p.weapon_chambered.size() == PlayerBodycam.WEAPONS.size(), "heal_full(true) cleanup failed!")
 	print("ATTACHMENTS_AND_CLEANUP_OK")

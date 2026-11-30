@@ -802,6 +802,56 @@ var last_damage_time: float = -99.0
 var last_hit_by: String = "" # label of whatever last hurt the player (shown on the debrief screen)
 var base_fov: float = 94.0
 var perks: Dictionary = {} # perk id -> true, bought from dispensary cabinets, lost when the run ends
+# Perk ids (exact lowercase): vitality, quickhands, adrenal, deadshot, staminup, blastshield
+const PERK_DESCRIPTIONS := {
+	"vitality": "+50 MAXIMUM HEALTH FOR THIS RUN",
+	"quickhands": "35% FASTER RELOADS AND WEAPON HANDLING",
+	"adrenal": "+25% MELEE DAMAGE  ·  FASTER SPRINT  ·  HEALTH RECOVERS SOONER",
+	"deadshot": "-40% SPREAD & SWAY  ·  +30% DAMAGE VS ARMOR & SHIELDS  ·  +15% HEADSHOT DAMAGE",
+	"staminup": "+22% SPRINT SPEED  ·  +40% STAMINA REGEN  ·  -30% MELEE STAMINA COST",
+	"blastshield": "-65% SELF BLAST DAMAGE  ·  DROPKICKS & HIGH FALLS RELEASE A SHOCKWAVE",
+}
+
+# Cabinet names and short HUD badge tags, in display order (bodycam_hud colours badges by tag).
+const PERK_LABELS := {
+	"vitality": "VITALITY SERUM", "quickhands": "QUICK HANDS", "adrenal": "ADRENAL SHOT",
+	"deadshot": "DEADSHOT DAIQUIRI", "staminup": "STAMIN-UP", "blastshield": "BLAST SHIELD",
+}
+const PERK_TAGS := {
+	"vitality": "VITALITY", "quickhands": "QUICK HANDS", "adrenal": "ADRENAL",
+	"deadshot": "DEADSHOT", "staminup": "STAMIN-UP", "blastshield": "BLAST SHIELD",
+}
+
+# Weapon-class upgrade paths (workbench). Each id is stored in weapon_attachments like the original optic /
+# suppressor / ext_mag, so has_attachment(idx, id) keeps working everywhere.
+const UPGRADE_COSTS := {
+	"optic": 500, "suppressor": 600, "ext_mag": 550, "speed_loader": 450, "choke": 500, "dragons_breath": 750,
+	"ap_flechette": 700, "ap_rounds": 650, "explosive_bolts": 900, "quick_draw": 450,
+}
+const RELOAD_SPEED_BONUS := {11: 0.40, 2: 0.35, 9: 0.35} # speed_loader per weapon (default 0.30)
+const AP_ARMOR_MULT := 1.55
+const EXPLOSIVE_BOLT_FUSE := 0.35
+const EXPLOSIVE_BOLT_RADIUS := 5.2
+const EXPLOSIVE_BOLT_DMG := 240.0
+const EXPLOSIVE_BOLT_SELF_RADIUS := 4.2
+const EXPLOSIVE_BOLT_SELF_MAX := 58.0
+const BLASTSHIELD_SELF_MULT := 0.35
+static var _sfx_shield_clang: AudioStream = null
+static var _sfx_helmet_break: AudioStream = null
+static var _sfx_armor_clank: AudioStream = null
+static var _sfx_bolt_beep: AudioStream = null
+var sfx_armor_fb: AudioStreamPlayer
+# Surface footsteps (ElevenLabs a/b takes per surface; missing files fall back to footstep.wav)
+var _sfx_steps: Dictionary = {} # surface -> Array[AudioStream]
+var _step_alt: int = 0
+var _last_step_surface: String = "wood"
+# Snow kick-up puffs and pressed boot prints
+var _snow_puffs: Array[Dictionary] = []
+var _boot_prints: Array[Dictionary] = []
+static var _snow_puff_tex: Texture2D = null
+static var _boot_print_shader: Shader = null
+static var _sfx_step_fallback: AudioStream = null
+const BOOT_PRINT_FADE := 14.0
 var ads_sens_mult: float = 0.62
 var invert_y: bool = false
 static var _sfx_melee_blunt: AudioStream = null
@@ -1139,6 +1189,17 @@ func _preload_combat_fx() -> void:
 		_sfx_shock_arc = load("res://assets/audio/shock_arc_loop.wav")
 	if ResourceLoader.exists("res://assets/audio/guard_raise.wav"):
 		_sfx_guard_raise = load("res://assets/audio/guard_raise.wav")
+	# Armour feedback on bullet hits (shield / helmet / plate); any missing file simply stays silent
+	if _sfx_shield_clang == null and ResourceLoader.exists("res://assets/audio/shield_clang.wav"):
+		_sfx_shield_clang = load("res://assets/audio/shield_clang.wav")
+	if _sfx_helmet_break == null and ResourceLoader.exists("res://assets/audio/helmet_break.wav"):
+		_sfx_helmet_break = load("res://assets/audio/helmet_break.wav")
+	elif _sfx_helmet_break == null and ResourceLoader.exists("res://assets/audio/visor_break.wav"):
+		_sfx_helmet_break = load("res://assets/audio/visor_break.wav")
+	if _sfx_armor_clank == null and ResourceLoader.exists("res://assets/audio/armor_clank.wav"):
+		_sfx_armor_clank = load("res://assets/audio/armor_clank.wav")
+	if _sfx_bolt_beep == null and ResourceLoader.exists("res://assets/audio/points_tick.wav"):
+		_sfx_bolt_beep = load("res://assets/audio/points_tick.wav")
 
 	if _casing_mesh == null:
 		_casing_mesh = CylinderMesh.new()
@@ -1413,6 +1474,11 @@ func _build_rig() -> void:
 	sfx_step.stream = load("res://assets/audio/footstep.wav")
 	sfx_step.volume_db = -10.5
 	add_child(sfx_step)
+	_load_surface_footsteps()
+
+	sfx_armor_fb = AudioStreamPlayer.new()
+	sfx_armor_fb.volume_db = -7.0
+	add_child(sfx_armor_fb)
 
 	sfx_hit = AudioStreamPlayer.new()
 	sfx_hit.volume_db = -1.5
@@ -3153,13 +3219,152 @@ func get_current_weapon_name() -> String:
 	var tags: Array[String] = []
 	if is_weapon_upgraded(current_weapon):
 		tags.append("MK-II")
-	if has_attachment(current_weapon, "optic"):
-		tags.append("RDS")
-	if has_attachment(current_weapon, "suppressor"):
-		tags.append("SD")
-	if has_attachment(current_weapon, "ext_mag") and not is_weapon_upgraded(current_weapon):
-		tags.append("EXT")
+	tags.append_array(get_attachment_tags(current_weapon))
 	return base if tags.is_empty() else ("%s [%s]" % [base, "+".join(tags)])
+
+
+## Short HUD tags for every installed attachment / upgrade (MK-II is added separately by callers).
+func get_attachment_tags(idx: int) -> Array[String]:
+	var tags: Array[String] = []
+	if has_attachment(idx, "optic"): tags.append("RDS")
+	if has_attachment(idx, "suppressor"): tags.append("SD")
+	if has_attachment(idx, "ext_mag") and not is_weapon_upgraded(idx): tags.append("EXT")
+	if has_attachment(idx, "speed_loader"): tags.append("SPD")
+	if has_attachment(idx, "choke"): tags.append("CHOKE")
+	if has_attachment(idx, "dragons_breath"): tags.append("DB")
+	if has_attachment(idx, "ap_flechette"): tags.append("FLECH")
+	if has_attachment(idx, "ap_rounds"): tags.append("AP")
+	if has_attachment(idx, "explosive_bolts"): tags.append("EXPL")
+	if has_attachment(idx, "quick_draw"): tags.append("QD")
+	return tags
+
+
+## Weapon-authentic workbench upgrade path, in the order the bench offers them. Shotguns never get a forced
+## red dot (the sawed-off has none at all); optics stay an optional last pick where the weapon takes one.
+static func get_upgrade_path(idx: int) -> Array[String]:
+	var out: Array[String] = []
+	match idx:
+		11: # Sawed-off double barrel
+			out.assign(["speed_loader", "choke", "dragons_breath", "ap_flechette"])
+		2, 9: # M870, Benelli M4
+			out.assign(["speed_loader", "choke", "dragons_breath", "ext_mag", "optic"])
+		1, 5, 8, 10, 12, 13, 14, 7: # rifles, SMG, LMG, bolt guns
+			out.assign(["speed_loader", "ap_rounds", "ext_mag", "suppressor", "optic"])
+			if idx == 13 or idx == 14 or idx == 7:
+				out.erase("ext_mag") # en-bloc clip / stripper-fed internal magazines
+			if idx == 7 or idx == 13 or idx == 14:
+				out.erase("optic") # carry their own sights (and the M1903's scope)
+		0: # G17
+			out.assign(["speed_loader", "ap_rounds", "ext_mag", "suppressor", "optic"])
+		6: # .44 Magnum
+			out.assign(["speed_loader", "ap_rounds", "optic"])
+		15, 4: # Heavy crossbow, compound bow
+			out.assign(["explosive_bolts", "quick_draw"])
+	if idx >= 0 and idx < WEAPONS.size() and bool(WEAPONS[idx].get("has_holo", false)):
+		out.erase("optic")
+	return out
+
+
+## Display name of an upgrade on a given weapon (the same id reads differently per weapon class).
+static func get_upgrade_label(idx: int, id: String) -> String:
+	match id:
+		"speed_loader":
+			if idx == 11: return "SPEED LOADER"
+			if idx == 2 or idx == 9: return "QUICK SHELL FEED"
+			return "SLEIGHT OF HAND"
+		"choke":
+			return "TIGHT CHOKE" if idx == 11 else "TACTICAL CHOKE"
+		"dragons_breath": return "DRAGON'S BREATH"
+		"ap_flechette": return "AP FLECHETTE"
+		"ext_mag": return "EXTENDED TUBE" if (idx == 2 or idx == 9) else "EXTENDED MAG"
+		"optic": return "RED-DOT OPTIC"
+		"suppressor": return "SUPPRESSOR"
+		"ap_rounds": return "AP ROUNDS"
+		"explosive_bolts": return "EXPLOSIVE BROADHEADS"
+		"quick_draw": return "QUICK-DRAW LIMBS"
+	return id.to_upper()
+
+
+static func get_upgrade_desc(idx: int, id: String) -> String:
+	match id:
+		"speed_loader": return "+%d%% RELOAD SPEED" % int(round(float(RELOAD_SPEED_BONUS.get(idx, 0.30)) * 100.0))
+		"choke": return "TIGHTER LETHAL PELLET PATTERN  ·  +40% RANGE"
+		"dragons_breath": return "INCENDIARY SHELLS IGNITE ZOMBIES ON HIT"
+		"ap_flechette": return "SHREDS HELMETS & RIOT SHIELDS  ·  PIERCES A BODY"
+		"ext_mag": return "+2 SHELLS" if (idx == 2 or idx == 9) else "+45% MAGAZINE"
+		"optic": return "OPTIONAL RED-DOT SIGHT"
+		"suppressor": return "-35% RECOIL  ·  QUIET MUZZLE"
+		"ap_rounds": return "+55% DAMAGE VS HELMETS, SHIELDS & BOILER ARMOR"
+		"explosive_bolts": return "STICKY BROADHEAD DETONATES AFTER 0.35 S  ·  5.2 M BLAST"
+		"quick_draw": return "+35% DRAW & RELOAD SPEED"
+	return ""
+
+
+static func get_upgrade_cost(_idx: int, id: String) -> int:
+	return int(UPGRADE_COSTS.get(id, 500))
+
+
+func can_install_attachment(idx: int, id: String) -> bool:
+	return get_upgrade_path(idx).has(id) and not has_attachment(idx, id)
+
+
+## Remaining (not yet installed) upgrades for a weapon: [{id, name, desc, cost}], bench order.
+func get_available_upgrades(idx: int) -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	for id: String in get_upgrade_path(idx):
+		if not has_attachment(idx, id):
+			out.append({"id": id, "name": get_upgrade_label(idx, id), "desc": get_upgrade_desc(idx, id), "cost": get_upgrade_cost(idx, id)})
+	return out
+
+
+## Next upgrade the workbench should offer for this weapon ("" when the path is complete).
+func get_next_workbench_upgrade(idx: int) -> String:
+	for id: String in get_upgrade_path(idx):
+		if not has_attachment(idx, id):
+			return id
+	return ""
+
+
+## Validated purchase: only upgrades on this weapon's path, charged through the game manager's points.
+## Returns {"ok": bool, "msg": String, "cost": int}.
+func buy_attachment(idx: int, id: String) -> Dictionary:
+	if idx < 0 or idx >= WEAPONS.size():
+		return {"ok": false, "msg": "NO WEAPON", "cost": 0}
+	var label := get_upgrade_label(idx, id)
+	if not get_upgrade_path(idx).has(id):
+		return {"ok": false, "msg": "%s CANNOT TAKE %s" % [WEAPONS[idx]["name"], label], "cost": 0}
+	if has_attachment(idx, id):
+		return {"ok": false, "msg": "%s ALREADY INSTALLED" % label, "cost": 0}
+	var cost := get_upgrade_cost(idx, id)
+	if game_manager and "points" in game_manager:
+		if int(game_manager.points) < cost:
+			return {"ok": false, "msg": "NEED %d POINTS FOR %s" % [cost, label], "cost": cost}
+		if game_manager.has_method("add_points"):
+			game_manager.add_points(-cost)
+	add_attachment(idx, id)
+	return {"ok": true, "msg": "INSTALLED %s (-%d PTS)  ·  %s" % [label, cost, get_upgrade_desc(idx, id)], "cost": cost}
+
+
+## Mall Armory special wall-buy: Heavy Crossbow with Explosive Broadheads, full quiver, equipped immediately.
+func grant_explosive_crossbow() -> void:
+	acquire_weapon(15, false)
+	add_attachment(15, "explosive_bolts")
+	ammo_in_mag[15] = get_weapon_mag_size(15)
+	ammo_reserve[15] = int(WEAPONS[15]["reserve_max"])
+	weapon_chambered[15] = true
+	if current_weapon != 15:
+		_equip_weapon(15, true)
+	emit_signal("status_message", "EXPLOSIVE CROSSBOW  ·  STICKY BROADHEADS DETONATE IN A 5.2 M BLAST")
+
+
+## Reload / draw speed multiplier: speed loader / quick-draw limbs stack multiplicatively with Quick Hands.
+func get_reload_speed_mult(idx: int) -> float:
+	var k := 1.35 if perks.has("quickhands") else 1.0
+	if has_attachment(idx, "speed_loader"):
+		k *= 1.0 + float(RELOAD_SPEED_BONUS.get(idx, 0.30))
+	if has_attachment(idx, "quick_draw"):
+		k *= 1.35
+	return k
 
 
 func has_attachment(idx: int, mod_key: String) -> bool:
@@ -3204,6 +3409,8 @@ func get_weapon_mag_size(idx: int) -> int:
 	var base := int(WEAPONS[idx]["mag_size"])
 	if bool(WEAPONS[idx].get("is_bow", false)) or bool(WEAPONS[idx].get("is_melee", false)) or bool(WEAPONS[idx].get("is_crossbow", false)) or bool(WEAPONS[idx].get("is_rpg", false)) or bool(WEAPONS[idx].get("is_flamethrower", false)) or idx == 6 or idx == 11:
 		return base
+	if (idx == 2 or idx == 9) and has_attachment(idx, "ext_mag") and not is_weapon_upgraded(idx):
+		return base + 2 # extended magazine tube: two more shells
 	if is_weapon_upgraded(idx) or has_attachment(idx, "ext_mag"):
 		return maxi(base + 2, int(round(float(base) * 1.45)))
 	return base
@@ -3662,51 +3869,319 @@ func _update_casings(delta: float) -> void:
 		i -= 1
 
 
-func _play_surface_footstep(is_land := false) -> void:
-	if sfx_step == null or sfx_step.stream == null:
-		return
-	var surf := "wood"
-	if global_position.z < -28.0:
-		surf = "snow"
-	elif global_position.z < -8.0:
-		surf = "stone"
-	var space := get_world_3d().direct_space_state
+func _load_surface_footsteps() -> void:
+	_sfx_steps.clear()
+	for surf: String in ["snow", "wood", "tile", "concrete"]:
+		var arr: Array[AudioStream] = []
+		for take: String in ["a", "b"]:
+			var path := "res://assets/audio/footstep_%s_%s.wav" % [surf, take]
+			if ResourceLoader.exists(path):
+				var st := load(path) as AudioStream
+				if st:
+					arr.append(st)
+		if not arr.is_empty():
+			_sfx_steps[surf] = arr
+
+
+## Floor surface under the player: the collider's surface_type / surface meta, else a map-zone fallback.
+## Returns one of "snow", "wood", "tile", "concrete", "metal".
+func _detect_floor_surface() -> String:
+	var space := get_world_3d().direct_space_state if is_inside_tree() else null
 	if space:
-		var fq := PhysicsRayQueryParameters3D.create(global_position + Vector3(0, 0.25, 0), global_position + Vector3(0, -0.55, 0), 1)
+		var fq := PhysicsRayQueryParameters3D.create(global_position + Vector3(0, 0.25, 0), global_position + Vector3(0, -0.6, 0), 1)
 		fq.exclude = [get_rid()]
 		var fhit := space.intersect_ray(fq)
 		if fhit and fhit.has("collider"):
 			var c = fhit["collider"]
-			if c is Object and (c as Object).has_meta(&"surface"):
-				surf = str((c as Object).get_meta(&"surface"))
+			if c is Object and is_instance_valid(c):
+				var raw := str((c as Object).get_meta(&"surface_type", ""))
+				if raw == "":
+					raw = str((c as Object).get_meta(&"surface", ""))
+				match raw:
+					"snow": return "snow"
+					"wood": return "wood"
+					"tile": return "tile"
+					"metal": return "metal"
+					"concrete", "stone", "brick", "plaster": return "concrete"
+	# Position fallback: mall (tile), catacomb tunnel (concrete), snowfield outside buildings, lobby / houses (wood)
+	var p := global_position
+	if p.z < -186.0:
+		return "tile"
+	if p.z < -7.7 and p.z > -28.3 and absf(p.x) < 2.6:
+		return "concrete"
+	if p.z < -27.5:
+		if space:
+			var rq := PhysicsRayQueryParameters3D.create(p + Vector3(0, 1.7, 0), p + Vector3(0, 7.5, 0), 1)
+			rq.exclude = [get_rid()]
+			if not space.intersect_ray(rq).is_empty():
+				return "wood" # roofed: inside a cabin / farmhouse / barn
+		return "snow"
+	return "wood"
+
+
+func _play_surface_footstep(is_land := false) -> void:
+	if sfx_step == null:
+		return
+	var surf := _detect_floor_surface()
+	_last_step_surface = surf
+	var key := "concrete" if surf == "metal" else surf
+	var pool: Array = _sfx_steps.get(key, [])
+	var stream: AudioStream = null
+	if not pool.is_empty():
+		_step_alt = (_step_alt + 1 + (randi() % 2 if pool.size() > 1 else 0)) % pool.size()
+		stream = pool[_step_alt]
+	var dedicated := stream != null
+	if stream == null:
+		if _sfx_step_fallback == null:
+			_sfx_step_fallback = load("res://assets/audio/footstep.wav")
+		stream = _sfx_step_fallback
+	if stream == null:
+		return
+	# Dedicated takes already carry the surface; the shared fallback is pitched to suggest it
 	var base_pitch := 1.0
-	var base_vol := -10.5
+	var base_vol := -10.0
 	match surf:
 		"snow":
-			base_pitch = 0.78
-			base_vol = -12.0
-		"stone", "brick", "tile":
-			base_pitch = 1.14
-			base_vol = -9.5
+			base_pitch = 1.0 if dedicated else 0.78
+			base_vol = -9.5 if dedicated else -12.0
+		"tile":
+			base_pitch = 1.0 if dedicated else 1.16
+			base_vol = -10.5 if dedicated else -9.5
+		"concrete":
+			base_pitch = 1.0 if dedicated else 1.10
+			base_vol = -10.0 if dedicated else -9.5
 		"metal":
-			base_pitch = 1.28
+			base_pitch = 1.22
 			base_vol = -9.0
 		_:
-			base_pitch = 0.96
+			base_pitch = 1.0 if dedicated else 0.96
 			base_vol = -10.5
 	if is_land:
-		base_pitch *= 0.84
-		base_vol += 2.5
+		base_pitch *= 0.86
+		base_vol += 3.0
+	elif is_sprinting:
+		base_pitch *= 1.04
+		base_vol += 2.0
 	elif is_crouching:
-		base_pitch *= 0.88
-		base_vol -= 3.5
-	sfx_step.volume_db = base_vol
-	sfx_step.pitch_scale = base_pitch * randf_range(0.90, 1.10)
+		base_pitch *= 0.90
+		base_vol -= 4.0
+	if sfx_step.stream != stream:
+		sfx_step.stream = stream
+	sfx_step.volume_db = base_vol + randf_range(-1.2, 1.0)
+	sfx_step.pitch_scale = base_pitch * randf_range(0.92, 1.08)
 	sfx_step.play()
+	if surf == "snow" and not deterministic_camera:
+		_snow_step_fx(is_land)
+
+
+# --- Snow kick-up puffs and pressed boot prints ---
+
+const _BOOT_PRINT_SHADER_CODE := """
+shader_type spatial;
+render_mode blend_mix, depth_draw_never, cull_disabled, shadows_disabled, fog_disabled;
+// Pressed boot print in the snow: compacted blue-grey sole with lug tread and a thin pushed-up rim
+uniform float fade = 1.0;
+uniform float side = 1.0;
+uniform float snow_conform = 1.0;
+uniform float conform_lift = 0.02;
+#include "res://shaders/snow_height.gdshaderinc"
+void vertex() {
+	if (snow_conform > 0.5) {
+		vec3 wp = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+		VERTEX.y += snow_height_fast(wp.xz) + conform_lift - wp.y;
+	}
+}
+void fragment() {
+	vec2 p = (UV - 0.5) * 2.0;
+	p.x *= side;
+	float fore = length((p - vec2(0.06, -0.36)) / vec2(0.78, 0.54));
+	float heel = length((p - vec2(-0.02, 0.58)) / vec2(0.62, 0.34));
+	float waist = length((p - vec2(0.0, 0.16)) / vec2(0.52, 0.42));
+	float d = min(min(fore, heel), waist);
+	float sole = 1.0 - smoothstep(0.84, 1.0, d);
+	float rim = smoothstep(0.90, 1.02, d) * (1.0 - smoothstep(1.02, 1.22, d));
+	float lugs = smoothstep(0.35, 0.65, fract(p.y * 7.0 + 0.25 * step(0.5, fract(p.x * 3.0))));
+	// Compacted sole: darker blue-grey, with the inner wall of the print in its own shadow so it reads in daylight
+	float wall = smoothstep(0.50, 0.94, d) * sole;
+	vec3 pressed = vec3(0.40, 0.46, 0.55) * mix(0.72, 1.0, lugs) * (1.0 - 0.38 * wall);
+	ALBEDO = mix(pressed, vec3(0.93, 0.95, 0.98), rim);
+	ROUGHNESS = 0.72;
+	ALPHA = clamp(sole * mix(0.80, 0.66, lugs) + rim * 0.38, 0.0, 1.0) * fade;
+}
+"""
+
+
+func _ensure_snow_fx_assets() -> void:
+	if _snow_puff_tex == null:
+		var grad := Gradient.new()
+		grad.offsets = PackedFloat32Array([0.0, 0.35, 1.0])
+		grad.colors = PackedColorArray([Color(1, 1, 1, 0.85), Color(1, 1, 1, 0.42), Color(1, 1, 1, 0.0)])
+		var gt := GradientTexture2D.new()
+		gt.gradient = grad
+		gt.fill = GradientTexture2D.FILL_RADIAL
+		gt.fill_from = Vector2(0.5, 0.5)
+		gt.fill_to = Vector2(1.0, 0.5)
+		gt.width = 64
+		gt.height = 64
+		_snow_puff_tex = gt
+	if _boot_print_shader == null:
+		_boot_print_shader = Shader.new()
+		_boot_print_shader.code = _BOOT_PRINT_SHADER_CODE
+
+
+func _snow_step_fx(is_land: bool) -> void:
+	var fwd := -global_transform.basis.z
+	fwd.y = 0.0
+	fwd = fwd.normalized() if fwd.length_squared() > 0.001 else Vector3.FORWARD
+	var right := global_transform.basis.x
+	right.y = 0.0
+	right = right.normalized() if right.length_squared() > 0.001 else Vector3.RIGHT
+	var foot := global_position + right * (0.11 * step_side)
+	var hv := Vector3(velocity.x, 0.0, velocity.z)
+	var amount := 2.2 if is_land else (1.5 if is_sprinting else (0.55 if is_crouching else 0.9))
+	_spawn_snow_kick(foot, hv, amount)
+	if not is_land:
+		var yaw := atan2(hv.x, hv.z) if hv.length_squared() > 0.04 else atan2(fwd.x, fwd.z)
+		_stamp_boot_print(foot, yaw, step_side)
+
+
+## Burst of powdery snow spray kicked up from the boot (bigger when sprinting / landing).
+func _spawn_snow_kick(at: Vector3, hvel: Vector3, amount: float) -> void:
+	if not is_inside_tree():
+		return
+	_ensure_snow_fx_assets()
+	var web := OS.has_feature("web")
+	var cap := 16 if web else 44
+	var n := int(round((3.0 if web else 6.0) * amount))
+	var base_y := _snow_surface_y(at.x, at.z)
+	var gy := at.y if is_nan(base_y) else clampf(base_y, at.y - 0.25, at.y + 0.3)
+	for _k in range(n):
+		var e: Dictionary
+		if _snow_puffs.size() >= cap:
+			e = _snow_puffs.pop_front()
+		else:
+			var mat := StandardMaterial3D.new()
+			mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+			mat.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
+			mat.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
+			mat.billboard_keep_scale = true
+			mat.albedo_texture = _snow_puff_tex
+			mat.albedo_color = Color(0.92, 0.94, 0.98, 0.0)
+			mat.roughness = 1.0
+			mat.disable_receive_shadows = true
+			var qm := QuadMesh.new()
+			qm.size = Vector2(0.22, 0.22)
+			qm.material = mat
+			var mi := MeshInstance3D.new()
+			mi.mesh = qm
+			mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			mi.layers = 1
+			_fx_parent().add_child(mi)
+			e = {"node": mi, "mat": mat}
+		var node := e.get("node") as MeshInstance3D
+		if not is_instance_valid(node):
+			continue
+		var spray := hvel * randf_range(0.18, 0.42) + Vector3(randf_range(-0.55, 0.55), randf_range(0.55, 1.35) * (0.8 + 0.3 * amount), randf_range(-0.55, 0.55))
+		node.global_position = Vector3(at.x + randf_range(-0.08, 0.08), gy + 0.04, at.z + randf_range(-0.08, 0.08))
+		node.visible = true
+		e["vel"] = spray
+		e["age"] = 0.0
+		e["life"] = randf_range(0.45, 0.85) * (1.0 + 0.25 * amount)
+		e["size0"] = randf_range(0.55, 0.95) * (0.75 + 0.25 * amount)
+		e["peak_a"] = randf_range(0.38, 0.62)
+		_snow_puffs.append(e)
+
+
+## Pressed dark boot print on the snow (pooled: 24 desktop / 10 WebGL2), fading out over BOOT_PRINT_FADE seconds.
+func _stamp_boot_print(at: Vector3, yaw: float, side: float) -> void:
+	if not is_inside_tree():
+		return
+	_ensure_snow_fx_assets()
+	var cap := 10 if OS.has_feature("web") else 24
+	var e: Dictionary
+	if _boot_prints.size() >= cap:
+		e = _boot_prints.pop_front()
+	else:
+		var mat := ShaderMaterial.new()
+		mat.shader = _boot_print_shader
+		mat.render_priority = -3
+		var pm := PlaneMesh.new()
+		pm.size = Vector2(0.13, 0.31)
+		pm.subdivide_width = 2
+		pm.subdivide_depth = 4
+		var mi := MeshInstance3D.new()
+		mi.mesh = pm
+		mi.material_override = mat
+		mi.extra_cull_margin = 0.6
+		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		mi.layers = 1
+		_fx_parent().add_child(mi)
+		e = {"node": mi, "mat": mat}
+	var node := e.get("node") as MeshInstance3D
+	var mat2 := e.get("mat") as ShaderMaterial
+	if not is_instance_valid(node) or mat2 == null:
+		return
+	node.global_position = at
+	node.rotation = Vector3(0.0, yaw, 0.0)
+	node.visible = true
+	mat2.set_shader_parameter("side", 1.0 if side >= 0.0 else -1.0)
+	mat2.set_shader_parameter("fade", 1.0)
+	mat2.set_shader_parameter("snow_conform", 1.0)
+	mat2.set_shader_parameter("conform_lift", 0.02)
+	e["age"] = 0.0
+	_boot_prints.append(e)
+
+
+func _update_snow_fx(delta: float) -> void:
+	for e: Dictionary in _snow_puffs:
+		var node := e.get("node") as MeshInstance3D
+		if not is_instance_valid(node) or not node.visible:
+			continue
+		var age := float(e.get("age", 0.0)) + delta
+		e["age"] = age
+		var life := float(e.get("life", 0.6))
+		if age >= life:
+			node.visible = false
+			continue
+		var v: Vector3 = e["vel"]
+		v.y -= 3.2 * delta # light powder: drag-dominated fall
+		v *= exp(-delta * 3.4)
+		e["vel"] = v
+		node.global_position += v * delta
+		var u := age / life
+		var sc := float(e.get("size0", 0.7)) * lerpf(0.55, 1.7, sqrt(u))
+		node.scale = Vector3(sc, sc, sc)
+		var mat := e.get("mat") as StandardMaterial3D
+		if mat:
+			mat.albedo_color.a = float(e.get("peak_a", 0.5)) * smoothstep(0.0, 0.12, u) * (1.0 - smoothstep(0.45, 1.0, u))
+	for e: Dictionary in _boot_prints:
+		var node := e.get("node") as MeshInstance3D
+		if not is_instance_valid(node) or not node.visible:
+			continue
+		var age := float(e.get("age", 0.0)) + delta
+		e["age"] = age
+		if age >= BOOT_PRINT_FADE:
+			node.visible = false
+			continue
+		var mat := e.get("mat") as ShaderMaterial
+		if mat:
+			mat.set_shader_parameter("fade", 1.0 - smoothstep(BOOT_PRINT_FADE * 0.45, BOOT_PRINT_FADE, age))
+
+
+func _clear_snow_fx() -> void:
+	for e: Dictionary in _snow_puffs:
+		if is_instance_valid(e.get("node")):
+			(e["node"] as Node).queue_free()
+	for e: Dictionary in _boot_prints:
+		if is_instance_valid(e.get("node")):
+			(e["node"] as Node).queue_free()
+	_snow_puffs.clear()
+	_boot_prints.clear()
 
 
 func _physics_process(delta: float) -> void:
 	_update_casings(delta)
+	_update_snow_fx(delta)
 	_update_arrows(delta)
 	_update_grenades(delta)
 	_update_hazards(delta)
@@ -3783,6 +4258,8 @@ func _physics_process(delta: float) -> void:
 		spd *= 1.06
 	if is_sprinting and perks.has("adrenal"):
 		spd *= 1.10
+	if is_sprinting and perks.has("staminup"):
+		spd *= 1.22
 	if _melee_charging:
 		spd *= 0.62
 	if _melee_blocking:
@@ -3820,6 +4297,9 @@ func _physics_process(delta: float) -> void:
 			trauma = minf(1.0, trauma + imp * 0.45)
 			_land_dip = minf(0.11, imp * 0.16)
 			_play_surface_footstep(true)
+			if perks.has("blastshield") and _pre_land_vy < -7.2:
+				# Blast Shield: a high fall slams down as a concussive shockwave
+				_blastshield_shockwave(global_position, clampf((-_pre_land_vy - 7.2) / 6.0 + 0.6, 0.6, 1.3))
 		_was_on_floor = true
 		_pre_land_vy = 0.0
 		velocity.y = 0.0
@@ -4074,7 +4554,7 @@ func _process(delta: float) -> void:
 	recoil_fov = lerpf(recoil_fov, 0.0, 1.0 - exp(-delta * 18.0))
 
 	# ADS subtle breathing micro-sway
-	var ads_sway_amp := (0.5 if is_crouching else 1.0) * (1.8 if horiz_spd > 0.4 else 1.0)
+	var ads_sway_amp := (0.5 if is_crouching else 1.0) * (1.8 if horiz_spd > 0.4 else 1.0) * (0.6 if perks.has("deadshot") else 1.0)
 	var breath_x := (sin(t_now * 1.37) * 0.0022 + sin(t_now * 2.41) * 0.0011) * ads_sway_amp * _ads_blend
 	var breath_y := (cos(t_now * 1.73) * 0.0018 + sin(t_now * 2.91) * 0.0009) * ads_sway_amp * _ads_blend
 
@@ -4122,7 +4602,7 @@ func _process(delta: float) -> void:
 		var want_hood := has_attachment(current_weapon, "optic") and not bool(w["has_holo"]) and not bool(w.get("is_melee", false)) and not _quick_melee_active and sniper_scope_alpha < 0.92
 		optic_hood.visible = want_hood
 
-	var sway_scale := lerpf(1.0, 0.18, _ads_blend)
+	var sway_scale := lerpf(1.0, 0.18, _ads_blend) * (0.6 if perks.has("deadshot") else 1.0)
 	var low_ready_pos := Vector3(-0.048, -0.062, 0.038) * _sprint_blend
 	var low_ready_rot := Vector3(-0.36, 0.34, 0.24) * _sprint_blend
 
@@ -4655,8 +5135,8 @@ func start_reload() -> bool:
 
 
 func _update_reload(delta: float) -> void:
-	if perks.has("quickhands"):
-		delta *= 1.35
+	# Quick Hands x speed loader / quick-draw limbs (stacked multiplicatively)
+	delta *= get_reload_speed_mult(current_weapon)
 	_reload_prev_t = reload_elapsed
 	reload_elapsed += delta
 	# Remove last frame's shared motion layer so branches that don't re-assign the offsets never accumulate it
@@ -6367,7 +6847,7 @@ func _update_bow_input(delta: float) -> void:
 	if _bow_release_timer > 0.0:
 		_bow_release_timer = maxf(0.0, _bow_release_timer - delta)
 	if _bow_nock_timer > 0.0:
-		_bow_nock_timer = maxf(0.0, _bow_nock_timer - delta)
+		_bow_nock_timer = maxf(0.0, _bow_nock_timer - delta * get_reload_speed_mult(4))
 		var nu := clampf(1.0 - _bow_nock_timer / BOW_NOCK_DUR, 0.0, 1.0)
 		if nu >= 0.70 and not _bow_nock_sfx_played and ammo_reserve[4] > 0:
 			_bow_nock_sfx_played = true
@@ -6402,7 +6882,7 @@ func _update_bow_input(delta: float) -> void:
 			sfx_bow_draw.play()
 	elif _bow_drawing:
 		if holding:
-			_bow_draw = minf(1.0, _bow_draw + delta / 0.58)
+			_bow_draw = minf(1.0, _bow_draw + delta * (1.35 if has_attachment(4, "quick_draw") else 1.0) / 0.58)
 			if _bow_draw >= 0.99:
 				_bow_hold_time += delta
 				sway_offset.x = clampf(sway_offset.x + sin(_bow_hold_time * 3.4) * delta * 0.018, -0.055, 0.055)
@@ -6447,6 +6927,62 @@ func _build_world_arrow_node() -> Node3D:
 	return root
 
 
+## Explosive broadhead: a knurled steel charge collar behind the head with a red arming LED (blinks once stuck).
+## Returns [led material, led light or null].
+func _attach_explosive_head(root: Node3D) -> Array:
+	var col_m := CylinderMesh.new()
+	col_m.top_radius = 0.0095
+	col_m.bottom_radius = 0.0095
+	col_m.height = 0.055
+	col_m.radial_segments = 12
+	col_m.material = _make_vm_mat(Color(0.20, 0.21, 0.22), 0.42, 0.85, 0.55)
+	var col := MeshInstance3D.new()
+	col.mesh = col_m
+	col.rotation.x = PI * 0.5
+	col.position.z = -0.085
+	col.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	root.add_child(col)
+	var band_m := CylinderMesh.new()
+	band_m.top_radius = 0.0101
+	band_m.bottom_radius = 0.0101
+	band_m.height = 0.008
+	band_m.radial_segments = 12
+	band_m.material = _make_vm_mat(Color(0.62, 0.07, 0.05), 0.5, 0.2, 0.3)
+	var band := MeshInstance3D.new()
+	band.mesh = band_m
+	band.rotation.x = PI * 0.5
+	band.position.z = -0.104
+	band.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	root.add_child(band)
+	var led_m := SphereMesh.new()
+	led_m.radius = 0.0042
+	led_m.height = 0.0084
+	led_m.radial_segments = 8
+	led_m.rings = 4
+	var led_mat := StandardMaterial3D.new()
+	led_mat.albedo_color = Color(0.35, 0.02, 0.02)
+	led_mat.emission_enabled = true
+	led_mat.emission = Color(1.0, 0.06, 0.03)
+	led_mat.emission_energy_multiplier = 2.5
+	led_m.material = led_mat
+	var led := MeshInstance3D.new()
+	led.mesh = led_m
+	led.position = Vector3(0.0, 0.0098, -0.078)
+	led.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	root.add_child(led)
+	var lt: OmniLight3D = null
+	if not OS.has_feature("web"):
+		lt = OmniLight3D.new()
+		lt.light_color = Color(1.0, 0.08, 0.04)
+		lt.light_energy = 0.35
+		lt.omni_range = 0.9
+		lt.shadow_enabled = false
+		lt.light_volumetric_fog_energy = 0.0
+		lt.position = Vector3(0.0, 0.03, -0.078)
+		root.add_child(lt)
+	return [led_mat, lt]
+
+
 func _fire_bow_arrow(power: float, weapon_idx: int = 4) -> void:
 	var is_xbow := (weapon_idx == 15)
 	if not is_xbow:
@@ -6469,6 +7005,13 @@ func _fire_bow_arrow(power: float, weapon_idx: int = 4) -> void:
 	var arrow_node := _build_world_arrow_node()
 	if is_xbow:
 		arrow_node.scale = Vector3(1.15, 1.15, 0.78)
+	var explosive := has_attachment(weapon_idx, "explosive_bolts")
+	var led_mat: StandardMaterial3D = null
+	var led_light: OmniLight3D = null
+	if explosive:
+		var eh := _attach_explosive_head(arrow_node)
+		led_mat = eh[0]
+		led_light = eh[1]
 	_fx_parent().add_child(arrow_node)
 	var cam_orig := camera.global_position
 	var cam_fwd := -camera.global_transform.basis.z
@@ -6522,6 +7065,11 @@ func _fire_bow_arrow(power: float, weapon_idx: int = 4) -> void:
 		"stuck_local_pos": Vector3.ZERO,
 		"stuck_local_rot": Basis.IDENTITY,
 		"age": 0.0,
+		"explosive": explosive,
+		"fuse": -1.0,
+		"blink_t": 0.0,
+		"led_mat": led_mat,
+		"led_light": led_light,
 	})
 
 
@@ -6554,10 +7102,20 @@ func _update_arrows(delta: float) -> void:
 						node.global_position = sz.global_transform * (a["stuck_local_pos"] as Vector3)
 						node.global_transform.basis = sz.global_transform.basis * (a["stuck_local_rot"] as Basis)
 				else:
+					if bool(a.get("explosive", false)):
+						_detonate_explosive_bolt(node.global_position)
 					node.queue_free()
 					_arrows.remove_at(i)
 					i -= 1
 					continue
+			# Sticky explosive broadhead: blinks and beeps on its short fuse, then detonates where it is stuck
+			if bool(a.get("explosive", false)):
+				if _tick_explosive_fuse(a, delta):
+					_detonate_explosive_bolt(node.global_position - node.global_transform.basis.z * 0.02)
+					node.queue_free()
+					_arrows.remove_at(i)
+				i -= 1
+				continue
 			# Guarded, line-of-sight-checked walk-over arrow recovery into reserve!
 			if can_recover and float(a["age"]) > 0.65:
 				var p_eye := global_position + Vector3(0.0, 1.05, 0.0)
@@ -6579,6 +7137,12 @@ func _update_arrows(delta: float) -> void:
 			i -= 1
 			continue
 
+		if bool(a.get("explosive", false)) and float(a["age"]) > 6.0:
+			_detonate_explosive_bolt(node.global_position)
+			node.queue_free()
+			_arrows.remove_at(i)
+			i -= 1
+			continue
 		var prev_pos := node.global_position
 		var vel: Vector3 = a["vel"]
 		vel.y -= 9.8 * delta
@@ -6603,10 +7167,15 @@ func _update_arrows(delta: float) -> void:
 				var hpos: Vector3 = z_hit["pos"]
 				var hz := str(z_hit["zone"])
 				var true_dist := float(a["total_dist"]) + float(z_hit["dist"])
-				var res := z.apply_shot([{"zone": hz, "pos": hpos, "dir": dir, "dmg": float(a["dmg"]), "dist": true_dist}], int(a.get("weapon_idx", 4)))
+				var a_w := int(a.get("weapon_idx", 4))
+				var armor_k := get_armor_pierce_mult(a_w) * (AP_ARMOR_MULT if bool(a.get("explosive", false)) else 1.0)
+				var res := z.apply_shot([{"zone": hz, "pos": hpos, "dir": dir, "dmg": float(a["dmg"]) * _zone_damage_mult(z, hz, armor_k), "dist": true_dist, "armor_pierce": armor_k}], a_w)
 				var is_hs := bool(res.get("headshot", false))
 				var killed := bool(res.get("killed", false))
 				emit_signal("hit_confirmed", is_hs, killed)
+				_play_armor_feedback(bool(res.get("shield_hit", false)), bool(res.get("helmet_hit", false)), bool(res.get("helmet_broken", false)), bool(res.get("armor_hit", false)))
+				if bool(a.get("explosive", false)):
+					a["fuse"] = EXPLOSIVE_BOLT_FUSE
 				if sfx_hit_tick and _sfx_hit_confirm:
 					sfx_hit_tick.stream = _sfx_hit_confirm
 					sfx_hit_tick.pitch_scale = 1.18 if is_hs else 0.96
@@ -6640,6 +7209,8 @@ func _update_arrows(delta: float) -> void:
 			node.global_position = (wall_hit["position"] as Vector3) - dir * 0.04
 			node.look_at(node.global_position + dir, Vector3.UP)
 			a["stuck"] = true
+			if bool(a.get("explosive", false)):
+				a["fuse"] = EXPLOSIVE_BOLT_FUSE
 			if sfx_misc and _sfx_arrow_impact:
 				sfx_misc.stream = _sfx_arrow_impact
 				sfx_misc.pitch_scale = randf_range(0.86, 1.04)
@@ -6653,6 +7224,109 @@ func _update_arrows(delta: float) -> void:
 		if step_len > 0.001:
 			node.look_at(next_pos + dir, Vector3.UP)
 		i -= 1
+
+
+## Advance a stuck explosive bolt's fuse: the arming LED strobes faster and beeps; true once it should detonate.
+func _tick_explosive_fuse(a: Dictionary, delta: float) -> bool:
+	var fuse := float(a.get("fuse", -1.0))
+	if fuse < 0.0:
+		a["fuse"] = EXPLOSIVE_BOLT_FUSE
+		fuse = EXPLOSIVE_BOLT_FUSE
+	fuse -= delta
+	a["fuse"] = fuse
+	var bt := float(a.get("blink_t", 0.0)) - delta
+	var led_mat := a.get("led_mat") as StandardMaterial3D
+	var lv = a.get("led_light")
+	var led_light: OmniLight3D = lv as OmniLight3D if is_instance_valid(lv) else null
+	if bt <= 0.0:
+		bt = lerpf(0.045, 0.11, clampf(fuse / EXPLOSIVE_BOLT_FUSE, 0.0, 1.0))
+		a["blink_on"] = not bool(a.get("blink_on", false))
+		if bool(a["blink_on"]) and _sfx_bolt_beep:
+			var n3 := a.get("node") as Node3D
+			if is_instance_valid(n3):
+				_play_world_oneshot(_sfx_bolt_beep, n3.global_position, -4.0, 2.35, 3.0, 28.0)
+	a["blink_t"] = bt
+	var on := bool(a.get("blink_on", false))
+	if led_mat:
+		led_mat.emission_energy_multiplier = 9.0 if on else 0.6
+	if led_light:
+		led_light.light_energy = 1.4 if on else 0.08
+	return fuse <= 0.0
+
+
+## Explosive broadhead detonation: 5.2 m concussive blast (240 at the core), shreds armour, launches ragdolls,
+## and reuses the M67 fireball / pressure ring / debris FX and audio.
+func _detonate_explosive_bolt(pos: Vector3) -> void:
+	if not is_inside_tree():
+		return
+	var floor_p := _project_to_floor(pos)
+	var grounded := pos.y - floor_p.y <= 1.2
+	var dist_p := global_position.distance_to(pos)
+	if dist_p <= 10.0:
+		var k := 1.0 - dist_p / 10.0
+		trauma = minf(1.0, trauma + lerpf(0.10, 0.70, k))
+		hit_glitch = maxf(hit_glitch, lerpf(0.08, 0.50, k * k))
+		hit_ca_boost = maxf(hit_ca_boost, 0.018 * k)
+	else:
+		trauma = minf(1.0, trauma + 0.06)
+	if _sfx_frag_explode:
+		_play_world_oneshot(_sfx_frag_explode, pos + Vector3(0.0, 0.2, 0.0), 2.5, randf_range(1.04, 1.12), 12.0, 140.0)
+	var R := EXPLOSIVE_BOLT_RADIUS
+	for z_raw in ZombieAI._all_zombies.duplicate():
+		if not is_instance_valid(z_raw):
+			continue
+		var z := z_raw as ZombieAI
+		if z == null or z.dead:
+			continue
+		var d := z.global_position.distance_to(pos)
+		var d_core := (z.global_position + Vector3(0.0, 1.0, 0.0)).distance_to(pos)
+		d = minf(d, d_core)
+		if d > R or absf(z.global_position.y - pos.y) > 3.0 or not _has_aoe_los(pos, z.global_position + Vector3(0.0, 0.9, 0.0)):
+			continue
+		var zc := z.global_position + Vector3(0.0, 1.0, 0.0)
+		var dir := (zc - pos).normalized()
+		if dir.length_squared() < 0.01:
+			dir = Vector3.UP
+		var u := clampf(d / R, 0.0, 1.0)
+		var dmg := EXPLOSIVE_BOLT_DMG * (1.0 - 0.72 * u * u)
+		var falloff := clampf(dmg / EXPLOSIVE_BOLT_DMG, 0.0, 1.0)
+		# Shred armour inside the lethal core: plate carrier, visor, riot shield
+		if d <= 2.6:
+			var cam = z.get("_chest_armor_mult")
+			if cam != null and float(cam) < 0.99 and z.has_method("_break_chest_armor"):
+				z.call("_break_chest_armor")
+			var hh = z.get("_helmet_hp")
+			if hh != null and float(hh) > 0.0 and z.has_method("_break_visor"):
+				z.set("_helmet_hp", 0.0)
+				z.call("_break_visor", zc + Vector3(0.0, 0.6, 0.0), dir)
+			if z.has_method("break_shield"):
+				z.call("break_shield")
+		z.prime_blast_death(dir, falloff)
+		var armor_k := AP_ARMOR_MULT * (1.3 if perks.has("deadshot") else 1.0)
+		var res := z.apply_shot([{"zone": "CHEST", "pos": zc, "dir": dir, "dmg": dmg * _zone_damage_mult(z, "CHEST", armor_k), "dist": d, "armor_pierce": armor_k}], 2)
+		if not bool(res.get("corpse_hit", false)):
+			emit_signal("hit_confirmed", bool(res.get("headshot", false)), bool(res.get("killed", false)))
+		if is_instance_valid(z) and not z.dead:
+			var flat := Vector3(dir.x, 0.0, dir.z)
+			flat = flat.normalized() if flat.length_squared() > 0.0004 else Vector3(randf_range(-1.0, 1.0), 0.0, randf_range(-1.0, 1.0)).normalized()
+			if d <= 3.2:
+				var kd := lerpf(9.0, 5.5, d / 3.2)
+				if z.has_method("apply_knockdown"):
+					z.call("apply_knockdown", flat * kd)
+				else:
+					z.apply_knockback(flat * kd * 1.2)
+			else:
+				z.apply_knockback(flat * lerpf(5.0, 2.4, (d - 3.2) / maxf(R - 3.2, 0.1)))
+				if z.has_method("apply_stagger"):
+					z.call("apply_stagger", 0.5)
+	# Self-damage at close range (Blast Shield soaks 65%)
+	if dist_p <= EXPLOSIVE_BOLT_SELF_RADIUS and absf(global_position.y - pos.y) <= 3.0 and _has_aoe_los(pos, global_position + Vector3(0.0, 0.9, 0.0)):
+		var sk := 1.0 - dist_p / EXPLOSIVE_BOLT_SELF_RADIUS
+		take_blast_damage(clampf(EXPLOSIVE_BOLT_SELF_MAX * pow(sk, 1.2), 6.0, EXPLOSIVE_BOLT_SELF_MAX), pos)
+	_spawn_frag_blast(pos, floor_p, grounded)
+	if grounded:
+		_spawn_crater(floor_p, 2.8)
+	_broadcast_blast(pos, R)
 
 
 func toggle_flashlight() -> void:
@@ -7161,7 +7835,7 @@ func _melee_stamina_cost(kind: String) -> float:
 		"dropkick": c = 16.0
 		"throw": c = 18.0
 		"block": c = 22.0
-	return c * (0.8 if perks.has("adrenal") else 1.0)
+	return c * (0.8 if perks.has("adrenal") else 1.0) * (0.7 if perks.has("staminup") else 1.0)
 
 
 func _spend_stamina(cost: float) -> void:
@@ -7177,7 +7851,7 @@ func _tick_stamina(delta: float) -> void:
 	if _stamina_regen_delay > 0.0:
 		_stamina_regen_delay = maxf(0.0, _stamina_regen_delay - delta)
 	elif stamina < max_stamina:
-		var rate := 28.0 * (1.35 if perks.has("adrenal") else 1.0) * (0.4 if _melee_blocking else 1.0)
+		var rate := 28.0 * (1.35 if perks.has("adrenal") else 1.0) * (1.4 if perks.has("staminup") else 1.0) * (0.4 if _melee_blocking else 1.0)
 		stamina = minf(max_stamina, stamina + rate * delta)
 
 
@@ -7622,7 +8296,40 @@ func _do_dropkick() -> bool:
 		trauma = minf(1.0, trauma + 0.38)
 		recoil_fov = maxf(recoil_fov, 2.4)
 		emit_signal("score_event", "DROPKICK", 50)
+	if perks.has("blastshield"):
+		_blastshield_shockwave(global_position + f * 1.1, 0.8)
 	return true
+
+
+## Blast Shield shockwave (dropkick impact / high-fall landing): knocks down and shoves everything around `center`.
+func _blastshield_shockwave(center: Vector3, power: float) -> void:
+	var R := 3.4 * clampf(power, 0.5, 1.4)
+	var n_hit := 0
+	for z_raw in ZombieAI._all_zombies.duplicate():
+		var z := z_raw as ZombieAI
+		if z == null or not is_instance_valid(z) or z.dead or not z.is_inside_tree():
+			continue
+		var to := z.global_position - center
+		if absf(to.y) > 2.0:
+			continue
+		to.y = 0.0
+		var d := to.length()
+		if d > R:
+			continue
+		var flat := to / d if d > 0.05 else Vector3(randf_range(-1.0, 1.0), 0.0, randf_range(-1.0, 1.0)).normalized()
+		var k := 1.0 - d / R
+		var opts := {"class": "blunt", "poise": 140.0 + 120.0 * k, "kb": flat * lerpf(4.0, 10.5, k) * power, "sever": 0.0, "heavy": false, "knockdown": k > 0.35, "shove": true}
+		z.apply_melee({"zone": "CHEST", "pos": z.global_position + Vector3(0.0, 1.0, 0.0), "dir": flat, "dmg": lerpf(10.0, 38.0, k) * power, "dist": d}, opts)
+		n_hit += 1
+	trauma = minf(1.0, trauma + 0.30 * power)
+	recoil_fov = maxf(recoil_fov, 2.0)
+	_spawn_flash(center + Vector3(0.0, 0.3, 0.0), Color(1.0, 0.72, 0.42), 3.5 * power, 0.14, 5.0)
+	if _sfx_frag_explode:
+		_play_world_oneshot(_sfx_frag_explode, center, -9.0, 1.55, 6.0, 40.0)
+	if _last_step_surface == "snow":
+		_spawn_snow_kick(center, Vector3.ZERO, 2.2)
+	if n_hit > 0:
+		emit_signal("score_event", "SHOCKWAVE", 25 * n_hit)
 
 
 # --- Combat readout for the HUD ---
@@ -8261,10 +8968,30 @@ func grant_perk(id: String) -> void:
 
 func get_perk_tags() -> Array[String]:
 	var out: Array[String] = []
-	if perks.has("vitality"): out.append("VITALITY")
-	if perks.has("quickhands"): out.append("QUICK HANDS")
-	if perks.has("adrenal"): out.append("ADRENAL")
+	for id: String in PERK_TAGS:
+		if perks.has(id):
+			out.append(str(PERK_TAGS[id]))
 	return out
+
+
+## Description line for a perk id ("" for unknown ids).
+static func get_perk_info(id: String) -> String:
+	return str(PERK_DESCRIPTIONS.get(id, ""))
+
+
+## Cabinet / prompt name for a perk id (falls back to the upper-cased id).
+static func get_perk_label(id: String) -> String:
+	return str(PERK_LABELS.get(id, id.to_upper()))
+
+
+## Self-inflicted / environmental blast damage scale (Blast Shield perk).
+func get_blast_self_mult() -> float:
+	return BLASTSHIELD_SELF_MULT if perks.has("blastshield") else 1.0
+
+
+## Explosive self-damage entry point (frag, molotov, explosive bolts, RPG, bloaters): Blast Shield soaks 65%.
+func take_blast_damage(amount: float, from_pos: Vector3 = Vector3.ZERO) -> void:
+	take_damage(amount * get_blast_self_mult(), from_pos)
 
 
 func apply_external_impulse(imp: Vector3) -> void:
@@ -9404,7 +10131,7 @@ func _detonate_frag(pos: Vector3) -> void:
 	# Self-damage only from your own grenade at close range (take_damage respects god_mode)
 	if dist_p <= FRAG_SELF_RADIUS and absf(global_position.y - pos.y) <= 3.0 and _has_aoe_los(pos, global_position):
 		var sk := 1.0 - dist_p / FRAG_SELF_RADIUS
-		take_damage(clampf(FRAG_SELF_MAX * pow(sk, 1.25), 8.0, FRAG_SELF_MAX), pos)
+		take_blast_damage(clampf(FRAG_SELF_MAX * pow(sk, 1.25), 8.0, FRAG_SELF_MAX), pos)
 	_spawn_frag_blast(pos, floor_p, grounded)
 	if grounded:
 		_spawn_crater(floor_p, 3.8)
@@ -11015,6 +11742,7 @@ func _spawn_hazard_pool(kind: String, pos: Vector3, dur: float, radius: float, f
 	var fire_seat_ys: Array[float] = []
 	var smoke_entries: Array[Dictionary] = []
 	var char_mat: ShaderMaterial = null
+	var ground_mat: ShaderMaterial = null
 
 	if kind == "fire":
 		# Organic feathered-edge scorched soot & glowing ember char stain on the floor (ZERO circular cylinder primitives!)
@@ -11025,6 +11753,7 @@ func _spawn_hazard_pool(kind: String, pos: Vector3, dur: float, radius: float, f
 				char_sz = clampf(2.0 * (_min_of(clear_rays, radius) + 0.35), 1.2, char_sz)
 			char_mat = ShaderMaterial.new()
 			char_mat.shader = _char_shader
+			char_mat.render_priority = -2 # floor decals draw before the flames standing on them
 			char_mat.set_shader_parameter("fade_alpha", 1.0)
 			char_mat.set_shader_parameter("seed", randf_range(0.0, 50.0))
 			char_mi.mesh = _floor_fx_mesh(root_n.position, char_sz, char_mat, 0.06)
@@ -11035,7 +11764,42 @@ func _spawn_hazard_pool(kind: String, pos: Vector3, dur: float, radius: float, f
 			char_mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 			root_n.add_child(char_mi)
 
-		# Cohesive overlapping multi-tiered photoreal turbulent gasoline flame plumes
+		# Burning liquid-fuel sheet: smooth procedural fire licking across the floor itself (draped over the snow
+		# drifts on the snowfield), so the blaze reads as spilled fuel burning, not flame cards standing on the ground
+		if _fire_shader != null:
+			var gsz := radius * 2.05
+			ground_mat = ShaderMaterial.new()
+			if clip_walls and clear_rays.size() == 8:
+				# Per-direction stop: the fuel pools up against walls / props instead of the whole sheet shrinking
+				var wc := PackedFloat32Array()
+				for k in range(8):
+					wc.append(clampf((clear_rays[k] - 0.15) / (gsz * 0.5), 0.12, 2.0))
+				ground_mat.set_shader_parameter("use_wall_clear", 1.0)
+				ground_mat.set_shader_parameter("wall_clear", wc)
+			ground_mat.shader = _fire_shader
+			ground_mat.render_priority = -1
+			ground_mat.set_shader_parameter("ground_fire_mode", 1.0)
+			ground_mat.set_shader_parameter("billboard_y", 0.0)
+			ground_mat.set_shader_parameter("jet_mode", 0.0)
+			ground_mat.set_shader_parameter("has_fire_tex", 0.0)
+			ground_mat.set_shader_parameter("phase_seed", randf_range(0.0, 40.0))
+			ground_mat.set_shader_parameter("flame_speed", randf_range(2.2, 3.0))
+			ground_mat.set_shader_parameter("intensity", 0.58)
+			ground_mat.set_shader_parameter("base_blue", 0.22)
+			ground_mat.set_shader_parameter("smoke_mix", 0.0)
+			ground_mat.set_shader_parameter("fade_alpha", 1.0)
+			ground_mat.set_shader_parameter("fuel_coverage", 0.18)
+			ground_mat.set_shader_parameter("sheet_half_m", gsz * 0.5)
+			var gmi := MeshInstance3D.new()
+			gmi.mesh = _floor_fx_mesh(root_n.position, gsz, ground_mat, 0.05)
+			gmi.material_override = ground_mat
+			gmi.extra_cull_margin = 1.0
+			gmi.position.y = 0.02 # unrotated: wall_clear rays are in world XZ
+			gmi.layers = 1
+			gmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			root_n.add_child(gmi)
+
+		# Smooth procedural flame tongues rising off the burning fuel: tall dense core, shorter licking rim tongues
 		if _fire_shader != null:
 			var r_sc := clampf(radius / 3.0, 0.58, 1.32)
 			var plume_cnt := (4 if is_web else 7) if from_flamer else (6 if is_web else 11)
@@ -11050,12 +11814,10 @@ func _spawn_hazard_pool(kind: String, pos: Vector3, dur: float, radius: float, f
 				var sm := ShaderMaterial.new()
 				sm.shader = _fire_shader
 				var is_core := fi < core_cnt
-				if _fire_plume_tex:
-					# Real high-speed photographic gasoline flame plumes, mirrored alternately so neighbours never repeat
-					sm.set_shader_parameter("fire_tex", _fire_plume_tex)
-					sm.set_shader_parameter("has_fire_tex", 1.0)
-					sm.set_shader_parameter("flip_x", -1.0 if (fi % 2) == 1 else 1.0)
-					sm.set_shader_parameter("atlas_fps", randf_range(14.0, 22.0))
+				# Procedural fluid flame (no flipbook): mirrored alternately so neighbours never repeat
+				sm.set_shader_parameter("has_fire_tex", 0.0)
+				sm.set_shader_parameter("flip_x", -1.0 if (fi % 2) == 1 else 1.0)
+				sm.set_shader_parameter("base_blue", randf_range(0.35, 0.55))
 				sm.set_shader_parameter("flame_speed", randf_range(2.3, 3.6))
 				sm.set_shader_parameter("phase_seed", randf_range(0.0, 40.0))
 				sm.set_shader_parameter("intensity", randf_range(1.00, 1.18) if is_core else randf_range(0.82, 1.00))
@@ -11065,8 +11827,8 @@ func _spawn_hazard_pool(kind: String, pos: Vector3, dur: float, radius: float, f
 				sm.set_shader_parameter("jet_mode", 0.0)
 				sm.set_shader_parameter("blue_core", 0.0)
 				# Layered body: tall dense inner core + shorter licking outer rim tongues
-				var pw := (randf_range(0.95, 1.32) if is_core else randf_range(0.62, 0.98)) * r_sc
-				var ph := (randf_range(1.08, 1.52) if is_core else randf_range(0.60, 1.08)) * r_sc
+				var pw := (randf_range(0.82, 1.12) if is_core else randf_range(0.46, 0.82)) * r_sc
+				var ph := (randf_range(1.15, 1.75) if is_core else randf_range(0.50, 1.15)) * r_sc
 				var qm := QuadMesh.new()
 				qm.size = Vector2(pw, ph)
 				qm.material = sm
@@ -11083,7 +11845,7 @@ func _spawn_hazard_pool(kind: String, pos: Vector3, dur: float, radius: float, f
 				var seat_off := Vector3(cos(ang) * dist, 0.0, sin(ang) * dist)
 				# Seat each tongue on the real surface (snow drifts and ruts) so none floats or sinks out of sight
 				var seat_y := _floor_fx_local_y(root_n.position, seat_off)
-				fmi.position = seat_off + Vector3(0.0, ph * 0.44 + seat_y, 0.0)
+				fmi.position = seat_off + Vector3(0.0, ph * 0.49 + seat_y, 0.0)
 				fire_seat_ys.append(seat_y)
 				fmi.layers = 1
 				fmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
@@ -11195,6 +11957,7 @@ func _spawn_hazard_pool(kind: String, pos: Vector3, dur: float, radius: float, f
 		"fire_seat_ys": fire_seat_ys,
 		"smoke": smoke_entries,
 		"char_mat": char_mat,
+		"ground_mat": ground_mat,
 		"crackle": crackle,
 		"from_flamer": from_flamer,
 		"satellite": satellite,
@@ -11254,10 +12017,15 @@ func _update_hazards(delta: float) -> void:
 				if is_instance_valid(fn):
 					fn.scale = Vector3(lerpf(0.68, 1.0, fade), h_sc, 1.0)
 					if fi < fbhs.size():
-						fn.position.y = float(fbhs[fi]) * 0.44 * h_sc + (float(fsys[fi]) if fi < fsys.size() else 0.0)
+						fn.position.y = float(fbhs[fi]) * 0.49 * h_sc + (float(fsys[fi]) if fi < fsys.size() else 0.0)
 			var cmat := h.get("char_mat") as ShaderMaterial
 			if cmat:
 				cmat.set_shader_parameter("fade_alpha", fade)
+			var gmat := h.get("ground_mat") as ShaderMaterial
+			if gmat:
+				# Fuel runs out across the floor in the first moments, then the sheet draws in as it burns off
+				gmat.set_shader_parameter("fuel_coverage", clampf(age_f / 0.35, 0.18, 1.0))
+				gmat.set_shader_parameter("fade_alpha", fade)
 			var crk := h.get("crackle") as AudioStreamPlayer3D
 			if is_instance_valid(crk):
 				crk.volume_db = lerpf(-30.0, -4.0, clampf(fade * rise_in, 0.0, 1.0))
@@ -11316,7 +12084,7 @@ func _update_hazards(delta: float) -> void:
 					if z.global_position.distance_to(pos) <= rad and absf(z.global_position.y - pos.y) <= 2.4 and _has_aoe_los(pos, z.global_position):
 						z.apply_burn(3.5, 32.0)
 				if not dead and global_position.distance_to(pos) <= rad * 0.82 and absf(global_position.y - pos.y) <= 1.8:
-					take_damage(10.0, pos)
+					take_blast_damage(10.0, pos)
 		i -= 1
 
 
@@ -11753,7 +12521,7 @@ func _detonate_rpg(pos: Vector3, base_dmg: float, blast_normal: Vector3 = Vector
 			if not z.dead and z.has_method("apply_knockback"):
 				z.apply_knockback(dir * (10.0 * falloff))
 	if dist_p <= 5.0 and absf(global_position.y - pos.y) <= 3.0 and _has_aoe_los(pos, global_position, blast_normal):
-		take_damage(clampf(55.0 * (1.0 - dist_p / 5.0), 14.0, 55.0), pos)
+		take_blast_damage(clampf(55.0 * (1.0 - dist_p / 5.0), 14.0, 55.0), pos)
 	_spawn_hazard_pool("frag_flash", pos, 0.45, 4.2)
 	_spawn_hazard_pool("fire", _project_to_floor(pos), 4.5, 2.8)
 	_broadcast_blast(pos, radius)
@@ -11777,7 +12545,78 @@ func get_spread_now() -> float:
 		if is_crouching:
 			mult *= 0.8
 			extra *= 0.7
-	return float(w["spread"]) * mult + extra
+	var cone := float(w["spread"]) * mult + extra
+	if is_shotgun and has_attachment(current_weapon, "choke"):
+		cone *= 0.62 # tightened shot pattern
+	if perks.has("deadshot"):
+		cone *= 0.6
+	return cone
+
+
+## Armour-defeating multiplier for a weapon: AP rounds / AP flechette (+55%) and Deadshot (+30%) stack.
+func get_armor_pierce_mult(idx: int) -> float:
+	var k := 1.0
+	if has_attachment(idx, "ap_rounds"):
+		k *= AP_ARMOR_MULT
+	if has_attachment(idx, "ap_flechette"):
+		k *= AP_ARMOR_MULT
+	if perks.has("deadshot"):
+		k *= 1.30
+	return k
+
+
+## True when a hit on `zone` lands on armour: riot helmet / shield, plate carrier, boiler armour, butcher pauldron.
+static func _zone_is_armored(z: ZombieAI, zone: String) -> bool:
+	if z == null or not is_instance_valid(z):
+		return false
+	if zone == "SHIELD":
+		return true
+	if zone == "HEAD":
+		var hh = z.get("_helmet_hp")
+		if hh != null and float(hh) > 0.0:
+			return true
+	if zone == "CHEST":
+		var cam = z.get("_chest_armor_mult")
+		if cam != null and float(cam) < 0.99:
+			return true
+	if z.variant == ZombieAI.Variant.SIEGE_BRUTE and (zone == "CHEST" or zone == "HEAD"):
+		return true
+	if z.variant == ZombieAI.Variant.BUTCHER and (zone == "CHEST" or zone == "ARM_L" or zone == "ARM_R"):
+		return true
+	return false
+
+
+## Per-hit damage scale from AP upgrades and Deadshot (armoured zones) and Deadshot's headshot bonus.
+func _zone_damage_mult(z: ZombieAI, zone: String, armor_k: float) -> float:
+	var k := 1.0
+	if armor_k > 1.0 and _zone_is_armored(z, zone):
+		k *= armor_k
+	if zone == "HEAD" and perks.has("deadshot"):
+		k *= 1.15
+	return k
+
+
+## Bodycam-side armour feedback from ZombieAI.apply_shot() result flags (all optional).
+func _play_armor_feedback(shield: bool, helmet_hit: bool, helmet_broken: bool, armor: bool) -> void:
+	if sfx_armor_fb == null:
+		return
+	var st: AudioStream = null
+	var pitch := 1.0
+	if helmet_broken and _sfx_helmet_break:
+		st = _sfx_helmet_break
+		pitch = randf_range(0.96, 1.06)
+	elif shield and _sfx_shield_clang:
+		st = _sfx_shield_clang
+		pitch = randf_range(0.94, 1.08)
+	elif (helmet_hit or armor or shield) and _sfx_armor_clank:
+		st = _sfx_armor_clank
+		pitch = randf_range(1.05, 1.22) if helmet_hit else randf_range(0.9, 1.05)
+	if st == null:
+		return
+	sfx_armor_fb.stream = st
+	sfx_armor_fb.pitch_scale = pitch
+	sfx_armor_fb.volume_db = -4.0 if helmet_broken else -7.5
+	sfx_armor_fb.play()
 
 
 func get_fire_mode_label(idx: int) -> String:
@@ -11993,6 +12832,16 @@ func fire_weapon(is_burst_shot: bool = false) -> bool:
 	var pen_left_base := get_penetration(current_weapon)
 	var impact_fx_budget := 3 if int(w["pellets"]) > 1 else 1
 	var z_hits := {}
+	# Weapon-class upgrades: choke stretches buckshot range, Dragon's Breath trades a little punch for fire,
+	# flechettes pierce one more body, AP / Deadshot defeat armour
+	var choke_k := 1.4 if (is_shotgun and has_attachment(current_weapon, "choke")) else 1.0
+	var dragon := is_shotgun and has_attachment(current_weapon, "dragons_breath")
+	if dragon:
+		dmg_per_hit *= 0.88
+		_spawn_dragons_breath_fx(origin, fwd)
+	if has_attachment(current_weapon, "ap_flechette"):
+		pen_left_base += 1
+	var armor_k := get_armor_pierce_mult(current_weapon)
 
 	for _p in range(w["pellets"]):
 		var dir := (fwd + right * randf_range(-spread, spread) + up * randf_range(-spread, spread)).normalized()
@@ -12028,14 +12877,16 @@ func fire_weapon(is_burst_shot: bool = false) -> bool:
 				break
 			hit_any_body = true
 			var h_dist := float(z_hit["dist"])
+			var hz_s := str(z_hit["zone"])
 			if not z_hits.has(z):
 				z_hits[z] = []
 			(z_hits[z] as Array).append({
-				"zone": str(z_hit["zone"]),
+				"zone": hz_s,
 				"pos": z_hit["pos"],
 				"dir": dir,
-				"dmg": dmg_per_hit * carry * get_falloff_mult(current_weapon, h_dist),
+				"dmg": dmg_per_hit * carry * get_falloff_mult(current_weapon, h_dist / choke_k) * _zone_damage_mult(z, hz_s, armor_k),
 				"dist": h_dist,
+				"armor_pierce": armor_k,
 			})
 			if pen_left <= 0 or z.dead:
 				break
@@ -12066,6 +12917,10 @@ func fire_weapon(is_burst_shot: bool = false) -> bool:
 	var any_live_hit := false
 	var any_live_headshot := false
 	var any_gore_crunch := false
+	var fb_shield := false
+	var fb_helmet := false
+	var fb_helmet_broken := false
+	var fb_armor := false
 	for z_key in z_hits.keys():
 		var z := z_key as ZombieAI
 		var arr: Array = z_hits[z_key]
@@ -12074,6 +12929,12 @@ func fire_weapon(is_burst_shot: bool = false) -> bool:
 		var killed := bool(res.get("killed", false))
 		var corpse_hit := bool(res.get("corpse_hit", false))
 		var did_dismember := bool(res.get("dismembered", false))
+		fb_shield = fb_shield or bool(res.get("shield_hit", false))
+		fb_helmet = fb_helmet or bool(res.get("helmet_hit", false))
+		fb_helmet_broken = fb_helmet_broken or bool(res.get("helmet_broken", false))
+		fb_armor = fb_armor or bool(res.get("armor_hit", false))
+		if dragon and is_instance_valid(z) and not z.dead:
+			z.apply_burn(3.2, 30.0)
 		any_zombie_hit = true
 		any_gore_crunch = any_gore_crunch or is_hs or did_dismember
 		if not corpse_hit:
@@ -12094,7 +12955,20 @@ func fire_weapon(is_burst_shot: bool = false) -> bool:
 			sfx_hit_tick.stream = _sfx_hit_confirm
 			sfx_hit_tick.pitch_scale = 1.18 if any_live_headshot else 0.96
 			sfx_hit_tick.play()
+	if fb_shield or fb_helmet or fb_helmet_broken or fb_armor:
+		_play_armor_feedback(fb_shield, fb_helmet, fb_helmet_broken, fb_armor)
 	return true
+
+
+## Dragon's Breath: a gout of burning magnesium sparks streaming out of the muzzle.
+func _spawn_dragons_breath_fx(origin: Vector3, fwd: Vector3) -> void:
+	var mz := muzzle_flash_rig.global_position if is_instance_valid(muzzle_flash_rig) else origin + fwd * 0.6
+	var right := camera.global_transform.basis.x
+	var up := camera.global_transform.basis.y
+	for _k in range(4 if OS.has_feature("web") else 10):
+		var v := (fwd + right * randf_range(-0.09, 0.09) + up * randf_range(-0.06, 0.09)).normalized() * randf_range(11.0, 21.0)
+		_spawn_flame_ember(mz + fwd * randf_range(0.05, 0.6), v, randf_range(0.25, 0.55))
+	muzzle_peak_e *= 1.35
 
 
 func get_looked_interactable() -> InteractableObject:
@@ -12115,6 +12989,23 @@ func try_interact() -> String:
 	return ""
 
 
+## A Bloater's chest-sac blast hits the player through take_damage(pdmg, sac_pos); recognise it by the detonated
+## exploder whose sac sits at from_pos so Blast Shield applies without touching ZombieAI.
+func _is_bloater_blast(from_pos: Vector3) -> bool:
+	if from_pos == Vector3.ZERO:
+		return false
+	for z_raw in ZombieAI._all_zombies:
+		var z := z_raw as ZombieAI
+		if z == null or not is_instance_valid(z) or z.variant != ZombieAI.Variant.EXPLODER:
+			continue
+		var det = z.get("_exploder_detonated")
+		if det == null or not bool(det):
+			continue
+		if (z.global_position + Vector3(0.0, 1.0, 0.0)).distance_to(from_pos) < 0.35:
+			return true
+	return false
+
+
 func take_damage(amount: float, from_pos: Vector3 = Vector3.ZERO) -> void:
 	if dead:
 		incoming_attacker = null
@@ -12128,6 +13019,8 @@ func take_damage(amount: float, from_pos: Vector3 = Vector3.ZERO) -> void:
 		incoming_attacker = null
 	if damage_invuln > 0.0 or god_mode:
 		return
+	if perks.has("blastshield") and _is_bloater_blast(from_pos):
+		amount *= BLASTSHIELD_SELF_MULT
 	damage_invuln = 0.35
 	if _bow_drawing:
 		cancel_bow_draw(true)
@@ -12279,6 +13172,7 @@ func heal_full(reset_unlocks: bool = false) -> void:
 	_kick_tilt = 0.0
 	_stomp_drop = 0.0
 	_guard_jolt = 0.0
+	_clear_snow_fx()
 	if not _thrown.is_empty():
 		_return_thrown_weapon(false)
 	if reset_unlocks:

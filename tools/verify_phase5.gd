@@ -11,6 +11,9 @@ extends SceneTree
 ##     reflection-probe atlas budget and the Report Feedback backend (clips, screenshot, metadata, ticket flow)
 ##   - grenade SFX, frag rest + 9.5 m blast, Molotov 5.4 m spread, Shock Grenade 7.2 m field + 3.2 m chain, every
 ##     variant's electrocution behaviour, the electrocution death finisher and restart cleanup
+##   - Deadline Mall (gate, 14 spawns on the navmesh, charge-smashed props, Explosive Crossbow armory), the rip-saw trap
+##     cycle, tailored workbench paths, sticky explosive broadheads, helmets / riot shields / leg-shot balance,
+##     Hellhound, Ravager, late-wave scaling and a 32-zombie (22 on Compatibility) swarm stress tick
 ## Run on both renderers:  godot --path . --rendering-method <forward_plus|gl_compatibility> --script tools/verify_phase5.gd
 
 var gm: GameManager
@@ -209,18 +212,33 @@ func _run() -> void:
 		fails.append("bruiser visor did not block the first headshot")
 
 	# --- 4. economy and progression plumbing ---
-	gm.points = 5000
+	gm.points = 12000
 	gm.on_generator_activated()
 	var perk_ok := 0
+	var perk_ids := {}
 	for inter: InteractableObject in gm.world.interactables:
 		if inter.kind == InteractableObject.Kind.PERK:
+			var detail := inter.get_prompt_detail(p)
+			var prompt := inter.get_prompt(gm.points, p)
 			var msg := inter.interact(gm, p)
 			if inter.activated:
 				perk_ok += 1
-			print("PERK ", inter.perk_id, " -> ", msg)
+			perk_ids[inter.perk_id] = true
+			print("PERK ", inter.perk_id, " prompt=", prompt, " -> ", msg)
+			if detail == "" or detail != PlayerBodycam.get_perk_info(inter.perk_id):
+				fails.append("perk %s detail line does not come from PlayerBodycam.get_perk_info" % inter.perk_id)
+			if not (PlayerBodycam.get_perk_label(inter.perk_id) in prompt or (inter.perk_label != "" and inter.perk_label in prompt)):
+				fails.append("perk %s prompt has no label: %s" % [inter.perk_id, prompt])
 	print("PERKS tags=", p.get_perk_tags(), " max_hp=", p.max_health, " points_left=", gm.points)
-	if perk_ok != 3:
-		fails.append("expected 3 perks purchasable, got %d" % perk_ok)
+	if perk_ok != 6:
+		fails.append("expected 6 perks purchasable, got %d" % perk_ok)
+	for need_perk in ["vitality", "quickhands", "adrenal", "deadshot", "staminup", "blastshield"]:
+		if not perk_ids.has(need_perk) or not p.has_perk(need_perk):
+			fails.append("perk %s missing or not granted" % need_perk)
+		if PlayerBodycam.get_perk_info(need_perk) == "":
+			fails.append("perk %s has no description" % need_perk)
+	if p.get_perk_tags().size() != 6:
+		fails.append("expected 6 perk HUD tags, got %s" % str(p.get_perk_tags()))
 	print("OBJECTIVE ", gm.get_objective())
 
 	# --- 5. navigation: every spawn reaches every zone; sealed flights are not reachable ---
@@ -313,6 +331,12 @@ func _run() -> void:
 	# --- 10. Report Feedback backend: screenshot, 10/20/30 s clips, metadata, ticket database ---
 	await _feedback_backend(fails)
 
+	# --- 11a. Wave 2 expansion: Deadline Mall, saw trap, tailored upgrades, explosive bolts, new enemies, swarm ---
+	await _mall_and_traps(fails)
+	await _tailored_upgrades(fails)
+	await _new_enemies(fails)
+	await _swarm_stress(fails)
+
 	# --- 11. grenades & Shock Grenade: SFX, frag ballistics / blast, Molotov spread, shock reach + chain, per-variant
 	#     electrocution, death finisher, restart cleanup (last: it restarts the run) ---
 	await _grenades_and_shock(fails)
@@ -376,8 +400,8 @@ func _melee_depth(fails: Array[String]) -> void:
 	var winded_hits := p._melee_swing_hits.size()
 	p.pitch = 0.0
 	print("MELEE_DEPTH stamina light_cost=", snappedf(light_cost, 0.1), " regen_1s=", snappedf(regen, 0.1), " winded=", winded, " winded_dur=", snappedf(winded_dur, 0.01), " full_dur=", snappedf(full_dur, 0.01), " winded_hits=", winded_hits)
-	# 11-20 by weapon weight, 20% cheaper with the adrenal perk bought in section 4
-	var cost_k := 0.8 if p.has_perk("adrenal") else 1.0
+	# 11-20 by weapon weight, 20% cheaper with the adrenal perk and 30% cheaper with Stamin-Up (both bought in section 4)
+	var cost_k := (0.8 if p.has_perk("adrenal") else 1.0) * (0.7 if p.has_perk("staminup") else 1.0)
 	if light_cost < 11.0 * cost_k - 0.01 or light_cost > 20.0 * cost_k + 0.01:
 		fails.append("melee depth: light swing stamina cost %.1f outside 11-20" % light_cost)
 	if regen < 20.0:
@@ -422,7 +446,7 @@ func _melee_depth(fails: Array[String]) -> void:
 	print("MELEE_DEPTH guard block_loss=", snappedf(block_loss, 0.1), "/20 block_stamina=", snappedf(block_cost, 0.1), " parry_loss=", parry_loss, " parry_vulnerable=", snappedf(vuln, 0.01), " stunned=", stunned, " counter_window=", snappedf(window, 0.01), " stamina 40->", snappedf(st_parry, 0.1), "->", snappedf(st_counter, 0.1), " counter=", counter_ok, " counter_kill=", zb.dead, " head_off=", zb.dismembered.has("HEAD"))
 	if block_loss >= 8.0 or block_loss <= 0.0:
 		fails.append("melee depth: block let through %.1f of 20 damage (want 0 < x < 8)" % block_loss)
-	if block_cost < 22.0 * (0.8 if p.has_perk("adrenal") else 1.0) - 0.1:
+	if block_cost < 22.0 * cost_k - 0.1:
 		fails.append("melee depth: blocking did not drain stamina")
 	if parry_loss > 0.0 or vuln <= 0.0 or not stunned or window <= 0.0:
 		fails.append("melee depth: perfect parry failed (loss %.1f, vulnerable %.2f)" % [parry_loss, vuln])
@@ -1483,3 +1507,421 @@ func _grenades_and_shock(fails: Array[String]) -> void:
 	if live_before == 0 or not p._hazards.is_empty() or not p._streaks.is_empty() or orphans > 0:
 		fails.append("restart: grenade / shock FX survived a restart")
 	p.god_mode = false
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Wave 2 expansion
+# ---------------------------------------------------------------------------------------------------------------------
+
+func _find_inter(kind: int, key: String = "", val: String = "") -> InteractableObject:
+	for inter: InteractableObject in gm.world.interactables:
+		if is_instance_valid(inter) and inter.kind == kind and (key == "" or str(inter.get(key)) == val):
+			return inter
+	return null
+
+
+## Deadline Mall gate + spawns on the navmesh, charge-smashed props, the Explosive Crossbow armory, the rip-saw trap.
+func _mall_and_traps(fails: Array[String]) -> void:
+	gm.clear_zombies()
+	await _phys(3)
+	var w: WorldBuilder = gm.world
+	p.god_mode = true
+	# Gate: unlocks, drops its collider, opens all 14 mall spawns into the live spawn set
+	var gate := _find_inter(InteractableObject.Kind.BREACH_GATE, "gate_id", "mall")
+	if gate == null:
+		fails.append("mall: security gate not found")
+	else:
+		gm.points = 5000
+		var gmsg := gate.interact(gm, p)
+		var opened := 0
+		for sp: Vector3 in w.mall_spawns:
+			if w.spawn_points.has(sp):
+				opened += 1
+		print("MALL gate -> ", gmsg, " activated=", gate.activated, " layer=", gate.collision_layer, " spawns_open=", opened, "/", w.mall_spawns.size())
+		if not gate.activated or gate.collision_layer != 0:
+			fails.append("mall: security gate did not unlock")
+		if w.mall_spawns.size() != 14 or opened != 14:
+			fails.append("mall: expected 14 mall spawns opened, got %d/%d" % [opened, w.mall_spawns.size()])
+	# Navmesh: every mall spawn reaches the atrium floor, the upper gallery and the asylum lobby
+	if ZombieAI.nav_enabled and w.mall_group:
+		var map := ZombieAI.nav_map
+		var mx := w.mall_group.global_transform
+		var mtargets := {"mall atrium": mx * Vector3(0.0, 0.05, 18.0), "mall gallery": mx * Vector3(13.5, 4.42, 0.0),
+			"mall storefront": mx * Vector3(-20.5, 0.05, 12.8), "lobby": Vector3(-1.2, 0.05, 3.6)}
+		for tn in mtargets.keys():
+			var want: Vector3 = mtargets[tn]
+			var tp := NavigationServer3D.map_get_closest_point(map, want)
+			if Vector2(tp.x - want.x, tp.z - want.z).length() > 1.5 or absf(tp.y - want.y) > 0.9:
+				fails.append("mall nav: no navmesh at the %s (want %s, nearest %s)" % [tn, str(want), str(tp)])
+				continue
+			var unreachable := 0
+			for sp: Vector3 in w.mall_spawns:
+				var path := NavigationServer3D.map_get_path(map, sp, tp, true)
+				var ok := path.size() >= 2
+				if ok:
+					var last := path[path.size() - 1]
+					ok = Vector2(last.x - tp.x, last.z - tp.z).length() < 2.2 and absf(last.y - tp.y) < 1.6 and Vector2(path[0].x - sp.x, path[0].z - sp.z).length() < 2.0
+				if not ok:
+					unreachable += 1
+			print("MALL NAV ", tn, " unreachable_spawns=", unreachable, "/", w.mall_spawns.size())
+			if unreachable > 0:
+				fails.append("mall nav: %d mall spawns cannot reach the %s" % [unreachable, tn])
+	elif not ZombieAI.nav_enabled:
+		fails.append("mall nav: navigation mesh not loaded")
+	# Breakable mall props: count them, smash one directly and one with a charging Butcher's body
+	var mall_props: Array[DestructibleProp] = []
+	for n in get_nodes_in_group("destructible_props"):
+		if n is DestructibleProp and w.mall_group and w.mall_group.is_ancestor_of(n) and not (n as DestructibleProp).is_broken:
+			mall_props.append(n as DestructibleProp)
+	print("MALL breakable_props=", mall_props.size())
+	if mall_props.size() < 40:
+		fails.append("mall: expected 40+ breakable props, found %d" % mall_props.size())
+	if mall_props.size() >= 2:
+		var pa := mall_props[0]
+		var smashed_a := pa.smash_by_charge(pa.center_global() + Vector3(0.0, 0.0, 0.4), 1.4, Vector3(0.0, 0.0, -1.0))
+		var pb := mall_props[mall_props.size() - 1]
+		var cz := gm.spawn_zombie_at(pb.center_global() - Vector3(0.0, pb.center_global().y - pb.global_position.y, 0.0) + Vector3(0.0, 0.1, 0.9), ZombieAI.Variant.BUTCHER, PI, false)
+		cz.move_speed = 0.0
+		cz.attack_cd = 999.0
+		await _phys(3)
+		cz._smash_cd = 0.0
+		cz._smash_props(pb.center_global() - cz.global_position, 2.6)
+		await _phys(2)
+		print("MALL smash direct=", smashed_a, " broken=", pa.is_broken, " charge_body broken=", pb.is_broken, " (", pb.name, ")")
+		if not smashed_a or not pa.is_broken:
+			fails.append("mall: smash_by_charge did not shatter %s" % pa.name)
+		if not pb.is_broken:
+			fails.append("mall: a charging body did not smash %s" % pb.name)
+		gm.clear_zombies()
+		await _phys(3)
+	# Explosive Crossbow armory wall-buy
+	var xbow := _find_inter(InteractableObject.Kind.WALL_BUY, "wall_buy_id", "explosive_crossbow")
+	if xbow == null:
+		fails.append("mall: Explosive Crossbow armory mount not found")
+	else:
+		gm.points = 5000
+		var xmsg := xbow.interact(gm, p)
+		await _phys(4)
+		print("MALL armory -> ", xmsg, " weapon=", p.current_weapon, " explosive=", p.has_attachment(15, "explosive_bolts"), " mag=", p.ammo_in_mag[15])
+		if p.current_weapon != 15 or not p.has_attachment(15, "explosive_bolts") or p.ammo_in_mag[15] <= 0:
+			fails.append("mall: armory did not equip the Explosive Crossbow (weapon 15 + explosive_bolts)")
+	# Rip-saw trap: activate, shreds a zombie in the chute, then cools down and re-arms
+	var saw := _find_inter(InteractableObject.Kind.TRAP, "trap_type", "sawblade")
+	if saw == null:
+		fails.append("saw trap not found")
+	else:
+		var fxp := saw.trap_fx_node.global_position if (saw.trap_fx_node and is_instance_valid(saw.trap_fx_node)) else saw.trap_zone_center
+		var vic := _dummy(fxp - Vector3(0.0, 0.9, 0.0), 400.0)
+		vic.global_position = fxp - Vector3(0.0, 0.9, 0.0)
+		await _phys(2)
+		gm.points = 5000
+		var smsg := saw.interact(gm, p)
+		var sparks_on := false
+		for sp in saw.trap_sparks:
+			sparks_on = sparks_on or sp.emitting
+		var hp_v0 := vic.health
+		await _phys(45)
+		var hurt := (not is_instance_valid(vic)) or vic.dead or vic.health < hp_v0
+		var was_active := saw.trap_state == InteractableObject.TrapState.ACTIVE
+		saw.trap_timer = 0.02
+		await _phys(4)
+		var cooled := saw.trap_state == InteractableObject.TrapState.COOLDOWN
+		var sparks_off := true
+		for sp in saw.trap_sparks:
+			sparks_off = sparks_off and not sp.emitting
+		saw.trap_timer = 0.02
+		await _phys(4)
+		print("SAW TRAP -> ", smsg, " active=", was_active, " sparks=", saw.trap_sparks.size(), " emitting=", sparks_on, " victim_hurt=", hurt, " cooldown=", cooled, " sparks_off=", sparks_off, " ready=", saw.trap_state == InteractableObject.TrapState.READY)
+		if not was_active or not hurt:
+			fails.append("saw trap did not activate and shred a zombie in the chute")
+		if saw.trap_sparks.size() > 0 and (not sparks_on or not sparks_off):
+			fails.append("saw trap spark shower did not follow the active state")
+		if not cooled or saw.trap_state != InteractableObject.TrapState.READY:
+			fails.append("saw trap did not cool down and re-arm")
+		gm.clear_zombies()
+		await _phys(3)
+
+
+## Tailored workbench paths (no red dot on the sawed-off) and sticky explosive broadheads vs a riot shield.
+func _tailored_upgrades(fails: Array[String]) -> void:
+	gm.clear_zombies()
+	await _phys(3)
+	p.god_mode = true
+	_place_player(Vector3(0.0, 0.05, 4.0), 0.0)
+	var path11 := PlayerBodycam.get_upgrade_path(11)
+	print("UPGRADE path sawed-off=", path11, " M870=", PlayerBodycam.get_upgrade_path(2), " G17=", PlayerBodycam.get_upgrade_path(0), " xbow=", PlayerBodycam.get_upgrade_path(15))
+	if path11.has("optic"):
+		fails.append("sawed-off upgrade path offers an optic")
+	for need in ["speed_loader", "choke", "dragons_breath", "ap_flechette"]:
+		if not path11.has(need):
+			fails.append("sawed-off upgrade path is missing %s" % need)
+	# Walk the real bench: MK-II, then every tailored step, collecting what it installs and prompts
+	var bench := _find_inter(InteractableObject.Kind.UPGRADE_BENCH)
+	if bench == null:
+		fails.append("upgrade bench not found")
+	else:
+		bench.activated = true
+		p.acquire_weapon(11, true)
+		await _phys(4)
+		var installed: Array[String] = []
+		var prompts: Array[String] = []
+		for _i in range(7):
+			gm.points = 9000
+			prompts.append(bench.get_prompt(gm.points, p))
+			var bmsg := bench.interact(gm, p)
+			prompts.append(bmsg)
+		for id: String in ["optic", "suppressor", "ext_mag", "speed_loader", "choke", "dragons_breath", "ap_flechette"]:
+			if p.has_attachment(11, id):
+				installed.append(id)
+		var all_text := " | ".join(prompts)
+		print("UPGRADE bench sawed-off mk2=", p.is_weapon_upgraded(11), " installed=", installed, " detail=", bench.get_prompt_detail(p))
+		print("UPGRADE bench prompts: ", all_text)
+		if not p.is_weapon_upgraded(11):
+			fails.append("bench did not MK-II the sawed-off")
+		if installed.has("optic") or "RED-DOT" in all_text:
+			fails.append("bench offered / installed a red dot on the sawed-off")
+		for need in ["speed_loader", "choke", "dragons_breath", "ap_flechette"]:
+			if not installed.has(need):
+				fails.append("bench did not install %s on the sawed-off" % need)
+		if p.get_next_workbench_upgrade(11) != "":
+			fails.append("sawed-off path not complete after the bench walk")
+		var bad := p.buy_attachment(11, "optic")
+		if bool(bad.get("ok", false)):
+			fails.append("buy_attachment accepted an optic on the sawed-off")
+	# Sticky explosive broadhead: fire the real bolt at a guarding Shield Trooper and let the fuse run
+	p.acquire_weapon(15, true)
+	if not p.has_attachment(15, "explosive_bolts"):
+		p.add_attachment(15, "explosive_bolts")
+	p.ammo_in_mag[15] = maxi(1, p.ammo_in_mag[15])
+	await _phys(4)
+	var st := gm.spawn_zombie_at(Vector3(0.0, 0.05, -1.5), ZombieAI.Variant.SHIELD_TROOPER, 0.0, false)
+	st.move_speed = 0.0
+	st.attack_cd = 999.0
+	await _phys(50)
+	_place_player(Vector3(0.0, 0.05, 4.0), 0.0)
+	var aim := st.global_position + Vector3(0.0, 1.15, 0.0) - p.camera.global_position
+	p.pitch = atan2(aim.y, Vector2(aim.x, aim.z).length())
+	if p.head:
+		p.head.rotation.x = p.pitch
+	await _phys(2)
+	var n0 := p._arrows.size()
+	p._fire_bow_arrow(1.0, 15)
+	var stuck := false
+	var detonated := false
+	for _f in range(150):
+		await _phys(1)
+		for a: Dictionary in p._arrows:
+			if bool(a.get("explosive", false)) and bool(a.get("stuck", false)):
+				stuck = true
+		if stuck and p._arrows.size() <= n0:
+			detonated = true
+			break
+	var st_dead := not is_instance_valid(st) or st.dead
+	var st_broken := is_instance_valid(st) and st._shield_broken
+	print("XBOW explosive bolt stuck=", stuck, " detonated=", detonated, " trooper_dead=", st_dead, " shield_broken=", st_broken)
+	if not stuck or not detonated:
+		fails.append("explosive broadhead did not stick and detonate")
+	if not st_dead and not st_broken:
+		fails.append("explosive broadhead neither killed the Shield Trooper nor shattered its shield")
+	# break_shield() is the public hook the detonation uses
+	var st2 := gm.spawn_zombie_at(Vector3(2.0, 0.05, -1.5), ZombieAI.Variant.SHIELD_TROOPER, 0.0, false)
+	st2.move_speed = 0.0
+	await _phys(3)
+	st2.break_shield()
+	if not st2._shield_broken:
+		fails.append("ZombieAI.break_shield() did not shatter the riot shield")
+	gm.clear_zombies()
+	await _phys(3)
+
+
+## Helmets, riot shield, leg-shot balance, Hellhound, Ravager, late-wave scaling.
+func _new_enemies(fails: Array[String]) -> void:
+	gm.clear_zombies()
+	await _phys(3)
+	p.god_mode = true
+	_place_player(Vector3(0.0, 0.05, 4.0), 0.0)
+	# Helmet HP per variant (wave 1, unscaled)
+	var want_helm := {ZombieAI.Variant.TACTICAL_SOLDIER: 55.0, ZombieAI.Variant.SHIELD_TROOPER: 85.0, ZombieAI.Variant.BRUISER: 150.0, ZombieAI.Variant.SIEGE_BRUTE: 180.0}
+	gm.wave = 1
+	for v in want_helm.keys():
+		var hz := gm.spawn_zombie_at(Vector3(-3.0, 0.05, -4.0), v, 0.0, false)
+		await _phys(2)
+		print("HELMET ", ZombieAI.Variant.keys()[v], " hp=", hz._helmet_hp, " kit=", hz._kit_parts.size())
+		if (v == ZombieAI.Variant.TACTICAL_SOLDIER or hz._kit_parts.size() > 0) and absf(hz._helmet_hp - float(want_helm[v])) > 0.5:
+			fails.append("%s helmet HP is %.1f, expected %.1f" % [ZombieAI.Variant.keys()[v], hz._helmet_hp, float(want_helm[v])])
+		gm.clear_zombies()
+		await _phys(2)
+	# Helmet knock-off: headshots are soaked until the helmet breaks, then a headshot is lethal
+	var hs := gm.spawn_zombie_at(Vector3(0.0, 0.05, -2.0), ZombieAI.Variant.TACTICAL_SOLDIER, 0.0, false)
+	hs.move_speed = 0.0
+	hs.attack_cd = 999.0
+	await _phys(3)
+	var r1 := hs.apply_shot([{"zone": "HEAD", "pos": hs.face_focus_position(), "dir": Vector3(0, 0, -1), "dmg": 34.0, "dist": 5.0}], 0)
+	var first_soaked := not hs.dead and not bool(r1.get("headshot", false))
+	var shots := 1
+	while is_instance_valid(hs) and not hs.dead and not hs._helmet_knocked and shots < 8:
+		hs.health = hs.max_health
+		hs.apply_shot([{"zone": "HEAD", "pos": hs.face_focus_position(), "dir": Vector3(0, 0, -1), "dmg": 34.0, "dist": 5.0}], 0)
+		shots += 1
+	var knocked := is_instance_valid(hs) and hs._helmet_knocked
+	await _phys(2)
+	var r_kill := hs.apply_shot([{"zone": "HEAD", "pos": hs.face_focus_position(), "dir": Vector3(0, 0, -1), "dmg": 60.0, "dist": 5.0}], 0) if (is_instance_valid(hs) and not hs.dead) else {}
+	print("HELMET knock-off first_soaked=", first_soaked, " shots_to_knock=", shots, " knocked=", knocked, " bare_headshot=", r_kill.get("headshot", false), " killed=", r_kill.get("killed", false))
+	if not first_soaked:
+		fails.append("helmet did not soak the first headshot")
+	if not knocked:
+		fails.append("helmet never knocked off")
+	if not bool(r_kill.get("headshot", false)):
+		fails.append("bare head did not take a full headshot after the helmet came off")
+	gm.clear_zombies()
+	await _phys(3)
+	# Riot shield blocks a frontal chest shot. Deadshot (bought in section 4) makes every round AP, so it is lifted
+	# here to measure plain vs "armor_pierce" shield damage.
+	var had_deadshot := p.perks.has("deadshot")
+	p.perks.erase("deadshot")
+	var sh := gm.spawn_zombie_at(Vector3(0.0, 0.05, -2.0), ZombieAI.Variant.SHIELD_TROOPER, 0.0, false)
+	sh.move_speed = 0.0
+	sh.attack_cd = 999.0
+	await _phys(50)
+	var sh_hp := sh.health
+	var sh_hp0_shield := sh._shield_hp
+	var rs := sh.apply_shot([{"zone": "CHEST", "pos": sh.global_position + Vector3(0, 1.2, 0.3), "dir": Vector3(0, 0, -1), "dmg": 40.0, "dist": 6.0}], 1)
+	print("SHIELD frontal shield_hit=", rs.get("shield_hit", false), " hp_loss=", snappedf(sh_hp - sh.health, 0.1), " guard=", snappedf(sh._shield_guard, 0.01), " shield_hp=", sh._shield_hp)
+	if not bool(rs.get("shield_hit", false)) or sh.health < sh_hp - 0.01:
+		fails.append("riot shield did not block a frontal chest shot")
+	var sp_hp := sh._shield_hp
+	sh.apply_shot([{"zone": "CHEST", "pos": sh.global_position + Vector3(0, 1.2, 0.3), "dir": Vector3(0, 0, -1), "dmg": 40.0, "dist": 6.0, "armor_pierce": 1.55}], 1)
+	print("SHIELD armor_pierce shot shield_dmg=", snappedf(sp_hp - sh._shield_hp, 0.1), " (plain 40)")
+	if sp_hp - sh._shield_hp < 40.0 * 1.3:
+		fails.append("\"armor_pierce\" hit did not shred the riot shield faster")
+	if absf((sh_hp0_shield - sp_hp) - 40.0) > 0.5:
+		fails.append("plain shot shield damage %.1f, expected 40 (AP leaking into plain rounds)" % (sh_hp0_shield - sp_hp))
+	if had_deadshot:
+		p.perks["deadshot"] = true
+	gm.clear_zombies()
+	await _phys(3)
+	# Leg-shot balance: one rifle round to the leg never severs it or drops a crawler
+	var lz := gm.spawn_zombie_at(Vector3(0.0, 0.05, -2.0), ZombieAI.Variant.TACTICAL_SOLDIER, 0.0, false)
+	lz.move_speed = 0.0
+	await _phys(3)
+	lz.apply_shot([{"zone": "LEG_L", "pos": lz.global_position + Vector3(0, 0.5, 0), "dir": Vector3(0, 0, -1), "dmg": 78.0, "dist": 8.0}], 1)
+	print("LEGSHOT one 78-dmg round: crawler=", lz.is_crawler, " severed=", lz.dismembered.has("LEG_L"), " dead=", lz.dead)
+	if lz.is_crawler or lz.dismembered.has("LEG_L"):
+		fails.append("a single leg shot severed / crippled the zombie")
+	gm.clear_zombies()
+	await _phys(3)
+	# Hellhound: articulated quadruped spawns, closes distance, bites
+	var hd := gm.spawn_zombie_at(Vector3(0.5, 0.05, -8.0), ZombieAI.Variant.HELLHOUND, 0.0, false)
+	p.god_mode = false
+	p.health = p.max_health
+	await _phys(2)
+	var d0 := hd.global_position.distance_to(p.global_position)
+	var hp_p := p.health
+	var min_d := d0
+	for _k in range(6):
+		await _phys(60)
+		p.health = maxf(p.health, 60.0)
+		if is_instance_valid(hd):
+			min_d = minf(min_d, hd.global_position.distance_to(p.global_position))
+		if p.grabbed_by != null:
+			for _s in range(5):
+				p.struggle_against_grab()
+	var bit := p.health < hp_p or p.damage_taken_total > 0.0
+	p.god_mode = true
+	var hound_ok := true
+	for nn in ["Body", "Head", "Jaw"]:
+		hound_ok = hound_ok and hd._hound_nodes.has(nn)
+	print("HELLHOUND nodes=", hd._hound_nodes.size(), " start_dist=", snappedf(d0, 0.1), " closest=", snappedf(min_d, 0.1), " damaged_player=", bit)
+	if not hound_ok or hd._hound_nodes.size() < 8:
+		fails.append("Hellhound quadruped rig incomplete (%d nodes)" % hd._hound_nodes.size())
+	if min_d > 2.5:
+		fails.append("Hellhound never closed on the player")
+	if not bit:
+		fails.append("Hellhound never damaged the player")
+	gm.clear_zombies()
+	await _phys(3)
+	# Ravager boss: kit bolted on, boss stats
+	var rv := gm.spawn_zombie_at(Vector3(0.0, 0.05, -6.0), ZombieAI.Variant.TACTICAL_SOLDIER, 0.0, false)
+	var kit0 := rv._kit_parts.size()
+	rv.make_boss_ravager()
+	await _phys(3)
+	var rv_parts: Array = []
+	for k in rv._kit_parts.keys():
+		rv_parts.append(str(k))
+	print("RAVAGER boss=", rv.is_boss, " arche=", rv.boss_archetype, " hp=", rv.max_health, " scale=", rv.rig_root.scale.x, " kit_parts=", rv._kit_parts.size() - kit0, " ", rv_parts)
+	if not rv.is_boss or rv.boss_archetype != "ravager" or rv._kit_parts.size() - kit0 < 3:
+		fails.append("Ravager boss did not spawn with its kit")
+	gm.clear_zombies()
+	await _phys(3)
+	# Progressive wave scaling
+	gm.wave = 1
+	var w1 := gm.spawn_zombie_at(Vector3(-2.0, 0.05, -6.0), ZombieAI.Variant.ASYLUM_PATIENT, 0.0, false)
+	var hp1 := w1.max_health
+	gm.wave = 12
+	var w12 := gm.spawn_zombie_at(Vector3(2.0, 0.05, -6.0), ZombieAI.Variant.ASYLUM_PATIENT, 0.0, false)
+	var hp12 := w12.max_health
+	gm.wave = 1
+	print("WAVE SCALING patient hp wave1=", hp1, " wave12=", hp12, " k=", snappedf(hp12 / maxf(hp1, 1.0), 0.01))
+	if hp12 < hp1 * 1.5:
+		fails.append("late-wave scaling too weak (wave 12 hp %.0f vs wave 1 %.0f)" % [hp12, hp1])
+	gm.clear_zombies()
+	await _phys(3)
+
+
+## Swarm stress: 32 (Forward+) / 22 (Compatibility) concurrent mixed zombies chasing the player for 60 frames.
+func _swarm_stress(fails: Array[String]) -> void:
+	gm.clear_zombies()
+	await _phys(4)
+	p.god_mode = true
+	var compat := RenderingServer.get_current_rendering_method() == "gl_compatibility"
+	var count := 22 if compat else 32
+	var w: WorldBuilder = gm.world
+	# The open mall concourse: player at the entrance, the pack spread from 4 m to ~40 m (exercises distance LOD)
+	var mx := w.mall_group.global_transform if w.mall_group else Transform3D(Basis.IDENTITY, Vector3(0, 0, -40))
+	_place_player(mx * Vector3(0.0, 0.05, 20.0), 0.0)
+	var mix := [ZombieAI.Variant.TACTICAL_SOLDIER, ZombieAI.Variant.ASYLUM_PATIENT, ZombieAI.Variant.RUNNER, ZombieAI.Variant.HELLHOUND,
+		ZombieAI.Variant.SHIELD_TROOPER, ZombieAI.Variant.TACTICAL_SOLDIER, ZombieAI.Variant.RUNNER, ZombieAI.Variant.BRUISER,
+		ZombieAI.Variant.ASYLUM_PATIENT, ZombieAI.Variant.SIEGE_BRUTE, ZombieAI.Variant.HELLHOUND, ZombieAI.Variant.BUTCHER]
+	var zs: Array[ZombieAI] = []
+	for i in range(count):
+		var row := int(floor(i / 8.0))
+		var col := i % 8
+		# Rows at ~6 m, ~17 m, ~29 m and ~41 m from the player: the back rows stay past the 24 m LOD ring while they run
+		var lp := Vector3(-9.0 + col * 2.6, 0.05, 14.0 - row * 11.5 - (col % 2) * 2.0)
+		if count < 32 and row == 2:
+			lp.z -= 11.5 # Compatibility's 22: its third row takes the far slot
+		var z := gm.spawn_zombie_at(mx * lp, mix[i % mix.size()], 0.0, false)
+		z.health = 99999.0
+		z.max_health = 99999.0
+		zs.append(z)
+	await _phys(10)
+	await _wait(10)
+	var t0 := Time.get_ticks_usec()
+	var frames := 60
+	var lod_seen := 0
+	for _f in range(frames):
+		await process_frame
+		var lod_now := 0
+		for zl in zs:
+			if is_instance_valid(zl) and not zl.dead and zl._lod_level >= 1:
+				lod_now += 1
+		lod_seen = maxi(lod_seen, lod_now)
+	var ms := float(Time.get_ticks_usec() - t0) / 1000.0 / float(frames)
+	var alive := 0
+	var finite := 0
+	var far := 0
+	for z in zs:
+		if is_instance_valid(z) and not z.dead:
+			alive += 1
+			if z.global_position.is_finite():
+				finite += 1
+			if z.global_position.distance_to(p.global_position) > 24.0:
+				far += 1
+	print("SWARM renderer=", RenderingServer.get_current_rendering_method(), " spawned=", zs.size(), " active=", gm.zombies_root.get_child_count(), " alive=", alive, " finite=", finite, " beyond24m=", far, " lod_throttled_peak=", lod_seen, " avg_ms_per_frame=", snappedf(ms, 0.01), " fps=", snappedf(1000.0 / maxf(ms, 0.001), 0.1))
+	if alive < count or finite < alive:
+		fails.append("swarm: %d/%d zombies alive with finite positions" % [finite, count])
+	if lod_seen < 1:
+		fails.append("swarm: distance-LOD throttling never engaged (%d beyond 24 m)" % far)
+	gm.clear_zombies()
+	_place_player(Vector3(0.0, 0.05, 4.0), 0.0)
+	await _phys(4)

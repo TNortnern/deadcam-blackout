@@ -140,6 +140,7 @@ func build_world() -> void:
 	_build_interactables()
 	_build_polish_dressing()
 	_build_world_life()
+	_build_deadline_mall()
 	_build_snow_particles()
 	_build_voxel_gi()
 	_optimize_lights_recursive(self)
@@ -186,6 +187,7 @@ func build_world_web_async(hud: BodycamHUD = null) -> void:
 	_build_interactables()
 	_build_polish_dressing()
 	_build_world_life()
+	_build_deadline_mall()
 	_build_snow_particles()
 	_build_voxel_gi()
 	_optimize_lights_recursive(self)
@@ -389,6 +391,9 @@ func update_zone_culling(cam_or_pos) -> void:
 	else:
 		show_indoor = 1 if (cam == null or _can_see_through_tunnel(cam, cam_pos, TUNNEL_EXIT, TUNNEL_DOOR)) else 0
 
+	if z <= -196.0:
+		show_indoor = 0
+
 	var show_tunnel := 1
 	if z >= -28.75 and z <= -7.65:
 		show_tunnel = 1
@@ -405,11 +410,14 @@ func update_zone_culling(cam_or_pos) -> void:
 	else:
 		show_outdoor = 1 if (cam == null or _can_see_through_tunnel(cam, cam_pos, TUNNEL_DOOR, TUNNEL_EXIT)) else 0
 
+	var in_mall := z < -196.0 and absf(cam_pos.x) < 28.0
+	if not debug_lock_env and world_env and world_env.environment:
+		_update_plaza_ambient(cam_pos)
 	var show_side_trees := show_outdoor
 	if world_env and world_env.environment and not debug_lock_env and not is_compat:
 		var env := world_env.environment
 		var ssao_on := user_ssao_enabled and ((z > -28.0) if quality_preset >= 2 else (z > -10.5))
-		var ssr_on := user_ssr_enabled and (z > -27.5) and (quality_preset >= 2 or z > -9.0)
+		var ssr_on := user_ssr_enabled and (in_mall or ((z > -27.5) and (quality_preset >= 2 or z > -9.0)))
 		if env.ssao_enabled != ssao_on:
 			env.ssao_enabled = ssao_on
 		if env.ssr_enabled != ssr_on:
@@ -745,6 +753,7 @@ func _infer_surface_from_key(key: String) -> String:
 func _tag_static_bodies(n: Node, surf: String) -> void:
 	if n is CollisionObject3D:
 		(n as CollisionObject3D).set_meta(&"surface", surf)
+		n.set_meta(&"surface_type", "concrete" if surf in ["brick", "stone", "plaster"] else surf)
 	for c in n.get_children():
 		_tag_static_bodies(c, surf)
 
@@ -769,6 +778,7 @@ func _add_glb(parent: Node3D, key: String, pos: Vector3, rot := Vector3.ZERO,
 		var sb := StaticBody3D.new()
 		sb.collision_layer = 1
 		sb.set_meta(&"surface", surf)
+		sb.set_meta(&"surface_type", "concrete" if surf in ["brick", "stone", "plaster"] else surf)
 		var cs := CollisionShape3D.new()
 		var sh := BoxShape3D.new()
 		sh.size = with_box_col
@@ -933,6 +943,7 @@ func _setup_environment() -> void:
 
 func set_daylight_mode(enabled: bool) -> void:
 	daylight_mode = enabled
+	_mall_ambient_weight = -1.0
 	# Web forest clutter range follows the fog: clear daylight shows much further than the night fog
 	for gi in _web_forest_clutter:
 		if is_instance_valid(gi):
@@ -1202,6 +1213,7 @@ func _add_box(parent: Node3D, pos: Vector3, size: Vector3, mat: Material,
 		if mat != null and mat.has_meta(&"surface"):
 			surf = str(mat.get_meta(&"surface"))
 		sb.set_meta(&"surface", surf)
+		sb.set_meta(&"surface_type", "concrete" if surf in ["brick", "stone", "plaster"] else surf)
 		var cs := CollisionShape3D.new()
 		var sh := BoxShape3D.new()
 		sh.size = size
@@ -1230,6 +1242,7 @@ func _add_mesh(parent: Node3D, mesh_key: String, pos: Vector3, mat: Material,
 		if mat != null and mat.has_meta(&"surface"):
 			surf = str(mat.get_meta(&"surface"))
 		sb.set_meta(&"surface", surf)
+		sb.set_meta(&"surface_type", "concrete" if surf in ["brick", "stone", "plaster"] else surf)
 		var cs := CollisionShape3D.new()
 		var sh := BoxShape3D.new()
 		sh.size = with_box_col
@@ -1983,6 +1996,7 @@ func _build_snow_courtyard() -> void:
 	hmap_body.name = "SnowTerrainCollider"
 	hmap_body.collision_layer = 1
 	hmap_body.set_meta(&"surface", "snow")
+	hmap_body.set_meta(&"surface_type", "snow")
 	var hmap_cs := CollisionShape3D.new()
 	var hmap := HeightMapShape3D.new()
 	var hm_w := 151
@@ -2501,7 +2515,7 @@ func _build_cabin() -> void:
 	spawn_points.append(Vector3(0.0, 0.1, -51.5))
 
 
-func _spawn_evidence_chest(parent: Node3D, node_name: String, pos: Vector3, rot_y: float) -> InteractableObject:
+func _spawn_evidence_chest(parent: Node3D, node_name: String, pos: Vector3, rot_y: float, beacon_h := 24.0) -> InteractableObject:
 	# Raised snow-cleared heavy timber plinth so chest NEVER sinks into snow drifts!
 	_add_box(parent, pos + Vector3(0.0, -0.14, 0.0), Vector3(2.15, 0.34, 1.35), mats["timber"], Vector3(0.0, rot_y, 0.0))
 	var mbox := InteractableObject.new()
@@ -2544,6 +2558,7 @@ func _spawn_evidence_chest(parent: Node3D, node_name: String, pos: Vector3, rot_
 	ml.position = Vector3(0.0, 0.85, 0.0)
 	mbox.add_child(ml)
 	mbox.glow_light = ml
+	_dress_box_beacon(mbox, beacon_h)
 	interactables.append(mbox)
 	return mbox
 
@@ -2846,7 +2861,8 @@ func _build_quarantine_morgue() -> void:
 	_add_reflection_probe(g, Vector3(-29.5, h_m + 2.2, -48.5), Vector3(23.5, 5.2, 17.5), true, 1.10)
 	# Clinical tiled slab floor, plaster ceiling, and long gently-sloped East entry ramp sunk cleanly into snow (walkable by players & crawlers!)
 	var floor_mat: Material = mats["tile"] if mats.has("tile") else mats["concrete"]
-	_add_box(g, Vector3(-29.5, h_m - 0.12, -48.5), Vector3(22.4, 0.30, 16.4), floor_mat)
+	var morgue_floor := _add_box(g, Vector3(-29.5, h_m - 0.12, -48.5), Vector3(22.4, 0.30, 16.4), floor_mat)
+	morgue_floor.get_child(0).set_meta(&"surface_type", "concrete")
 	var h_foot := _snow_height_at(-13.1, -48.5)
 	var ramp_len := 5.4
 	var y_west := h_m + 0.03
@@ -2971,10 +2987,10 @@ func _build_extended_logging_yard() -> void:
 	mill_l.position = Vector3(0.0, hy + 4.4, -96.5)
 	g.add_child(mill_l)
 
-	# Activatable Spinning Sawmill Blade Trap (1000 PTS) right in the timber chute (exact ground height for switch & tightened kill-box!)
+	# Activatable Spinning Sawmill Blade Trap (500 PTS) right in the timber chute (exact ground height for switch & tightened kill-box!)
 	var sw_y := _snow_height_at(3.8, -95.8)
-	_spawn_trap(g, "SawmillBladeTrap", "sawblade", "SPINNING SAWMILL BLADE TRAP", 1000,
-		Vector3(3.8, sw_y + 1.25, -95.8), Vector3(0.0, hy + 1.45, -98.0), Vector3(1.85, 2.0, 0.95), 18.0, 35.0)
+	_spawn_trap(g, "SawmillBladeTrap", "sawblade", "RIP-SAW TRAP", 500,
+		Vector3(3.8, sw_y + 1.25, -95.8), Vector3(0.0, hy + 1.45, -98.0), Vector3(2.65, 1.6, 0.85), 18.0, 35.0)
 
 	# Timber foreman booth wall holding Wall-Buy M1 GARAND .30-06 (1400 PTS)!
 	var by := _snow_height_at(9.0, -95.5)
@@ -3209,42 +3225,11 @@ func _spawn_trap(parent_grp: Node3D, node_name: String, t_type: String, t_label:
 			halo.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 			fx_root.add_child(halo)
 	else:
-		# Overhead steel rotor mount + ALWAYS-VISIBLE PBR steel circular sawblade seated cleanly ABOVE snow (spins violently when active!)
-		_add_box(frame_root, Vector3(0.0, 1.85, 0.0), Vector3(0.32, 2.2, 0.32), mats["metal"], Vector3.ZERO, false)
-		var blade_piv := Node3D.new()
-		blade_piv.position = Vector3(0.0, 0.18, 0.0)
-		frame_root.add_child(blade_piv)
-		tr.trap_blade_node = blade_piv
-		var disc := MeshInstance3D.new()
-		var cm := CylinderMesh.new(); cm.top_radius = 1.48; cm.bottom_radius = 1.48; cm.height = 0.045; cm.radial_segments = 28
-		cm.material = mats["metal"]; disc.mesh = cm; disc.rotation.x = PI * 0.5
-		disc.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		blade_piv.add_child(disc)
-		var hub_mat := StandardMaterial3D.new()
-		hub_mat.albedo_color = Color(0.45, 0.12, 0.08); hub_mat.metallic = 0.72; hub_mat.roughness = 0.38
-		var hub := MeshInstance3D.new()
-		var hm := CylinderMesh.new(); hm.top_radius = 0.34; hm.bottom_radius = 0.34; hm.height = 0.12; hm.radial_segments = 16
-		hm.material = hub_mat; hub.mesh = hm; hub.rotation.x = PI * 0.5
-		hub.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		blade_piv.add_child(hub)
-		for ti in range(12):
-			var ang := float(ti) * TAU / 12.0
-			_add_box(blade_piv, Vector3(cos(ang) * 1.49, sin(ang) * 1.49, 0.0), Vector3(0.20, 0.12, 0.055), mats["metal"], Vector3(0.0, 0.0, ang + 0.35), false)
-		# Active spinning spark glow ring under fx_root
-		var sp_mat := StandardMaterial3D.new()
-		sp_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-		sp_mat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
-		sp_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-		sp_mat.albedo_color = Color(1.0, 0.76, 0.28, 0.65)
-		var sp_ring := MeshInstance3D.new()
-		var sr := CylinderMesh.new(); sr.top_radius = 1.56; sr.bottom_radius = 1.56; sr.height = 0.08; sr.radial_segments = 24
-		sr.material = sp_mat; sp_ring.mesh = sr; sp_ring.rotation.x = PI * 0.5; sp_ring.position.y = 0.18
-		sp_ring.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		fx_root.add_child(sp_ring)
+		_build_rip_saw(tr, frame_root, fx_root)
 
 	if not OS.has_feature("web"):
 		var tl := OmniLight3D.new()
-		tl.light_color = Color(1.0, 0.42, 0.08) if t_type == "flame" else (Color(0.24, 0.82, 1.0) if t_type == "electric" else Color(1.0, 0.82, 0.42))
+		tl.light_color = Color(1.0, 0.42, 0.08) if t_type == "flame" else (Color(0.24, 0.82, 1.0) if t_type == "electric" else Color(1.0, 0.055, 0.028))
 		tl.light_energy = 0.0
 		tl.omni_range = 9.0
 		tl.shadow_enabled = false
@@ -3562,6 +3547,7 @@ func _add_blocker(parent: Node3D, pos: Vector3, size: Vector3, rot := Vector3.ZE
 	var sb := StaticBody3D.new()
 	sb.collision_layer = 1
 	sb.set_meta(&"surface", surf)
+	sb.set_meta(&"surface_type", "concrete" if surf in ["brick", "stone", "plaster"] else surf)
 	sb.position = pos
 	sb.rotation = rot
 	var cs := CollisionShape3D.new()
@@ -3764,7 +3750,7 @@ func bake_navigation_mesh() -> NavigationMesh:
 	nm.geometry_parsed_geometry_type = NavigationMesh.PARSED_GEOMETRY_STATIC_COLLIDERS
 	nm.geometry_collision_mask = 1
 	nm.geometry_source_geometry_mode = NavigationMesh.SOURCE_GEOMETRY_ROOT_NODE_CHILDREN
-	nm.filter_baking_aabb = AABB(Vector3(-77.0, -3.0, -192.0), Vector3(154.0, 15.0, 204.0))
+	nm.filter_baking_aabb = AABB(Vector3(-77.0, -3.0, -250.0), Vector3(154.0, 15.0, 262.0))
 	# Breach gates are baked open: zombies only ever spawn in, and chase the player through, wings that are unlocked
 	var gates: Array[Dictionary] = []
 	for inter: InteractableObject in interactables:
@@ -5302,6 +5288,10 @@ var forest_group: Node3D
 var farmhouse_group: Node3D
 var ranger_group: Node3D
 var barn_group: Node3D
+var _mall_ambient_weight := 0.0
+var mall_group: Node3D
+var mall_spawns: Array[Vector3] = []
+const MALL_ORIGIN := Vector3(0, 1.6, -222)
 var forest_spawn_points: Array[Vector3] = []
 ## {"name": String, "group": Node3D, "box": AABB (world, walls + porch), "inside": AABB (world, interior)}
 var building_zones: Array[Dictionary] = []
@@ -6048,6 +6038,9 @@ func _plan_forest_layout() -> void:
 		Vector2(-20.0, -121.8), Vector2(-24.5, -118.6), Vector2(-28.6, -117.4)]), 1.5))
 	_forest_roads.append(_smooth_path(PackedVector2Array([Vector2(1.2, -131.0), Vector2(7.5, -133.0), Vector2(15.0, -131.2),
 		Vector2(21.0, -127.6), Vector2(27.6, -126.0)]), 1.5))
+	# Branch before the barn's south doors, skirt the east gable, then rejoin the north axis.
+	_forest_roads.append(_smooth_path(PackedVector2Array([Vector2(0, -143), Vector2(9, -148),
+		Vector2(17, -156), Vector2(16, -169), Vector2(7, -178), Vector2(0, -185), Vector2(0, -189)]), 1.0))
 	_forest_creek = _smooth_path(PackedVector2Array([Vector2(-31.0, -67.0), Vector2(-33.5, -82.0), Vector2(-32.0, -96.0),
 		Vector2(-27.0, -109.0), Vector2(-21.5, -120.5), Vector2(-23.5, -134.0), Vector2(-29.0, -148.0),
 		Vector2(-34.0, -162.0), Vector2(-37.5, -176.0), Vector2(-40.0, -195.0)]), 1.5)
@@ -6071,7 +6064,8 @@ func _build_expanded_forest() -> void:
 	# ---- Boundary: invisible walls behind a dense rim of trees, and the sawmill palisade carried out to both edges
 	_add_box(g, Vector3(-75.0, 3.0, -127.25), Vector3(1.0, 8.0, 123.5), mats["timber"]).visible = false
 	_add_box(g, Vector3(75.0, 3.0, -127.25), Vector3(1.0, 8.0, 123.5), mats["timber"]).visible = false
-	_add_box(g, Vector3(0.0, 3.0, -189.0), Vector3(151.0, 8.0, 1.0), mats["timber"]).visible = false
+	for side: float in [-1.0, 1.0]:
+		_add_blocker(g, Vector3(side * 40.75, 3.0, -189.0), Vector3(69.5, 8.0, 1.0))
 	for seg in [[-75.5, -43.0], [28.0, 75.5]]:
 		var x0: float = seg[0]
 		var x1: float = seg[1]
@@ -6094,6 +6088,9 @@ func _build_expanded_forest() -> void:
 	# ---- Roads and the frozen creek (terrain-hugging feathered strips; the main road is the shader's own track)
 	_ground_ribbon(g, _forest_roads[1], 5.0, _get_road_mat(), 0.07 if low else 0.045, 5.0)
 	_ground_ribbon(g, _forest_roads[2], 5.0, _get_road_mat(), 0.07 if low else 0.045, 5.0)
+	_ground_ribbon(g, _forest_roads[3], 6.0, _get_road_mat(), 0.07 if low else 0.045, 2.0)
+	for sign_pos: Vector2 in [Vector2(3, -141), Vector2(19, -161), Vector2(7, -182)]:
+		_signpost(g, sign_pos, [["DEADLINE PLAZA", Vector2(16, -157) if sign_pos.y > -150 else Vector2(0, -193)]])
 	_ground_ribbon(g, _forest_creek, 3.2, _get_ice_mat(), 0.06 if low else 0.035, 6.0)
 	# Footbridge where the farm road crosses the creek
 	var best_d := INF
@@ -6145,23 +6142,23 @@ func _build_expanded_forest() -> void:
 	_split_rail_fence(g, verge)
 	_split_rail_fence(g, PackedVector2Array([Vector2(-15.0, -150.5), Vector2(-15.5, -158.0), Vector2(-14.5, -166.0)]))
 
-	# ---- Granite boulder clusters, fallen timber, undergrowth
+	# ---- Granite boulder clusters, fallen timber, undergrowth (keep static colliders identical across renderers so WebGL2 uses baked navmesh!)
 	var rng := RandomNumberGenerator.new()
 	rng.seed = 77031
 	for cc: Vector2 in [Vector2(-58.0, -90.0), Vector2(50.0, -86.0), Vector2(-62.0, -141.0), Vector2(60.0, -151.0),
 			Vector2(-14.0, -182.0), Vector2(28.0, -181.0), Vector2(-50.0, -168.0), Vector2(46.0, -108.0), Vector2(14.0, -141.0)]:
-		for _b in range(4 if not low else 2):
+		for _b in range(4):
 			var bp := cc + Vector2(rng.randf_range(-3.2, 3.2), rng.randf_range(-3.2, 3.2))
 			var bs := rng.randf_range(0.9, 2.1)
 			var yaw := rng.randf_range(0.0, TAU)
 			if _forest_blocked(bp, 4.5, 3.0):
 				continue
 			var bn := _add_glb(g, "rubble_boulder", Vector3(bp.x, _snow_height_at(bp.x, bp.y) - 0.12 * bs, bp.y), Vector3(0.0, yaw, 0.0), Vector3.ONE * bs, Vector3(0.92, 0.80, 1.36))
-			_set_vis_range(bn, 90.0)
+			_set_vis_range(bn, 62.0 if low else 90.0)
 			_forest_keepout_pts.append(Vector3(bp.x, bp.y, 1.2 * bs))
 	var log_n := 0
 	var tries := 0
-	while log_n < (12 if not low else 7) and tries < 200:
+	while log_n < 12 and tries < 200:
 		tries += 1
 		var lp := Vector2(rng.randf_range(-70.0, 70.0), rng.randf_range(-184.0, -70.0))
 		if _forest_blocked(lp, 5.0, 3.0):
@@ -6169,12 +6166,12 @@ func _build_expanded_forest() -> void:
 		var lyaw := rng.randf_range(0.0, TAU)
 		var ls2 := rng.randf_range(1.0, 1.45)
 		var ln := _add_glb(g, "fallen_log", Vector3(lp.x, _snow_height_at(lp.x, lp.y) - 0.04, lp.y), Vector3(0.0, lyaw, rng.randf_range(-0.03, 0.03)), Vector3.ONE * ls2, Vector3(2.7, 0.25, 0.24))
-		_set_vis_range(ln, 80.0)
+		_set_vis_range(ln, 58.0 if low else 80.0)
 		_forest_keepout_pts.append(Vector3(lp.x, lp.y, 1.6 * ls2))
 		log_n += 1
 
 	# ---- Groves: jittered grid over the new valley plus a dense rim outside the walls
-	var spacing := 8.6 if low else 6.4
+	var spacing := 6.4
 	var fir: Array[Transform3D] = []
 	var dead: Array[Transform3D] = []
 	var young: Array[Transform3D] = []
@@ -6193,6 +6190,8 @@ func _build_expanded_forest() -> void:
 			var sp_roll := rng.randf()
 			var s_roll := rng.randf()
 			var yaw := rng.randf_range(0.0, TAU)
+			if pz < -186.0 and absf(px) < 32.0:
+				continue # Plaza apron and skylights replace this section of the backdrop forest.
 			if pz < -207.0 or absf(px) > 87.0:
 				continue
 			if pz > -66.0 and px > -46.0 and px < 31.0:
@@ -6203,7 +6202,7 @@ func _build_expanded_forest() -> void:
 				continue
 			if not playable and absf(px) < FOREST_HALF_X + 0.8 and pz > FOREST_NORTH_Z - 0.8 and pz < -65.0:
 				continue # never straddle the boundary wall
-			if keep_roll > (0.80 if playable else 0.93):
+			if keep_roll > (0.80 if playable else (0.55 if low else 0.93)):
 				continue
 			var y := _snow_height_at(px, pz) - 0.12
 			var scl: float
@@ -6934,3 +6933,674 @@ func _update_forest_culling(cam_pos: Vector3, outdoor_on: bool) -> void:
 		var want := outdoor_on and (dx * dx + dz * dz) < cull_d * cull_d
 		if grp.visible != want:
 			grp.visible = want
+
+
+func _emissive_finish(tint: Color, energy: float) -> StandardMaterial3D:
+	var mat := StandardMaterial3D.new()
+	mat.albedo_color = tint
+	mat.emission_enabled = true
+	mat.emission = tint
+	mat.emission_energy_multiplier = energy
+	return mat
+
+
+func _mall_particles(parent: Node3D, pos: Vector3, count: int, life: float, size: Vector3,
+		tint: Color, dir: Vector3, speed: Vector2, gravity: Vector3, spread: float) -> GPUParticles3D:
+	var process_mat := ParticleProcessMaterial.new()
+	process_mat.direction = dir
+	process_mat.spread = spread
+	process_mat.initial_velocity_min = speed.x
+	process_mat.initial_velocity_max = speed.y
+	process_mat.gravity = gravity
+	process_mat.scale_min = 0.4
+	process_mat.scale_max = 1.0
+	var fleck := BoxMesh.new()
+	fleck.size = size
+	fleck.material = _emissive_finish(tint, 2.6)
+	var particles := GPUParticles3D.new()
+	particles.position = pos
+	particles.amount = maxi(4, count / 3) if OS.has_feature("web") else count
+	particles.lifetime = life
+	particles.process_material = process_mat
+	particles.draw_pass_1 = fleck
+	particles.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	particles.visibility_aabb = AABB(Vector3(-5, -3, -5), Vector3(10, 10, 10))
+	parent.add_child(particles)
+	return particles
+
+
+## Sky beacon over a mystery box. A tall beacon (> 24 m, e.g. inside the mall) is parented to the world root instead of
+## the box, so building distance-culling never hides it and it clears the host building's roof from the approach.
+func _dress_box_beacon(box: InteractableObject, beam_h := 24.0) -> void:
+	if not mats.has("evidence_beam"):
+		var shader := Shader.new()
+		shader.code = """
+			shader_type spatial;
+			render_mode unshaded, blend_add, cull_disabled, depth_draw_never;
+			void fragment() {
+				float x = abs(UV.x * 2.0 - 1.0);
+				float core = exp(-x*x*36.0);
+				float haze = pow(max(0.0, 1.0-x), 2.5);
+				float height = 1.0-UV.y;
+				float alpha = (0.28*core+0.18*haze)*(1.0-smoothstep(0.6,1.0,height));
+				ALBEDO = mix(vec3(0.15,0.83,0.93),vec3(1.0,0.66,0.19),core)*2.3;
+				ALPHA = alpha*(0.94+0.06*sin(TIME*2.0-height*8.0));
+			}"""
+		var beam_mat := ShaderMaterial.new()
+		beam_mat.shader = shader
+		mats["evidence_beam"] = beam_mat
+	var quad := QuadMesh.new()
+	quad.size = Vector2(2.4 if beam_h <= 24.0 else 3.2, beam_h)
+	quad.material = mats["evidence_beam"]
+	var detach := beam_h > 24.0 and box.is_inside_tree() and is_inside_tree()
+	for angle: float in [0.0, PI * 0.5]:
+		var shaft := MeshInstance3D.new()
+		shaft.mesh = quad
+		shaft.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		if detach:
+			shaft.name = "%sBeacon%d" % [box.name, int(angle > 0.0)]
+			add_child(shaft)
+			shaft.global_position = box.global_position + Vector3(0.0, beam_h * 0.5 + 0.72, 0.0)
+			shaft.global_rotation = Vector3(0.0, box.global_rotation.y + angle, 0.0)
+		else:
+			shaft.position.y = beam_h * 0.5 + 0.72
+			shaft.rotation.y = angle
+			box.add_child(shaft)
+	var gold := _emissive_finish(Color(1.0, 0.60, 0.19), 1.6)
+	for side: float in [-1.0, 1.0]:
+		_trim(box, Vector3(0, 0.57, side * 0.35), Vector3(1.46, 0.024, 0.022), gold)
+		_trim(box, Vector3(side * 0.73, 0.57, 0), Vector3(0.022, 0.024, 0.70), gold)
+	var title := _sign_label(box, "MYSTERY BOX", Vector3(0, 2.10, 0), 2.4, 0.009, Color(1.0, 0.84, 0.42))
+	title.billboard = BaseMaterial3D.BILLBOARD_FIXED_Y
+	title.outline_size = 4
+	_mall_particles(box, Vector3(0, 0.68, 0), 23, 2.0, Vector3.ONE * 0.025,
+		Color(1, 0.74, 0.2), Vector3.UP, Vector2(0.45, 1.4), Vector3.UP * 0.2, 23.0)
+
+
+func _saw_teeth(side: float) -> ArrayMesh:
+	# One two-sided silhouette per wheel, with occasional stained teeth.
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var teeth := 34
+	for i in teeth:
+		var a := TAU * float(i) / teeth
+		var step := side * TAU / teeth
+		var points := [Vector2.from_angle(a) * 1.19, Vector2.from_angle(a + step * 0.89) * 1.39,
+			Vector2.from_angle(a + step) * 1.19]
+		for face: float in [-1.0, 1.0]:
+			for j in 3:
+				var p: Vector2 = points[2-j if face == side else j]
+				st.set_normal(Vector3(0, 0, face))
+				# Ground tool steel; a few teeth carry dried blood
+				st.set_color(Color(0.13, 0.035, 0.025) if i % 11 == 4 else Color(0.40, 0.42, 0.44))
+				st.add_vertex(Vector3(p.x, p.y, face * 0.028))
+	return st.commit()
+
+
+func _build_rip_saw(tr: InteractableObject, frame: Node3D, fx: Node3D) -> void:
+	var steel := _trim_mat("steel")
+	var dark := _trim_mat("iron_dark")
+	# Brushed tool-steel plate. Object-space triplanar so the PBR maps turn WITH the spinning blade
+	# (the shared steel trim is world-triplanar, which would leave a static texture sliding over the disc).
+	var blade_finish := (steel as StandardMaterial3D).duplicate() as StandardMaterial3D
+	# The shared metal set is black-coated gunmetal: keep its normal / roughness / AO maps for surface detail and give
+	# the bare blade a bright tool-steel base colour instead of the coating albedo.
+	blade_finish.albedo_texture = null
+	blade_finish.uv1_world_triplanar = false
+	blade_finish.uv1_scale = Vector3.ONE * 1.6
+	blade_finish.albedo_color = Color(0.50, 0.52, 0.54)
+	blade_finish.metallic = 0.74
+	blade_finish.roughness = 0.44
+	blade_finish.normal_scale = 0.6
+	var edge := StandardMaterial3D.new()
+	edge.vertex_color_use_as_albedo = true
+	edge.metallic = 0.62
+	edge.roughness = 0.40
+	edge.cull_mode = BaseMaterial3D.CULL_DISABLED
+	var warning := _emissive_finish(Color(1.0, 0.035, 0.018), 3.2)
+	var axis := Basis(Vector3.RIGHT, PI * 0.5)
+	_trim(frame, Vector3(0, 2.16, 0), Vector3(6.38, 0.34, 0.52), dark)
+	_beam(frame, Vector3(0,2.22,0),Vector3(0,2.46,1.35),0.12,0.14,steel)
+	_trim(frame,Vector3(0,2.44,1.35),Vector3(1.16,0.16,0.32),dark)
+	_trim(frame,Vector3(0,2.34,1.35),Vector3(1.02,0.035,0.25),mats["bulb_warm"])
+	var work_light := SpotLight3D.new()
+	frame.add_child(work_light)
+	work_light.position = Vector3(0,2.31,1.34)
+	work_light.look_at(frame.to_global(Vector3(0,0.08,0)))
+	work_light.spot_angle = 69
+	work_light.spot_range = 8.0
+	work_light.spot_attenuation = 0.5
+	work_light.light_color = Color(0.79,0.91,1.0)
+	work_light.light_energy = 7.0
+	work_light.shadow_enabled = false
+	for side: float in [-1.0, 1.0]:
+		var x := side * 3.0
+		_add_box(frame, Vector3(x, 0.28, 0), Vector3(0.34, 3.5, 0.55), dark)
+		_trim(frame, Vector3(x, -1.32, 0), Vector3(0.72, 0.14, 0.92), steel)
+		_beam(frame, Vector3(x, 1.1, -0.1), Vector3(x-side, 2.06, -0.1), 0.18, 0.19, steel)
+		var lamp := _cyl(frame, Vector3(x, 2.45, 0), 0.16, 0.28, warning)
+		lamp.visible = false
+		tr.trap_warning_lamps.append(lamp)
+		_cyl(frame, Vector3(x, 2.31, 0), 0.21, 0.08, dark)
+		var cx := side * 1.37
+		_trim(frame, Vector3(cx, 1.15, -0.37), Vector3(0.33, 1.85, 0.32), dark)
+		_cyl(frame, Vector3(cx, 0.14, -0.41), 0.43, 0.68, dark, axis, 24)
+		for rib in 5:
+			_cyl(frame, Vector3(cx, 0.14, -0.72 + 0.11 * rib), 0.46, 0.035, steel, axis, 24)
+		var pivot := Node3D.new()
+		pivot.position = Vector3(cx, 0.14, 0)
+		frame.add_child(pivot)
+		if side < 0: tr.trap_blade_node = pivot
+		else: tr.trap_second_blade = pivot
+		_cyl(pivot, Vector3.ZERO, 1.21, 0.055, blade_finish, axis, 64)
+		_cyl(pivot, Vector3(0, 0, 0.034), 0.61, 0.035, dark, axis, 48)
+		for j in 5:
+			var angle := j * TAU / 5.0
+			_cyl(pivot,Vector3(0.41*cos(angle),0.41*sin(angle),0.064),0.062,0.030,blade_finish,axis,6)
+		_cyl(pivot, Vector3(0, 0, 0.075), 0.23, 0.12, steel, axis, 16)
+		var cutting_edge := MeshInstance3D.new()
+		cutting_edge.mesh = _saw_teeth(side)
+		cutting_edge.material_override = edge
+		pivot.add_child(cutting_edge)
+		_trim(frame, Vector3(cx + side * 1.18, -0.48, -0.09), Vector3(0.26, 0.25, 0.42), steel)
+		var sparks := _mall_particles(fx, Vector3(cx + side * 1.18, -0.38, 0), 48 if OS.has_feature("web") else 96, 0.68,
+			Vector3(0.022, 0.085, 0.018), Color(1, 0.52, 0.10), Vector3(-side, 0.72, 0.34),
+			Vector2(2.6, 5.4), Vector3.DOWN * 7.0, 21.0)
+		sparks.emitting = false
+		tr.trap_sparks.append(sparks)
+	_trim(tr, Vector3(0, 0.20, 0.20), Vector3(0.09, 0.35, 0.07), steel, Vector3(0.55, 0, 0))
+	_trim(tr, Vector3(0, 0.35, 0.29), Vector3(0.27, 0.07, 0.09), warning)
+	_trim(tr, Vector3(0, 0.63, 0), Vector3(1.65, 0.34, 0.075), dark)
+	_sign_label(tr, "[E] ACTIVATE RIP-SAW TRAP — 500 PTS", Vector3(0, 0.63, 0.042), 1.55, 0.0024, Color(1, 0.83, 0.45))
+	# Keep motor audio separate from hit/switch audio. A short mechanical fallback can loop on its own.
+	for path: String in ["res://assets/audio/saw_trap_rev.wav", "res://assets/audio/reload_mech.wav"]:
+		if ResourceLoader.exists(path):
+			var motor := AudioStreamPlayer3D.new()
+			motor.stream = load(path)
+			motor.max_distance = 36.0
+			motor.unit_size = 7.0
+			frame.add_child(motor)
+			motor.finished.connect(func():
+				if tr.trap_state == InteractableObject.TrapState.ACTIVE: motor.play())
+			tr.trap_motor = motor
+			break
+
+
+
+# The shopping centre uses a local floor datum so both gallery landings and all shop thresholds are coplanar.
+func _build_deadline_mall() -> void:
+	var g := Node3D.new()
+	g.name = "DeadlineMall"
+	g.position = MALL_ORIGIN
+	mall_group = g
+	add_child(g)
+	var envelope := AABB(Vector3(-28, -0.5, -26), Vector3(56, 11.5, 52))
+	_register_building("Deadline Mall", g, envelope, envelope)
+	mats["plaza_plaster"] = _make_pbr("plaster_smooth", 0.78, 0.0, Color(0.92,0.95,1.0), Vector3.ONE*0.42, 0.55, true)
+	_build_plaza_entry(g)
+	_build_atrium_shell(g)
+	_build_mall_gallery(g)
+	_build_mall_shops(g)
+	_build_atrium_garden(g)
+	# 60 m beacon: has to clear the 10.5 m atrium ridge from the plaza approach and the forest road
+	_spawn_evidence_chest(g, "MysteryBoxMall", Vector3(0, 0, -14), 0.0, 60.0)
+	_build_mall_lighting(g)
+	for sp: Vector3 in [Vector3(-11, 0.1, 30), Vector3(11, 0.1, 30),
+			Vector3(-3.5, 0.1, 10), Vector3(6, 0.1, 8), Vector3(-21, 0.1, 7), Vector3(22, 0.1, 19),
+			Vector3(-23, 0.1, -7), Vector3(22, 0.1, -6), Vector3(-9, 0.1, -18),
+			Vector3(8, 0.1, -20), Vector3(-14, 4.5, -18), Vector3(14, 4.5, -10),
+			Vector3(0, 4.5, -23), Vector3(0, 4.5, 23)]:
+		mall_spawns.append(MALL_ORIGIN + sp)
+	_merge_static_boxes(g, 14.0)
+
+
+func _mall_spawn_gate(open: bool) -> void:
+	for point in mall_spawns:
+		if open and not spawn_points.has(point):
+			spawn_points.append(point)
+		elif not open:
+			spawn_points.erase(point)
+
+
+func _mall_slab(g: Node3D, center: Vector3, size: Vector3, material: Material) -> void:
+	var slab := _add_box(g, center, size, material)
+	var body := slab.get_child(0) as StaticBody3D
+	body.set_meta(&"surface_type", "tile")
+	body.add_to_group("surface_tile")
+
+
+func _mall_sign(g: Node3D, pos: Vector3, yaw: float, title: String, width: float, height: float, color: Color) -> void:
+	var panel := Node3D.new()
+	panel.position = pos
+	panel.rotation.y = yaw
+	g.add_child(panel)
+	_trim(panel, Vector3.ZERO, Vector3(width, height, 0.14), _trim_mat("powder_black"))
+	_trim(panel, Vector3(0, -height * 0.42, 0.08), Vector3(width * 0.97, 0.03, 0.028), _emissive_finish(color, 1.5))
+	var caption := _sign_label(panel, title, Vector3(0, 0.035, 0.08), width * 0.94, height / 60.0, color)
+	caption.outline_size = 2
+
+
+func _build_plaza_entry(g: Node3D) -> void:
+	var stone := _trim_mat("concrete_dark")
+	var metal := _trim_mat("steel")
+	var snow := StandardMaterial3D.new()
+	snow.albedo_texture = load("res://assets/textures/snow_clean_albedo.jpg")
+	snow.uv1_triplanar = true
+	snow.uv1_world_triplanar = true
+	snow.uv1_scale = Vector3.ONE * 0.3
+	snow.set_meta(&"surface", "snow")
+	# The existing heightfield ends at z=-190.5. Sink the ramp toe into the snow before that edge.
+	_beam(g, Vector3(0, -0.08, 32), Vector3(0, -1.83, 40), 12.0, 0.22, snow, true)
+	_add_box(g, Vector3(0, -0.24, 29), Vector3(56, 0.48, 6), snow)
+	for side: float in [-1.0, 1.0]:
+		_add_box(g, Vector3(side * 17, 0.68, 32.0), Vector3(22, 1.36, 0.38), stone)
+		_add_box(g, Vector3(side * 27.8, 0.68, 29), Vector3(0.40, 1.36, 6.4), stone)
+		for i in 4:
+			_trim(g, Vector3(side * (9.0 + 4.6*i), 0.012, 29.1), Vector3(0.10, 0.018, 4.3), mats["old_paper"])
+		# Solid front wings leave an eight-metre, full-height opening below the marquee.
+		_add_box(g, Vector3(side * 16.0, 3.6, 25.8), Vector3(24, 7.2, 0.4), mats["plaza_plaster"])
+		_trim(g, Vector3(side * 15.8, 1.95, 26.04), Vector3(21.6, 2.70, 0.08), metal)
+		for j in 6:
+			_trim(g, Vector3(side * (6.8 + 3.55*j), 1.97, 26.10), Vector3(3.40, 2.48, 0.04), _glass_material("clear"))
+		# Hinged door remnants parked against the jamb. The centre stays clear for large enemies.
+		var leaf := Node3D.new()
+		leaf.position = Vector3(side * 3.92, 0, 25.55)
+		leaf.rotation.y = side * 1.37
+		g.add_child(leaf)
+		var off := -side * 0.84
+		for h: float in [0.09, 1.08, 3.10]:
+			_trim(leaf, Vector3(off, h, 0), Vector3(1.68, 0.075, 0.10), metal)
+		for ex: float in [0.0, 2.0*off]:
+			_trim(leaf, Vector3(ex, 1.55, 0), Vector3(0.06, 3.1, 0.10), metal)
+		_trim(leaf, Vector3(off, 0.52, 0), Vector3(1.58, 0.86, 0.045), _glass_material("clear"))
+		_broken_transom(leaf, off)
+	_add_box(g, Vector3(0, 5.60, 25.8), Vector3(8, 3.2, 0.42), stone)
+	_mall_sign(g, Vector3(0, 5.72, 26.15), 0, "DEADLINE PLAZA // MALL", 16, 1.90, Color(0.50, 0.96, 1.0))
+	_trim(g, Vector3(0, 4.2, 27.1), Vector3(15, 0.20, 3), metal)
+	_trim(g, Vector3(0, 4.08, 28.54), Vector3(14.9, 0.04, 0.06), mats["bulb_warm"])
+	var gate := InteractableObject.new()
+	gate.name = "MallSecurityGate"
+	gate.kind = InteractableObject.Kind.BREACH_GATE
+	gate.gate_id = "mall"
+	gate.gate_label = "MALL SECURITY GATE"
+	gate.cost = 1500
+	gate.position = Vector3(0, 0, 25.2)
+	gate.collision_layer = 1 | 16
+	gate.gate_open_yaw = PI * 0.5
+	g.add_child(gate)
+	_add_prop_collider(gate, Vector3(8, 3.9, 0.18), Vector3(0, 1.95, 0))
+	var leaf := Node3D.new()
+	leaf.position.x = -4.0
+	gate.add_child(leaf)
+	gate.gate_visual = leaf
+	for i in 26:
+		_trim(leaf, Vector3(0.14 + 0.31*i, 1.97, 0), Vector3(0.045, 3.9, 0.07), metal)
+	for i in 7:
+		_trim(leaf, Vector3(4, 0.15 + i * 0.60, 0), Vector3(8, 0.065, 0.09), metal)
+	_mall_sign(leaf, Vector3(4, 1.67, 0.10), 0, "SECURITY  //  1500 PTS", 3.7, 0.48, Color(1, 0.72, 0.28))
+	gate.gate_state_changed.connect(_mall_spawn_gate)
+	interactables.append(gate)
+
+
+func _broken_transom(leaf: Node3D, center_x: float) -> void:
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var heights := [2.65, 2.89, 2.47, 3.04, 2.94, 2.30]
+	for i in 5:
+		var x := center_x - 0.79 + i * 0.316
+		var a := Vector3(x, 3.06, 0)
+		var b := Vector3(x + 0.316, 3.06, 0)
+		var c := Vector3(x, heights[i], 0)
+		var d := Vector3(x + 0.316, heights[i+1], 0)
+		for v: Vector3 in [a,c,b,b,c,d]:
+			st.set_normal(Vector3.BACK)
+			st.add_vertex(v)
+	var remnant := MeshInstance3D.new()
+	remnant.mesh = st.commit()
+	remnant.material_override = _glass_material("clear")
+	leaf.add_child(remnant)
+
+
+func _build_atrium_shell(g: Node3D) -> void:
+	var tile := (mats["tile"] as StandardMaterial3D).duplicate() as StandardMaterial3D
+	tile.albedo_color = Color(0.92, 0.89, 0.83)
+	tile.roughness = 0.42
+	tile.albedo_texture = load("res://assets/textures/plaster_smooth_albedo.jpg")
+	var dark_tile := tile.duplicate() as StandardMaterial3D
+	dark_tile.albedo_color = Color(0.27, 0.37, 0.39)
+	var inlays: Array[Transform3D] = []
+	for col in 28:
+		for row in 26:
+			if (col + row) % 2 == 0:
+				inlays.append(Transform3D(Basis.IDENTITY, Vector3(-27 + col*2, 0.007, -25 + row*2)))
+	_mall_slab(g, Vector3(0, -0.24, 0), Vector3(56, 0.48, 52), tile)
+	_add_box_multimesh(g, inlays, Vector3(1.995, 0.01, 1.995), dark_tile)
+	var carpet := _get_canvas_mat().duplicate() as StandardMaterial3D
+	carpet.albedo_texture = load("res://assets/textures/plaster_smooth_albedo.jpg")
+	carpet.uv1_scale = Vector3.ONE * 1.8
+	carpet.albedo_color = Color(0.90, 0.20, 0.25)
+	carpet.metallic_specular = 0.15
+	_trim(g, Vector3(0, 0.025, 0), Vector3(4.4, 0.018, 51.5), carpet)
+	for side: float in [-1.0, 1.0]:
+		_trim(g, Vector3(side*2.11, 0.040, 0), Vector3(0.042, 0.008, 51.5), _trim_mat("galvanized"))
+		_add_box(g, Vector3(side*27.8, 3.65, 0), Vector3(0.4, 7.3, 52), mats["plaza_plaster"])
+		_add_box(g, Vector3(side*21.75, 7.30, 0), Vector3(12.5, 0.30, 52), _trim_mat("enamel"))
+		_add_box(g, Vector3(side*21.75, 2.17, 0), Vector3(12.5, 4.34, 0.30), mats["plaza_plaster"])
+	_add_box(g, Vector3(0, 3.65, -25.8), Vector3(56, 7.3, 0.4), mats["plaza_plaster"])
+	# Two translucent pitched runs meet along the ridge. White frit and steel ribs repeat at each bay.
+	var frost_shader := Shader.new()
+	frost_shader.code = """
+		shader_type spatial;
+		render_mode cull_disabled;
+		uniform sampler2D powder : source_color, repeat_enable, filter_linear_mipmap;
+		varying vec2 panel;
+		void vertex() { panel = (MODEL_MATRIX * vec4(VERTEX,1.0)).xz; }
+		void fragment() {
+			float grain = texture(powder, panel*0.38).r;
+			float joint = abs(fract((panel.y+222.0)/8.6+0.5)-0.5)*8.6;
+			float drift = 1.0-smoothstep(0.12,1.05, joint-(grain-0.45)*1.9);
+			float frost = clamp(0.15 + grain*0.32 + drift*0.70,0.0,1.0);
+			ALBEDO = mix(vec3(0.12,0.31,0.38),vec3(0.82,0.89,0.94),frost);
+			EMISSION = mix(vec3(0.10,0.24,0.33),vec3(0.46,0.58,0.66),frost);
+			ALPHA = mix(0.30,0.91,frost);
+			ROUGHNESS = mix(0.16,0.84,frost);
+		}"""
+	var frost := ShaderMaterial.new()
+	frost.shader = frost_shader
+	frost.set_shader_parameter("powder", load("res://assets/textures/snow_clean_albedo.jpg"))
+	var mullion := _trim_mat("galvanized")
+	for side: float in [-1.0, 1.0]:
+		_beam(g, Vector3(side*15.5, 7.32, 0), Vector3(0, 10.5, 0), 52.0, 0.09, frost)
+		for i in range(1,7):
+			var t := i / 7.0
+			_trim(g, Vector3(side*15.5*t, 10.55 - t*3.18, 0), Vector3(0.072, 0.095, 52), mullion)
+		for z: float in [-25.8, -17.2, -8.6, 0.0, 8.6, 17.2, 25.8]:
+			_beam(g, Vector3(side*15.5, 7.32, z), Vector3(0, 10.5, z), 0.23, 0.24, mullion)
+			_beam(g, Vector3(side*15.5, 7.48, z+0.19), Vector3(0, 10.66, z+0.19), 0.25, 0.035, frost)
+		for end_z: float in [-25.8, 25.8]:
+			for i in 8:
+				var x := (i + 0.5) * 1.94
+				var h := 3.2 * (1.0 - x/15.5)
+				_trim(g, Vector3(side*x, 7.28+h/2, end_z), Vector3(1.95, h, 0.14), frost)
+	_trim(g, Vector3(0, 10.56, 0), Vector3(0.24, 0.22, 52), mullion)
+
+
+func _build_mall_gallery(g: Node3D) -> void:
+	var tile := _trim_mat("tile_green")
+	var steel := _trim_mat("steel")
+	for side: float in [-1.0, 1.0]:
+		_mall_slab(g, Vector3(side*13.5, 4.22, 0), Vector3(5, 0.36, 42), tile)
+		_kit_railing(g, Vector3(side*11.05, 4.4, -21), Vector3(side*11.05, 4.4, 21), 1.1, steel, steel)
+		_kit_railing(g, Vector3(side*15.94, 4.4, -21), Vector3(side*15.94, 4.4, 21), 1.1, steel, steel)
+		var x := side*7.6
+		var run := _kit_stairs(g, Vector3(x, 4.4, 21), Vector2(0,-1), 4.2, 0.0, tile, steel)
+		for sx: float in [-2.13, 2.13]:
+			_kit_railing(g, Vector3(x+sx, 4.4, 21), Vector3(x+sx, 0, 21-run), 0.92, steel, steel)
+		for z: float in [-18, -8, 2, 12, 20]:
+			_add_box(g, Vector3(side*15.65, 2.2, z), Vector3(0.55, 4.4, 0.55), steel)
+	for z: float in [-23.4, 23.4]:
+		_mall_slab(g, Vector3(0, 4.22, z), Vector3(32, 0.36, 4.8), tile)
+		for side: float in [-1.0, 1.0]:
+			_kit_railing(g, Vector3(side*15.94, 4.4, z-2.4), Vector3(side*15.94, 4.4, z+2.4), 1.1, steel, steel)
+	for side: float in [-1.0,1.0]:
+		for z: float in [-15,-5,5,15]:
+			_trim(g, Vector3(side*11.01,4.22,z),Vector3(0.08,0.34,9.96),_trim_mat("wood_dark"))
+			_trim(g, Vector3(side*10.96,4.12,z),Vector3(0.03,0.038,9.8),mats["bulb_warm"])
+	_kit_railing(g, Vector3(-11, 4.4, -21), Vector3(11, 4.4, -21), 1.1, steel, steel)
+	for span in [[-11.0,-9.73],[-5.47,5.47],[9.73,11.0]]:
+		_kit_railing(g, Vector3(span[0], 4.4, 21), Vector3(span[1], 4.4, 21), 1.1, steel, steel)
+
+
+
+func _mall_breakable(g: Node3D, kind: String, pos: Vector3, size: Vector3) -> DestructibleProp:
+	var prop := DestructibleProp.new()
+	prop.prop_type = kind
+	prop.position = pos
+	prop.fx_center = Vector3.UP * size.y * 0.5
+	_add_prop_collider(prop, size, prop.fx_center)
+	prop.visual = Node3D.new()
+	prop.add_child(prop.visual)
+	g.add_child(prop)
+	return prop
+
+
+func _shop_glass(g: Node3D, pos: Vector3, size: Vector3) -> void:
+	var glass := _mall_breakable(g, "glass", pos, size)
+	_trim(glass.visual, glass.fx_center, size, _glass_material("clear"))
+	var rail := _trim_mat("galvanized")
+	for ex: float in [-0.5, 0.5]:
+		for ez: float in [-0.5, 0.5]:
+			_trim(glass.visual, Vector3(ex*size.x, size.y*0.5, ez*size.z), Vector3(0.028, size.y, 0.028), rail)
+	for y: float in [0.03, size.y]:
+		_trim(glass.visual, Vector3(0, y, 0), Vector3(size.x+0.04, 0.032, size.z+0.04), rail)
+
+
+func _mall_planter(g: Node3D, pos: Vector3) -> void:
+	var pot := _mall_breakable(g, "planter", pos, Vector3(0.82, 0.85, 0.82))
+	var bowl := MeshInstance3D.new()
+	bowl.mesh = _lathe_mesh(PackedVector2Array([Vector2(0.25,0),Vector2(0.32,0.08),
+		Vector2(0.45,0.73),Vector2(0.47,0.78),Vector2(0.45,0.82),Vector2(0.40,0.82),Vector2(0.38,0.71)]))
+	bowl.material_override = _trim_mat("tile_green")
+	pot.visual.add_child(bowl)
+	_cyl(pot.visual, Vector3(0,0.72,0), 0.395, 0.05, _trim_mat("wood_dark"))
+	_add_glb(pot.visual, "undergrowth_fern", Vector3(0,0.75,0), Vector3.ZERO, Vector3.ONE * 0.85)
+
+
+func _mall_kiosk(g: Node3D, pos: Vector3, yaw: float, id: String, title: String, price: int, tint: Color) -> void:
+	var kiosk := _spawn_perk(g, "MallPerk_" + id, id, title, price, pos, yaw)
+	_mall_sign(kiosk, Vector3(0, 2.20, 0.05), 0, "%s  //  %d PTS" % [title, price], 2.65, 0.47, tint)
+	var enamel := _emissive_finish(tint, 0.85)
+	for x: float in [-0.46, 0.46]:
+		_trim(kiosk, Vector3(x, 1.08, 0.27), Vector3(0.045, 1.56, 0.025), enamel)
+
+
+func _build_mall_shops(g: Node3D) -> void:
+	# Each bay opens onto the concourse through two broad gaps in the storefront glass.
+	var names := ["OUTDOOR & TACTICAL SURPLUS", "APEX PHARMACY & CLINIC",
+		"NORTHSTAR ELECTRONICS & ARCADE", "PLAZA CAFÉ & FOOD COURT"]
+	var colors := [Color(0.95,0.72,0.37), Color(0.42,1,0.74), Color(0.48,0.77,1), Color(1,0.48,0.45)]
+	for i in 4:
+		var side := -1.0 if i % 2 == 0 else 1.0
+		var z := 12.8 if i < 2 else -12.8
+		var yaw := -side*PI/2
+		var store_light: Color = colors[i]
+		_mall_sign(g, Vector3(side*15.3, 3.56, z), yaw, names[i], 12.3, 1.03, store_light)
+		for off: float in [-8.3, 0, 8.3]:
+			_shop_glass(g, Vector3(side*15.65, 0.03, z+off), Vector3(0.08, 2.76, 3.42))
+		for off: float in [-5.8, 5.8]:
+			_mall_planter(g, Vector3(side*14.1, 0, z+off))
+		var ceiling := _spawn_fluoro_fixture(g, Vector3(side*20.5,3.65,z), null, 7.12)
+		ceiling.flicker = false
+		ceiling.set_process(false)
+		for off: float in [-6.4,6.4]:
+			_trim(g, Vector3(side*20.5, 6.93, z+off), Vector3(7.8, 0.10, 0.38), _trim_mat("enamel"))
+			_trim(g, Vector3(side*20.5, 6.86, z+off), Vector3(7.5, 0.045, 0.22), mats["bulb_warm"])
+		var case_mat := _trim_mat("wood_dark") if i % 2 == 0 else _trim_mat("enamel")
+		_add_box(g, Vector3(side*22.4, 0.39, z+2.7), Vector3(1.20, 0.78, 4.2), case_mat)
+		_shop_glass(g, Vector3(side*22.4, 0.78, z+2.7), Vector3(1.13, 0.49, 4.08))
+		match i:
+			0:
+				var mount := _spawn_wall_buy(g, "MallArmoryCrossbow", 15, 3500, 300, Vector3(-27.41, 1.48, z), yaw)
+				mount.wall_buy_id = "explosive_crossbow"
+				mount.weapon_label = "EXPLOSIVE CROSSBOW"
+				_mall_sign(g, Vector3(-27.48, 2.43, z), yaw, "EXPLOSIVE CROSSBOW  //  3500 PTS", 4.35, 0.62, store_light)
+				for row in 2:
+					for col in 3:
+						_spawn_crate(g, Vector3(-25.5 + row, 0, z-7+col*1.4), 0.1*col, 1.4)
+				# Steel slat racks with empty hooks flank the mounted armory display.
+				for off: float in [-4.6,4.6]:
+					for h: float in [0.70,1.22,1.74]:
+						_trim(g, Vector3(-27.36,h,z+off), Vector3(0.20,0.09,3.2), _trim_mat("steel"))
+						for j in 4:
+							_trim(g, Vector3(-27.15,h+0.05,z+off-1.1+j*0.7), Vector3(0.36,0.09,0.07), _trim_mat("iron_dark"))
+				_beam(g, Vector3(-27.45,3.45,z-6.5), Vector3(-25.8,2.92,z-6.5), 4.7, 0.06, _get_canvas_mat())
+				_add_glb(g, "ammo_box", Vector3(-22.4,0.79,z+2.5), Vector3.ZERO, Vector3.ONE*0.7)
+			1:
+				_mall_kiosk(g, Vector3(27.16,0,z-3.7), yaw, "staminup", "STAMIN-UP", 1750, Color(1,0.66,0.18))
+				for h: float in [0.58,1.25,1.92]:
+					_trim(g, Vector3(27.22,h,z+4.6), Vector3(0.64,0.065,6.2), _trim_mat("enamel"))
+					for j in 6:
+						_add_glb(g, "medical_box", Vector3(27.16,h+0.034,z+2.1+j), Vector3(0,yaw,0), Vector3.ONE*0.66)
+				_add_glb(g, "medical_box", Vector3(22.4,0.79,z+3.1), Vector3.ZERO, Vector3.ONE*0.7)
+			2:
+				_mall_kiosk(g, Vector3(-27.16,0,z-4.7), yaw, "deadshot", "DEADSHOT DAIQUIRI", 1500, Color(0.49,0.88,1))
+				var crt_colors := [Color(0.10,0.55,0.50),Color(0.52,0.21,0.43),Color(0.17,0.40,0.65)]
+				for j in 3:
+					var cz := z+2.0+j*2.45
+					_add_box(g, Vector3(-26.75,0.52,cz), Vector3(1.35,1.04,2.35), _trim_mat("powder_black"))
+					_trim(g, Vector3(-26.84,1.65,cz), Vector3(0.68,1.22,1.8), _trim_mat("iron_dark"))
+					_trim(g, Vector3(-26.48,1.67,cz), Vector3(0.055,0.92,1.54), _emissive_finish(crt_colors[j],1.2))
+					_mall_sign(g, Vector3(-26.43,1.68,cz), yaw, ["INSERT COIN","CONTINUE?","NO SIGNAL"][j], 1.1, 0.21, Color(0.72,0.96,1))
+			3:
+				_mall_kiosk(g, Vector3(27.16,0,z-5.5), yaw, "blastshield", "BLAST SHIELD", 2000, Color(0.92,0.42,1))
+				_mall_sign(g, Vector3(27.46,2.95,z+4.0), yaw, "ESPRESSO   •   PASTRIES", 5.5, 0.8, store_light)
+				for off: float in [-8,-3,6]:
+					var tp := Vector3(19.5,0,z+off)
+					_spawn_destructible(g, "furniture", "wooden_table", tp, Vector3.ZERO, Vector3.ONE,
+						Vector3(1.60,0.76,0.84),Vector3(0,0.38,0))
+					for chair_side: float in [-1.0,1.0]:
+						_spawn_destructible(g,"furniture","wooden_chair",tp+Vector3(0,0,chair_side*0.85),
+							Vector3(0,PI if chair_side<0 else 0.0,0),Vector3.ONE,Vector3(0.42,0.92,0.41),Vector3(0,0.46,0))
+				for j in 3:
+					var stack_height := 1.08 if j == 1 else 0.54
+					var cartons := _mall_breakable(g, "furniture", Vector3(25.4+j*0.72,0,z+8.5), Vector3(0.68,stack_height,0.56))
+					_add_glb(cartons.visual, "cardboard_box", Vector3.ZERO)
+					if j == 1:
+						_add_glb(cartons.visual, "cardboard_box", Vector3(0,0.54,0))
+
+
+func _build_atrium_garden(g: Node3D) -> void:
+	var stone := _trim_mat("tile_green")
+	# Retain the leafless winter mesh and its bark relief. Pale paper bark shows through
+	# the charcoal cracks in the original scan.
+	var bark_shader := Shader.new()
+	bark_shader.code = """
+		shader_type spatial;
+		uniform sampler2D bark : source_color, repeat_enable, filter_linear_mipmap;
+		uniform sampler2D relief : hint_normal, repeat_enable, filter_linear_mipmap;
+		void fragment() {
+			vec3 sample_bark = texture(bark,UV).rgb;
+			float grain = dot(sample_bark,vec3(0.3,0.59,0.11));
+			ALBEDO = mix(vec3(0.09,0.085,0.07), vec3(0.79,0.75,0.66), smoothstep(0.035,0.19,grain));
+			NORMAL_MAP = texture(relief,UV).rgb;
+			ROUGHNESS = 0.88;
+		}"""
+	var paper_bark := ShaderMaterial.new()
+	paper_bark.shader = bark_shader
+	paper_bark.set_shader_parameter("bark", load("res://assets/models/dead_winter_tree_dark_bark_albedo.jpg"))
+	paper_bark.set_shader_parameter("relief", load("res://assets/models/dead_winter_tree_bark_pine_normal.jpg"))
+	_add_box(g, Vector3(0, 0.33, -1), Vector3(4.9, 0.66, 8.2), stone)
+	_trim(g, Vector3(0,0.69,-1), Vector3(4.6,0.07,7.9), _trim_mat("wood_dark"))
+	for side: float in [-1.0,1.0]:
+		_trim(g, Vector3(side*2.42,0.74,-1), Vector3(0.28,0.19,8.4), stone)
+		_trim(g, Vector3(0,0.74,-1+side*4.05), Vector3(4.9,0.19,0.28), stone)
+		_add_glb(g, "dead_winter_tree", Vector3(side*0.55,0.72,-1+side*2.1), Vector3(0,side,0), Vector3.ONE*0.61, Vector3.ZERO, paper_bark)
+		for z: float in [-2.8,1.3]:
+			var x := side*3.6
+			_add_box(g, Vector3(x,0.42,z), Vector3(0.64,0.16,2.60), mats["wood_carved"])
+			for end_z: float in [-0.86,0.86]:
+				_trim(g, Vector3(x,0.18,z+end_z), Vector3(0.40,0.36,0.14), _trim_mat("iron_dark"))
+			_trim(g, Vector3(x-side*0.27,0.80,z), Vector3(0.085,0.46,2.6), mats["wood_carved"])
+	# A backlit station clock gives both floors an orientation point beyond the winter garden.
+	var clock_face := _emissive_finish(Color(0.92,0.88,0.72),0.6)
+	var axis := Basis(Vector3.RIGHT,PI*0.5)
+	_cyl(g, Vector3(0,7.24,-25.45),1.55,0.14,_trim_mat("steel"),axis,64)
+	_cyl(g, Vector3(0,7.24,-25.35),1.45,0.07,clock_face,axis,64)
+	for tick in 12:
+		var angle := tick*TAU/12
+		_trim(g,Vector3(1.24*sin(angle),7.24+1.24*cos(angle),-25.28),Vector3(0.055,0.18,0.035),_trim_mat("iron_dark"),Vector3(0,0,-angle))
+	_beam(g,Vector3(0,7.24,-25.25),Vector3(-0.54,7.64,-25.25),0.092,0.05,_trim_mat("iron_dark"))
+	_beam(g,Vector3(0,7.24,-25.23),Vector3(0.19,8.34,-25.23),0.055,0.04,_trim_mat("iron_dark"))
+	for side: float in [-1.0,1.0]:
+		_mall_sign(g,Vector3(side*7.6,5.95,-25.45),0,"WEST  •  ARCADE" if side<0 else "EAST  •  FOOD COURT",7.8,0.64,Color(0.58,0.91,0.89))
+		for j in 3:
+			var x := side*(4.5+j*3.2)
+			_trim(g,Vector3(x,2.12,-25.51),Vector3(2.9,3.32,0.12),_trim_mat("galvanized"))
+			_trim(g,Vector3(x,2.12,-25.43),Vector3(2.75,3.15,0.06),_trim_mat("tile_green"))
+	# Plaza relay shares the extraction timer and power/wave requirements with the field radio.
+	var relay := InteractableObject.new()
+	relay.name = "PlazaExtractionRelay"
+	relay.kind = InteractableObject.Kind.EXFIL_RADIO
+	relay.collision_layer = 1 | 16
+	relay.position = Vector3(0,4.4,-24.7)
+	g.add_child(relay)
+	_add_prop_collider(relay, Vector3(1.1,1.55,0.64), Vector3(0,0.775,0))
+	_add_glb(relay,"military_crate",Vector3.ZERO,Vector3.ZERO,Vector3.ONE*1.3)
+	_trim(relay,Vector3(0,1.02,0),Vector3(0.98,0.52,0.58),_trim_mat("iron_dark"))
+	_cyl(relay,Vector3(-0.38,1.74,0),0.024,1.3,_trim_mat("steel"))
+	relay.lamp_mat = _emissive_finish(Color(0.24,0.95,0.85),2.0)
+	_cyl(relay,Vector3(0.30,1.4,0),0.10,0.20,relay.lamp_mat)
+	var status_lamp := OmniLight3D.new()
+	status_lamp.position = Vector3(0.3,1.5,0.15)
+	status_lamp.omni_range = 2.2
+	status_lamp.shadow_enabled = false
+	relay.add_child(status_lamp)
+	relay.glow_light = status_lamp
+	var antenna := Vector3(0,10.54,-24.7)
+	_cyl(g,antenna+Vector3.UP*0.45,0.09,0.9,_trim_mat("steel"))
+	_cyl(g,antenna+Vector3.UP,0.22,0.26,_emissive_finish(Color(0.22,0.80,0.72),1.5))
+	var flare := _cyl(g,antenna+Vector3.UP*1.32,0.19,0.30,_emissive_finish(Color(1.0,0.21,0.07),5.5))
+	flare.visible = false
+	_evac_flare_nodes.append(flare)
+	_mall_sign(relay, Vector3(0,2.35,0),0,"PLAZA EVAC  //  RADIO RELAY",4.9,0.64, Color(0.52,1.0,0.81))
+	_mall_sign(g, Vector3(0,4.02,20.81),PI,"UPPER GALLERY  •  EVAC RADIO",7.1,0.52,Color(0.58,1,0.85))
+	interactables.append(relay)
+
+
+func _mall_fill(g: Node3D, pos: Vector3, tint: Color, radius: float, energy: float) -> void:
+	var light := OmniLight3D.new()
+	light.position = pos
+	light.light_color = tint
+	light.light_energy = energy
+	light.omni_range = radius
+	light.omni_attenuation = 0.38
+	light.shadow_enabled = false
+	light.light_volumetric_fog_energy = 0.0
+	g.add_child(light)
+
+
+func _build_mall_lighting(g: Node3D) -> void:
+	var hero := SpotLight3D.new()
+	hero.position = Vector3(0,10.25,-0.5)
+	hero.rotation.x = -PI/2
+	hero.light_color = Color(0.81,0.91,1.0)
+	hero.light_energy = 7.0
+	hero.spot_range = 26
+	hero.spot_angle = 67
+	hero.spot_attenuation = 0.62
+	hero.shadow_enabled = true
+	hero.set_meta("hero_shadow",true)
+	g.add_child(hero)
+	_mall_fill(g,Vector3(0,3.5,29),Color(0.70,0.91,1),22.0,4.2)
+	for z: float in [-14.0,14.0]:
+		_mall_fill(g,Vector3(0,5.7,z),Color(0.76,0.88,1),24.0,4.0)
+		for side: float in [-1.0,1.0]:
+			_mall_fill(g,Vector3(side*21.5,3.9,z), Color(1,0.88,0.74),17.5,3.4)
+			if not OS.has_feature("web"):
+				_mall_fill(g,Vector3(side*11.4,5.9,z),Color(0.73,0.87,1),14.0,1.5)
+	for x: float in [-11.2,11.2]:
+		for z: float in [-19.5,-6.5,6.5,19.5]:
+			for off: float in [-3.3,3.3]:
+				_cyl(g,Vector3(x,7.96,z+off),0.025,0.50,_trim_mat("steel"))
+			_trim(g,Vector3(x,7.70,z),Vector3(0.42,0.14,8.4),_trim_mat("steel"))
+			_trim(g,Vector3(x,7.61,z),Vector3(0.30,0.04,8.24),mats["bulb_warm"])
+	if not OS.has_feature("web"):
+		var probe := _add_reflection_probe(g,Vector3(0,4.7,0),Vector3(55,10,51),true,1.25)
+		probe.ambient_mode = ReflectionProbe.AMBIENT_ENVIRONMENT
+
+
+
+func _update_plaza_ambient(cam_pos: Vector3) -> void:
+	# Fade the camera's indirect skylight across the parking apron. Direct lights still model
+	# each fixture; the ambient term makes people, signs and shelves readable between fixtures.
+	var weight := smoothstep(0.0, 15.0, -181.0 - cam_pos.z) * (1.0 - smoothstep(28.0, 33.0, absf(cam_pos.x)))
+	if is_equal_approx(weight, _mall_ambient_weight):
+		return
+	_mall_ambient_weight = weight
+	var env := world_env.environment
+	var night := Color(0.018, 0.022, 0.030) if _is_compat_renderer() else Color(0.008, 0.010, 0.014)
+	var base_energy := 0.78 if daylight_mode else (0.055 if _is_compat_renderer() else 0.002)
+	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY if daylight_mode and weight == 0.0 else Environment.AMBIENT_SOURCE_COLOR
+	env.ambient_light_sky_contribution = (1.0-weight)*0.78 if daylight_mode else 0.0
+	env.ambient_light_color = night.lerp(Color(0.88,0.91,1.0), weight)
+	env.ambient_light_energy = lerpf(base_energy, 1.65, weight)

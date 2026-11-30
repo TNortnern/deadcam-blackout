@@ -12,6 +12,7 @@ enum TrapState { READY, ACTIVE, COOLDOWN }
 @export var melee_id: String = "fire_axe"
 @export var weapon_label: String = "FIRE AXE"
 @export var weapon_index: int = 2
+@export var wall_buy_id: String = ""
 @export var ammo_cost: int = 250
 @export var gate_id: String = "sawmill"
 @export var gate_label: String = "SAWMILL BREACH GATE"
@@ -23,20 +24,22 @@ enum TrapState { READY, ACTIVE, COOLDOWN }
 @export var trap_zone_center: Vector3 = Vector3.ZERO
 @export var trap_zone_half_extents: Vector3 = Vector3(2.4, 2.2, 2.4)
 @export var perk_id: String = "vitality"
-@export var perk_label: String = "VITALITY SERUM"
+@export var perk_label: String = "" # empty -> PlayerBodycam.get_perk_label(perk_id)
 var lamp_mat: StandardMaterial3D = null
 var drawer_node: Node3D = null
 var _drawer_t: float = 0.0
 # Perk cabinet status-lamp omni is kept gentle so it never washes out the enamel at close range
 const PERK_GLOW_SCALE := 0.55
 
-const PERK_INFO := {
-	"vitality": "+50 MAXIMUM HEALTH FOR THIS RUN",
-	"quickhands": "35% FASTER RELOADS AND WEAPON HANDLING",
-	"adrenal": "+25% MELEE DAMAGE  ·  FASTER SPRINT  ·  HEALTH RECOVERS SOONER",
-}
 
-var activated: bool = false
+signal gate_state_changed(open: bool)
+var activated: bool = false:
+	set(value):
+		if activated == value:
+			return
+		activated = value
+		if kind == Kind.BREACH_GATE:
+			gate_state_changed.emit(value)
 var plank_count: int = 4
 var max_planks: int = 4
 var lid_node: Node3D = null
@@ -49,6 +52,10 @@ var trap_timer: float = 0.0
 var _trap_tick: float = 0.0
 var trap_fx_node: Node3D = null
 var trap_blade_node: Node3D = null
+var trap_second_blade: Node3D = null
+var trap_warning_lamps: Array[Node3D] = []
+var trap_sparks: Array[GPUParticles3D] = []
+var trap_motor: AudioStreamPlayer3D = null
 var trap_light: OmniLight3D = null
 var _trap_owner_player: Node = null
 
@@ -86,6 +93,18 @@ func _ready() -> void:
 		_sfx_cycle = load("res://assets/audio/reload_shell_in.wav")
 	if _sfx_reveal == null and ResourceLoader.exists("res://assets/audio/reload_mag_in.wav"):
 		_sfx_reveal = load("res://assets/audio/reload_mag_in.wav")
+	if kind == Kind.MYSTERY_BOX and ResourceLoader.exists("res://assets/audio/mystery_box_hum.wav"):
+		var hum := AudioStreamPlayer3D.new()
+		hum.stream = load("res://assets/audio/mystery_box_hum.wav")
+		hum.max_distance = 13.0
+		hum.unit_size = 2.0
+		hum.volume_db = -12.0
+		add_child(hum)
+		hum.finished.connect(hum.play.bind(0.0))
+		visibility_changed.connect(func():
+			if is_visible_in_tree(): hum.play()
+			else: hum.stop())
+		if is_visible_in_tree(): hum.play()
 	if kind == Kind.MYSTERY_BOX or kind == Kind.UPGRADE_BENCH or kind == Kind.BREACH_GATE or kind == Kind.WALL_BUY or kind == Kind.TRAP or kind == Kind.PERK or kind == Kind.EXFIL_RADIO:
 		_box_audio = AudioStreamPlayer3D.new()
 		_box_audio.unit_size = 5.0
@@ -149,7 +168,12 @@ func _update_trap(delta: float) -> void:
 		trap_timer -= delta
 		var msec := float(Time.get_ticks_msec()) * 0.001
 		if trap_blade_node and is_instance_valid(trap_blade_node):
-			trap_blade_node.rotation.z += delta * 24.0
+			var speed := lerpf(3.0, 46.0, smoothstep(0.0, 0.85, trap_duration - trap_timer))
+			trap_blade_node.rotation.z += delta * speed
+			if trap_second_blade:
+				trap_second_blade.rotation.z -= delta * speed
+			for lamp in trap_warning_lamps:
+				lamp.visible = fmod(msec, 0.42) < 0.26
 		if trap_fx_node and is_instance_valid(trap_fx_node):
 			trap_fx_node.visible = true
 			if trap_type == "electric":
@@ -167,6 +191,7 @@ func _update_trap(delta: float) -> void:
 			_trap_tick = 0.0
 			_apply_trap_damage_tick()
 		if trap_timer <= 0.0:
+			_set_saw_active(false)
 			trap_state = TrapState.COOLDOWN
 			trap_timer = trap_cooldown
 			if trap_fx_node and is_instance_valid(trap_fx_node):
@@ -193,6 +218,18 @@ func _update_trap(delta: float) -> void:
 		if glow_light and is_instance_valid(glow_light):
 			glow_light.light_color = Color(0.28, 0.96, 0.42)
 			glow_light.light_energy = 1.15 + 0.2 * sin(Time.get_ticks_msec() * 0.004)
+
+
+func _set_saw_active(on: bool) -> void:
+	for sparks in trap_sparks:
+		sparks.emitting = on
+	for lamp in trap_warning_lamps:
+		lamp.visible = on
+	if trap_motor:
+		if on:
+			trap_motor.play()
+		else:
+			trap_motor.stop()
 
 
 func _exfil_state(game_manager: Node) -> String:
@@ -269,10 +306,12 @@ func _apply_trap_damage_tick() -> void:
 			else:
 				# Spinning Sawmill Blade shreds & dismembers zombies!
 				var hit_zone := "HEAD" if randf() < 0.45 else "CHEST"
-				var res := z.apply_shot([{"zone": hit_zone, "pos": z.global_position + Vector3(0.0, 1.15, 0.0), "dir": Vector3.FORWARD, "dmg": 92.0, "dist": 1.2}], 3)
+				var spray := Vector3(1.0 if d.x >= 0.0 else -1.0, 0.35, 0.15).normalized()
+				var impact := z.global_position + Vector3(0.0, 1.15, 0.0)
+				var res := z.apply_shot([{"zone": hit_zone, "pos": impact, "dir": spray, "dmg": 92.0, "dist": 1.2}], 3)
 				if _trap_owner_player and is_instance_valid(_trap_owner_player) and not bool(res.get("corpse_hit", false)):
 					_trap_owner_player.emit_signal("hit_confirmed", bool(res.get("headshot", false)), bool(res.get("killed", false)))
-	if any_hit and _box_audio and _sfx_cycle:
+	if any_hit and _box_audio and _sfx_cycle and trap_motor == null:
 		_box_audio.global_position = c
 		_play_spatial(_sfx_cycle, 1.45 if trap_type == "electric" else (0.72 if trap_type == "flame" else 1.18))
 	# Reckless player hazard check (respects god_mode inside take_damage!)
@@ -380,6 +419,7 @@ func reset_state() -> void:
 	elif kind == Kind.PERK:
 		_perk_powered = false
 	elif kind == Kind.TRAP:
+		_set_saw_active(false)
 		trap_state = TrapState.READY
 		trap_timer = 0.0
 		_trap_tick = 0.0
@@ -487,13 +527,13 @@ func _get_box_action(player: Node) -> Dictionary:
 			return {"action": "claim", "price": 0, "label": player.get_claim_prompt_label(_rolled_weapon_idx)}
 		return {"action": "claim", "price": 0, "label": "[E] CLAIM %s" % wname}
 	if player == null:
-		return {"action": "roll", "price": cost, "label": "[E] OPEN EVIDENCE CHEST (%d PTS)" % cost}
+		return {"action": "roll", "price": cost, "label": "[E] OPEN MYSTERY BOX (%d PTS)" % cost}
 	var unowned: Array[int] = []
 	for idx: int in BOX_POOL:
 		if idx < player.unlocked_weapons.size() and not player.unlocked_weapons[idx]:
 			unowned.append(idx)
 	if not unowned.is_empty():
-		return {"action": "roll", "price": cost, "unowned": unowned, "label": "[E] OPEN EVIDENCE CHEST (%d PTS)" % cost}
+		return {"action": "roll", "price": cost, "unowned": unowned, "label": "[E] OPEN MYSTERY BOX (%d PTS)" % cost}
 	# All pool weapons owned -> offer 250 PTS ammo refill ONLY if current weapon actually needs ammo!
 	var cur: int = player.current_weapon
 	var is_melee := bool(PlayerBodycam.WEAPONS[cur].get("is_melee", false))
@@ -547,16 +587,15 @@ func get_prompt(player_points: int, player: Node = null) -> String:
 					return "EQUIP A FIREARM, BOW, OR BASEBALL BAT TO UPGRADE"
 				var already_up: bool = player.has_method("is_weapon_upgraded") and player.is_weapon_upgraded(cur)
 				var no_refill: bool = player.has_method("is_no_refill_weapon") and player.is_no_refill_weapon(cur)
-				var is_spec := bool(PlayerBodycam.WEAPONS[cur].get("is_special", false))
 				if already_up:
-					if not is_spec and cur != 7 and cur != 13 and cur != 14 and not bool(PlayerBodycam.WEAPONS[cur].get("has_holo", false)) and not player.has_attachment(cur, "optic"):
-						if player_points < 500:
-							return "[E] INSTALL TACTICAL RED-DOT OPTIC (500 PTS NEEDED)"
-						return "[E] INSTALL TACTICAL RED-DOT OPTIC (500 PTS)"
-					if not is_spec and not bool(PlayerBodycam.WEAPONS[cur].get("is_crossbow", false)) and cur != 6 and not player.has_attachment(cur, "suppressor"):
-						if player_points < 600:
-							return "[E] INSTALL SUPPRESSOR (600 PTS NEEDED)"
-						return "[E] INSTALL SUPPRESSOR (600 PTS — -35% RECOIL)"
+					# Each weapon's own path (PlayerBodycam.get_upgrade_path): the sawed-off never offers an optic
+					var nxt: String = player.get_next_workbench_upgrade(cur) if player.has_method("get_next_workbench_upgrade") else ""
+					if nxt != "":
+						var up_cost := PlayerBodycam.get_upgrade_cost(cur, nxt)
+						var up_name := PlayerBodycam.get_upgrade_label(cur, nxt)
+						if player_points < up_cost:
+							return "[E] INSTALL %s (%d PTS NEEDED)" % [up_name, up_cost]
+						return "[E] INSTALL %s (%d PTS)" % [up_name, up_cost]
 					if no_refill:
 						return "%s MK-II [LIMITED SPECIAL AMMO — NO REFILL]" % PlayerBodycam.WEAPONS[cur]["name"]
 					var full_a: bool = player.ammo_in_mag[cur] >= player.get_weapon_mag_size(cur) and player.ammo_reserve[cur] >= int(PlayerBodycam.WEAPONS[cur]["reserve_max"])
@@ -587,6 +626,8 @@ func get_prompt(player_points: int, player: Node = null) -> String:
 				return "[E] RESUPPLY %s AMMO (%d PTS)" % [PlayerBodycam.WEAPONS[cur]["name"], cost]
 			return "[E] AMMO CRATE (%d PTS)" % cost
 		Kind.WALL_BUY:
+			if wall_buy_id == "explosive_crossbow" and not _owns_explosive_crossbow(player):
+				return "[E] BUY EXPLOSIVE CROSSBOW (%d PTS%s)" % [cost, " NEEDED" if player_points < cost else ""]
 			var wname := str(PlayerBodycam.WEAPONS[weapon_index]["name"]) if (weapon_index >= 0 and weapon_index < PlayerBodycam.WEAPONS.size()) else weapon_label
 			if player != null and weapon_index >= 0 and weapon_index < player.unlocked_weapons.size() and player.unlocked_weapons[weapon_index]:
 				var max_m: int = player.get_weapon_mag_size(weapon_index) if player.has_method("get_weapon_mag_size") else int(PlayerBodycam.WEAPONS[weapon_index]["mag_size"])
@@ -608,12 +649,12 @@ func get_prompt(player_points: int, player: Node = null) -> String:
 			return "[E] BUY %s%s (%d PTS)" % [wname, swap_note, cost]
 		Kind.PERK:
 			if activated:
-				return "%s — ALREADY ADMINISTERED" % perk_label
+				return "%s — ALREADY ADMINISTERED" % _perk_name()
 			if not _perk_powered:
-				return "%s [RESTORE ASYLUM POWER FIRST]" % perk_label
+				return "%s [RESTORE ASYLUM POWER FIRST]" % _perk_name()
 			if player_points < cost:
-				return "[E] TAKE %s (%d PTS NEEDED)" % [perk_label, cost]
-			return "[E] TAKE %s (%d PTS)" % [perk_label, cost]
+				return "[E] TAKE %s (%d PTS NEEDED)" % [_perk_name(), cost]
+			return "[E] TAKE %s (%d PTS)" % [_perk_name(), cost]
 		Kind.TRAP:
 			if trap_state == TrapState.ACTIVE:
 				return "%s ACTIVE (%ds)" % [trap_label, ceili(trap_timer)]
@@ -636,10 +677,37 @@ func get_prompt(player_points: int, player: Node = null) -> String:
 	return prompt_text
 
 
+func _perk_name() -> String:
+	return perk_label if perk_label != "" else PlayerBodycam.get_perk_label(perk_id)
+
+
+## Bench detail line: MK-II first, then the held weapon's tailored upgrade path in bench order.
+func _bench_detail(player: Node) -> String:
+	if player == null or not ("current_weapon" in player):
+		return "MK-II: +45% DAMAGE, LARGER MAGAZINE  ·  THEN WEAPON-SPECIFIC UPGRADES"
+	var cur: int = player.current_weapon
+	if cur < 0 or cur >= PlayerBodycam.WEAPONS.size() or bool(PlayerBodycam.WEAPONS[cur].get("is_melee", false)):
+		return "MK-II: +45% DAMAGE, LARGER MAGAZINE  ·  THEN WEAPON-SPECIFIC UPGRADES"
+	var already_up: bool = player.has_method("is_weapon_upgraded") and player.is_weapon_upgraded(cur)
+	var nxt: String = player.get_next_workbench_upgrade(cur) if player.has_method("get_next_workbench_upgrade") else ""
+	if already_up and nxt != "":
+		return PlayerBodycam.get_upgrade_desc(cur, nxt)
+	var names: Array[String] = []
+	for id: String in PlayerBodycam.get_upgrade_path(cur):
+		names.append("%s %d" % [PlayerBodycam.get_upgrade_label(cur, id), PlayerBodycam.get_upgrade_cost(cur, id)])
+	if already_up:
+		return "ALL UPGRADES INSTALLED  ·  MK-II AMMO REFILL 250"
+	if names.is_empty():
+		return "MK-II: +45% DAMAGE, LARGER MAGAZINE"
+	return "MK-II: +45% DAMAGE  ·  THEN " + "  ·  ".join(names)
+
+
 func get_prompt_detail(player: Node = null) -> String:
 	# Second line under the prompt: what the thing actually does, so a purchase is an informed one
 	match kind:
 		Kind.WALL_BUY:
+			if wall_buy_id == "explosive_crossbow":
+				return "HEAVY CROSSBOW WITH EXPLOSIVE BROADHEAD BOLTS"
 			if weapon_index >= 0 and weapon_index < PlayerBodycam.WEAPONS.size():
 				return PlayerBodycam.describe_weapon(weapon_index)
 		Kind.MELEE_PICKUP:
@@ -653,12 +721,12 @@ func get_prompt_detail(player: Node = null) -> String:
 				return "RANDOM WEAPON  ·  25% CHANCE OF A PRE-FITTED ATTACHMENT"
 		Kind.UPGRADE_BENCH:
 			if activated:
-				return "MK-II: +45% DAMAGE, LARGER MAGAZINE  ·  THEN OPTIC 500  ·  SUPPRESSOR 600"
+				return _bench_detail(player)
 			return "NEEDS POWER — START THE GENERATOR IN THE LOBBY"
 		Kind.AMMO_CRATE:
 			return "REFILLS THE WEAPON IN YOUR HANDS"
 		Kind.PERK:
-			return str(PERK_INFO.get(perk_id, ""))
+			return PlayerBodycam.get_perk_info(perk_id)
 		Kind.TRAP:
 			if trap_state == TrapState.READY:
 				var what := "BURNS" if trap_type == "flame" else ("SHOCKS AND STUNS" if trap_type == "electric" else "SHREDS")
@@ -676,6 +744,10 @@ func get_prompt_detail(player: Node = null) -> String:
 			if _exfil_state(_resolve_gm(player)) == "ready":
 				return "SUMMONS THE EVAC CHOPPER  ·  HOLD THE LZ FOR 60s  ·  A WARDEN JUGGERNAUT WILL COME"
 	return ""
+
+
+func _owns_explosive_crossbow(player: Node) -> bool:
+	return player != null and player.unlocked_weapons[weapon_index] and player.has_attachment(weapon_index, "explosive_bolts")
 
 
 func _cancel_player_reload(player: Node) -> void:
@@ -709,7 +781,7 @@ func interact(game_manager: Node, player: Node) -> String:
 			var act := _get_box_action(player)
 			var mode := str(act["action"])
 			if mode == "busy":
-				return "Evidence chest cycling..."
+				return "Mystery box cycling..."
 			if mode == "full":
 				return "Ammo is already full."
 			if mode == "claim":
@@ -756,13 +828,11 @@ func interact(game_manager: Node, player: Node) -> String:
 			# 25% Lucky Pre-Modded Mystery Box roll on standard firearms (only valid mods for this weapon!)
 			_rolled_lucky_mod = ""
 			if not bool(w_dict.get("is_special", false)) and randf() < 0.25:
+				# Only cheap mods that sit on this weapon's own workbench path (no red dot on the sawed-off)
 				var mods: Array[String] = []
-				if roll != 7 and roll != 13 and roll != 14 and not bool(w_dict.get("has_holo", false)):
-					mods.append("optic")
-				if roll != 6 and not bool(w_dict.get("is_crossbow", false)):
-					mods.append("suppressor")
-				if roll != 6 and roll != 11 and not bool(w_dict.get("is_crossbow", false)):
-					mods.append("ext_mag")
+				for id: String in PlayerBodycam.get_upgrade_path(roll):
+					if id in ["optic", "suppressor", "ext_mag", "speed_loader", "choke"]:
+						mods.append(id)
 				if not mods.is_empty():
 					_rolled_lucky_mod = mods[randi() % mods.size()]
 			var wname: String = str(w_dict["name"])
@@ -771,7 +841,7 @@ func interact(game_manager: Node, player: Node) -> String:
 			_cycle_tick = 0.0
 			_play_spatial(_sfx_latch, 1.05)
 			emit_signal("mystery_box_rolled", roll, wname)
-			var mod_note := (" (LUCKY %s SPEC!)" % _rolled_lucky_mod.replace("_", " ").to_upper()) if _rolled_lucky_mod != "" else ""
+			var mod_note := (" (LUCKY %s SPEC!)" % PlayerBodycam.get_upgrade_label(roll, _rolled_lucky_mod)) if _rolled_lucky_mod != "" else ""
 			return "MYSTERY BOX ROLLING: %s%s — PRESS [E] TO CLAIM!" % [wname, mod_note]
 		Kind.BARRICADE:
 			if plank_count >= max_planks:
@@ -804,6 +874,8 @@ func interact(game_manager: Node, player: Node) -> String:
 				gate_visual.rotation.y = gate_open_yaw
 			_play_spatial(_sfx_latch, 0.72)
 			emit_signal("gate_opened")
+			if gate_id == "mall":
+				return "MALL SECURITY GATE OPEN — DEADLINE PLAZA UNLOCKED"
 			if game_manager and game_manager.has_method("on_breach_gate_opened"):
 				game_manager.on_breach_gate_opened(gate_id)
 			elif game_manager and game_manager.has_method("on_sawmill_gate_opened"):
@@ -826,23 +898,14 @@ func interact(game_manager: Node, player: Node) -> String:
 					return "UPGRADED: SPIKED BASEBALL BAT (+40% DMG & BLEED DOT!)"
 				return "Equip a firearm, bow, or Baseball Bat to upgrade!"
 			var already_up: bool = player.has_method("is_weapon_upgraded") and player.is_weapon_upgraded(cur)
-			var is_spec := bool(PlayerBodycam.WEAPONS[cur].get("is_special", false))
 			var no_refill: bool = player.has_method("is_no_refill_weapon") and player.is_no_refill_weapon(cur)
 			if already_up:
-				if not is_spec and cur != 7 and cur != 13 and cur != 14 and not bool(PlayerBodycam.WEAPONS[cur].get("has_holo", false)) and not player.has_attachment(cur, "optic"):
-					if game_manager and game_manager.points < 500:
-						return "Need 500 points for Tactical Red-Dot Optic!"
-					if game_manager: game_manager.add_points(-500)
-					player.add_attachment(cur, "optic")
-					_play_spatial(_sfx_reveal, 1.15)
-					return "INSTALLED TACTICAL RED-DOT OPTIC (-500 PTS)"
-				if not is_spec and not bool(PlayerBodycam.WEAPONS[cur].get("is_crossbow", false)) and cur != 6 and not player.has_attachment(cur, "suppressor"):
-					if game_manager and game_manager.points < 600:
-						return "Need 600 points for Suppressor!"
-					if game_manager: game_manager.add_points(-600)
-					player.add_attachment(cur, "suppressor")
-					_play_spatial(_sfx_reveal, 1.10)
-					return "INSTALLED SUPPRESSOR (-600 PTS, -35%% RECOIL)"
+				var nxt: String = player.get_next_workbench_upgrade(cur) if player.has_method("get_next_workbench_upgrade") else ""
+				if nxt != "" and player.has_method("buy_attachment"):
+					var res: Dictionary = player.buy_attachment(cur, nxt)
+					if bool(res.get("ok", false)):
+						_play_spatial(_sfx_reveal, 1.12)
+					return str(res.get("msg", ""))
 				if no_refill:
 					return "Special weapons have limited ammo — no normal refills!"
 				var max_m: int = player.get_weapon_mag_size(cur) if player.has_method("get_weapon_mag_size") else int(PlayerBodycam.WEAPONS[cur]["mag_size"])
@@ -897,6 +960,14 @@ func interact(game_manager: Node, player: Node) -> String:
 			if player == null or weapon_index < 0 or weapon_index >= PlayerBodycam.WEAPONS.size():
 				return ""
 			var wname := str(PlayerBodycam.WEAPONS[weapon_index]["name"])
+			if wall_buy_id == "explosive_crossbow" and not _owns_explosive_crossbow(player):
+				if game_manager and game_manager.points < cost:
+					return "Need %d points for explosive broadheads!" % cost
+				player.grant_explosive_crossbow()
+				if game_manager:
+					game_manager.add_points(-cost)
+				_play_spatial(_sfx_reveal)
+				return "EXPLOSIVE CROSSBOW EQUIPPED — BROADHEAD BOLTS LOADED"
 			if player.unlocked_weapons[weapon_index]:
 				var max_m: int = player.get_weapon_mag_size(weapon_index) if player.has_method("get_weapon_mag_size") else int(PlayerBodycam.WEAPONS[weapon_index]["mag_size"])
 				if player.ammo_in_mag[weapon_index] >= max_m and player.ammo_reserve[weapon_index] >= int(PlayerBodycam.WEAPONS[weapon_index]["reserve_max"]):
@@ -927,7 +998,7 @@ func interact(game_manager: Node, player: Node) -> String:
 			if not _perk_powered:
 				return "The dispensary has no power. Start the generator."
 			if game_manager and game_manager.points < cost:
-				return "Need %d points for %s!" % [cost, perk_label]
+				return "Need %d points for %s!" % [cost, _perk_name()]
 			if player == null or not player.has_method("grant_perk"):
 				return ""
 			if game_manager:
@@ -938,7 +1009,7 @@ func interact(game_manager: Node, player: Node) -> String:
 				_drawer_rest_z = drawer_node.position.z
 				_drawer_t = 1.2
 			_play_spatial(_sfx_reveal, 0.8)
-			return "%s ADMINISTERED — %s" % [perk_label, str(PERK_INFO.get(perk_id, ""))]
+			return "%s ADMINISTERED — %s" % [_perk_name(), PlayerBodycam.get_perk_info(perk_id)]
 		Kind.TRAP:
 			if trap_state == TrapState.ACTIVE:
 				return "%s is already active (%ds left)!" % [trap_label, ceili(trap_timer)]
@@ -948,6 +1019,7 @@ func interact(game_manager: Node, player: Node) -> String:
 				return "Need %d points to activate %s!" % [cost, trap_label]
 			if game_manager:
 				game_manager.add_points(-cost)
+			_set_saw_active(true)
 			trap_state = TrapState.ACTIVE
 			trap_timer = trap_duration
 			_trap_tick = 0.0
@@ -959,7 +1031,8 @@ func interact(game_manager: Node, player: Node) -> String:
 			if glow_light and is_instance_valid(glow_light):
 				glow_light.light_color = Color(1.0, 0.25, 0.14)
 				glow_light.light_energy = 2.0
-			_play_spatial(_sfx_latch, 1.25)
+			if trap_motor == null:
+				_play_spatial(_sfx_latch, 1.25)
 			return "ACTIVATED %s (%ds) — CLEAR THE KILL ZONE!" % [trap_label, int(trap_duration)]
 		Kind.EXFIL_RADIO:
 			match _exfil_state(game_manager):

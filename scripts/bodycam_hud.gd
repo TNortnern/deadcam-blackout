@@ -1004,15 +1004,16 @@ func refresh_inventory(player: PlayerBodycam) -> void:
 			var wname := str(PlayerBodycam.WEAPONS[wi]["name"])
 			var tags: Array[String] = []
 			if player.is_weapon_upgraded(wi): tags.append("MK-II")
-			if player.has_attachment(wi, "optic"): tags.append("RDS")
-			if player.has_attachment(wi, "suppressor"): tags.append("SD")
-			if player.has_attachment(wi, "ext_mag") and not player.is_weapon_upgraded(wi): tags.append("EXT")
+			tags.append_array(player.get_attachment_tags(wi))
 			if not tags.is_empty():
 				wname += " [%s]" % "+".join(tags)
 			var active := wi == player.current_weapon
 			var nm := _label("[%d]  %s   %d / %d%s" % [i + 1, wname, player.ammo_in_mag[wi], player.ammo_reserve[wi], "    ◂ EQUIPPED" if active else ""], 14, Color(1.0, 0.95, 0.72) if active else COL_TEXT, active)
 			col.add_child(nm)
 			col.add_child(_label("      " + PlayerBodycam.describe_weapon(wi), 11, COL_DIM))
+			var up_line := _upgrade_path_line(player, wi)
+			if up_line != "":
+				col.add_child(_label("      " + up_line, 11, COL_AMBER))
 			row.add_child(col)
 			var ci := i
 			var b_up := _inv_small_btn("▲", i == 0)
@@ -1036,11 +1037,20 @@ func refresh_inventory(player: PlayerBodycam) -> void:
 	sp_row.add_theme_constant_override("separation", 6)
 	if player.special_slot >= 0:
 		var sw := player.special_slot
-		var mk2 := " MK-II" if player.is_weapon_upgraded(sw) else ""
+		var sp_tags: Array[String] = []
+		if player.is_weapon_upgraded(sw): sp_tags.append("MK-II")
+		sp_tags.append_array(player.get_attachment_tags(sw))
+		var mk2 := (" [%s]" % "+".join(sp_tags)) if not sp_tags.is_empty() else ""
 		var active_s := "    ◂ EQUIPPED" if player.current_weapon == sw else ""
+		var sp_col := VBoxContainer.new()
+		sp_col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		sp_col.add_theme_constant_override("separation", 0)
 		var sp_lbl := _label("[4]  %s%s   %d / %d%s" % [PlayerBodycam.WEAPONS[sw]["name"], mk2, player.ammo_in_mag[sw], player.ammo_reserve[sw], active_s], 14, Color(1.0, 0.78, 0.36))
-		sp_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		sp_row.add_child(sp_lbl)
+		sp_col.add_child(sp_lbl)
+		var sp_up := _upgrade_path_line(player, sw)
+		if sp_up != "":
+			sp_col.add_child(_label("      " + sp_up, 11, COL_AMBER))
+		sp_row.add_child(sp_col)
 		var b_sp := _inv_small_btn("EQUIP")
 		b_sp.pressed.connect(func(): emit_signal("inventory_action", "equip_special", 0))
 		sp_row.add_child(b_sp)
@@ -1618,9 +1628,7 @@ func update_hud(delta: float, player: PlayerBodycam, wave: int, points: int, zom
 		_w_mode = player.get_fire_mode_label(cw)
 		var tags: Array[String] = []
 		if player.is_weapon_upgraded(cw): tags.append("MK-II")
-		if player.has_attachment(cw, "optic"): tags.append("RDS")
-		if player.has_attachment(cw, "suppressor"): tags.append("SD")
-		if player.has_attachment(cw, "ext_mag") and not player.is_weapon_upgraded(cw): tags.append("EXT")
+		tags.append_array(player.get_attachment_tags(cw))
 		_w_tags = " ".join(tags)
 	_gren_label = str(PlayerBodycam.GRENADE_LABELS.get(player.equipped_grenade, "FRAG"))
 	_gren_count = int(player.grenade_counts.get(player.equipped_grenade, 0))
@@ -1787,11 +1795,13 @@ func _draw_panels(ci: CanvasItem) -> void:
 	# active perks
 	var pkx := x0
 	for tag in _perk_tags:
-		var tw_p := _tw(_font_b, tag, 10) + 12.0
+		var pc := _perk_color(tag)
+		var tw_p := _tw(_font_b, tag, 10) + 18.0
 		var pr := Rect2(pkx, ey - 34.0, tw_p, 16.0)
-		ci.draw_rect(pr, Color(0.10, 0.22, 0.14, 0.72), true)
-		ci.draw_rect(pr, Color(COL_GREEN, 0.8), false, 1.0)
-		_txt(ci, _font_b, Vector2(pkx, ey - 22.0), tag, 10, Color(COL_GREEN, a), HORIZONTAL_ALIGNMENT_CENTER, tw_p)
+		ci.draw_rect(pr, Color(pc.r * 0.16, pc.g * 0.16, pc.b * 0.16, 0.78), true)
+		ci.draw_rect(Rect2(pkx, ey - 34.0, 3.0, 16.0), Color(pc, 0.95 * a), true)
+		ci.draw_rect(pr, Color(pc, 0.85), false, 1.0)
+		_txt(ci, _font_b, Vector2(pkx + 3.0, ey - 22.0), tag, 10, Color(pc, a), HORIZONTAL_ALIGNMENT_CENTER, tw_p - 3.0)
 		pkx += tw_p + 5.0
 
 	# ---- Bottom-right: weapon, ammunition, slots ----
@@ -2670,3 +2680,32 @@ func set_feedback_recording(active: bool, elapsed: float, finishing := false) ->
 		elif unlocked:
 			hint = "[F9 / ESC OR CLICK STOP]"
 		_fb_rec_lbl.text = "%s REC %02d:%02d  %s" % ["●" if blink else "○", int(sec / 60.0), sec % 60, hint]
+
+
+## Distinct perk badge colours (tags come from PlayerBodycam.get_perk_tags()).
+static func _perk_color(tag: String) -> Color:
+	match tag:
+		"VITALITY": return Color(0.56, 0.90, 0.62)
+		"QUICK HANDS": return Color(0.40, 0.82, 1.00)
+		"ADRENAL": return Color(0.98, 0.42, 0.66)
+		"DEADSHOT": return Color(1.00, 0.30, 0.26)
+		"STAMIN-UP": return Color(1.00, 0.86, 0.24)
+		"BLAST SHIELD": return Color(1.00, 0.56, 0.16)
+	return COL_GREEN
+
+
+## One-line weapon-class upgrade path for the inventory: installed (✓) and still available at the bench.
+static func _upgrade_path_line(player: PlayerBodycam, idx: int) -> String:
+	if player == null or not player.has_method("get_attachment_tags"):
+		return ""
+	var path := PlayerBodycam.get_upgrade_path(idx)
+	if path.is_empty():
+		return ""
+	var parts: Array[String] = []
+	for id: String in path:
+		var nm := PlayerBodycam.get_upgrade_label(idx, id)
+		if player.has_attachment(idx, id):
+			parts.append("✓ " + nm)
+		else:
+			parts.append("%s %d" % [nm, PlayerBodycam.get_upgrade_cost(idx, id)])
+	return "UPGRADES:  " + "  ·  ".join(parts)

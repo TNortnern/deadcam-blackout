@@ -154,7 +154,11 @@ func _run() -> void:
 
 	# 3. Verify Leg-Shot -> Live Crawler stays prone across TRIPPED & WINDUP!
 	var z_leg := gm.spawn_zombie_at(Vector3(1.5, 0.05, 1.5), ZombieAI.Variant.TACTICAL_SOLDIER, 0.0, false)
-	z_leg.apply_shot([{"zone": "LEG_L", "pos": z_leg.global_position + Vector3(0, 0.5, 0), "dir": Vector3.FORWARD, "dmg": 78.0, "dist": 3.0}], 1)
+	# Leg-shot balance: one rifle round never cripples; the second separate leg hit (>= 48% max HP of leg damage) does
+	var leg_shot := [{"zone": "LEG_L", "pos": z_leg.global_position + Vector3(0, 0.5, 0), "dir": Vector3.FORWARD, "dmg": 45.0, "dist": 3.0}]
+	z_leg.apply_shot(leg_shot, 1)
+	_assert(not z_leg.dead and not z_leg.is_crawler, "A single leg shot already crippled the zombie (leg-shot balance broken)!")
+	z_leg.apply_shot(leg_shot, 1)
 	_assert(not z_leg.dead and z_leg.is_crawler, "Leg shot did not drop zombie into live Crawler!")
 	var cap := z_leg._body_col.shape as CapsuleShape3D
 	_assert(cap != null and cap.height < 1.0, "Crawler collision capsule did not shrink!")
@@ -167,7 +171,12 @@ func _run() -> void:
 	# 4. Verify Heavy Bruiser (uniform scale ragdoll ZERO Jolt errors!) & Volatile Exploder (body blast vs headshot defuse!)
 	var z_bruiser := gm.spawn_zombie_at(Vector3(3.0, 0.05, 0.5), ZombieAI.Variant.BRUISER, 0.0, false)
 	_assert(z_bruiser.max_health >= 350.0 and z_bruiser.poise_max >= 150.0, "Bruiser stats wrong")
-	z_bruiser.apply_shot([{"zone": "HEAD", "pos": z_bruiser.global_position + Vector3(0, 1.8, 0), "dir": Vector3.FORWARD, "dmg": 999.0, "dist": 4.0}], 7)
+	# Helmet knock-off: the first rifle headshot only knocks the riot helmet clean off, the second one is lethal
+	var br_shot := [{"zone": "HEAD", "pos": z_bruiser.global_position + Vector3(0, 1.8, 0), "dir": Vector3.FORWARD, "dmg": 999.0, "dist": 4.0}]
+	z_bruiser.apply_shot(br_shot, 7)
+	_assert(not z_bruiser.dead and z_bruiser._helmet_hp <= 0.0, "Bruiser helmet did not soak / break on the first headshot")
+	await physics_frame
+	z_bruiser.apply_shot(br_shot, 7)
 	for _rf in range(5):
 		await physics_frame
 	_assert(z_bruiser.dead, "Bruiser ragdoll step failed")
