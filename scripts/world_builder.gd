@@ -11,8 +11,8 @@ var world_env: WorldEnvironment
 var moon_light: DirectionalLight3D
 var lightning_light: DirectionalLight3D
 var _is_compat_cached: bool = false
-var _opaque_mat_cache: Dictionary = {}
-var _opaque_mesh_cache: Dictionary = {}
+var _foliage_mat_cache: Dictionary = {}
+var _foliage_mesh_cache: Dictionary = {}
 var snow_particles: GPUParticles3D
 var lobby_group: Node3D
 var staircase_group: Node3D
@@ -119,8 +119,8 @@ func build_world() -> void:
 	_is_compat_cached = (RenderingServer.get_current_rendering_method() == "gl_compatibility")
 	if _is_compat_cached:
 		user_pom_level = 0.0
-	_opaque_mat_cache.clear()
-	_opaque_mesh_cache.clear()
+	_foliage_mat_cache.clear()
+	_foliage_mesh_cache.clear()
 	_load_assets()
 	_setup_environment()
 	_build_asylum_lobby()
@@ -152,8 +152,8 @@ func build_world_web_async(hud: BodycamHUD = null) -> void:
 	_is_compat_cached = (RenderingServer.get_current_rendering_method() == "gl_compatibility")
 	if _is_compat_cached:
 		user_pom_level = 0.0
-	_opaque_mat_cache.clear()
-	_opaque_mesh_cache.clear()
+	_foliage_mat_cache.clear()
+	_foliage_mesh_cache.clear()
 	var tree := get_tree()
 	await _load_assets_web_async(hud)
 	if hud: hud.set_loading_status("BUILDING ASYLUM LOBBY & BOILER WING...", 0.26, 1, "SECTOR 1/7  ·  ASYLUM INTERIOR")
@@ -253,20 +253,55 @@ func _is_compat_renderer() -> bool:
 	return _is_compat_cached
 
 
-func _make_opaque_if_fake_alpha(mat: Material) -> Material:
-	if mat == null or not (mat is BaseMaterial3D):
+var _needle_shader: Shader
+
+func _foliage_material(mat: Material) -> Material:
+	if not mat is BaseMaterial3D:
 		return mat
 	var bm := mat as BaseMaterial3D
-	if bm.transparency == BaseMaterial3D.TRANSPARENCY_DISABLED:
-		return mat
-	var mname := str(bm.resource_name).to_lower()
-	if "fir_tree_01_twig" in mname or "fir_sapling_medium_twigs" in mname or "grass_medium_01" in mname or "fern_02" in mname:
-		var key := bm.get_instance_id()
-		if _opaque_mat_cache.has(key):
-			return _opaque_mat_cache[key]
+	var key := bm.get_instance_id()
+	if _foliage_mat_cache.has(key):
+		return _foliage_mat_cache[key]
+	var name_lc := bm.resource_name.to_lower()
+	if name_lc in ["fir_tree_01_twig", "fir_sapling_medium_twigs", "pine_sapling_medium_twig"]:
+		# Both fir meshes share UVs. The sapling retains the original black-backed needle atlas;
+		# the mature colour atlas has bleed-filled padding and neither file carries an alpha channel.
+		if _needle_shader == null:
+			_needle_shader = Shader.new()
+			_needle_shader.code = """
+shader_type spatial;
+render_mode cull_disabled;
+uniform sampler2D colour_map : source_color, filter_linear_mipmap_anisotropic;
+uniform sampler2D coverage_map : filter_linear_mipmap_anisotropic;
+uniform sampler2D normal_map : hint_normal, filter_linear_mipmap;
+uniform sampler2D rough_map : filter_linear_mipmap;
+uniform vec4 tint : source_color;
+void fragment() {
+	vec3 coverage = texture(coverage_map, UV).rgb;
+	ALPHA = max(max(coverage.r, coverage.g), coverage.b);
+	ALPHA_SCISSOR_THRESHOLD = 0.045;
+	ALBEDO = texture(colour_map, UV).rgb * tint.rgb;
+	NORMAL_MAP = texture(normal_map, UV).rgb;
+	ROUGHNESS = texture(rough_map, UV).g;
+	SPECULAR = 0.15;
+}
+"""
+		var needles := ShaderMaterial.new()
+		needles.shader = _needle_shader
+		var mask := bm.albedo_texture
+		if name_lc == "fir_tree_01_twig":
+			mask = preload("res://assets/models/young_fir_fir_sapling_medium_twigs_diff_1k.jpg")
+		needles.set_shader_parameter("coverage_map", mask)
+		needles.set_shader_parameter("colour_map", bm.albedo_texture)
+		needles.set_shader_parameter("normal_map", bm.normal_texture)
+		needles.set_shader_parameter("rough_map", (bm as StandardMaterial3D).roughness_texture)
+		needles.set_shader_parameter("tint", bm.albedo_color)
+		_foliage_mat_cache[key] = needles
+		return needles
+	if bm.transparency != BaseMaterial3D.TRANSPARENCY_DISABLED and ("grass_medium_01" in name_lc or "fern_02" in name_lc):
 		var dup := bm.duplicate() as BaseMaterial3D
 		dup.transparency = BaseMaterial3D.TRANSPARENCY_DISABLED
-		_opaque_mat_cache[key] = dup
+		_foliage_mat_cache[key] = dup
 		return dup
 	return mat
 
@@ -627,7 +662,25 @@ func _build_materials() -> void:
 	mats["barrel"] = _make_pbr("barrel_oak", 0.84, 0.12, Color(0.90, 0.86, 0.82), Vector3(1.0, 1.0, 1.0), 1.5, false)
 
 	var smat := ShaderMaterial.new()
-	smat.shader = load("res://shaders/wet_snow_ground.gdshader")
+	var snow_shader := preload("res://shaders/wet_snow_ground.gdshader") as Shader
+	# Route the ground shader's height and normal samples through the same foundation pads as the heightfield.
+	var graded := Shader.new()
+	const HEIGHT_INCLUDE := '#include "res://shaders/snow_height.gdshaderinc"'
+	graded.code = snow_shader.code.replace(HEIGHT_INCLUDE, HEIGHT_INCLUDE + """
+uniform vec4 cabin_pad;
+uniform vec4 shed_pad;
+float pad_distance(vec2 p, vec4 pad) {
+	return max(abs(p.x - pad.x) - pad.z, abs(p.y - pad.y) - pad.w);
+}
+float graded_snow(vec2 p) {
+	float d = min(pad_distance(p, cabin_pad), pad_distance(p, shed_pad));
+	return mix(0.035, snow_height_fast(p), smoothstep(0.0, 2.5, d));
+}
+#define snow_height_fast graded_snow
+""")
+	smat.shader = graded
+	smat.set_shader_parameter("cabin_pad", CABIN_SNOW_PAD)
+	smat.set_shader_parameter("shed_pad", SHED_SNOW_PAD)
 	smat.set_shader_parameter("snow_albedo", load("res://assets/textures/snow_clean_albedo.jpg"))
 	smat.set_shader_parameter("snow_normal", load("res://assets/textures/snow_pure_normal.jpg"))
 	smat.set_shader_parameter("snow_disp", load("res://assets/textures/snow_pure_disp.jpg"))
@@ -825,13 +878,13 @@ func _apply_mesh_perf_recursive(n: Node, no_shadow: bool, bias: float, vis_end: 
 			mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		mi.lod_bias = bias
 		if mi.material_override != null:
-			var fixed_ov := _make_opaque_if_fake_alpha(mi.material_override)
+			var fixed_ov := _foliage_material(mi.material_override)
 			if fixed_ov != mi.material_override:
 				mi.material_override = fixed_ov
 		elif mi.mesh:
 			for si in range(mi.mesh.get_surface_count()):
 				var cur_m := mi.get_active_material(si)
-				var fixed_m := _make_opaque_if_fake_alpha(cur_m)
+				var fixed_m := _foliage_material(cur_m)
 				if fixed_m != cur_m:
 					mi.set_surface_override_material(si, fixed_m)
 		if vis_end > 0.0:
@@ -1109,29 +1162,29 @@ func _collect_glb_part_meshes(n: Node, rel_xf: Transform3D, out: Array[Dictionar
 		_collect_glb_part_meshes(c, cur_xf, out)
 
 
-func _get_fixed_opaque_mesh(msh: Mesh) -> Mesh:
+func _get_foliage_mesh(msh: Mesh) -> Mesh:
 	if msh == null:
 		return null
 	var iid := msh.get_instance_id()
-	if _opaque_mesh_cache.has(iid):
-		return _opaque_mesh_cache[iid]
+	if _foliage_mesh_cache.has(iid):
+		return _foliage_mesh_cache[iid]
 	var needs_fix := false
 	for si in range(msh.get_surface_count()):
 		var sm := msh.surface_get_material(si)
-		if sm != null and _make_opaque_if_fake_alpha(sm) != sm:
+		if sm != null and _foliage_material(sm) != sm:
 			needs_fix = true
 			break
 	if not needs_fix:
-		_opaque_mesh_cache[iid] = msh
+		_foliage_mesh_cache[iid] = msh
 		return msh
 	var d_msh := msh.duplicate() as Mesh
 	for si in range(d_msh.get_surface_count()):
 		var sm := d_msh.surface_get_material(si)
 		if sm != null:
-			var fixed := _make_opaque_if_fake_alpha(sm)
+			var fixed := _foliage_material(sm)
 			if fixed != sm:
 				d_msh.surface_set_material(si, fixed)
-	_opaque_mesh_cache[iid] = d_msh
+	_foliage_mesh_cache[iid] = d_msh
 	return d_msh
 
 
@@ -1144,7 +1197,7 @@ func _add_glb_multimesh(parent: Node3D, key: String, transforms: Array[Transform
 	_collect_glb_part_meshes(tmpl, Transform3D.IDENTITY, parts)
 	tmpl.free()
 	for p in parts:
-		var msh: Mesh = _get_fixed_opaque_mesh(p["mesh"])
+		var msh: Mesh = _get_foliage_mesh(p["mesh"])
 		var local_xf: Transform3D = p["xf"]
 		var mm := MultiMesh.new()
 		mm.transform_format = MultiMesh.TRANSFORM_3D
@@ -1157,9 +1210,9 @@ func _add_glb_multimesh(parent: Node3D, key: String, transforms: Array[Transform
 		mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		mmi.lod_bias = lod_bias
 		if mat_override:
-			mmi.material_override = _make_opaque_if_fake_alpha(mat_override)
+			mmi.material_override = _foliage_material(mat_override)
 		elif p["mat"] != null:
-			mmi.material_override = _make_opaque_if_fake_alpha(p["mat"])
+			mmi.material_override = _foliage_material(p["mat"])
 		parent.add_child(mmi)
 		out_mmis.append(mmi)
 
@@ -1975,6 +2028,14 @@ func _snow_vnoise(p: Vector2) -> float:
 	return lerpf(lerpf(a, b, fx), lerpf(c, d, fx), fy)
 
 
+# Centre X/Z and half-extents of the cleared foundations, including both door approaches.
+const CABIN_SNOW_PAD := Vector4(0.0, -55.0, 5.1, 7.0)
+const SHED_SNOW_PAD := Vector4(17.0, -81.5, 7.8, 8.0)
+
+func _pad_distance(x: float, z: float, pad: Vector4) -> float:
+	return maxf(absf(x - pad.x) - pad.z, absf(z - pad.y) - pad.w)
+
+
 func _snow_height_at(wx: float, wz: float) -> float:
 	# CPU mirror of snow_height_fast() (shaders/snow_height.gdshaderinc). The drift hash runs on values in the
 	# thousands, so float64 here and float32 on the GPU disagree by ~0.1 m (up to ~0.5 m) on the drifts.
@@ -1986,7 +2047,9 @@ func _snow_height_at(wx: float, wz: float) -> float:
 	var wall_bank := in_yard * smoothstep(2.1, 3.8, absf(wx)) * exp(-absf(-28.4 - wz) * 0.75) * 0.34
 	var fence_bank := in_yard * exp(-pow((absf(wx) - 8.4) / 1.45, 2.0)) * 0.22
 	var cabin_bank := smoothstep(-51.5, -53.4, wz) * smoothstep(1.6, 3.4, absf(wx)) * 0.28
-	return drift - 0.11 * rut + 0.06 * sin(wx * 1.4 + wz * 0.9) + wall_bank + fence_bank + cabin_bank
+	var natural := drift - 0.11 * rut + 0.06 * sin(wx * 1.4 + wz * 0.9) + wall_bank + fence_bank + cabin_bank
+	var distance := minf(_pad_distance(wx, wz, CABIN_SNOW_PAD), _pad_distance(wx, wz, SHED_SNOW_PAD))
+	return lerpf(0.035, natural, smoothstep(0.0, 2.5, distance))
 
 
 func _build_snow_courtyard() -> void:
@@ -2231,8 +2294,8 @@ func _build_snow_courtyard() -> void:
 		[Vector3(-12.98, -0.1, -41.56), 1.80],
 	]:
 		dead_xforms.append(Transform3D(Basis.from_euler(Vector3(0.03, 0.41, 0.07)).scaled(Vector3.ONE * trunk[1]), trunk[0]))
+	fir_xforms.append_array(dead_xforms)
 	_add_glb_spatial_chunks(g, "fir_tree", fir_xforms, null, 1.35)
-	_add_glb_spatial_chunks(g, "dead_winter_tree", dead_xforms, null, 1.35)
 	_add_glb_spatial_chunks(g, "young_fir", yfir_xforms, null, 1.35)
 	_add_glb_spatial_chunks(g, "winter_pine", pine_xforms, null, 1.35)
 	for trunk in [
@@ -2401,6 +2464,47 @@ func _find_type(root: Node, cls: String) -> Node:
 	return null
 
 
+# Reuse the scanned frame, logs and pallet while clearing the rear threshold.
+# Positions are evaluated in cabin space because the imported mesh children may carry transforms.
+func _fit_cabin_doorway(cabin: Node3D, facade: Node3D) -> void:
+	if facade == null:
+		return
+	for part: MeshInstance3D in facade.find_children("*", "MeshInstance3D", true, false):
+		var furnishings := "_wood_funashing_" in str(part.name)
+		if not (furnishings or "_Log_" in str(part.name) or "_wood_0_" in str(part.name)):
+			continue
+		var xf := cabin.global_transform.affine_inverse() * part.global_transform
+		var inverse := xf.affine_inverse()
+		var up := inverse.basis * Vector3.UP
+		var source := part.mesh
+		var result := ArrayMesh.new()
+		for surface in source.get_surface_count():
+			var arrays := source.surface_get_arrays(surface)
+			var vertices: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+			for i in vertices.size():
+				var v := xf * vertices[i]
+				if furnishings:
+					# The west pallet and east bunk are disconnected islands in one mesh.
+					if v.x < 0.0:
+						v.x = -4.05 + (v.x + 4.05) * 0.42
+						vertices[i] = inverse * v
+					continue
+				var along_wall := 1.0 - smoothstep(-2.25, -1.8, v.z)
+				var lift := smoothstep(0.4, 2.0, v.y) * (1.0 - smoothstep(2.8, 4.4, v.y))
+				vertices[i] += up * (0.62 * along_wall * lift)
+			arrays[Mesh.ARRAY_VERTEX] = vertices
+			result.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+			result.surface_set_material(surface, source.surface_get_material(surface))
+		part.mesh = result
+
+
+# The endpoints describe the walking surface. Offset along its normal to keep both seams flush.
+func _walkway(parent: Node3D, start: Vector3, end: Vector3, width: float, mat: Material) -> void:
+	var basis := Basis.looking_at((end - start).normalized(), Vector3.UP)
+	var offset := basis.y * 0.09
+	_beam(parent, start - offset, end - offset, width, 0.18, mat, true)
+
+
 func _build_cabin() -> void:
 	var g := Node3D.new()
 	g.name = "TimberCabin"
@@ -2408,13 +2512,20 @@ func _build_cabin() -> void:
 	cabin_group = g
 	add_child(g)
 
-	_add_glb(g, "cabin_facade", Vector3(0, -0.03, 2.36), Vector3.ZERO, Vector3(1.20, 1.13, 1.29))
+	var facade := _add_glb(g, "cabin_facade", Vector3(0, -0.03, 2.36), Vector3.ZERO, Vector3(1.20, 1.13, 1.29))
 
-	# Collision shell traced from the cabin_facade log walls (ray-cast audit): the old shell sat 0.45 m inside the
-	# side walls, put a fake rear "doorway" through solid logs and missed the real front door by 0.25 m.
-	# Floor boards are at y ~0.21; log walls: west inner x -4.10, east inner x +4.32, rear inner z -2.31, front 3.05.
-	_add_box(g, Vector3(0.0, 0.12, 0.35), Vector3(8.4, 0.18, 5.6), mats["timber"]).visible = false
-	_add_box(g, Vector3(0.1, 2.2, -2.49), Vector3(9.4, 4.4, 0.40), mats["timber"]).visible = false
+	_fit_cabin_doorway(g, facade)
+	# The rear frame is centred at x=-1.69. Keep the shell, sill and outside landing aligned to it.
+	var timber: Material = mats["timber"]
+	_add_box(g, Vector3(0.0, 0.12, 0.35), Vector3(8.4, 0.18, 5.6), timber)
+	_add_box(g, Vector3(-3.58, 2.2, -2.49), Vector3(2.04, 4.4, 0.40), timber).visible = false
+	_add_box(g, Vector3(1.95, 2.2, -2.49), Vector3(5.58, 4.4, 0.40), timber).visible = false
+	_add_box(g, Vector3(-1.70, 3.55, -2.49), Vector3(1.72, 1.62, 0.40), timber).visible = false
+	_walkway(g, Vector3(-1.70, 0.21, -0.88), Vector3(-1.70, 0.43, -1.90), 1.68, timber)
+	_add_box(g, Vector3(-1.70, 0.33, -2.32), Vector3(1.68, 0.20, 0.84), timber)
+	_walkway(g, Vector3(-1.70, 0.43, -2.74), Vector3(-1.70, 0.03, -4.90), 1.68, timber)
+	_add_box(g, Vector3(0.25, 0.115, 4.47), Vector3(1.86, 0.19, 2.70), timber)
+	_walkway(g, Vector3(0.25, 0.21, 5.82), Vector3(0.25, 0.03, 7.12), 1.86, timber)
 	_add_box(g, Vector3(-4.32, 2.2, 0.35), Vector3(0.44, 4.4, 5.4), mats["timber"]).visible = false
 	_add_box(g, Vector3(4.52, 2.2, 0.35), Vector3(0.44, 4.4, 5.4), mats["timber"]).visible = false
 	# Front wall either side of the real 1.9 m door opening (x -0.70 .. +1.20), plus the hearth corner
@@ -2444,8 +2555,8 @@ func _build_cabin() -> void:
 	# Work lamp now hangs from the -0.85 rafter instead of floating under the roof hole
 	_add_glb(g, "hanging_industrial_lamp", Vector3(-1.85, 4.66, -0.85), Vector3.ZERO, Vector3(0.95, 0.95, 0.95))
 	# Fallen roof debris under the collapsed bay
-	_add_glb(g, "splinter_heap", Vector3(-1.6, 0.21, -0.6), Vector3(0.0, 0.6, 0.0), Vector3(0.75, 0.55, 0.7))
-	_add_glb(g, "plaster_fall", Vector3(-2.5, 0.21, -1.1), Vector3(0.0, -0.4, 0.0), Vector3(0.55, 0.40, 0.55))
+	_add_glb(g, "splinter_heap", Vector3(-3.22, 0.21, 0.63), Vector3(0.0, 0.6, 0.0), Vector3(0.75, 0.55, 0.7))
+	_add_glb(g, "plaster_fall", Vector3(-3.30, 0.40, -1.28), Vector3(0.0, -0.4, 0.0), Vector3(0.55, 0.40, 0.55))
 	# Banked coals in the stone hearth (front-left), the cabin's flickering key light
 	_hearth_fire(g, Vector3(-2.08, 0.42, 2.62), 1.6, 6.0, Vector3(0.0, 0.0, -1.0), false)
 	var cl := OmniLight3D.new()
@@ -2514,7 +2625,6 @@ func _build_cabin() -> void:
 	_add_glb(g, "splinter_heap", Vector3(-1.65, 0.00, 6.02), Vector3(-0.04, -0.73, 0), Vector3(0.82, 0.64, 0.68))
 	_add_glb(g, "split_siding", Vector3(-3.47, -0.08, 4.02), Vector3(0.02, 0.10, 0.028), Vector3(0.84, 0.99, 1.01))
 	_add_glb(g, "split_siding", Vector3(3.33, -0.12, 4.14), Vector3(-0.03, -0.14, -0.034), Vector3(0.77, 1.05, 0.96))
-	_add_glb(g, "porch_steps", Vector3(0.10, -0.19, 5.75), Vector3(0.06, -PI * 0.5, -0.04), Vector3(1.50, 1, 1.74))
 	_add_glb(g, "plaster_fall", Vector3(-2.08, -0.17, 6.16), Vector3(-0.10, 0.91, 0.04), Vector3(0.54, 0.46, 0.76))
 	_add_glb(g, "caged_sconce", Vector3(1.78, 2.63, 6.12), Vector3.ZERO, Vector3.ONE * 0.86)
 	_add_glb(g, "wooden_chair", Vector3(-2.02, 0.04, 5.86), Vector3(0.38, 0.67, -1.13), Vector3.ONE * 0.94)
@@ -2570,6 +2680,13 @@ func _spawn_evidence_chest(parent: Node3D, node_name: String, pos: Vector3, rot_
 	return mbox
 
 
+# Centreline of the two flights, turning landing and deck entrance. The fallback router follows
+# the same centreline through the switchback when a navigation map is unavailable.
+const TOWER_FOOT := Vector3(-18.2, 0.0, -83.6)
+const TOWER_LOWER_LANDING := Vector3(-18.2, 3.78, -72.58)
+const TOWER_UPPER_LANDING := Vector3(-14.54, 3.78, -72.58)
+const TOWER_ENTRY := Vector3(-14.54, 7.01, -81.90)
+
 func _build_sawmill_perimeter() -> void:
 	var g := Node3D.new()
 	g.name = "FrozenSawmill"
@@ -2622,19 +2739,31 @@ func _build_sawmill_perimeter() -> void:
 		_add_box(g, Vector3(lp.x, ly + 0.9, lp.z), Vector3(6.6, 1.8, 2.5), mats["timber"], Vector3(0.0, float(log_spec[1]), 0.0)).visible = false
 
 	# 3. Climbable Wooden Watchtower at (-13.0, 0.0, -84.0) with aligned ramps & full parapet colliders!
-	_add_glb(g, "watchtower_aaa", Vector3(-13.0, 0.0, -84.0), Vector3.ZERO, Vector3.ONE)
+	var tower := _add_glb(g, "watchtower_aaa", Vector3(-13.0, 0.0, -84.0))
+	# The roof scan was installed valley-up, leaving the corner posts short of the eaves.
+	var roof := tower.find_child("WatchtowerRoof", true, false) as MeshInstance3D if tower else null
+	if roof:
+		roof.rotation.z = PI
+		roof.position.y = 20.72
+		roof.create_trimesh_collision()
+	for post_x: float in [-15.75, -10.25]:
+		_add_box(g, Vector3(post_x, 10.18, -84.0), Vector3(0.34, 0.22, 6.0), mats["timber"])
 	_add_box(g, Vector3(-13.0, 6.86, -84.0), Vector3(6.2, 0.30, 6.2), mats["timber"]).visible = false
 	# Waist-high parapet colliders matching watchtower_aaa.glb (leaving south-west stair opening clear!)
 	_add_box(g, Vector3(-13.0, 7.62, -86.85), Vector3(6.0, 1.25, 0.24), mats["timber"]).visible = false
 	_add_box(g, Vector3(-11.75, 7.62, -81.15), Vector3(3.5, 1.25, 0.24), mats["timber"]).visible = false
 	_add_box(g, Vector3(-10.15, 7.62, -84.0), Vector3(0.24, 1.25, 5.8), mats["timber"]).visible = false
 	_add_box(g, Vector3(-15.85, 7.62, -85.25), Vector3(0.24, 1.25, 3.3), mats["timber"]).visible = false
-	# Two-flight climbable ramp stairs aligned cleanly into the open south-west corner (x=-15.2, z=-81.2)!
-	_add_box(g, Vector3(-18.2, 1.85, -77.5), Vector3(2.2, 0.24, 9.8), mats["timber"], Vector3(-0.39, 0.0, 0.0))
-	_add_box(g, Vector3(-16.8, 3.65, -72.5), Vector3(5.0, 0.26, 2.6), mats["timber"])
-	_add_box(g, Vector3(-19.0, 1.80, -72.5), Vector3(0.26, 3.65, 0.26), mats["timber"])
-	_add_box(g, Vector3(-14.6, 1.80, -72.5), Vector3(0.26, 3.65, 0.26), mats["timber"])
-	_add_box(g, Vector3(-15.4, 5.30, -77.0), Vector3(2.2, 0.24, 9.2), mats["timber"], Vector3(0.37, 0.0, 0.0))
+	# The opening between the southwest post and the south rail is x=-15.59..-13.50.
+	# Each flight ends on the edge of its landing; the free turning area spans both flight widths.
+	var timber: Material = mats["timber"]
+	_add_box(g, Vector3(-15.75, 8.30, -81.25), Vector3(0.32, 2.60, 0.32), timber).visible = false
+	var toe := TOWER_FOOT + Vector3.UP * (_snow_height_at(TOWER_FOOT.x, TOWER_FOOT.z) - 0.12)
+	_walkway(g, toe, TOWER_LOWER_LANDING + Vector3.FORWARD * 1.42, 2.40, timber)
+	_add_box(g, Vector3(-16.46, 3.65, -72.58), Vector3(5.96, 0.26, 2.84), timber)
+	for x: float in [-19.15, -13.80]:
+		_add_box(g, Vector3(x, 1.80, -72.50), Vector3(0.26, 3.65, 0.26), timber)
+	_walkway(g, TOWER_UPPER_LANDING + Vector3.FORWARD * 1.42, TOWER_ENTRY + Vector3.BACK, 2.02, timber)
 
 	# Nighttime deck & stair task lamps so Watchtower silhouette & climb route read clearly at night!
 	var deck_l := OmniLight3D.new()
@@ -2680,8 +2809,8 @@ func _build_sawmill_perimeter() -> void:
 	_add_glb(g, "sawmill_shed_aaa", Vector3(17.5, h_shed, -82.0), Vector3.ZERO, Vector3.ONE)
 	# Solid Shed wooden floor collider + ramp thresholds at South & West doors!
 	_add_box(g, Vector3(17.5, h_shed + 0.04, -82.0), Vector3(11.2, 0.20, 12.2), mats["timber"]).visible = false
-	_add_box(g, Vector3(16.0, h_shed - 0.12, -75.4), Vector3(3.2, 0.24, 1.6), mats["timber"], Vector3(0.18, 0.0, 0.0))
-	_add_box(g, Vector3(11.4, h_shed - 0.12, -82.0), Vector3(1.6, 0.24, 3.2), mats["timber"], Vector3(0.0, 0.0, -0.18))
+	_walkway(g, Vector3(16.0, h_shed + 0.14, -75.90), Vector3(16.0, 0.03, -74.20), 2.8, mats["timber"])
+	_walkway(g, Vector3(11.90, h_shed + 0.14, -82.0), Vector3(10.10, 0.03, -82.0), 2.9, mats["timber"])
 	_add_box(g, Vector3(17.5, h_shed + 2.6, -88.0), Vector3(11.2, 5.2, 0.3), mats["metal"]).visible = false
 	_add_box(g, Vector3(23.0, h_shed + 2.6, -82.0), Vector3(0.3, 5.2, 12.2), mats["metal"]).visible = false
 	_add_box(g, Vector3(13.25, h_shed + 2.6, -76.0), Vector3(2.7, 5.2, 0.3), mats["metal"]).visible = false
@@ -3482,10 +3611,10 @@ func _build_occluders() -> void:
 	_add_box_occluder(occ_root, Vector3(-6.80, 3.0, -28.2), Vector3(9.0, 5.9, 0.34))
 	_add_box_occluder(occ_root, Vector3(6.80, 3.0, -28.2), Vector3(9.0, 5.9, 0.34))
 	_add_box_occluder(occ_root, Vector3(0.0, 4.92, -28.2), Vector3(4.6, 2.25, 0.34))
-	# Timber cabin log walls (group at world z = -56); the rear window (x -2.25..-1.0, y 0.5..2.0) stays open
-	_add_box_occluder(occ_root, Vector3(-3.30, 2.0, -58.45), Vector3(1.9, 3.4, 0.12))
-	_add_box_occluder(occ_root, Vector3(1.75, 2.0, -58.45), Vector3(5.3, 3.4, 0.12))
-	_add_box_occluder(occ_root, Vector3(-1.62, 2.85, -58.45), Vector3(1.5, 1.7, 0.12))
+	# Cabin occluders stop at the rear doorway and raised lintel.
+	_add_box_occluder(occ_root, Vector3(-3.60, 2.0, -58.45), Vector3(1.8, 3.4, 0.12))
+	_add_box_occluder(occ_root, Vector3(1.96, 2.0, -58.45), Vector3(5.4, 3.4, 0.12))
+	_add_box_occluder(occ_root, Vector3(-1.70, 3.42, -58.45), Vector3(1.5, 1.3, 0.12))
 	_add_box_occluder(occ_root, Vector3(-4.35, 2.0, -55.65), Vector3(0.12, 3.4, 5.2))
 	_add_box_occluder(occ_root, Vector3(4.60, 2.0, -55.65), Vector3(0.12, 3.4, 5.2))
 
@@ -6180,8 +6309,8 @@ func _build_expanded_forest() -> void:
 	# ---- Groves: jittered grid over the new valley plus a dense rim outside the walls
 	var spacing := 6.4
 	var fir: Array[Transform3D] = []
-	var dead: Array[Transform3D] = []
 	var young: Array[Transform3D] = []
+	var pines: Array[Transform3D] = []
 	var trunks := StaticBody3D.new()
 	trunks.name = "ForestTrunks"
 	trunks.collision_layer = 1
@@ -6211,7 +6340,8 @@ func _build_expanded_forest() -> void:
 				continue # never straddle the boundary wall
 			if keep_roll > (0.80 if playable else (0.55 if low else 0.93)):
 				continue
-			var y := _snow_height_at(px, pz) - 0.12
+			var ground := _snow_height_at(px, pz)
+			var y := minf(_vis_ground_h(px, pz), ground) - 0.24
 			var scl: float
 			var target: Array[Transform3D]
 			var trunk_r := 0.0
@@ -6221,9 +6351,13 @@ func _build_expanded_forest() -> void:
 				target = fir
 				trunk_r = 0.24 * scl
 			elif sp_roll < fir_w + 0.22:
-				scl = lerpf(1.0, 1.6, s_roll)
-				target = dead
-				trunk_r = 0.20 * scl
+				# Replace the detached branch stack with an intact, lower-crowned Scots pine.
+				var growth := lerpf(1.0, 1.6, s_roll)
+				trunk_r = 0.20 * growth
+				scl = 3.0 * growth
+				# The lowest bark vertex is 8.4 cm above the model origin before scaling.
+				y -= 0.105 * scl
+				target = pines
 			else:
 				scl = lerpf(0.8, 1.5, s_roll)
 				target = young
@@ -6234,13 +6368,14 @@ func _build_expanded_forest() -> void:
 				cyl.radius = trunk_r
 				cyl.height = 6.0
 				cs.shape = cyl
-				cs.position = Vector3(px, y + 3.0, pz)
+				# Collision and the saved navigation fingerprint use the renderer-independent heightfield.
+				cs.position = Vector3(px, ground + 2.82, pz)
 				trunks.add_child(cs)
 	var cell := 48.0 if low else 40.0
 	var vis_end := 64.0 if low else 90.0
 	var bias := 0.7 if low else 1.0
 	_add_glb_forest_chunks(g, "fir_tree", fir, cell, vis_end, bias)
-	_add_glb_forest_chunks(g, "dead_winter_tree", dead, cell, vis_end, bias)
+	_add_glb_forest_chunks(g, "winter_pine", pines, cell, vis_end, bias)
 	_add_glb_forest_chunks(g, "young_fir", young, cell, vis_end * 0.8, bias)
 
 	# Undergrowth clumps and creek-bank stones (visual only, faded early)

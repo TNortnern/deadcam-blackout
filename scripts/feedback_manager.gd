@@ -11,18 +11,36 @@ class_name FeedbackManager
 ##  * A pure-GDScript Motion-JPEG writer: RIFF AVI (MJPG + idx1) everywhere, QuickTime .mov (Photo-JPEG) on macOS so
 ##    the clip opens natively in QuickTime Player. Plus a crisp PNG thumbnail.
 ##  * Rich debug metadata and a persistent JSON ticket database: user://feedback/tickets.json + user://feedback/media/.
-##  * Web build: every submitted ticket (plus its media) is also POSTed asynchronously to the page's own origin at
-##    /api/feedback (serve_web.py), so playtesters' reports reach the dev machine instead of only their IndexedDB.
+##  * Server sync on EVERY platform: each ticket is saved locally first (nothing is lost offline), then POSTed with its
+##    media to <server>/api/feedback (serve_web.py, SQLite-backed). Desktop uses a child HTTPRequest, the web build
+##    the browser's fetch(). Tickets that could not be sent (offline, old builds that never uploaded) are retried by
+##    sync_pending_tickets(); a stable anonymous client_id + the local ticket id make every retry idempotent on the
+##    server. Status changes are mirrored to the server, and the TICKETS tab shows the shared server queue.
+##  * Server URL: DEADCAM_FEEDBACK_URL (desktop env) > player override ([feedback] server_url in
+##    user://deadcam_settings.cfg) > the page origin (web) > res://feedback_server.cfg > DEFAULT_SERVER_URL.
 
 signal live_recording_finished(result: Dictionary)
-## Web upload result for a local ticket id: ok = the dev server stored it; message = server id or the error
+## Upload result for a local ticket id: ok = the server stored it; message = server id (WEB-0001) or the error
 signal upload_finished(ticket_id: String, ok: bool, message: String)
-## Web: server ticket list synced from GET /api/feedback (merges across tunnel URLs)
+## Merged ticket list: the shared server queue (GET /api/feedback) plus every local ticket
 signal server_tickets_loaded(tickets: Array)
+## A sync_pending_tickets() batch finished: sent = stored on the server, failed = still queued locally
+signal sync_finished(sent: int, failed: int)
+## Endpoint / connectivity / pending-count changes (see server_status())
+signal server_status_changed(info: Dictionary)
 
 const DB_DIR := "user://feedback"
 const MEDIA_DIR := "user://feedback/media"
 const DB_PATH := "user://feedback/tickets.json"
+const CLIENT_ID_FILE := "client_id.txt"
+const SETTINGS_PATH := "user://deadcam_settings.cfg"
+const BUNDLED_SERVER_CFG := "res://feedback_server.cfg"
+## Last-resort endpoint when feedback_server.cfg was not packed into an export
+const DEFAULT_SERVER_URL := "https://certainly-yea-zum-passive.trycloudflare.com"
+const HTTP_TIMEOUT_S := 45.0
+## No TCP/TLS connection after this long = unreachable. Godot otherwise needs ~30 s to notice a refused connection
+## on Windows (45 s for "localhost"), which would stall every queued ticket behind a dead local server.
+const CONNECT_TIMEOUT_S := 10.0
 const RING_FPS := 4.0
 const RING_SECONDS := 30
 const RING_FRAMES := 120
@@ -100,37 +118,28 @@ const JS_HELPER := """
   fb.release = function () { fb.b64 = ''; };
   fb.uploadBegin = function () { fb.parts = []; };
   fb.uploadPart = function (s) { fb.parts.push(s); };
-  function post(path, body, cb) {
+  fb.origin = function () { try { return String(window.location.origin || ''); } catch (e) { return ''; } };
+  // cb(code, text): code = HTTP status, or 0 with the network error as text
+  function req(method, url, body, cb) {
     var ctl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
     var to = setTimeout(function () { if (ctl) ctl.abort(); }, 120000);
-    fetch(window.location.origin + path, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: body, signal: ctl ? ctl.signal : undefined, credentials: 'same-origin' })
+    var opts = { method: method, cache: 'no-store', mode: 'cors', signal: ctl ? ctl.signal : undefined };
+    if (body) { opts.headers = { 'Content-Type': 'application/json' }; opts.body = body; }
+    fetch(url, opts)
       .then(function (r) { return r.text().then(function (t) { return { code: r.status, text: t }; }); })
-      .then(function (res) {
-        clearTimeout(to);
-        var j = null; try { j = JSON.parse(res.text); } catch (e) {}
-        if (res.code === 200 && j && j.ok) cb(true, res.code, String(j.id || ''));
-        else cb(false, res.code, (j && j.error) ? String(j.error) : ('HTTP ' + res.code));
-      })
-      .catch(function (e) { clearTimeout(to); cb(false, 0, String((e && e.message) || e || 'network error')); });
+      .then(function (res) { clearTimeout(to); cb(res.code, res.text); })
+      .catch(function (e) { clearTimeout(to); cb(0, String((e && e.message) || e || 'network error')); });
   }
-  fb.uploadSend = function (ticketJson, mediaName, mediaMime, thumbB64, cb) {
+  fb.request = function (method, url, body, cb) { req(method, url, body, cb); };
+  fb.uploadSend = function (url, envelopeJson, mediaName, mediaMime, cb) {
     var body;
     try {
-      body = { ticket: JSON.parse(ticketJson) };
+      body = JSON.parse(envelopeJson);
       if (fb.parts.length) { body.media_b64 = fb.parts.join(''); body.media_filename = mediaName; body.media_mime = mediaMime; }
-      if (thumbB64) body.thumb_b64 = thumbB64;
       body = JSON.stringify(body);
-    } catch (e) { fb.parts = []; cb(false, 0, 'could not build request'); return; }
+    } catch (e) { fb.parts = []; cb(0, 'could not build request'); return; }
     fb.parts = [];
-    post('/api/feedback', body, cb);
-  };
-  fb.setStatus = function (id, status, cb) { post('/api/feedback/status', JSON.stringify({ id: id, status: status }), cb); };
-  fb.listTickets = function (cb) {
-    fetch(window.location.origin + '/api/feedback', { method: 'GET', credentials: 'same-origin', cache: 'no-store' })
-      .then(function (r) { return r.text().then(function (t) { return { code: r.status, text: t }; }); })
-      .then(function (res) { cb(res.code === 200, res.text); })
-      .catch(function (e) { cb(false, ''); });
+    req('POST', url, body, cb);
   };
   window.__deadcamFB = fb;
 })();
@@ -170,6 +179,31 @@ var _web_stop_secs: float = 0.0
 var _js = null
 var _js_cbs: Dictionary = {}
 var _js_cb_seq: int = 0
+## Local storage (overridable with use_storage_dir(), e.g. by tests, so they never touch the player's tickets)
+var _db_dir: String = DB_DIR
+var _media_dir: String = MEDIA_DIR
+var _db_path: String = DB_PATH
+var _client_id: String = ""
+## Server endpoint resolution cache; _url_session is an override for this run only (set_server_url)
+var _url_session: String = ""
+var _url_cache: Dictionary = {}
+## Upload queue: local ticket ids, sent one at a time
+var _queue: Array[String] = []
+var _active_upload: String = ""
+var _batch_running: bool = false
+var _batch_sent: int = 0
+var _batch_failed: int = 0
+var _fetch_busy: bool = false
+var _fetch_again: bool = false
+## Last server ticket list (GET /api/feedback), merged with the local DB by ticket_view()
+var _server_cache: Array = []
+## -1 unknown, 0 unreachable, 1 reachable
+var server_online: int = -1
+## Server traffic: -1 = automatic, 0 = off, 1 = on. Automatic is OFF for any --script run (tools/verify_phase*.gd,
+## benches, smoke harnesses submit tickets inside the real game and must never post them to the live server) and in
+## deterministic / bench mode; on for real play. Tests that exercise the network set 1 explicitly.
+var network_mode: int = -1
+var server_last_error: String = ""
 
 
 ## False on the web build: the passive 4 fps replay ring would stall the browser four times a second during combat.
@@ -460,13 +494,13 @@ func capture_screenshot() -> Dictionary:
 		return {"ok": false, "error": "SCREENSHOT UNAVAILABLE ON THIS DISPLAY"}
 	_ensure_dirs()
 	var stamp := _stamp()
-	var path := "%s/FB_shot_%s.png" % [MEDIA_DIR, stamp]
+	var path := "%s/FB_shot_%s.png" % [_media_dir, stamp]
 	var out := img.duplicate() as Image
 	if out.get_width() > 1920:
 		out.resize(1920, int(round(1920.0 * float(out.get_height()) / float(out.get_width()))), Image.INTERPOLATE_LANCZOS)
 	if out.save_png(path) != OK:
 		return {"ok": false, "error": "COULD NOT WRITE %s" % path}
-	var thumb := _save_thumb(img, "%s/FB_shot_%s_thumb.png" % [MEDIA_DIR, stamp])
+	var thumb := _save_thumb(img, "%s/FB_shot_%s_thumb.png" % [_media_dir, stamp])
 	var res := {"ok": true, "media_type": "screenshot", "media_path": path, "thumbnail_path": thumb,
 		"clip_duration_s": 0.0, "clip_frames": 0, "width": out.get_width(), "height": out.get_height()}
 	log_event("SCREENSHOT CAPTURED")
@@ -482,7 +516,7 @@ func clip_last_seconds(sec: int) -> Dictionary:
 		return {"ok": false, "error": "NO GAMEPLAY BUFFERED YET - PLAY A FEW SECONDS FIRST"}
 	var frames: Array[PackedByteArray] = _ring.slice(_ring.size() - n)
 	_ensure_dirs()
-	var base := "%s/FB_clip%ds_%s" % [MEDIA_DIR, sec, _stamp()]
+	var base := "%s/FB_clip%ds_%s" % [_media_dir, sec, _stamp()]
 	var t0 := Time.get_ticks_usec()
 	var path := _write_video(frames, RING_FPS, base)
 	last_encode_ms = float(Time.get_ticks_usec() - t0) / 1000.0
@@ -546,7 +580,7 @@ func stop_live_recording(hit_cap := false) -> Dictionary:
 		res = {"ok": false, "error": "RECORDING TOO SHORT"}
 	else:
 		_ensure_dirs()
-		var base := "%s/FB_live_%s" % [MEDIA_DIR, _stamp()]
+		var base := "%s/FB_live_%s" % [_media_dir, _stamp()]
 		var t0 := Time.get_ticks_usec()
 		var path := _write_video(frames, rec_fps, base)
 		last_encode_ms = float(Time.get_ticks_usec() - t0) / 1000.0
@@ -601,7 +635,7 @@ func _on_web_video(args: Array) -> void:
 		_js.release()
 		var ext := ".mp4" if mime.contains("mp4") else ".webm"
 		_ensure_dirs()
-		var base := "%s/FB_live_%s" % [MEDIA_DIR, _stamp()]
+		var base := "%s/FB_live_%s" % [_media_dir, _stamp()]
 		var path := base + ext
 		var fa := FileAccess.open(path, FileAccess.WRITE)
 		if bytes.is_empty() or fa == null:
@@ -755,79 +789,85 @@ func metadata_strip(md: Dictionary) -> String:
 # ---------------------------------------------------------------------------------------------------------------------
 
 func get_db_path() -> String:
-	return DB_PATH
+	return _db_path
 
 
 func _ensure_dirs() -> void:
-	if not DirAccess.dir_exists_absolute(MEDIA_DIR):
-		DirAccess.make_dir_recursive_absolute(MEDIA_DIR)
+	if not DirAccess.dir_exists_absolute(_media_dir):
+		DirAccess.make_dir_recursive_absolute(_media_dir)
 
 
 func _load_db() -> Array:
-	if not FileAccess.file_exists(DB_PATH):
+	if not FileAccess.file_exists(_db_path):
 		return []
-	var parsed = JSON.parse_string(FileAccess.get_file_as_string(DB_PATH))
+	var parsed = JSON.parse_string(FileAccess.get_file_as_string(_db_path))
 	return parsed if parsed is Array else []
 
 
 func _save_db(arr: Array) -> bool:
 	_ensure_dirs()
-	var f := FileAccess.open(DB_PATH, FileAccess.WRITE)
+	# Temp file + rename, so a crash mid-write can never truncate the ticket database
+	var tmp := _db_path + ".tmp"
+	var f := FileAccess.open(tmp, FileAccess.WRITE)
 	if f == null:
 		return false
 	f.store_string(JSON.stringify(arr, "  "))
 	f.close()
+	if DirAccess.rename_absolute(tmp, _db_path) == OK:
+		return true
+	var g := FileAccess.open(_db_path, FileAccess.WRITE)
+	if g == null:
+		return false
+	g.store_string(JSON.stringify(arr, "  "))
+	g.close()
+	DirAccess.remove_absolute(tmp)
 	return true
 
 
+## Points the local ticket store at another folder (tests). Never needed in the game itself.
+func use_storage_dir(dir: String) -> void:
+	_db_dir = dir.trim_suffix("/")
+	_media_dir = _db_dir + "/media"
+	_db_path = _db_dir + "/tickets.json"
+	_client_id = ""
+	_ensure_dirs()
+
+
+## Local tickets only (user://feedback/tickets.json).
 func list_tickets() -> Array:
 	return _load_db()
 
 
-## Web: fetch GET /api/feedback from the dev server so the TICKETS tab still shows server-saved tickets even on a new tunnel origin.
-func fetch_server_tickets() -> void:
-	if not _web:
-		return
-	var fb = _js_fb()
-	if fb == null:
-		return
-	fb.listTickets(_js_callback(_on_server_tickets_loaded))
+## What the TICKETS tab shows: the last server queue merged with every local ticket (no network round trip).
+func ticket_view() -> Array:
+	return _merge_server(_server_cache, false)
 
 
-func _on_server_tickets_loaded(args: Array) -> void:
-	var ok := args.size() > 0 and bool(args[0])
-	var body := str(args[1]) if args.size() > 1 else ""
-	if not ok or body == "":
-		return
-	var parsed = JSON.parse_string(body)
-	if not (parsed is Dictionary) or not bool((parsed as Dictionary).get("ok", false)):
-		return
-	var srv: Variant = (parsed as Dictionary).get("tickets", [])
-	if not (srv is Array):
-		return
-	var local_arr := _load_db()
-	var seen_server_ids := {}
-	for lt in local_arr:
-		if lt is Dictionary:
-			var sid := str((lt as Dictionary).get("server_id", ""))
-			if sid != "":
-				seen_server_ids[sid] = lt
-	var merged: Array = []
-	for st in (srv as Array):
-		if not (st is Dictionary):
-			continue
-		var d: Dictionary = (st as Dictionary).duplicate(true)
-		var sid := str(d.get("id", ""))
-		if seen_server_ids.has(sid):
-			# Sync latest server status back into the local ticket
-			(seen_server_ids[sid] as Dictionary)["status"] = str(d.get("status", "open"))
-		else:
-			d["server_id"] = sid
-			d["server_upload"] = "sent"
-			merged.append(d)
-	for lt in local_arr:
-		merged.append(lt)
-	server_tickets_loaded.emit(merged)
+func network_enabled() -> bool:
+	if network_mode >= 0:
+		return network_mode == 1
+	if _web:
+		return true
+	if OS.get_cmdline_args().has("--script"):
+		return false
+	if game_manager != null and is_instance_valid(game_manager) and (bool(game_manager.get("deterministic_mode")) or bool(game_manager.get("bench_mode"))):
+		return false
+	return true
+
+
+func pending_count() -> int:
+	var n := 0
+	for t in _load_db():
+		if t is Dictionary and str((t as Dictionary).get("server_upload", "")) != "sent":
+			n += 1
+	return n
+
+
+func _find_ticket(id: String) -> Dictionary:
+	for t in _load_db():
+		if t is Dictionary and str((t as Dictionary).get("id", "")) == id:
+			return t
+	return {}
 
 
 func submit_ticket(category: String, description: String, media: Dictionary = {}, metadata: Dictionary = {}) -> Dictionary:
@@ -857,20 +897,637 @@ func submit_ticket(category: String, description: String, media: Dictionary = {}
 	}
 	if mt != "none" and media.has("media_mime"):
 		ticket["media_mime"] = str(media["media_mime"])
-	# Web: "pending" until the dev server answers, then "sent" or "local_only". Desktop tickets stay on this machine.
-	ticket["server_upload"] = "pending" if _web else "local"
+	# Saved locally first on every platform; "pending" until the server answers, then "sent" or "local_only"
+	var online := network_enabled()
+	ticket["server_upload"] = "pending" if online else "local_only"
+	if not online:
+		ticket["server_error"] = "SERVER SYNC OFF FOR AUTOMATED RUNS"
 	arr.append(ticket)
 	var ok := _save_db(arr)
 	log_event("TICKET %s SAVED" % ticket["id"])
 	var out := ticket.duplicate()
 	out["saved"] = ok
-	out["db_path"] = DB_PATH
+	out["db_path"] = _db_path
 	out["uploading"] = false
-	if _web:
-		out["uploading"] = _web_upload(ticket)
-		if not bool(out["uploading"]):
-			_update_ticket(str(ticket["id"]), {"server_upload": "local_only", "server_error": "JS BRIDGE UNAVAILABLE"})
+	out["server_url"] = server_url()
+	if ok and online:
+		# A fresh report jumps the queue, ahead of any older tickets still being synced
+		var tid := str(ticket["id"])
+		_queue.erase(tid)
+		_queue.insert(0, tid)
+		_batch_running = true
+		out["uploading"] = true
+		_pump_queue()
 	return out
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Server endpoint + client identity
+# ---------------------------------------------------------------------------------------------------------------------
+
+## Stable anonymous id for this install (user://feedback/client_id.txt). With the local ticket id it lets the server
+## recognise a retried upload, so a ticket is never stored twice however often it is re-sent.
+func client_id() -> String:
+	if _client_id != "":
+		return _client_id
+	var path := _db_dir + "/" + CLIENT_ID_FILE
+	if FileAccess.file_exists(path):
+		var s := FileAccess.get_file_as_string(path).strip_edges()
+		if s.length() >= 16 and s.length() <= 64 and s.is_valid_hex_number():
+			_client_id = s
+			return _client_id
+	_client_id = Crypto.new().generate_random_bytes(16).hex_encode()
+	_ensure_dirs()
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	if f != null:
+		f.store_string(_client_id)
+		f.close()
+	return _client_id
+
+
+## "https://host" from whatever a player pastes ("host", "host/", "https://host/feedback", ".../api/feedback").
+static func normalize_server_url(raw: String) -> String:
+	var u := raw.strip_edges()
+	if u == "":
+		return ""
+	while u.ends_with("/"):
+		u = u.trim_suffix("/")
+	for tail in ["/api/feedback", "/feedback", "/index.html"]:
+		if u.to_lower().ends_with(tail):
+			u = u.substr(0, u.length() - tail.length())
+	while u.ends_with("/"):
+		u = u.trim_suffix("/")
+	if not (u.begins_with("http://") or u.begins_with("https://")):
+		var host := u.split("/")[0].split(":")[0]
+		var local := host == "localhost" or host.is_valid_ip_address()
+		u = ("http://" if local else "https://") + u
+	return u
+
+
+func _read_bundled_url() -> String:
+	if not FileAccess.file_exists(BUNDLED_SERVER_CFG):
+		return ""
+	# Tolerant line parser: accepts url=https://... with or without quotes, ; or # comments, any [section]
+	for line in FileAccess.get_file_as_string(BUNDLED_SERVER_CFG).split("\n"):
+		var l := line.strip_edges()
+		if l.begins_with("url") and l.contains("="):
+			var key := l.substr(0, l.find("=")).strip_edges()
+			if key == "url":
+				return normalize_server_url(l.substr(l.find("=") + 1).strip_edges().trim_prefix("\"").trim_suffix("\""))
+	return ""
+
+
+func _read_settings_url() -> String:
+	var cf := ConfigFile.new()
+	if cf.load(SETTINGS_PATH) != OK:
+		return ""
+	return normalize_server_url(str(cf.get_value("feedback", "server_url", "")))
+
+
+func _page_origin() -> String:
+	if not _web:
+		return ""
+	var fb = _js_fb()
+	var o := str(fb.origin()) if fb != null else ""
+	return o if (o.begins_with("http://") or o.begins_with("https://")) else ""
+
+
+## {"url", "source"}: session > env (desktop) > settings override > page origin (web) > bundled cfg > built-in default.
+func server_endpoint() -> Dictionary:
+	if _url_session != "":
+		return {"url": _url_session, "source": "session"}
+	if _url_cache.is_empty():
+		var env := normalize_server_url(OS.get_environment("DEADCAM_FEEDBACK_URL")) if not _web else ""
+		var user := _read_settings_url()
+		var page := _page_origin()
+		var bundled := _read_bundled_url()
+		if env != "":
+			_url_cache = {"url": env, "source": "env"}
+		elif user != "":
+			_url_cache = {"url": user, "source": "override"}
+		elif page != "":
+			_url_cache = {"url": page, "source": "page"}
+		elif bundled != "":
+			_url_cache = {"url": bundled, "source": "bundled"}
+		else:
+			_url_cache = {"url": DEFAULT_SERVER_URL, "source": "default"}
+	return _url_cache
+
+
+func server_url() -> String:
+	return str(server_endpoint().get("url", DEFAULT_SERVER_URL))
+
+
+## Points feedback at another server. persist = save it as the player's override in user://deadcam_settings.cfg
+## (other settings in that file are kept). An empty url clears the override. Returns the normalised URL.
+func set_server_url(url: String, persist := true) -> String:
+	var n := normalize_server_url(url)
+	var old := server_url()
+	_url_session = n
+	_url_cache = {}
+	if persist:
+		var cf := ConfigFile.new()
+		cf.load(SETTINGS_PATH)
+		if n == "":
+			if cf.has_section_key("feedback", "server_url"):
+				cf.erase_section_key("feedback", "server_url")
+		else:
+			cf.set_value("feedback", "server_url", n)
+		cf.save(SETTINGS_PATH)
+	if server_url() != old:
+		_server_cache = []
+		server_online = -1
+		server_last_error = ""
+		log_event("FEEDBACK SERVER -> %s" % server_url())
+	_emit_status()
+	return server_url()
+
+
+## Everything the TICKETS tab status bar needs.
+func server_status() -> Dictionary:
+	var ep := server_endpoint()
+	return {"url": str(ep.get("url", "")), "source": str(ep.get("source", "")), "online": server_online,
+		"server_count": _server_cache.size() if server_online == 1 else -1, "pending": pending_count(),
+		"syncing": _active_upload != "" or not _queue.is_empty(), "error": server_last_error}
+
+
+func _emit_status() -> void:
+	server_status_changed.emit(server_status())
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# HTTP (desktop HTTPRequest / web fetch)
+# ---------------------------------------------------------------------------------------------------------------------
+
+static func _http_result_text(result: int) -> String:
+	match result:
+		HTTPRequest.RESULT_CANT_CONNECT:
+			return "CAN'T CONNECT TO SERVER"
+		HTTPRequest.RESULT_CANT_RESOLVE:
+			return "CAN'T RESOLVE SERVER HOST"
+		HTTPRequest.RESULT_CONNECTION_ERROR:
+			return "CONNECTION ERROR"
+		HTTPRequest.RESULT_TLS_HANDSHAKE_ERROR:
+			return "TLS HANDSHAKE FAILED"
+		HTTPRequest.RESULT_NO_RESPONSE:
+			return "NO RESPONSE FROM SERVER"
+		HTTPRequest.RESULT_TIMEOUT:
+			return "SERVER TIMED OUT"
+		HTTPRequest.RESULT_BODY_SIZE_LIMIT_EXCEEDED:
+			return "RESPONSE TOO LARGE"
+		HTTPRequest.RESULT_REDIRECT_LIMIT_REACHED:
+			return "TOO MANY REDIRECTS"
+		HTTPRequest.RESULT_REQUEST_FAILED:
+			return "REQUEST FAILED"
+	return "NETWORK ERROR %d" % result
+
+
+## One JSON request. cb(code: int, text: String, err: String): code = HTTP status, or 0 with err saying why no answer
+## arrived. Always asynchronous. Desktop: a throwaway child HTTPRequest (no threads; it inherits PROCESS_MODE_ALWAYS,
+## so requests keep running while the game is paused in the ESC menu). Web: the browser's fetch().
+func _http(method: String, url: String, body: PackedByteArray, timeout_s: float, cb: Callable) -> void:
+	if _web:
+		var fb = _js_fb()
+		if fb == null:
+			cb.call_deferred(0, "", "JS BRIDGE UNAVAILABLE")
+			return
+		var body_s := body.get_string_from_utf8() if not body.is_empty() else ""
+		fb.request(method, url, body_s, _js_callback(func(args: Array) -> void:
+			var code := int(args[0]) if args.size() > 0 else 0
+			var text := str(args[1]) if args.size() > 1 else ""
+			if code > 0:
+				cb.call(code, text, "")
+			else:
+				cb.call(0, "", text.to_upper() if text != "" else "NETWORK ERROR")))
+		return
+	if not is_inside_tree():
+		# HTTPRequest only runs inside the scene tree (e.g. called before this node was added): retry next frame
+		_http.call_deferred(method, url, body, timeout_s, cb)
+		return
+	var req := HTTPRequest.new()
+	req.use_threads = false
+	req.timeout = timeout_s
+	add_child(req)
+	var state := {"done": false}
+	req.request_completed.connect(func(result: int, code: int, _headers: PackedStringArray, resp: PackedByteArray) -> void:
+		if state["done"]:
+			return
+		state["done"] = true
+		req.queue_free()
+		if result != HTTPRequest.RESULT_SUCCESS:
+			cb.call(0, "", _http_result_text(result))
+		else:
+			cb.call(code, resp.get_string_from_utf8(), ""))
+	# By instance id: capturing the node itself would make this lambda reference a freed object after completion
+	var req_id := req.get_instance_id()
+	get_tree().create_timer(CONNECT_TIMEOUT_S, true).timeout.connect(func() -> void:
+		var live := instance_from_id(req_id) as HTTPRequest
+		if state["done"] or live == null:
+			return
+		var hs := live.get_http_client_status()
+		if hs == HTTPClient.STATUS_RESOLVING or hs == HTTPClient.STATUS_CONNECTING:
+			state["done"] = true
+			live.cancel_request()
+			live.queue_free()
+			cb.call(0, "", "CAN'T CONNECT TO SERVER (NO ANSWER IN %d s)" % int(CONNECT_TIMEOUT_S)))
+	var headers := PackedStringArray(["Accept: application/json", "User-Agent: DEADCAM-Feedback/1.0 (%s)" % OS.get_name()])
+	var err: int
+	if method == "POST":
+		headers.append("Content-Type: application/json")
+		err = req.request_raw(url, headers, HTTPClient.METHOD_POST, body)
+	else:
+		err = req.request(url, headers, HTTPClient.METHOD_GET)
+	if err != OK:
+		req.queue_free()
+		cb.call_deferred(0, "", "INVALID SERVER URL" if err == ERR_INVALID_PARAMETER else "REQUEST FAILED TO START (%s)" % error_string(err))
+
+
+static func _server_error(code: int, text: String, err: String) -> String:
+	if code <= 0:
+		return err if err != "" else "OFFLINE"
+	var parsed = JSON.parse_string(text) if text != "" else null
+	if parsed is Dictionary and str((parsed as Dictionary).get("error", "")) != "":
+		return "HTTP %d: %s" % [code, str((parsed as Dictionary)["error"])]
+	return "HTTP %d" % code
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Upload queue
+# ---------------------------------------------------------------------------------------------------------------------
+
+## Queues every local ticket the server does not have yet (server_upload != "sent": failed uploads, interrupted ones,
+## and "local" tickets from older desktop builds that never uploaded) and sends them one by one. Also re-pushes status
+## changes that never reached the server. Returns how many tickets are now waiting or uploading.
+func sync_pending_tickets() -> int:
+	if not network_enabled():
+		return 0
+	var arr := _load_db()
+	var dirty := false
+	for t in arr:
+		if not (t is Dictionary):
+			continue
+		var d: Dictionary = t
+		var id := str(d.get("id", ""))
+		if id == "":
+			continue
+		if str(d.get("server_upload", "")) != "sent":
+			if id != _active_upload and not (id in _queue):
+				_queue.append(id)
+				d["server_upload"] = "pending"
+				dirty = true
+		elif str(d.get("status_sync", "")) != "" and str(d.get("server_id", "")) != "":
+			_push_status(id, str(d["server_id"]), str(d.get("status", "open")))
+	if dirty:
+		_save_db(arr)
+	var waiting := _queue.size() + (1 if _active_upload != "" else 0)
+	if waiting > 0:
+		_batch_running = true
+		log_event("SYNCING %d FEEDBACK TICKET%s" % [waiting, "" if waiting == 1 else "S"])
+	_pump_queue()
+	_emit_status()
+	return waiting
+
+
+func is_syncing() -> bool:
+	return _active_upload != "" or not _queue.is_empty()
+
+
+func _pump_queue() -> void:
+	if _active_upload != "":
+		return
+	while not _queue.is_empty():
+		var id: String = _queue.pop_front()
+		var t := _find_ticket(id)
+		if t.is_empty() or str(t.get("server_upload", "")) == "sent":
+			continue
+		_active_upload = id
+		_emit_status()
+		if _web:
+			_web_upload(t)
+		else:
+			_desktop_upload(t)
+		return
+	if _batch_running:
+		_batch_running = false
+		var sent := _batch_sent
+		var failed := _batch_failed
+		_batch_sent = 0
+		_batch_failed = 0
+		_emit_status()
+		sync_finished.emit(sent, failed)
+		fetch_server_tickets()
+
+
+## The JSON body for POST /api/feedback, without media_b64 (added by the platform uploader). Local-only fields
+## (absolute user:// paths, upload bookkeeping) stay on this machine.
+func _upload_envelope(ticket: Dictionary, note: String) -> Dictionary:
+	var head := ticket.duplicate(true)
+	for k in ["server_upload", "server_error", "server_id", "server_url", "media_path", "thumbnail_path", "status_sync", "sent_at_utc"]:
+		head.erase(k)
+	head["upload_note"] = note
+	var md: Dictionary = ticket.get("metadata", {}) if ticket.get("metadata", {}) is Dictionary else {}
+	var env := {
+		"ticket": head,
+		"client_id": client_id(),
+		"local_id": str(ticket.get("id", "")),
+		"client_platform": str(md.get("platform", "Web" if _web else OS.get_name())),
+		"renderer": str(md.get("renderer", RenderingServer.get_current_rendering_method())),
+	}
+	var thumb_path := str(ticket.get("thumbnail_path", ""))
+	if thumb_path != "" and FileAccess.file_exists(thumb_path):
+		var tb := FileAccess.get_file_as_bytes(thumb_path)
+		if not tb.is_empty() and tb.size() <= 2 * 1024 * 1024:
+			env["thumb_b64"] = Marshalls.raw_to_base64(tb)
+	return env
+
+
+## Media bytes for an upload (empty if none / missing / over the server cap) and the note explaining a skip.
+func _upload_media(ticket: Dictionary) -> Array:
+	var media_path := str(ticket.get("media_path", ""))
+	if media_path == "":
+		return [PackedByteArray(), ""]
+	if not FileAccess.file_exists(media_path):
+		return [PackedByteArray(), "MEDIA FILE MISSING ON CLIENT"]
+	var bytes := FileAccess.get_file_as_bytes(media_path)
+	if bytes.size() > UPLOAD_MAX_MEDIA_BYTES:
+		return [PackedByteArray(), "MEDIA OVER %d MB KEPT LOCAL" % (UPLOAD_MAX_MEDIA_BYTES >> 20)]
+	return [bytes, ""]
+
+
+## Desktop (Windows / macOS / Linux): native HTTPRequest POST of the ticket + base64 media + thumbnail.
+func _desktop_upload(ticket: Dictionary) -> void:
+	var local_id := str(ticket.get("id", ""))
+	var media := _upload_media(ticket)
+	var bytes: PackedByteArray = media[0]
+	var note: String = media[1]
+	var env := _upload_envelope(ticket, note)
+	if not bytes.is_empty():
+		var media_path := str(ticket.get("media_path", ""))
+		env["media_b64"] = Marshalls.raw_to_base64(bytes)
+		env["media_filename"] = media_path.get_file()
+		env["media_mime"] = str(ticket.get("media_mime", _mime_for(media_path)))
+	var body := JSON.stringify(env).to_utf8_buffer()
+	# 45 s for a normal report; big clips get extra time at a pessimistic ~256 KB/s uplink
+	var timeout := maxf(HTTP_TIMEOUT_S, HTTP_TIMEOUT_S + float(body.size()) / 262144.0)
+	var url := server_url()
+	log_event("TICKET %s UPLOADING" % local_id)
+	_http("POST", url + "/api/feedback", body, timeout, _on_upload_response.bind(local_id, note, url))
+
+
+## Web: the same request through the browser's fetch(). Media crosses the JS bridge as base64 slices.
+func _web_upload(ticket: Dictionary) -> void:
+	var local_id := str(ticket.get("id", ""))
+	var url := server_url()
+	var fb = _js_fb()
+	if fb == null:
+		_on_upload_response.call_deferred(0, "", "JS BRIDGE UNAVAILABLE", local_id, "", url)
+		return
+	var media := _upload_media(ticket)
+	var bytes: PackedByteArray = media[0]
+	var note: String = media[1]
+	var media_path := str(ticket.get("media_path", ""))
+	fb.uploadBegin()
+	var off := 0
+	while off < bytes.size():
+		fb.uploadPart(Marshalls.raw_to_base64(bytes.slice(off, mini(off + JS_RAW_CHUNK, bytes.size()))))
+		off += JS_RAW_CHUNK
+	var env := _upload_envelope(ticket, note)
+	var media_name := media_path.get_file() if not bytes.is_empty() else ""
+	var media_mime := str(ticket.get("media_mime", _mime_for(media_path))) if not bytes.is_empty() else ""
+	fb.uploadSend(url + "/api/feedback", JSON.stringify(env), media_name, media_mime, _js_callback(func(args: Array) -> void:
+		var code := int(args[0]) if args.size() > 0 else 0
+		var text := str(args[1]) if args.size() > 1 else ""
+		_on_upload_response(code, text if code > 0 else "", "" if code > 0 else (text.to_upper() if text != "" else "NETWORK ERROR"), local_id, note, url)))
+	log_event("TICKET %s UPLOADING" % local_id)
+
+
+func _on_upload_response(code: int, text: String, err: String, local_id: String, note: String, url: String) -> void:
+	var sid := ""
+	var detail := ""
+	if code == 200:
+		var parsed = JSON.parse_string(text)
+		if parsed is Dictionary and bool((parsed as Dictionary).get("ok", false)) and str((parsed as Dictionary).get("id", "")) != "":
+			sid = str((parsed as Dictionary)["id"])
+		else:
+			detail = "BAD SERVER RESPONSE"
+	else:
+		detail = _server_error(code, text, err)
+	var ok := sid != ""
+	if ok:
+		_update_ticket(local_id, {"server_upload": "sent", "server_id": sid, "server_error": note, "server_url": url,
+			"sent_at_utc": Time.get_datetime_string_from_system(true) + "Z"})
+		_batch_sent += 1
+		server_online = 1
+		server_last_error = ""
+		log_event("TICKET %s SENT AS %s" % [local_id, sid])
+	elif url != server_url():
+		# The endpoint was changed while this was in flight: retry at the new one instead of giving up
+		_update_ticket(local_id, {"server_upload": "pending", "server_error": ""})
+		_queue.erase(local_id)
+		_queue.insert(0, local_id)
+	else:
+		_update_ticket(local_id, {"server_upload": "local_only", "server_error": detail.substr(0, 160)})
+		_batch_failed += 1
+		log_event("TICKET %s NOT SENT (%s)" % [local_id, detail.substr(0, 60)])
+		if code <= 0:
+			# Server unreachable: the rest of the batch would only time out one by one. Keep them queued locally for
+			# the next sync (startup, opening Report Feedback, SYNC NOW).
+			server_online = 0
+			server_last_error = detail
+			if not _queue.is_empty():
+				var arr := _load_db()
+				for t in arr:
+					if t is Dictionary and str((t as Dictionary).get("id", "")) in _queue:
+						(t as Dictionary)["server_upload"] = "local_only"
+						(t as Dictionary)["server_error"] = "QUEUED - SERVER UNREACHABLE (%s)" % detail.substr(0, 100)
+				_save_db(arr)
+				_batch_failed += _queue.size()
+				_queue.clear()
+	_active_upload = ""
+	if ok or url == server_url():
+		upload_finished.emit(local_id, ok, sid if ok else detail)
+	_pump_queue()
+	_emit_status()
+
+
+func _update_ticket(id: String, fields: Dictionary) -> bool:
+	var arr := _load_db()
+	for t in arr:
+		if t is Dictionary and str((t as Dictionary).get("id", "")) == id:
+			(t as Dictionary).merge(fields, true)
+			return _save_db(arr)
+	return false
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Shared server queue + status mirroring
+# ---------------------------------------------------------------------------------------------------------------------
+
+## GET <server>/api/feedback on desktop and web. Emits server_tickets_loaded(merged) on success and
+## server_status_changed either way.
+func fetch_server_tickets() -> void:
+	if not network_enabled():
+		return
+	if _fetch_busy:
+		_fetch_again = true
+		return
+	_fetch_busy = true
+	var url := server_url()
+	_http("GET", url + "/api/feedback", PackedByteArray(), 20.0, _on_server_list.bind(url))
+
+
+func _on_server_list(code: int, text: String, err: String, url: String) -> void:
+	_fetch_busy = false
+	if url != server_url():
+		# The endpoint changed while this was in flight: ask the new one instead
+		fetch_server_tickets()
+		return
+	var srv: Variant = null
+	if code == 200:
+		var parsed = JSON.parse_string(text)
+		if parsed is Dictionary and bool((parsed as Dictionary).get("ok", false)):
+			srv = (parsed as Dictionary).get("tickets", [])
+	if not (srv is Array):
+		server_online = 0
+		server_last_error = _server_error(code, text, err) if code != 200 else "BAD SERVER RESPONSE"
+		_emit_status()
+	else:
+		server_online = 1
+		server_last_error = ""
+		_server_cache = srv
+		var merged := _merge_server(_server_cache, true)
+		_emit_status()
+		server_tickets_loaded.emit(merged)
+	if _fetch_again:
+		_fetch_again = false
+		fetch_server_tickets()
+
+
+## Server tickets not matching a local one + every local ticket, oldest first. persist = write repairs to the local
+## DB: newer server status for sent tickets, and local tickets the server already holds (an upload whose answer was
+## lost) are marked sent.
+func _merge_server(srv: Array, persist: bool) -> Array:
+	var local_arr := _load_db()
+	var by_sid := {}
+	var by_local := {}
+	for lt in local_arr:
+		if lt is Dictionary:
+			var d: Dictionary = lt
+			if str(d.get("server_id", "")) != "":
+				by_sid[str(d["server_id"])] = d
+			by_local[str(d.get("id", ""))] = d
+	var me := client_id()
+	var dirty := false
+	var merged: Array = []
+	for st in srv:
+		if not (st is Dictionary):
+			continue
+		var d: Dictionary = (st as Dictionary).duplicate(true)
+		var sid := str(d.get("id", ""))
+		var lt: Dictionary = by_sid.get(sid, {})
+		if lt.is_empty() and str(d.get("client_id", "")) == me and by_local.has(str(d.get("local_id", ""))):
+			var cand: Dictionary = by_local[str(d.get("local_id", ""))]
+			if str(cand.get("server_upload", "")) != "sent" and str(cand.get("id", "")) != _active_upload:
+				cand["server_upload"] = "sent"
+				cand["server_id"] = sid
+				cand["server_error"] = ""
+				_queue.erase(str(cand.get("id", "")))
+				dirty = true
+				lt = cand
+		if not lt.is_empty():
+			var srv_status := str(d.get("status", "open"))
+			if srv_status in STATUSES and str(lt.get("status", "open")) != srv_status and str(lt.get("status_sync", "")) == "":
+				lt["status"] = srv_status
+				dirty = true
+			continue
+		d["server_id"] = sid
+		d["server_upload"] = "sent"
+		d["server_only"] = true
+		merged.append(d)
+	if dirty and persist:
+		_save_db(local_arr)
+	merged.append_array(local_arr)
+	merged.sort_custom(func(a, b) -> bool:
+		return str((a as Dictionary).get("created_at_utc", "")) < str((b as Dictionary).get("created_at_utc", "")))
+	return merged
+
+
+## POST <server>/api/feedback/status for a sent local ticket. status_sync stays set until the server confirms, so a
+## refresh never overwrites the player's newer status and the next sync re-sends it.
+func _push_status(local_id: String, sid: String, new_status: String) -> void:
+	if not network_enabled():
+		return
+	var body := JSON.stringify({"id": sid, "status": new_status, "client_id": client_id(), "local_id": local_id}).to_utf8_buffer()
+	_http("POST", server_url() + "/api/feedback/status", body, 20.0, func(code: int, _text: String, err: String) -> void:
+		var t := _find_ticket(local_id)
+		if t.is_empty() or str(t.get("status", "")) != new_status:
+			return  # changed again meanwhile; that newer request settles it
+		if code == 200:
+			_update_ticket(local_id, {"status_sync": ""})
+		elif code == 404 or code == 400:
+			_update_ticket(local_id, {"status_sync": ""})  # the server cannot take it; stop retrying
+			log_event("STATUS SYNC REJECTED FOR %s (HTTP %d)" % [sid, code])
+		else:
+			_update_ticket(local_id, {"status_sync": "failed"})
+			log_event("STATUS SYNC FAILED FOR %s (%s)" % [sid, err if err != "" else "HTTP %d" % code]))
+
+
+func set_ticket_status(id: String, new_status: String) -> bool:
+	if not (new_status in STATUSES):
+		return false
+	var arr := _load_db()
+	for t in arr:
+		if t is Dictionary and str((t as Dictionary).get("id", "")) == id:
+			var d: Dictionary = t
+			d["status"] = new_status
+			var sid := str(d.get("server_id", ""))
+			var mirror := sid != "" and str(d.get("server_upload", "")) == "sent" and network_enabled()
+			if mirror:
+				d["status_sync"] = "pending"
+			var ok := _save_db(arr)
+			if mirror:
+				_push_status(id, sid, new_status)
+			# Not sent yet: the upload carries the current status
+			return ok
+	# Server-only ticket (another playtester's, or from an earlier install): update it directly on the server
+	if id.begins_with("WEB-") and network_enabled():
+		for st in _server_cache:
+			if st is Dictionary and str((st as Dictionary).get("id", "")) == id:
+				(st as Dictionary)["status"] = new_status
+		var body := JSON.stringify({"id": id, "status": new_status}).to_utf8_buffer()
+		_http("POST", server_url() + "/api/feedback/status", body, 20.0, func(code: int, _text: String, err: String) -> void:
+			if code != 200:
+				log_event("STATUS SYNC FAILED FOR %s (%s)" % [id, err if err != "" else "HTTP %d" % code])
+			fetch_server_tickets())
+		return true
+	return false
+
+
+func cycle_ticket_status(id: String, current_status := "") -> String:
+	for t in _load_db():
+		if t is Dictionary and str((t as Dictionary).get("id", "")) == id:
+			var cur := STATUSES.find(str((t as Dictionary).get("status", "open")))
+			var nxt: String = STATUSES[(maxi(cur, 0) + 1) % STATUSES.size()]
+			return nxt if set_ticket_status(id, nxt) else ""
+	if id.begins_with("WEB-"):
+		var cur2 := STATUSES.find(current_status if current_status != "" else "open")
+		var nxt2: String = STATUSES[(maxi(cur2, 0) + 1) % STATUSES.size()]
+		return nxt2 if set_ticket_status(id, nxt2) else ""
+	return ""
+
+
+## Opens a server-stored media file (another playtester's screenshot / clip) in the OS browser or a new tab.
+func open_server_media(file_name: String) -> bool:
+	if file_name == "":
+		return false
+	var url := "%s/api/feedback/media/%s" % [server_url(), file_name.uri_encode()]
+	if _web:
+		var win = JavaScriptBridge.get_interface("window")
+		if win == null:
+			return false
+		win.open(url, "_blank")
+		return true
+	return OS.shell_open(url) == OK
 
 
 func _mime_for(path: String) -> String:
@@ -886,103 +1543,6 @@ func _mime_for(path: String) -> String:
 		"mov":
 			return "video/quicktime"
 	return "video/x-msvideo"
-
-
-## Non-blocking upload of one ticket (+ media + thumbnail) to <page origin>/api/feedback via the browser's fetch().
-## The media bytes cross the JS bridge as base64 slices; the request itself runs entirely in the browser and the
-## answer comes back through upload_finished. Returns false if the request could not even be started.
-func _web_upload(ticket: Dictionary) -> bool:
-	var fb = _js_fb()
-	if fb == null:
-		return false
-	var local_id := str(ticket.get("id", ""))
-	var media_path := str(ticket.get("media_path", ""))
-	var media_name := ""
-	var media_mime := ""
-	var note := ""
-	fb.uploadBegin()
-	if media_path != "" and FileAccess.file_exists(media_path):
-		var bytes := FileAccess.get_file_as_bytes(media_path)
-		if bytes.size() > UPLOAD_MAX_MEDIA_BYTES:
-			note = "MEDIA OVER %d MB KEPT LOCAL" % (UPLOAD_MAX_MEDIA_BYTES >> 20)
-		elif not bytes.is_empty():
-			media_name = media_path.get_file()
-			media_mime = str(ticket.get("media_mime", _mime_for(media_path)))
-			var off := 0
-			while off < bytes.size():
-				fb.uploadPart(Marshalls.raw_to_base64(bytes.slice(off, mini(off + JS_RAW_CHUNK, bytes.size()))))
-				off += JS_RAW_CHUNK
-	var thumb_b64 := ""
-	var thumb_path := str(ticket.get("thumbnail_path", ""))
-	if thumb_path != "" and FileAccess.file_exists(thumb_path):
-		thumb_b64 = Marshalls.raw_to_base64(FileAccess.get_file_as_bytes(thumb_path))
-	var head := ticket.duplicate(true)
-	head["upload_note"] = note
-	fb.uploadSend(JSON.stringify(head), media_name, media_mime, thumb_b64, _js_callback(_on_upload_done.bind(local_id, note)))
-	log_event("TICKET %s UPLOADING" % local_id)
-	return true
-
-
-func _on_upload_done(args: Array, local_id: String, note: String) -> void:
-	var ok := args.size() > 0 and bool(args[0])
-	var detail := str(args[2]) if args.size() > 2 else ""
-	if ok:
-		_update_ticket(local_id, {"server_upload": "sent", "server_id": detail, "server_error": note})
-		log_event("TICKET %s SENT AS %s" % [local_id, detail])
-	else:
-		var code := int(args[1]) if args.size() > 1 else 0
-		var err := ("HTTP %d: %s" % [code, detail]) if code > 0 else detail
-		_update_ticket(local_id, {"server_upload": "local_only", "server_error": err.substr(0, 160)})
-		log_event("TICKET %s NOT SENT (%s)" % [local_id, err.substr(0, 60)])
-	upload_finished.emit(local_id, ok, detail if ok else (detail if detail != "" else "OFFLINE"))
-
-
-func _update_ticket(id: String, fields: Dictionary) -> bool:
-	var arr := _load_db()
-	for t in arr:
-		if t is Dictionary and str((t as Dictionary).get("id", "")) == id:
-			(t as Dictionary).merge(fields, true)
-			return _save_db(arr)
-	return false
-
-
-func set_ticket_status(id: String, new_status: String) -> bool:
-	if not (new_status in STATUSES):
-		return false
-	var arr := _load_db()
-	for t in arr:
-		if t is Dictionary and str((t as Dictionary).get("id", "")) == id:
-			(t as Dictionary)["status"] = new_status
-			var sid := str((t as Dictionary).get("server_id", ""))
-			if _web and sid != "":
-				# Mirror the status on the dev server too (fire and forget; the local DB stays authoritative here)
-				var fb = _js_fb()
-				if fb != null:
-					fb.setStatus(sid, new_status, _js_callback(func(r: Array) -> void:
-						if r.size() > 0 and not bool(r[0]):
-							log_event("STATUS SYNC FAILED FOR %s" % sid)))
-			return _save_db(arr)
-	# Server-only ticket (e.g. submitted from a previous tunnel URL): update directly on the dev server
-	if _web and id.begins_with("WEB-"):
-		var fb2 = _js_fb()
-		if fb2 != null:
-			fb2.setStatus(id, new_status, _js_callback(func(_r: Array) -> void:
-				fetch_server_tickets()))
-			return true
-	return false
-
-
-func cycle_ticket_status(id: String, current_status := "") -> String:
-	for t in _load_db():
-		if t is Dictionary and str((t as Dictionary).get("id", "")) == id:
-			var cur := STATUSES.find(str((t as Dictionary).get("status", "open")))
-			var nxt: String = STATUSES[(maxi(cur, 0) + 1) % STATUSES.size()]
-			return nxt if set_ticket_status(id, nxt) else ""
-	if _web and id.begins_with("WEB-"):
-		var cur2 := STATUSES.find(current_status if current_status != "" else "open")
-		var nxt2: String = STATUSES[(maxi(cur2, 0) + 1) % STATUSES.size()]
-		return nxt2 if set_ticket_status(id, nxt2) else ""
-	return ""
 
 
 # ---------------------------------------------------------------------------------------------------------------------

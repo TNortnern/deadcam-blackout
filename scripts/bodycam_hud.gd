@@ -323,6 +323,9 @@ var _fb_meta: Label
 var _fb_status: Label
 var _fb_db_lbl: Label
 var _fb_list: VBoxContainer
+## TICKETS tab server bar: live state + editable endpoint (desktop playtesters can paste a new tunnel URL)
+var _fb_srv_state: Label
+var _fb_srv_edit: LineEdit
 var _fb_live_btn: Button
 var _fb_rec_badge: PanelContainer
 var _fb_rec_lbl: Label
@@ -2650,10 +2653,54 @@ func _build_feedback_overlay() -> void:
 	tk.set_anchors_preset(Control.PRESET_FULL_RECT)
 	tk.add_theme_constant_override("separation", 6)
 	_fb_db_lbl = _label("", 11, COL_DIM)
+	_fb_db_lbl.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	tk.add_child(_fb_db_lbl)
+	var srv := HBoxContainer.new()
+	srv.add_theme_constant_override("separation", 6)
+	srv.add_child(_label("SERVER", 11, COL_DIM, true))
+	_fb_srv_state = _label("CHECKING...", 12, COL_DIM, true)
+	# Sized to its text (the URL box takes the rest); the minimum keeps the box from jumping between short states
+	_fb_srv_state.custom_minimum_size = Vector2(220, 0)
+	_fb_srv_state.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_fb_srv_state.mouse_filter = Control.MOUSE_FILTER_PASS
+	srv.add_child(_fb_srv_state)
+	_fb_srv_edit = LineEdit.new()
+	_fb_srv_edit.placeholder_text = "https://your-tunnel.trycloudflare.com  or  http://127.0.0.1:8788"
+	_fb_srv_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_fb_srv_edit.custom_minimum_size = Vector2(0, 28)
+	_fb_srv_edit.tooltip_text = "Feedback server. Paste a new URL, then SET URL or SYNC NOW (saved for next time)."
+	_fb_srv_edit.add_theme_stylebox_override("normal", _fb_input_style())
+	var sfoc := _fb_input_style()
+	sfoc.border_color = COL_AMBER
+	_fb_srv_edit.add_theme_stylebox_override("focus", sfoc)
+	_fb_srv_edit.add_theme_color_override("font_color", COL_TEXT)
+	_fb_srv_edit.add_theme_color_override("font_placeholder_color", Color(COL_DIM, 0.7))
+	_fb_srv_edit.add_theme_color_override("caret_color", COL_AMBER)
+	_fb_srv_edit.add_theme_font_size_override("font_size", 12)
+	_fb_srv_edit.text_submitted.connect(func(t: String) -> void:
+		_fb_srv_edit.release_focus()
+		emit_signal("feedback_action", "set_server_url", t))
+	srv.add_child(_fb_srv_edit)
+	var set_b := Button.new()
+	set_b.text = "SET URL"
+	set_b.custom_minimum_size = Vector2(88, 28)
+	_style_button(set_b, false, 11)
+	set_b.pressed.connect(func() -> void:
+		_fb_srv_edit.release_focus()
+		emit_signal("feedback_action", "set_server_url", _fb_srv_edit.text))
+	srv.add_child(set_b)
+	var sync_b := Button.new()
+	sync_b.text = "⟳  SYNC NOW"
+	sync_b.custom_minimum_size = Vector2(118, 28)
+	_style_button(sync_b, true, 11)
+	sync_b.pressed.connect(func() -> void:
+		_fb_srv_edit.release_focus()
+		emit_signal("feedback_action", "sync_now", _fb_srv_edit.text))
+	srv.add_child(sync_b)
+	tk.add_child(srv)
 	var scroll := ScrollContainer.new()
 	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	scroll.custom_minimum_size = Vector2(880, 366)
+	scroll.custom_minimum_size = Vector2(880, 328)
 	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	scroll.follow_focus = false
 	_fb_list = VBoxContainer.new()
@@ -2749,6 +2796,8 @@ func feedback_flash(msg: String, ok := true) -> void:
 func feedback_release_focus() -> void:
 	if _fb_desc and _fb_desc.has_focus():
 		_fb_desc.release_focus()
+	if _fb_srv_edit and _fb_srv_edit.has_focus():
+		_fb_srv_edit.release_focus()
 
 
 func _build_feedback_rec_badge() -> void:
@@ -2825,6 +2874,38 @@ func feedback_set_metadata(strip: String) -> void:
 		_fb_meta.text = strip
 
 
+## TICKETS tab server bar. info = FeedbackManager.server_status(): url, online (-1/0/1), server_count, pending,
+## syncing, error.
+func feedback_set_server_status(info: Dictionary) -> void:
+	if _fb_srv_state == null:
+		return
+	var url := str(info.get("url", ""))
+	if _fb_srv_edit and not _fb_srv_edit.has_focus() and _fb_srv_edit.text != url:
+		_fb_srv_edit.text = url
+	var pending := int(info.get("pending", 0))
+	var online := int(info.get("online", -1))
+	var txt := ""
+	var col := COL_DIM
+	if bool(info.get("syncing", false)):
+		txt = "● SYNCING · %d PENDING..." % pending
+		col = COL_AMBER
+	elif online == 1:
+		txt = "● CONNECTED · %d SERVER TICKET%s" % [int(info.get("server_count", 0)), "" if int(info.get("server_count", 0)) == 1 else "S"]
+		if pending > 0:
+			txt += " · %d PENDING" % pending
+		col = COL_GREEN
+	elif online == 0:
+		txt = "● OFFLINE · %d PENDING" % pending
+		col = COL_RED
+	else:
+		txt = "● CHECKING... · %d PENDING" % pending
+	_fb_srv_state.text = txt
+	_fb_srv_state.add_theme_color_override("font_color", col)
+	var err := str(info.get("error", ""))
+	_fb_srv_state.tooltip_text = "%s  (%s)%s" % [url, str(info.get("source", "")), ("
+" + err) if err != "" else ""]
+
+
 func feedback_set_status(msg: String, ok := true) -> void:
 	if _fb_status:
 		_fb_status.text = msg
@@ -2835,8 +2916,7 @@ func feedback_set_tickets(tickets: Array, db_path: String) -> void:
 	if _fb_list == null:
 		return
 	if _fb_db_lbl:
-		var where := db_path + ("  (+ DEV SERVER)" if OS.has_feature("web") else "")
-		_fb_db_lbl.text = "%d TICKET%s  ·  %s  ·  CLICK A STATUS PILL TO CYCLE OPEN -> IN PROGRESS -> RESOLVED" % [tickets.size(), "" if tickets.size() == 1 else "S", where]
+		_fb_db_lbl.text = "%d TICKET%s  ·  LOCAL %s + SHARED SERVER QUEUE  ·  CLICK A STATUS PILL TO CYCLE OPEN -> IN PROGRESS -> RESOLVED" % [tickets.size(), "" if tickets.size() == 1 else "S", db_path]
 	if _fb_tab_btns.has("TICKETS"):
 		(_fb_tab_btns["TICKETS"] as Button).text = ("TICKETS (%d)" % tickets.size()) if not tickets.is_empty() else "TICKETS"
 	for c in _fb_list.get_children():
@@ -2891,16 +2971,24 @@ func _fb_ticket_row(t: Dictionary) -> Control:
 		media_s = "CLIP %s" % mt.trim_prefix("clip_")
 	var when := str(t.get("created_at_utc", "")).replace("T", " ").trim_suffix("Z")
 	var up := str(t.get("server_upload", ""))
+	var server_only := bool(t.get("server_only", false))
 	var up_s := ""
-	if up == "sent":
+	var up_col := COL_TEXT
+	if server_only:
+		up_s = "  ·  SERVER" + ((" (%s)" % str(t.get("client_platform", ""))) if str(t.get("client_platform", "")) != "" else "")
+	elif up == "sent":
 		up_s = "  ·  SENT %s" % str(t.get("server_id", ""))
 	elif up == "pending":
-		up_s = "  ·  SENDING..."
-	elif up == "local_only":
-		up_s = "  ·  LOCAL ONLY (NOT SENT)"
-	var head_l := _label("%s  ·  %s  ·  %s UTC  ·  %s%s" % [tid, str(t.get("category", "OTHER")), when, media_s, up_s], 13, COL_TEXT, true)
-	if up == "local_only":
-		head_l.tooltip_text = str(t.get("server_error", ""))
+		up_s = "  ·  SENDING TO SERVER..."
+		up_col = COL_AMBER
+	else:
+		# "local_only" (offline / failed) and "local" (older desktop builds that never uploaded)
+		up_s = "  ·  NOT SENT - QUEUED FOR SYNC"
+		up_col = COL_AMBER
+	var head_l := _label("%s  ·  %s  ·  %s UTC  ·  %s%s" % [tid, str(t.get("category", "OTHER")), when, media_s, up_s], 13, up_col, true)
+	var srv_err := str(t.get("server_error", ""))
+	if up != "sent" and srv_err != "":
+		head_l.tooltip_text = srv_err
 		head_l.mouse_filter = Control.MOUSE_FILTER_PASS
 	info.add_child(head_l)
 	var desc := str(t.get("description", "")).replace("\n", " ")
@@ -2921,6 +3009,16 @@ func _fb_ticket_row(t: Dictionary) -> Control:
 		ob.mouse_filter = Control.MOUSE_FILTER_PASS
 		ob.pressed.connect(func(): emit_signal("feedback_action", "open_media", mp))
 		hb.add_child(ob)
+	elif server_only and str(t.get("media_file", "")) != "":
+		# Another playtester's media: open it from the server in the browser
+		var mf := str(t.get("media_file", ""))
+		var vb2 := Button.new()
+		vb2.text = "VIEW"
+		vb2.custom_minimum_size = Vector2(104, 30)
+		_style_button(vb2, false, 11)
+		vb2.mouse_filter = Control.MOUSE_FILTER_PASS
+		vb2.pressed.connect(func(): emit_signal("feedback_action", "open_server_media", mf))
+		hb.add_child(vb2)
 	row.add_child(hb)
 	return row
 

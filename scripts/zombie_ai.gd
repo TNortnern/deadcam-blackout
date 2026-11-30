@@ -344,6 +344,8 @@ var _is_tactical: bool = false
 # Staggered navigation & stuck-recovery state
 var _nav_ray_tick: int = 0
 var _cached_steer_dir: Vector3 = Vector3.FORWARD
+var _sidestep_time := 0.0
+var _sidestep_direction := Vector3.ZERO
 var _stuck_timer: float = 0.0
 var _stuck_anchor: Vector3 = Vector3.ZERO
 var _barricade_cd: float = 0.0
@@ -3563,6 +3565,75 @@ func get_bone_for_zone(zone: String) -> int:
 		_: return spine2_bone if spine2_bone >= 0 else hips_bone
 
 
+func _can_relocate_unseen() -> bool:
+	if global_position.y < -15.0:
+		return true
+	var cam := (target as PlayerBodycam).camera if target is PlayerBodycam else get_viewport().get_camera_3d()
+	if cam == null:
+		return false
+	# Test a conservative volume so a head, limb or large variant at the screen edge counts.
+	var radius := maxf(1.65, _model_scale_val * 1.65)
+	var centre := global_position + Vector3.UP * radius * 0.75
+	var outside := false
+	for plane in cam.get_frustum():
+		if plane.distance_to(centre) > radius:
+			outside = true
+			break
+	if not outside:
+		return false
+	if global_position.distance_squared_to(target.global_position) <= 18.0 * 18.0:
+		var space := get_world_3d().direct_space_state
+		for height: float in [0.25, 1.0, 1.85]:
+			var ray := PhysicsRayQueryParameters3D.create(cam.global_position, global_position + Vector3.UP * height * _model_scale_val, 1)
+			if space.intersect_ray(ray).is_empty():
+				return false
+	return true
+
+
+func _recover_locally(heading: Vector3) -> void:
+	_nav_path.clear()
+	_nav_timer = 0.0
+	_cached_steer_dir = Vector3.ZERO
+	var side := heading.cross(Vector3.UP).normalized() * _strafe_sign
+	_strafe_sign = -_strafe_sign
+	for direction: Vector3 in [side, -side, -heading]:
+		var endpoint := global_position + direction * 0.55
+		var support := PhysicsRayQueryParameters3D.create(endpoint + Vector3.UP * 0.35, endpoint - Vector3.UP * 0.55, 1)
+		if test_move(global_transform, direction * 0.55) or get_world_3d().direct_space_state.intersect_ray(support).is_empty():
+			continue
+		_sidestep_direction = direction
+		_sidestep_time = 0.35
+		break
+
+
+func _tower_fallback(gp: Vector3, tp: Vector3) -> Variant:
+	var foot := WorldBuilder.TOWER_FOOT
+	var lower := WorldBuilder.TOWER_LOWER_LANDING
+	var upper := WorldBuilder.TOWER_UPPER_LANDING
+	var entry := WorldBuilder.TOWER_ENTRY
+	var player_above := tp.y > 5.0 and absf(tp.x + 13.0) < 3.5 and absf(tp.z + 84.0) < 3.6
+	var on_tower := gp.y > 1.5 and gp.x > -20.0 and gp.x < -9.5 and gp.z > -87.4 and gp.z < -70.8
+	if player_above:
+		if gp.y > 6.85 and gp.z < -81.35:
+			return null
+		if gp.y < 1.5 and (absf(gp.x - foot.x) > 0.85 or gp.z < foot.z - 0.5 or gp.z > foot.z + 4.0):
+			return foot
+		if gp.x < -16.15 and gp.z < lower.z - 0.5:
+			return lower
+		if gp.y < 4.1 and gp.x < upper.x - 0.35:
+			return upper
+		return entry
+	if on_tower and tp.y < 2.0:
+		if gp.y > 6.8 and gp.z < entry.z - 0.25:
+			return entry
+		if gp.x > -16.2 and gp.z < upper.z - 0.5:
+			return upper
+		if gp.y > 3.4 and gp.x > lower.x + 0.35:
+			return lower
+		return foot
+	return null
+
+
 func _choose_nav_dir(to_target: Vector3) -> Vector3:
 	var tp := target.global_position
 	var gp := global_position
@@ -3582,18 +3653,13 @@ func _choose_nav_dir(to_target: Vector3) -> Vector3:
 
 	# Preferred: follow the baked navigation mesh. The hand-authored route graph below is the fallback.
 	var nav_wp: Variant = _nav_waypoint(tp)
+	if nav_wp == null and z_saw:
+		nav_wp = _tower_fallback(gp, tp)
 	if nav_wp != null:
 		way = nav_wp
 	# 0. Prioritize elevated balcony / Watchtower descent FIRST before cross-wing horizontal routing!
 	elif z_in and gp.y > 2.2 and (not p_in or tp.y < 1.8):
 		way = Vector3(-7.55, 0.0, -1.60) if (gp.z < -2.0 or gp.x > -4.8) else Vector3(-7.55, 0.0, 3.85)
-	elif z_saw and gp.y > 4.2 and (not p_saw or tp.y < 2.2):
-		if gp.z < -79.5 and gp.x > -15.6:
-			way = Vector3(-15.8, 7.0, -81.4)
-		else:
-			way = Vector3(-17.0, 3.65, -72.5)
-	elif z_saw and gp.y > 2.2 and gp.y <= 4.2 and (not p_saw or tp.y < 2.0):
-		way = Vector3(-18.2, 0.2, -82.2)
 	# 1. Cross-zone bidirectional route graph with 2-point doorway alignment (ZERO jamb snags!)
 	elif z_boiler and not p_boiler:
 		way = Vector3(11.6, 0.0, 3.25) if absf(gp.z - 3.25) > 1.1 else Vector3(9.4, 0.0, 3.25)
@@ -3643,15 +3709,6 @@ func _choose_nav_dir(to_target: Vector3) -> Vector3:
 		if (z_shed != p_shed) and (gp.z < -86.5 or tp.z < -86.5):
 			# Route around solid Sawmill Shed north wall via its West door (10.0, -82.0)!
 			way = Vector3(10.0, 0.0, -82.0)
-		elif gp.y < 3.0 and tp.y > 3.2 and tp.x < -7.5:
-			if gp.y < 1.4 and gp.z > -80.0 and gp.x > -16.5:
-				way = Vector3(-18.2, 0.0, -82.2)
-			elif gp.y < 3.2:
-				way = Vector3(-17.8, 3.65, -72.5)
-			else:
-				way = Vector3(-15.8, 7.0, -81.4)
-		elif gp.y >= 3.0 and tp.y > 4.8 and tp.x < -7.5 and gp.y < 6.2:
-			way = Vector3(-15.8, 7.0, -81.4)
 	elif z_in and gp.y < 1.8 and tp.y > 2.4:
 		way = Vector3(-7.55, 0.0, 3.85) if gp.z > 2.8 else Vector3(-7.55, 0.0, -1.60)
 
@@ -4385,12 +4442,18 @@ func _physics_process(delta: float) -> void:
 
 		if dist > 0.05:
 			var steer_dir := _choose_nav_dir(to_xz)
+			if _sidestep_time > 0.0:
+				_sidestep_time -= delta
+				steer_dir = _sidestep_direction
 			var steer_yaw := atan2(steer_dir.x, steer_dir.z)
 			var has_los := _refresh_los(delta)
 
 			var shock_mult := _shock_move_mult() if shock_timer > 0.0 else 1.0
 			var enrage_mult := 1.32 if _enrage_timer > 0.0 else 1.0
 			var effective_speed := (1.15 if is_crawler else move_speed * (0.34 if crippled_side != 0 else 1.0) * enrage_mult) * shock_mult
+
+			if _sidestep_time > 0.0:
+				effective_speed = minf(effective_speed, 1.5)
 
 			# Spitters hold the mid-range: back off when crowded, circle while they have a shot, otherwise close in
 			var kiting := false
@@ -4449,9 +4512,11 @@ func _physics_process(delta: float) -> void:
 					if _stuck_timer >= 6.0:
 						_stuck_timer = 0.0
 						var gm_s := _get_game_manager()
-						if gm_s and gm_s.has_method("relocate_stuck_zombie"):
+						if gm_s and gm_s.has_method("relocate_stuck_zombie") and _can_relocate_unseen():
 							gm_s.relocate_stuck_zombie(self)
-							_stuck_anchor = global_position
+						else:
+							_recover_locally(steer_dir)
+						_stuck_anchor = global_position
 
 			# --- Ranged / special openers (telegraphed, on their own cooldown) ---
 			var level := absf(dy_player) < 0.9

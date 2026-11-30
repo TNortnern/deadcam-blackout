@@ -41,6 +41,9 @@ var _active_attackers: Array[ZombieAI] = []
 var _recent_spawns: Array[int] = []
 var feedback: FeedbackManagerScript = null
 var _fb_open_on_finish: bool = true
+## Local id of the ticket just submitted from the form (its upload result gets the toast; batch syncs stay quiet)
+var _fb_last_submit: String = ""
+var _fb_submit_reported: bool = false
 var _wave_intro_done: Dictionary = {}
 ## Set while the web shader warmup aims the camera itself, so the title-screen idle sway does not override it
 var _warmup_view_lock: bool = false
@@ -249,6 +252,9 @@ func _open_overlay(which: String) -> void:
 		hud.feedback_panel.visible = (which == "feedback")
 	if which == "feedback":
 		_refresh_feedback_ui()
+		# Opening Report Feedback flushes anything still queued locally (offline earlier, older builds)
+		if feedback:
+			feedback.sync_pending_tickets()
 	if which == "settings":
 		_sync_hud_graphics_state()
 		_apply_options()
@@ -1789,6 +1795,15 @@ func _post_player_setup() -> void:
 		feedback.live_recording_finished.connect(_on_live_recording_finished)
 		feedback.upload_finished.connect(_on_feedback_upload_finished)
 		feedback.server_tickets_loaded.connect(_on_feedback_server_tickets_loaded)
+		feedback.sync_finished.connect(_on_feedback_sync_finished)
+		feedback.server_status_changed.connect(_on_feedback_server_status)
+		if not deterministic_mode and not bench_mode and DisplayServer.get_name() != "headless":
+			# Shortly after startup: send tickets that never reached the server (offline, or filed on an older
+			# desktop build that only saved locally). Automated / headless runs never touch the network.
+			get_tree().create_timer(4.0, true).timeout.connect(func() -> void:
+				if feedback:
+					feedback.sync_pending_tickets()
+					feedback.fetch_server_tickets())
 	_setup_world_audio()
 	ZombieAI.preload_kits()
 	_load_settings()
@@ -1816,6 +1831,7 @@ func _save_settings() -> void:
 	if deterministic_mode or bench_mode:
 		return
 	var cf := ConfigFile.new()
+	cf.load(SETTINGS_PATH)  # keep sections owned elsewhere (e.g. [feedback] server_url)
 	cf.set_value("game", "sens", opt_sens)
 	cf.set_value("game", "ads_sens", opt_ads_sens)
 	cf.set_value("game", "fov", opt_fov)
@@ -2633,9 +2649,9 @@ func _refresh_feedback_ui() -> void:
 		return
 	var md := feedback.collect_metadata(self, player)
 	hud.feedback_set_metadata(feedback.metadata_strip(md))
-	hud.feedback_set_tickets(feedback.list_tickets(), feedback.get_db_path())
-	if OS.has_feature("web"):
-		feedback.fetch_server_tickets()
+	hud.feedback_set_tickets(feedback.ticket_view(), feedback.get_db_path())
+	hud.feedback_set_server_status(feedback.server_status())
+	feedback.fetch_server_tickets()
 	var pm := feedback.pending_media
 	if pm.is_empty():
 		hud.feedback_set_media({}, "NO MEDIA ATTACHED", null)
@@ -2644,7 +2660,7 @@ func _refresh_feedback_ui() -> void:
 	if not feedback.replay_buffer_enabled():
 		if pm.is_empty():
 			var rec_kind := "BROWSER VIDEO" if feedback.web_native_recording_available() else "3 FPS CLIP"
-			hud.feedback_set_status("WEB: ATTACH A SCREENSHOT OR START A LIVE RECORDING (%s). REPORTS ARE SENT TO THE DEV SERVER." % rec_kind, true)
+			hud.feedback_set_status("WEB: ATTACH A SCREENSHOT OR START A LIVE RECORDING (%s). REPORTS ARE SENT TO THE FEEDBACK SERVER." % rec_kind, true)
 	elif feedback.buffered_seconds() < 1.0 and pm.is_empty():
 		hud.feedback_set_status("REPLAY BUFFER: %.0fs OF GAMEPLAY READY" % feedback.buffered_seconds(), true)
 
@@ -2704,9 +2720,8 @@ func _on_feedback_action(action: String, arg: Variant) -> void:
 			var ok := bool(t.get("saved", false))
 			var msg := "TICKET %s SAVED LOCALLY -> %s" % [str(t["id"]), feedback.get_db_path()]
 			if bool(t.get("uploading", false)):
-				msg = "TICKET %s SAVED - SENDING TO DEV SERVER..." % str(t["id"])
-			elif OS.has_feature("web"):
-				msg = "TICKET %s SAVED LOCALLY (DEV SERVER UNREACHABLE)" % str(t["id"])
+				_fb_last_submit = str(t["id"])
+				msg = "TICKET %s SAVED - SENDING TO SERVER..." % str(t["id"])
 			if not ok:
 				msg = "COULD NOT WRITE %s" % feedback.get_db_path()
 				# Keep the form and attachment so nothing the player typed is lost
@@ -2720,19 +2735,34 @@ func _on_feedback_action(action: String, arg: Variant) -> void:
 			hud.feedback_flash(msg, true)
 			hud.show_toast(msg, 4.5, true)
 			hud.play_ui("ui_buy")
-			hud.feedback_set_tickets(feedback.list_tickets(), feedback.get_db_path())
+			hud.feedback_set_tickets(feedback.ticket_view(), feedback.get_db_path())
+			hud.feedback_set_server_status(feedback.server_status())
 		"cycle_status":
 			var cid := str(arg.get("id", "")) if arg is Dictionary else str(arg)
 			var cst := str(arg.get("status", "")) if arg is Dictionary else ""
 			var ns := feedback.cycle_ticket_status(cid, cst)
 			if ns != "":
 				hud.feedback_set_status("%s -> %s" % [cid, ns.replace("_", " ").to_upper()], true)
-			hud.feedback_set_tickets(feedback.list_tickets(), feedback.get_db_path())
-			if OS.has_feature("web"):
-				feedback.fetch_server_tickets()
+			hud.feedback_set_tickets(feedback.ticket_view(), feedback.get_db_path())
 		"open_media":
 			if not feedback.open_media(str(arg)):
 				hud.feedback_set_status("MEDIA FILE NOT FOUND: %s" % str(arg), false)
+		"open_server_media":
+			if not feedback.open_server_media(str(arg)):
+				hud.feedback_set_status("COULD NOT OPEN %s" % str(arg), false)
+		"set_server_url", "sync_now":
+			var typed := FeedbackManagerScript.normalize_server_url(str(arg)) if arg != null else ""
+			if action == "set_server_url" or (typed != "" and typed != feedback.server_url()):
+				var u := feedback.set_server_url(str(arg) if arg != null else "")
+				hud.feedback_set_status("FEEDBACK SERVER -> %s" % u, true)
+			var n := feedback.sync_pending_tickets()
+			feedback.fetch_server_tickets()
+			hud.feedback_set_tickets(feedback.ticket_view(), feedback.get_db_path())
+			hud.feedback_set_server_status(feedback.server_status())
+			if n > 0:
+				hud.feedback_set_status("SYNCING %d LOCAL TICKET%s TO %s..." % [n, "" if n == 1 else "S", feedback.server_url()], true)
+			elif action == "sync_now":
+				hud.feedback_set_status("NOTHING QUEUED LOCALLY - REFRESHING THE SERVER QUEUE", true)
 		"refresh":
 			_refresh_feedback_ui()
 		"back":
@@ -2748,19 +2778,46 @@ func _stop_feedback_recording() -> void:
 		hud.show_toast("SAVING RECORDING...", 1.5)
 
 
-## Web: the dev server answered (or failed to) for a submitted ticket
+## The server answered (or failed to) for one uploaded ticket. The ticket just submitted from the form gets the
+## flash + toast; tickets sent by a background sync only refresh the list (sync_finished summarises them).
 func _on_feedback_upload_finished(ticket_id: String, ok: bool, message: String) -> void:
-	if hud == null:
+	if hud == null or feedback == null:
 		return
-	var msg := ("TICKET %s SAVED & SENT TO DEV SERVER (%s)" % [ticket_id, message]) if ok else ("TICKET %s SAVED LOCALLY - NOT SENT (%s)" % [ticket_id, message.to_upper().substr(0, 70)])
 	var fb_visible := hud.feedback_panel != null and hud.feedback_panel.visible
+	if fb_visible:
+		hud.feedback_set_tickets(feedback.ticket_view(), feedback.get_db_path())
+	if ticket_id != _fb_last_submit:
+		return
+	_fb_last_submit = ""
+	_fb_submit_reported = true
+	var msg := ("TICKET %s SENT TO SERVER (%s)" % [ticket_id, message]) if ok else 		("TICKET %s SAVED LOCALLY - SERVER UNREACHABLE (%s). QUEUED: AUTO-SYNCS LATER, OR TICKETS > SYNC NOW" % [ticket_id, message.to_upper().substr(0, 60)])
 	if fb_visible:
 		hud.feedback_set_status(msg, ok)
 		hud.feedback_flash(msg, ok)
-		hud.feedback_set_tickets(feedback.list_tickets(), feedback.get_db_path())
-		if ok and feedback:
-			feedback.fetch_server_tickets()
 	hud.show_toast(msg, 4.5, ok)
+
+
+## A sync batch finished. A batch that was only the ticket just submitted already reported itself above.
+func _on_feedback_sync_finished(sent: int, failed: int) -> void:
+	var just_reported := _fb_submit_reported
+	_fb_submit_reported = false
+	if hud == null or feedback == null or hud.feedback_panel == null or not hud.feedback_panel.visible:
+		return
+	hud.feedback_set_tickets(feedback.ticket_view(), feedback.get_db_path())
+	if sent + failed == 0 or (just_reported and sent + failed == 1):
+		return
+	if failed > 0:
+		var err := str(feedback.server_status().get("error", ""))
+		hud.feedback_set_status("SYNC: %d SENT, %d STILL QUEUED LOCALLY%s" % [sent, failed, (" (%s)" % err.to_upper().substr(0, 60)) if err != "" else ""], false)
+	else:
+		var msg := "SYNC COMPLETE - %d TICKET%s SENT TO SERVER" % [sent, "" if sent == 1 else "S"]
+		hud.feedback_set_status(msg, true)
+		hud.feedback_flash(msg, true)
+
+
+func _on_feedback_server_status(info: Dictionary) -> void:
+	if hud != null:
+		hud.feedback_set_server_status(info)
 
 
 func _on_feedback_server_tickets_loaded(tickets: Array) -> void:
