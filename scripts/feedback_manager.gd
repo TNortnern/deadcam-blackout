@@ -36,7 +36,7 @@ const CLIENT_ID_FILE := "client_id.txt"
 const SETTINGS_PATH := "user://deadcam_settings.cfg"
 const BUNDLED_SERVER_CFG := "res://feedback_server.cfg"
 ## Last-resort endpoint when feedback_server.cfg was not packed into an export
-const DEFAULT_SERVER_URL := "https://certainly-yea-zum-passive.trycloudflare.com"
+const DEFAULT_SERVER_URL := "https://objects-normally-guide-horn.trycloudflare.com"
 const HTTP_TIMEOUT_S := 45.0
 ## No TCP/TLS connection after this long = unreachable. Godot otherwise needs ~30 s to notice a refused connection
 ## on Windows (45 s for "localhost"), which would stall every queued ticket behind a dead local server.

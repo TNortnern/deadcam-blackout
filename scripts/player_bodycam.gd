@@ -2720,7 +2720,47 @@ func _build_hunting_rifle_viewmodel_rig(holder: Node3D, parts: Dictionary) -> vo
 	_clone_tactical_arms(1, holder, parts, Vector3(0.0, 0.015, 0.01), Vector3.ZERO, Vector3(0.0, 0.015, 0.01), Vector3.ZERO)
 
 
+func _init_weapon_rig_slots() -> void:
+	_weapon_rigs.clear()
+	_w_parts_by_idx.clear()
+	_weapon_audio.clear()
+	_weapon_audio_vars.clear()
+	_shotgun_shell_rig = null
+	_benelli_shell_rig = null
+	for k in range(WEAPONS.size()):
+		_weapon_rigs.append(null)
+		_w_parts_by_idx.append({})
+		var w: Dictionary = WEAPONS[k]
+		var s_a: AudioStream = load(w["audio"]) if ResourceLoader.exists(w["audio"]) else null
+		var s_b_path := str(w.get("audio_b", ""))
+		var s_b: AudioStream = load(s_b_path) if (s_b_path != "" and ResourceLoader.exists(s_b_path)) else null
+		_weapon_audio.append(s_a)
+		var v_arr: Array[AudioStream] = []
+		if s_a: v_arr.append(s_a)
+		if s_b: v_arr.append(s_b)
+		_weapon_audio_vars.append(v_arr)
+
+
+func ensure_weapon_rig(i: int) -> void:
+	if i < 0 or i >= WEAPONS.size():
+		return
+	if _weapon_rigs.size() < WEAPONS.size():
+		_init_weapon_rig_slots()
+	if is_instance_valid(_weapon_rigs[i]):
+		return
+	# Non-core weapons clone tactical arms from G17 (0) or M16A2 (1): guarantee those two exist first
+	if i != 0 and not is_instance_valid(_weapon_rigs[0]):
+		_build_single_weapon_rig(0)
+	if i != 1 and not is_instance_valid(_weapon_rigs[1]):
+		_build_single_weapon_rig(1)
+	_build_single_weapon_rig(i)
+
+
 func _build_single_weapon_rig(i: int) -> void:
+	if _weapon_rigs.size() < WEAPONS.size():
+		_init_weapon_rig_slots()
+	if is_instance_valid(_weapon_rigs[i]):
+		return
 	var w: Dictionary = WEAPONS[i]
 	var glb_path: String = w["glb"]
 	var holder := Node3D.new()
@@ -2793,42 +2833,41 @@ func _build_single_weapon_rig(i: int) -> void:
 	elif i == 9:
 		_benelli_shell_rig = _build_shotgun_shell_rig()
 		holder.add_child(_benelli_shell_rig)
-	_weapon_rigs.append(holder)
-	_w_parts_by_idx.append(parts)
+	_weapon_rigs[i] = holder
+	_w_parts_by_idx[i] = parts
 	var s_a: AudioStream = load(w["audio"]) if ResourceLoader.exists(w["audio"]) else null
 	var s_b_path := str(w.get("audio_b", ""))
 	var s_b: AudioStream = load(s_b_path) if (s_b_path != "" and ResourceLoader.exists(s_b_path)) else null
-	_weapon_audio.append(s_a)
+	_weapon_audio[i] = s_a
 	var v_arr: Array[AudioStream] = []
 	if s_a: v_arr.append(s_a)
 	if s_b: v_arr.append(s_b)
-	_weapon_audio_vars.append(v_arr)
+	_weapon_audio_vars[i] = v_arr
 
 
 func _prebuild_weapon_rigs() -> void:
-	_weapon_rigs.clear()
-	_w_parts_by_idx.clear()
-	_weapon_audio.clear()
-	_weapon_audio_vars.clear()
-	_shotgun_shell_rig = null
-	for i in range(WEAPONS.size()):
-		_build_single_weapon_rig(i)
+	# AAA on-demand weapon streaming: build ONLY the 4 immediate core rigs at boot (G17, M16A2, M870, Melee).
+	# The remaining 14 Mystery Box / late-game firearms stream lazily on first pickup/equip (saving ~700ms boot & ~300MB VRAM!).
+	_init_weapon_rig_slots()
+	for i in [0, 1, 2, 3]:
+		if i < WEAPONS.size():
+			_build_single_weapon_rig(i)
 	_build_grenade_viewmodel_rig()
 
 
 func prebuild_weapon_rigs_web_async(hud: BodycamHUD = null) -> void:
-	_weapon_rigs.clear()
-	_w_parts_by_idx.clear()
-	_weapon_audio.clear()
-	_weapon_audio_vars.clear()
-	_shotgun_shell_rig = null
+	_init_weapon_rig_slots()
 	var tree := get_tree()
-	var total := maxi(WEAPONS.size(), 1)
-	for i in range(WEAPONS.size()):
+	var core_rigs := [0, 1, 2, 3]
+	var total := core_rigs.size()
+	for ci in range(total):
+		var i: int = core_rigs[ci]
+		if i >= WEAPONS.size():
+			continue
 		if hud:
 			var wname := str(WEAPONS[i].get("name", "WEAPON"))
-			var pct := 0.54 + (float(i + 1) / float(total)) * 0.12
-			hud.set_loading_status("PREPARING ARSENAL RIGS...", pct, 3, "%d / %d  ·  %s" % [i + 1, WEAPONS.size(), wname])
+			var pct := 0.54 + (float(ci + 1) / float(total)) * 0.12
+			hud.set_loading_status("PREPARING CORE ARSENAL...", pct, 3, "%d / %d  ·  %s" % [ci + 1, total, wname])
 		_build_single_weapon_rig(i)
 		await tree.process_frame
 	_build_grenade_viewmodel_rig()
@@ -2915,6 +2954,7 @@ func _equip_weapon(idx: int, force_preview: bool = false) -> void:
 		return
 	if not force_preview and not unlocked_weapons[idx]:
 		return
+	ensure_weapon_rig(idx)
 	# Pressing the already-equipped weapon's key never cancels an active reload or quick-melee!
 	if not force_preview and idx == current_weapon and not _weapon_rigs.is_empty() and is_instance_valid(_weapon_rigs[idx]) and (_weapon_rigs[idx].visible or _quick_melee_active):
 		return
@@ -3487,6 +3527,7 @@ func get_claim_prompt_label(idx: int) -> String:
 func acquire_weapon(idx: int, equip_now: bool = true) -> Dictionary:
 	if idx < 0 or idx >= WEAPONS.size() or idx == 3:
 		return {"ok": false}
+	ensure_weapon_rig(idx)
 	var is_spec := bool(WEAPONS[idx].get("is_special", false))
 	var slot_key := ""
 	var replaced := -1

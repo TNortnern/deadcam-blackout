@@ -86,10 +86,13 @@ SKIP_DIRS = {".git", ".godot", "reference_frames", ".hill-climb", "checks", "too
 #   prop    remaining small props
 # Textures under assets/textures that are not part of a PBR set (FX sheets, decals, murals, light cookies) keep the
 # previous 1024 px cap whatever the tier.
+CORE_FP_PREFIXES = (
+    "weapon_pistol", "weapon_rifle", "weapon_shotgun", "weapon_melee_knife", "fp_",
+)
 TIERS = {
-    "high": {"fp": (1024, 1024, 1024), "zombie": (1024, 1024, 1024), "arch": (1024, 1024, 1024), "prop": (768, 768, 512)},
-    "balanced": {"fp": (1024, 1024, 512), "zombie": (768, 512, 512), "arch": (768, 512, 512), "prop": (512, 384, 256)},
-    "lean": {"fp": (768, 512, 256), "zombie": (512, 384, 256), "arch": (512, 384, 256), "prop": (384, 256, 256)},
+    "high": {"fp_core": (1024, 1024, 768), "fp": (1024, 768, 512), "zombie": (1024, 768, 512), "arch": (1024, 768, 512), "prop": (768, 512, 384)},
+    "balanced": {"fp_core": (1024, 768, 512), "fp": (768, 512, 384), "zombie": (768, 512, 384), "arch": (768, 512, 384), "prop": (512, 384, 256)},
+    "lean": {"fp_core": (768, 512, 256), "fp": (512, 384, 256), "zombie": (512, 384, 256), "arch": (512, 384, 256), "prop": (384, 256, 256)},
 }
 FX_TEXTURE_LIMIT = 1024
 PBR_SUFFIX = re.compile(r"_(albedo|normal|rough|roughness|ao|disp|orm|height|metal|metallic)\.(jpg|jpeg|png)$", re.I)
@@ -153,6 +156,8 @@ def mb(n):
 
 def texture_role(folder: str, name: str) -> str:
     low = name.lower()
+    if low.startswith(CORE_FP_PREFIXES):
+        return "fp_core"
     if low.startswith(("weapon_", "fp_")):
         return "fp"
     if low.startswith("zombie_"):
@@ -162,11 +167,61 @@ def texture_role(folder: str, name: str) -> str:
     return "prop"
 
 
-def texture_kind(import_txt: str, src: Path) -> str:
+def glb_image_kinds(proj: Path) -> dict:
+    """Parse each GLB's glTF JSON to classify extracted images as color / normal / data with 100% accuracy."""
+    kinds = {}
+    models_dir = proj / "assets" / "models"
+    if not models_dir.exists():
+        return kinds
+    for glb in models_dir.glob("*.glb"):
+        try:
+            data = glb.read_bytes()
+            if data[:4] != b"glTF":
+                continue
+            jlen = struct.unpack_from("<I", data, 12)[0]
+            j = json.loads(data[20:20 + jlen].decode("utf-8"))
+        except Exception:
+            continue
+        textures = j.get("textures", [])
+        images = j.get("images", [])
+        # Collect role per image index (color > normal > data if an image is ever shared)
+        img_role = {}
+        prio = {"data": 1, "normal": 2, "color": 3}
+        def mark(tex_info, role):
+            if not isinstance(tex_info, dict) or "index" not in tex_info:
+                return
+            ti = tex_info["index"]
+            if 0 <= ti < len(textures):
+                si = textures[ti].get("source")
+                if si is not None and 0 <= si < len(images):
+                    if prio[role] > prio.get(img_role.get(si, ""), 0):
+                        img_role[si] = role
+        for m in j.get("materials", []):
+            pbr = m.get("pbrMetallicRoughness", {})
+            mark(pbr.get("baseColorTexture"), "color")
+            mark(m.get("emissiveTexture"), "color")
+            mark(m.get("normalTexture"), "normal")
+            mark(pbr.get("metallicRoughnessTexture"), "data")
+            mark(m.get("occlusionTexture"), "data")
+        stem = glb.stem
+        for idx, role in img_role.items():
+            nm = images[idx].get("name", "")
+            # Match Godot's extracted naming patterns: "<stem>_<name>.jpg" or "<stem>_Image_<idx>.jpg"
+            cands = [f"{stem}_Image_{idx}"]
+            if nm:
+                cands.append(f"{stem}_{nm}")
+                cands.append(f"{stem}_{nm.split('.')[0]}")
+            for c in cands:
+                kinds[c.lower()] = role
+    return kinds
+
+
+def texture_kind(import_txt: str, src: Path, glb_kinds: dict) -> str:
     if "compress/normal_map=1" in import_txt or NORMAL_NAME.search(src.name):
         return "normal"
-    # Only maps named as data maps. Extracted GLB images ("weapon_x_Image_3") stay at the colour cap: a pixel test
-    # cannot tell a roughness map from a neutral gunmetal albedo (the G17's is exactly grey)
+    gk = glb_kinds.get(src.stem.lower())
+    if gk:
+        return gk
     if DATA_NAME.search(src.name):
         return "data"
     return "color"
@@ -175,6 +230,7 @@ def texture_kind(import_txt: str, src: Path) -> str:
 def apply_texture_budget(proj: Path, tier: dict):
     capped = 0
     stats = {}
+    glb_kinds = glb_image_kinds(proj)
     for folder in ("models", "textures"):
         for imp in sorted((proj / "assets" / folder).glob("*.import")):
             if not re.search(r"\.(jpg|jpeg|png)\.import$", imp.name, re.I):
@@ -187,7 +243,7 @@ def apply_texture_budget(proj: Path, tier: dict):
                 role, kind, limit = "fx", "color", FX_TEXTURE_LIMIT
             else:
                 role = texture_role(folder, src.name)
-                kind = texture_kind(txt, src)
+                kind = texture_kind(txt, src, glb_kinds)
                 limit = tier[role][("color", "normal", "data").index(kind)]
             # BC7 is not guaranteed in WebGL2; S3TC is, so the web copy drops the high-quality flag
             new = txt.replace("compress/high_quality=true", "compress/high_quality=false")
@@ -453,6 +509,12 @@ def main():
         removed.append(proj / res_path.replace("res://", ""))
     removed += unused_plain_textures(proj)
     removed += sorted((proj / "assets" / "baked").glob("gi_*.res"))  # VoxelGI: Forward+ only
+    # Drop raw zombie base GLBs when baked .scn exists (eliminates ~7MB duplicate rigged scenes in .pck!)
+    for zbase in ("zombie_tactical", "zombie_runner"):
+        if (proj / "assets" / "baked" / f"{zbase}.scn").exists():
+            zglb = proj / "assets" / "models" / f"{zbase}.glb"
+            if zglb.exists() and zglb not in removed:
+                removed.append(zglb)
     freed = 0
     for f in removed:
         for cand in (f, Path(str(f) + ".import")):

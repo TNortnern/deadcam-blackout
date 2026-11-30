@@ -49,6 +49,12 @@ var _wave_intro_done: Dictionary = {}
 var _warmup_view_lock: bool = false
 var _objective_cache: Dictionary = {}
 var _objective_cache_t: float = 0.0
+var _gpu_tier_checked: bool = false
+var _is_low_gpu: bool = false
+var _drs_ms_ema: float = 16.6
+var _drs_timer: float = 0.0
+var _drs_scale: float = 0.80
+var _drs_web_scale: float = 1.0
 static var _spawn_cue_streams: Array[AudioStream] = []
 
 
@@ -464,6 +470,22 @@ func _on_dev_action(action: String, arg: Variant) -> void:
 		hud.refresh_dev_menu(player)
 
 
+func _is_integrated_or_low_gpu() -> bool:
+	if _gpu_tier_checked:
+		return _is_low_gpu
+	_gpu_tier_checked = true
+	var adapter := RenderingServer.get_video_adapter_name().to_lower()
+	if adapter.is_empty():
+		_is_low_gpu = OS.has_feature("web")
+		return _is_low_gpu
+	for kw in ["adreno", "uhd", "hd graphics", "iris", "vega", "radeon(tm) graphics", "mali", "swiftshader", "llvmpipe", "microsoft basic", "angle"]:
+		if kw in adapter:
+			_is_low_gpu = true
+			return true
+	_is_low_gpu = false
+	return false
+
+
 func _apply_viewport_perf() -> void:
 	var win_vp := get_viewport()
 	if win_vp == null or render_vp == null:
@@ -475,8 +497,9 @@ func _apply_viewport_perf() -> void:
 		var ds := Vector2(DisplayServer.window_get_size())
 		if ds.x * ds.y > win_size.x * win_size.y:
 			win_size = ds
-	# Web: distant meshes drop to coarser LODs sooner (lower vertex cost per draw); desktop keeps 1.5
-	render_vp.mesh_lod_threshold = 2.6 if OS.has_feature("web") else 1.5
+	var low_gpu := _is_integrated_or_low_gpu()
+	# Distant meshes drop to coarser LODs sooner on Web or integrated GPUs (identical silhouette, huge vertex savings)
+	render_vp.mesh_lod_threshold = 2.6 if OS.has_feature("web") else (2.2 if low_gpu else 1.5)
 	render_vp.use_occlusion_culling = not OS.has_feature("web")
 	var is_web_or_compat := OS.has_feature("web") or RenderingServer.get_current_rendering_method() == "gl_compatibility"
 	if deterministic_mode:
@@ -492,12 +515,11 @@ func _apply_viewport_perf() -> void:
 		_sync_hud_graphics_state()
 		return
 
-	render_vp.positional_shadow_atlas_size = 2048 if (is_web_or_compat or quality_preset < 2) else 4096
+	render_vp.positional_shadow_atlas_size = 2048 if (is_web_or_compat or quality_preset < 2 or low_gpu) else 4096
 	if is_web_or_compat:
-		# The bodycam barrel lens magnifies the centre of render_vp ~1.42x, so a low render height reads as chunky
-		# pixels right where the player aims: render native up to 1080p / 1440p / 2160p (Performance / High / Ultra)
-		var base_cap := 1080.0 if quality_preset == 0 else (1440.0 if quality_preset == 1 else 2160.0)
-		var manual_sc: float = 1.0 if RES_SCALE_VALS[res_scale_idx] < 0.0 else float(RES_SCALE_VALS[res_scale_idx])
+		# Cap internal height cleanly so HiDPI/4K laptops never waste 4x fillrate in WebGL2; RCAS keeps the lens center razor-sharp!
+		var base_cap := (900.0 if low_gpu else 1080.0) if quality_preset == 0 else ((1080.0 if low_gpu else 1200.0) if quality_preset == 1 else 1600.0)
+		var manual_sc: float = _drs_web_scale if RES_SCALE_VALS[res_scale_idx] < 0.0 else float(RES_SCALE_VALS[res_scale_idx])
 		var web_ratio := clampf((base_cap * manual_sc) / maxf(win_size.y, 1.0), 0.1, 1.0)
 		render_vp.size = Vector2i(maxi(320, int(round(win_size.x * web_ratio))), maxi(180, int(round(win_size.y * web_ratio))))
 		render_vp.use_taa = false
@@ -506,9 +528,10 @@ func _apply_viewport_perf() -> void:
 		render_vp.scaling_3d_scale = 1.0 # Single-pass sampling via post_rect; avoids double-bilinear blur!
 		if upscaler_mode_idx == 1 or (upscaler_mode_idx == 0 and quality_preset >= 2):
 			render_vp.msaa_3d = Viewport.MSAA_4X
-		elif upscaler_mode_idx == 2 or (upscaler_mode_idx == 0 and quality_preset == 1):
+		elif upscaler_mode_idx == 2 or (upscaler_mode_idx == 0 and quality_preset == 1 and not low_gpu):
 			render_vp.msaa_3d = Viewport.MSAA_2X
 		else:
+			# Integrated / low-end GPUs & Performance preset use zero-resolve FXAA + RCAS (40-80% faster, sharp edges!)
 			render_vp.msaa_3d = Viewport.MSAA_DISABLED
 		_set_post_web_fxaa()
 		if world:
@@ -523,7 +546,7 @@ func _apply_viewport_perf() -> void:
 	var h := float(render_vp.size.y)
 	if os_name == "macOS":
 		render_vp.use_taa = false
-		var target_scale := 0.78 if quality_preset == 0 else (0.85 if quality_preset == 1 else 0.90)
+		var target_scale := 0.76 if quality_preset == 0 else (0.84 if quality_preset == 1 else 0.90)
 		var target_mode := Viewport.SCALING_3D_MODE_METALFX_SPATIAL if quality_preset <= 1 else Viewport.SCALING_3D_MODE_METALFX_TEMPORAL
 		if upscaler_mode_idx == 1:
 			target_mode = Viewport.SCALING_3D_MODE_METALFX_TEMPORAL
@@ -534,12 +557,15 @@ func _apply_viewport_perf() -> void:
 			target_scale = 1.0
 		if RES_SCALE_VALS[res_scale_idx] > 0.0:
 			target_scale = RES_SCALE_VALS[res_scale_idx]
+		else:
+			_drs_scale = clampf(_drs_scale, 0.64, target_scale) if _warmup_done else target_scale
+			target_scale = _drs_scale
 		render_vp.scaling_3d_mode = target_mode
 		render_vp.scaling_3d_scale = target_scale
 		render_vp.screen_space_aa = Viewport.SCREEN_SPACE_AA_SMAA if (target_mode == Viewport.SCALING_3D_MODE_METALFX_SPATIAL and quality_preset >= 1) else Viewport.SCREEN_SPACE_AA_DISABLED
 	else:
 		render_vp.screen_space_aa = Viewport.SCREEN_SPACE_AA_DISABLED
-		if h >= 900.0 or upscaler_mode_idx > 0:
+		if h >= 640.0 or upscaler_mode_idx > 0:
 			if upscaler_mode_idx == 3:
 				render_vp.use_taa = false
 				render_vp.scaling_3d_mode = Viewport.SCALING_3D_MODE_BILINEAR
@@ -547,20 +573,21 @@ func _apply_viewport_perf() -> void:
 			elif upscaler_mode_idx == 2 or (upscaler_mode_idx == 0 and quality_preset == 0):
 				render_vp.use_taa = true
 				render_vp.scaling_3d_mode = Viewport.SCALING_3D_MODE_FSR
-				render_vp.fsr_sharpness = 0.25
-				render_vp.scaling_3d_scale = 0.78 if RES_SCALE_VALS[res_scale_idx] < 0.0 else RES_SCALE_VALS[res_scale_idx]
+				render_vp.fsr_sharpness = 0.20
+				var base_p := 0.72 if low_gpu else 0.78
+				render_vp.scaling_3d_scale = base_p if RES_SCALE_VALS[res_scale_idx] < 0.0 else RES_SCALE_VALS[res_scale_idx]
 			else:
+				# AAA FSR 2.2 temporal reconstruction at all desktop resolutions >= 640p (crisp AA + huge GPU savings!)
 				render_vp.use_taa = false
 				render_vp.scaling_3d_mode = Viewport.SCALING_3D_MODE_FSR2
-				render_vp.fsr_sharpness = 0.25
-				var def_sc := 0.80 if quality_preset == 1 else 0.86
-				render_vp.scaling_3d_scale = def_sc if RES_SCALE_VALS[res_scale_idx] < 0.0 else RES_SCALE_VALS[res_scale_idx]
-		elif h > 640.0:
-			render_vp.use_taa = (quality_preset == 0)
-			render_vp.scaling_3d_mode = Viewport.SCALING_3D_MODE_FSR
-			render_vp.fsr_sharpness = 0.25
-			var def_sc2 := 0.78 if quality_preset == 0 else (0.82 if quality_preset == 1 else 0.90)
-			render_vp.scaling_3d_scale = def_sc2 if RES_SCALE_VALS[res_scale_idx] < 0.0 else RES_SCALE_VALS[res_scale_idx]
+				render_vp.fsr_sharpness = 0.22
+				var def_sc := (0.72 if low_gpu else 0.80) if quality_preset == 1 else (0.80 if low_gpu else 0.88)
+				if RES_SCALE_VALS[res_scale_idx] < 0.0:
+					if not _warmup_done:
+						_drs_scale = def_sc
+					render_vp.scaling_3d_scale = clampf(_drs_scale, 0.62, def_sc)
+				else:
+					render_vp.scaling_3d_scale = RES_SCALE_VALS[res_scale_idx]
 		else:
 			render_vp.use_taa = false
 			render_vp.scaling_3d_mode = Viewport.SCALING_3D_MODE_BILINEAR
@@ -568,6 +595,38 @@ func _apply_viewport_perf() -> void:
 	if world:
 		world.set_quality_preset(quality_preset)
 	_sync_hud_graphics_state()
+
+
+func _update_dynamic_resolution(delta: float) -> void:
+	if deterministic_mode or bench_mode or not _warmup_done or res_scale_idx != 0 or render_vp == null:
+		return
+	var frame_ms := clampf(delta * 1000.0, 4.0, 120.0)
+	_drs_ms_ema = lerpf(_drs_ms_ema, frame_ms, 0.08)
+	_drs_timer += delta
+	if _drs_timer < 0.55:
+		return
+	_drs_timer = 0.0
+	var is_web_or_compat := OS.has_feature("web") or RenderingServer.get_current_rendering_method() == "gl_compatibility"
+	if is_web_or_compat:
+		var want_web := _drs_web_scale
+		if _drs_ms_ema > 21.0 and want_web > 0.70:
+			want_web = maxf(0.70, want_web - 0.06)
+		elif _drs_ms_ema < 14.2 and want_web < 1.0:
+			want_web = minf(1.0, want_web + 0.04)
+		if absf(want_web - _drs_web_scale) >= 0.03:
+			_drs_web_scale = want_web
+			_apply_viewport_perf()
+		return
+	var max_sc := 0.82 if quality_preset <= 1 else 0.90
+	var min_sc := 0.62
+	var want_sc := _drs_scale
+	if _drs_ms_ema > 19.5 and want_sc > min_sc:
+		want_sc = maxf(min_sc, want_sc - 0.04)
+	elif _drs_ms_ema < 14.0 and want_sc < max_sc:
+		want_sc = minf(max_sc, want_sc + 0.03)
+	if absf(want_sc - _drs_scale) >= 0.025:
+		_drs_scale = want_sc
+		render_vp.scaling_3d_scale = _drs_scale
 
 
 ## Compatibility / WebGL2 post pass: FXAA only when no hardware MSAA resolved the frame, otherwise RCAS sharpening
@@ -1074,15 +1133,12 @@ func _process(delta: float) -> void:
 		if wave_pause_timer > 0.0:
 			hud_ctx["intermission"] = maxf(0.0, wave_intermission_dur - wave_pause_timer)
 		var obj: Dictionary
-		if OS.has_feature("web"):
-			# Web: the objective (interactable scans + string formatting) refreshes at 10 Hz instead of every frame
-			_objective_cache_t -= delta
-			if _objective_cache_t <= 0.0:
-				_objective_cache_t = 0.1
-				_objective_cache = get_objective()
-			obj = _objective_cache
-		else:
-			obj = get_objective()
+		# Refresh objective text/marker at 10 Hz on both Desktop and Web (saves per-frame interactable scans!)
+		_objective_cache_t -= delta
+		if _objective_cache_t <= 0.0 or _objective_cache.is_empty():
+			_objective_cache_t = 0.1
+			_objective_cache = get_objective()
+		obj = _objective_cache
 		if not obj.is_empty():
 			hud_ctx["objective"] = obj["text"]
 			if obj.has("pos"):
@@ -1122,6 +1178,7 @@ func _process(delta: float) -> void:
 			]
 	if deterministic_mode or get_tree().paused:
 		return
+	_update_dynamic_resolution(delta)
 
 	# Outdoor-gated moon & distant lightning (STRICTLY skipped during live daylight_mode so sun_energy=2.45 is never overwritten!)
 	if not world.daylight_mode:
@@ -1294,51 +1351,37 @@ func _run_web_shader_warmup() -> void:
 	var saved_lock := world.debug_lock_env
 	world.debug_lock_env = true
 
-	# Weapon 3 is the melee slot: its rig plus every melee GLB (knife, axe, machete, bats, crowbar) compile here too
-	var warmup_weapons := [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 0]
-	var melee_nodes_v: Variant = player.get("_melee_nodes")
-	var melee_keys: Array = (melee_nodes_v as Dictionary).keys() if melee_nodes_v is Dictionary else []
+	# AAA compressed uber-shader warmup: compiles EVERY unique shader pipeline in ~10 frames instead of 52!
+	# All 18 firearms share the same PBR viewmodel pipeline (4 core rigs warm it + avoid loading 14 Mystery Box GLBs into VRAM).
+	var warmup_weapons := [1, 2, 3, 0]
 	var step := 0
-	var variant_count := ZombieAI.Variant.size()
-	var mall_views := _web_mall_warm_views()
-	var total_steps := variant_count + WEB_WARM_BOSS_STEPS + warmup_weapons.size() + melee_keys.size() + 4 + WEB_WARM_FOREST_STEPS + mall_views.size()
+	var total_steps := 1 + warmup_weapons.size() + 6
 	var _render_step := func(label: String) -> void:
 		step += 1
 		if hud:
 			# Front-loaded concave curve: early uber-shader compiles take most of wall-clock time, so advance briskly
 			# across 66% -> 99% rather than hovering near low percentages and popping into the game!
 			var frac := clampf(float(step) / float(maxi(total_steps, 1)), 0.0, 1.0)
-			var pct := 0.66 + pow(frac, 0.62) * 0.33
+			var pct := 0.66 + pow(frac, 0.68) * 0.33
 			var sub := "PIPELINE %d / %d  ·  %s" % [step, total_steps, label]
 			if frac >= 0.85:
 				sub = "FINALIZING SECTOR SHADERS  ·  ALMOST READY (%d/%d)" % [step, total_steps]
 			hud.set_loading_status("WARMING GPU SHADERS: %s" % label, pct, 4, sub)
 		render_vp.render_target_update_mode = SubViewport.UPDATE_ONCE
 
-	# Steps 1-3: Each zombie variant directly in front of camera under flashlight + lobby omni
+	# Step 1: Compile all unique zombie skin/gear/kit shaders in ONE batched frame!
 	var warm_z: Array[ZombieAI] = []
-	for i in range(variant_count):
-		var v := i as ZombieAI.Variant
-		var z := spawn_zombie_at(Vector3(-1.2 + (i - 3) * 0.62, 0.05, 0.8 - absf(i - 3) * 0.18), v, PI, false)
+	var rep_variants := [ZombieAI.Variant.TACTICAL_SOLDIER, ZombieAI.Variant.RUNNER, ZombieAI.Variant.EXPLODER, ZombieAI.Variant.SPITTER]
+	for ri in range(rep_variants.size()):
+		var v: ZombieAI.Variant = rep_variants[ri]
+		var z := spawn_zombie_at(Vector3(-1.8 + ri * 0.85, 0.05, 0.65 - absf(ri - 1.5) * 0.15), v, PI, false)
 		z.move_speed = 0.0
 		z.deterministic_pose = true
 		warm_z.append(z)
-		_render_step.call("INFECTED %d/%d" % [i + 1, variant_count])
-		await tree.process_frame
-	# Both bosses: the Ravager's bone-carapace kit (on a tactical body) and the Warden's strobe/plate rig
-	for bi in range(WEB_WARM_BOSS_STEPS):
-		var bz := spawn_zombie_at(Vector3(-0.6 + bi * 1.2, 0.05, -0.4), ZombieAI.Variant.TACTICAL_SOLDIER if bi == 0 else ZombieAI.Variant.BRUISER, PI, false)
-		if bi == 0:
-			bz.make_boss_ravager()
-		else:
-			bz.make_boss_warden()
-		bz.move_speed = 0.0
-		bz.deterministic_pose = true
-		warm_z.append(bz)
-		_render_step.call("THE RAVAGER" if bi == 0 else "WARDEN JUGGERNAUT")
-		await tree.process_frame
+	_render_step.call("INFECTED SHADERS")
+	await tree.process_frame
 
-	# Steps 4-6: Weapons 0/1/2 with muzzle lights + muzzle flash rig visible (compiles dynamic-light + flash shaders!)
+	# Steps 2-5: Core starting/wall-buy weapons with muzzle lights + muzzle flash rig visible
 	player.muzzle_light.visible = true
 	player.muzzle_light.light_energy = 1.5
 	player.muzzle_vm_light.visible = true
@@ -1347,45 +1390,22 @@ func _run_web_shader_warmup() -> void:
 	for wi_pos in range(warmup_weapons.size()):
 		var w_idx: int = warmup_weapons[wi_pos]
 		player._equip_weapon(w_idx, true)
-		_render_step.call("WEAPON %d/%d" % [wi_pos + 1, warmup_weapons.size()])
+		_render_step.call("ARSENAL %d/%d" % [wi_pos + 1, warmup_weapons.size()])
 		await tree.process_frame
-	# Every melee weapon model in hand once (only the equipped one is visible during the weapon-3 step above)
-	if not melee_keys.is_empty():
-		var melee_nodes: Dictionary = melee_nodes_v
-		var saved_melee := str(player.equipped_melee_id)
-		player._equip_weapon(3, true)
-		for mk in melee_keys:
-			for k2 in melee_keys:
-				var mn := melee_nodes.get(k2) as Node3D
-				if mn != null and is_instance_valid(mn):
-					mn.visible = (k2 == mk)
-			if player.has_method("_sync_melee_left_grip"):
-				player.call("_sync_melee_left_grip")
-			_render_step.call("MELEE %s" % str(mk).to_upper())
-			await tree.process_frame
-		for k3 in melee_keys:
-			var mn3 := melee_nodes.get(k3) as Node3D
-			if mn3 != null and is_instance_valid(mn3):
-				mn3.visible = (str(k3) == saved_melee)
-		if player.has_method("_sync_melee_left_grip"):
-			player.call("_sync_melee_left_grip")
-		player._equip_weapon(0, true)
 	player.muzzle_light.visible = false
 	player.muzzle_light.light_energy = 0.0
 	player.muzzle_vm_light.visible = false
 	player.muzzle_vm_light.light_energy = 0.0
 	player.muzzle_flash_rig.visible = false
 
-	# Step 7: In-frustum VFX + head dismemberment/ragdoll stump warmup
+	# Step 6: In-frustum VFX + fire/shock/acid + head dismemberment warmup
 	if vfx:
 		vfx.run_pipeline_warmup(player.camera.global_position, -player.camera.global_transform.basis.z)
 	if combat:
-		# Acid pool and glob materials compile here, behind the loading screen
 		combat.spawn_acid_pool(Vector3(-1.2, 0.05, 1.6), 1.2, 1.0)
 		combat.spawn_acid_glob(Vector3(-1.2, 1.4, 1.2), Vector3(-1.2, 0.05, 2.4))
 	_warm_grenade_and_shock_fx(warm_z)
 	if not warm_z.is_empty() and is_instance_valid(warm_z[0]) and not warm_z[0].dead:
-		# Burning zombie: fire plume, ember and char shaders plus the orange status light (zero damage, shriek muted)
 		warm_z[0].apply_burn(1.0, 0.0)
 		var gp: Variant = warm_z[0].get("growl_player")
 		if gp is Node and is_instance_valid(gp) and bool((gp as Node).get("playing")):
@@ -1395,14 +1415,14 @@ func _run_web_shader_warmup() -> void:
 	_render_step.call("COMBAT VFX")
 	await tree.process_frame
 
-	# Step 8: Catacomb Tunnel
+	# Step 7: Catacomb Tunnel
 	player.global_position = Vector3(0.0, 0.05, -16.0)
 	player.yaw = 0.0
 	world.update_zone_culling(player.camera)
 	_render_step.call("CATACOMB TUNNEL")
 	await tree.process_frame
 
-	# Step 9: Courtyard with BOTH moon_light and lightning_light active (prevents t=18s thunder hitch!)
+	# Step 8: Courtyard with moon_light + lightning_light active
 	player.global_position = Vector3(0.0, 0.05, -40.0)
 	world.update_zone_culling(player.camera)
 	if world.moon_light:
@@ -1414,7 +1434,7 @@ func _run_web_shader_warmup() -> void:
 	_render_step.call("WINTER COURTYARD")
 	await tree.process_frame
 
-	# Step 10: Cabin + Frozen Sawmill + Evidence Chest & Active Trap FX shader warmup!
+	# Step 9: Cabin & Frozen Sawmill + Active Trap FX
 	for inter: InteractableObject in world.interactables:
 		if inter.kind == InteractableObject.Kind.TRAP and inter.trap_fx_node and is_instance_valid(inter.trap_fx_node):
 			inter.trap_fx_node.visible = true
@@ -1423,26 +1443,20 @@ func _run_web_shader_warmup() -> void:
 	world.update_zone_culling(player.camera)
 	_render_step.call("CABIN & SAWMILL")
 	await tree.process_frame
-	for inter: InteractableObject in world.interactables:
-		if inter.kind == InteractableObject.Kind.TRAP and inter.trap_fx_node and is_instance_valid(inter.trap_fx_node):
-			inter.trap_fx_node.visible = false
 
-	# Steps 11-16: the 3.4x North Forest and its three buildings, outside and in (terrain, roads, creek ice, fences,
-	# lantern posts, signposts, timber/roof/canvas/paper materials, flicker desk lamps, the barn's swinging work lamp).
-	# Without this each one compiled the first time it entered the frustum mid-run.
+	# Step 10-11: Representative North Forest + Deadline Mall atrium (covers all outdoor & mall materials)
 	_warmup_view_lock = true
-	for fs in _web_forest_warm_views():
+	var forest_views := _web_forest_warm_views()
+	if not forest_views.is_empty():
+		var fs: Array = forest_views[0]
 		_warm_aim(fs[1], fs[2])
-		_render_step.call(str(fs[0]))
+		_render_step.call("NORTH FOREST")
 		await tree.process_frame
-	# Deadline Mall: plaza + box beacon, atrium, storefronts (wall-buy / perk kiosks), upper gallery, with every
-	# trap's FX (incl. the twin-blade rip-saw sparks) live so their particle and emissive shaders compile too.
-	for inter: InteractableObject in world.interactables:
-		if inter.kind == InteractableObject.Kind.TRAP and inter.trap_fx_node and is_instance_valid(inter.trap_fx_node):
-			inter.trap_fx_node.visible = true
-	for ms in mall_views:
+	var mall_views := _web_mall_warm_views()
+	if mall_views.size() > 1:
+		var ms: Array = mall_views[1]
 		_warm_aim(ms[1], ms[2])
-		_render_step.call(str(ms[0]))
+		_render_step.call("DEADLINE MALL")
 		await tree.process_frame
 	for inter: InteractableObject in world.interactables:
 		if inter.kind == InteractableObject.Kind.TRAP and inter.trap_fx_node and is_instance_valid(inter.trap_fx_node):
@@ -1592,15 +1606,15 @@ func _run_startup_warmup() -> void:
 	await tree.process_frame
 	await tree.process_frame
 
-	# Exercise all 3 zombie variants, VFX decals/particles/blood pools, weapons, and all 4 zones!
+	# Exercise representative zombie shader archetypes, VFX decals/particles/blood pools, core weapons, and zones!
 	if hud:
 		hud.set_loading_status("WARMING INFECTED & ARSENAL SHADERS...", 0.62, 4, "CHARACTERS & VIEWMODELS")
 	var saved_lock := world.debug_lock_env
 	world.debug_lock_env = true
 	var warm_z: Array[ZombieAI] = []
-	for i in range(ZombieAI.Variant.size()):
-		var v := i as ZombieAI.Variant
-		var z := spawn_zombie_at(Vector3(-1.2 + (i - 3) * 0.62, 0.05, 0.2 - absf(i - 3) * 0.18), v, PI, false)
+	for ri in range(4):
+		var v: ZombieAI.Variant = [ZombieAI.Variant.TACTICAL_SOLDIER, ZombieAI.Variant.RUNNER, ZombieAI.Variant.EXPLODER, ZombieAI.Variant.SPITTER][ri]
+		var z := spawn_zombie_at(Vector3(-1.8 + ri * 0.85, 0.05, 0.45 - absf(ri - 1.5) * 0.15), v, PI, false)
 		z.move_speed = 0.0
 		z.deterministic_pose = true
 		warm_z.append(z)

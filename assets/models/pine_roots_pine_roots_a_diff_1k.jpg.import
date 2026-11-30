@@ -2,15 +2,12 @@
 
 importer="texture"
 type="CompressedTexture2D"
-uid="uid://cc0kgjh2aipsl"
+uid="uid://b3q4eupdqstyv"
 path.s3tc="res://.godot/imported/pine_roots_pine_roots_a_diff_1k.jpg-fb1beef5f42eac7202cf9d67b1bce4c4.s3tc.ctex"
 path.etc2="res://.godot/imported/pine_roots_pine_roots_a_diff_1k.jpg-fb1beef5f42eac7202cf9d67b1bce4c4.etc2.ctex"
 metadata={
 "imported_formats": ["s3tc_bptc", "etc2_astc"],
 "vram_texture": true
-}
-generator_parameters={
-"md5": "12ff2c1d278f5b2fde472102f1c0cf2b"
 }
 
 [deps]

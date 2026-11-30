@@ -34,8 +34,15 @@ var outdoor_fill_lights: Array[Light3D] = []
 var bg_horde_group: Node3D
 var _fog_noise_3d: NoiseTexture3D
 var _last_indoor: int = -1
+var _last_boiler: int = -1
 var _last_tunnel: int = -1
 var _last_outdoor: int = -1
+var _last_courtyard: int = -1
+var _last_cabin: int = -1
+var _last_sawmill: int = -1
+var _last_morgue: int = -1
+var _last_forest: int = -1
+var _last_mall: int = -1
 var _last_ssao_t: float = -1.0
 var _last_out_fill_w: float = -1.0
 var debug_lock_env: bool = false
@@ -64,6 +71,7 @@ var _surge_base: Dictionary = {}
 
 const TUNNEL_DOOR := AABB(Vector3(-2.45, -0.30, -8.60), Vector3(4.90, 4.05, 0.95))
 const TUNNEL_EXIT := AABB(Vector3(-2.60, -0.40, -28.75), Vector3(5.20, 4.35, 1.05))
+const BOILER_DOOR := AABB(Vector3(9.80, -0.20, 1.80), Vector3(0.75, 3.70, 2.95))
 
 # Structural/furniture/rubble props never cast expensive dynamic shadows, but NEVER pop-disappear!
 const NO_SHADOW_GLBS := {
@@ -141,6 +149,7 @@ func build_world() -> void:
 	_build_polish_dressing()
 	_build_world_life()
 	_build_deadline_mall()
+	_batch_static_world()
 	_build_snow_particles()
 	_build_voxel_gi()
 	_optimize_lights_recursive(self)
@@ -190,6 +199,7 @@ func build_world_web_async(hud: BodycamHUD = null) -> void:
 	_build_world_life()
 	await tree.process_frame
 	_build_deadline_mall()
+	_batch_static_world()
 	_build_snow_particles()
 	_build_voxel_gi()
 	_optimize_lights_recursive(self)
@@ -205,15 +215,20 @@ func _optimize_lights_recursive(n: Node) -> void:
 		var l := n as Light3D
 		var r := (l as OmniLight3D).omni_range if l is OmniLight3D else (l as SpotLight3D).spot_range
 		l.distance_fade_enabled = true
-		if r >= 7.0:
-			# Hero room/courtyard lights stay lit across full courtyard<->lobby sightlines; shadows still cull early!
+		if l is OmniLight3D and l.light_energy <= 1.4 and r <= 6.5 and not l.has_meta("keep_vol_fog"):
+			# Small accent/decal/sign bulbs fade out cleanly past 2.6x their physical range (invisible beyond that, saves per-pixel light loops!)
+			l.distance_fade_shadow = 10.0
+			l.distance_fade_begin = clampf(r * 2.6, 11.0, 18.0)
+			l.distance_fade_length = 6.0
+		elif r >= 7.0:
+			# Hero room/courtyard lights stay lit across full sightlines while culling far rooms behind walls
 			l.distance_fade_shadow = 16.0
-			l.distance_fade_begin = 64.0
-			l.distance_fade_length = 16.0
+			l.distance_fade_begin = 34.0 if _is_compat_renderer() else 42.0
+			l.distance_fade_length = 12.0
 		else:
 			l.distance_fade_shadow = 12.0
-			l.distance_fade_begin = 30.0
-			l.distance_fade_length = 12.0
+			l.distance_fade_begin = 20.0 if _is_compat_renderer() else 24.0
+			l.distance_fade_length = 8.0
 		if l is OmniLight3D and l.shadow_enabled:
 			# Animated zombies in omni range invalidate dual-paraboloid omni caches (+425 shadow draws/frame); keep SpotLights + flashlight shadowing!
 			l.shadow_enabled = false
@@ -309,8 +324,15 @@ void fragment() {
 func set_quality_preset(p: int) -> void:
 	quality_preset = p
 	_last_indoor = -1
+	_last_boiler = -1
 	_last_tunnel = -1
 	_last_outdoor = -1
+	_last_courtyard = -1
+	_last_cabin = -1
+	_last_sawmill = -1
+	_last_morgue = -1
+	_last_forest = -1
+	_last_mall = -1
 	_last_side_trees = -1
 	apply_graphics_toggles()
 
@@ -346,8 +368,8 @@ func _is_portal_possibly_visible(cam: Camera3D, cam_pos: Vector3, portal: AABB) 
 		var sz := Vector2(vp.get_visible_rect().size)
 		if sz.y > 0.0:
 			aspect = maxf(sz.x / sz.y, 1.33)
-	var ty := tan(deg_to_rad(clampf(cam.fov, 40.0, 120.0) * 0.5)) * 1.18
-	var tx := ty * aspect * 1.15
+	var ty := tan(deg_to_rad(clampf(cam.fov, 40.0, 120.0) * 0.5)) * 1.07
+	var tx := ty * aspect * 1.07
 	var any_in_front := false
 	var any_behind := false
 	var all_left := true
@@ -450,7 +472,20 @@ func update_zone_culling(cam_or_pos) -> void:
 	var in_mall := z < -196.0 and absf(cam_pos.x) < 28.0
 	if not debug_lock_env and world_env and world_env.environment:
 		_update_plaza_ambient(cam_pos)
-	var show_side_trees := show_outdoor
+	# Sub-zone portal & sightline culling: never submit far outdoor sectors (NorthForest, Sawmill, Morgue, Cabin, Mall)
+	# or side wings (EastBoilerWing) when physically occluded behind solid walls or the 20m Catacomb Tunnel!
+	var show_boiler := 0
+	if show_indoor == 1:
+		if cam_pos.x > 8.2:
+			show_boiler = 1
+		elif z > -10.5 and (cam == null or _is_portal_possibly_visible(cam, cam_pos, BOILER_DOOR)):
+			show_boiler = 1
+	var show_courtyard := 1 if (show_outdoor == 1 and not (in_mall and z < -208.0)) else 0
+	var show_cabin := 1 if (show_outdoor == 1 and z < -18.0 and z > -148.0) else 0
+	var show_sawmill := 1 if (show_outdoor == 1 and z < -26.0 and z > -168.0) else 0
+	var show_morgue := 1 if (show_outdoor == 1 and z < -24.0 and z > -130.0 and cam_pos.x < 24.0) else 0
+	var show_forest := 1 if (show_outdoor == 1 and z < -34.0) else 0
+	var show_side_trees := 1 if (show_outdoor == 1 and z < -22.0 and not (in_mall and z < -208.0)) else 0
 	if world_env and world_env.environment and not debug_lock_env and not is_compat:
 		var env := world_env.environment
 		# Keep photoreal SSAO contact shadows active across the ENTIRE playable world (Lobby, Courtyard, Forest & Deadline Mall!)
@@ -483,7 +518,7 @@ func update_zone_culling(cam_or_pos) -> void:
 				elif gi_key == "tunnel":
 					gi.visible = base_gi_on and (quality_preset >= 2) and (show_tunnel == 1)
 				elif gi_key == "cabin":
-					gi.visible = base_gi_on and (quality_preset >= 2) and (show_outdoor == 1)
+					gi.visible = base_gi_on and (quality_preset >= 2) and (show_cabin == 1)
 	var out_fill_w := smoothstep(-16.0, -24.0, z)
 	if absf(out_fill_w - _last_out_fill_w) > 0.01:
 		_last_out_fill_w = out_fill_w
@@ -494,22 +529,32 @@ func update_zone_culling(cam_or_pos) -> void:
 		_last_indoor = show_indoor
 		var b_in := show_indoor == 1
 		if lobby_group: lobby_group.visible = b_in
-		if boiler_group: boiler_group.visible = b_in
 		if staircase_group: staircase_group.visible = b_in
 		if alcove_group: alcove_group.visible = b_in
+	if show_boiler != _last_boiler:
+		_last_boiler = show_boiler
+		if boiler_group: boiler_group.visible = (show_boiler == 1)
 	if show_tunnel != _last_tunnel:
 		_last_tunnel = show_tunnel
 		if tunnel_group: tunnel_group.visible = (show_tunnel == 1)
+	if show_courtyard != _last_courtyard:
+		_last_courtyard = show_courtyard
+		if courtyard_group: courtyard_group.visible = (show_courtyard == 1)
+	if show_morgue != _last_morgue:
+		_last_morgue = show_morgue
+		if morgue_group: morgue_group.visible = (show_morgue == 1)
+	if show_cabin != _last_cabin:
+		_last_cabin = show_cabin
+		if cabin_group: cabin_group.visible = (show_cabin == 1)
+	if show_sawmill != _last_sawmill:
+		_last_sawmill = show_sawmill
+		if sawmill_group: sawmill_group.visible = (show_sawmill == 1)
 	if show_outdoor != _last_outdoor:
 		_last_outdoor = show_outdoor
 		var b_out := show_outdoor == 1
-		if courtyard_group: courtyard_group.visible = b_out
-		if morgue_group: morgue_group.visible = b_out
-		if cabin_group: cabin_group.visible = b_out
-		if sawmill_group: sawmill_group.visible = b_out
 		if snow_particles: snow_particles.visible = b_out
 		if bg_horde_group: bg_horde_group.visible = b_out and z > -61.0
-	_update_forest_culling(cam_pos, show_outdoor == 1)
+	_update_forest_culling(cam_pos, show_forest == 1)
 	if show_outdoor == 1:
 		if bg_horde_group:
 			var want_horde := z > -61.0
@@ -552,8 +597,15 @@ func set_all_zones_visible_for_bake(all_vis: bool) -> void:
 		if is_instance_valid(mmi): mmi.visible = all_vis
 	if not all_vis:
 		_last_indoor = -1
+		_last_boiler = -1
 		_last_tunnel = -1
 		_last_outdoor = -1
+		_last_courtyard = -1
+		_last_cabin = -1
+		_last_sawmill = -1
+		_last_morgue = -1
+		_last_forest = -1
+		_last_mall = -1
 		_last_side_trees = -1
 
 
@@ -589,9 +641,8 @@ func _load_assets() -> void:
 		if ResourceLoader.exists(p):
 			meshes[m] = load(p)
 
-	var is_web := OS.has_feature("web")
 	for gname in WORLD_GLB_LIST:
-		if is_web and (gname == "zombie_tactical" or gname == "zombie_runner") and ResourceLoader.exists("res://assets/baked/%s.scn" % gname):
+		if (gname == "zombie_tactical" or gname == "zombie_runner") and ResourceLoader.exists("res://assets/baked/%s.scn" % gname):
 			continue
 		var gp := "res://assets/models/%s.glb" % gname
 		if ResourceLoader.exists(gp):
@@ -3602,6 +3653,9 @@ func _build_occluders() -> void:
 	_add_box_occluder(occ_root, Vector3(10.15, 3.5, -6.2), Vector3(0.18, 7.0, 3.6))
 	_add_box_occluder(occ_root, Vector3(10.15, 3.5, 6.38), Vector3(0.18, 7.0, 3.50))
 	_add_box_occluder(occ_root, Vector3(10.15, 5.25, 3.25), Vector3(0.18, 3.50, 2.55))
+	_add_box_occluder(occ_root, Vector3(10.15, 0.85, -1.6), Vector3(0.18, 1.70, 6.4))
+	_add_box_occluder(occ_root, Vector3(6.94, 5.65, -2.20), Vector3(0.14, 2.70, 9.4))
+	_add_box_occluder(occ_root, Vector3(6.94, 2.93, -1.36), Vector3(0.14, 2.45, 2.0))
 	# Solid tunnel outer masonry shell + vault upper haunches
 	_add_box_occluder(occ_root, Vector3(-2.52, 1.8, -18.0), Vector3(0.16, 3.5, 19.6))
 	_add_box_occluder(occ_root, Vector3(2.52, 1.8, -18.0), Vector3(0.16, 3.5, 19.6))
@@ -3618,6 +3672,19 @@ func _build_occluders() -> void:
 	_add_box_occluder(occ_root, Vector3(-1.70, 3.42, -58.45), Vector3(1.5, 1.3, 0.12))
 	_add_box_occluder(occ_root, Vector3(-4.35, 2.0, -55.65), Vector3(0.12, 3.4, 5.2))
 	_add_box_occluder(occ_root, Vector3(4.60, 2.0, -55.65), Vector3(0.12, 3.4, 5.2))
+	# West Quarantine Morgue solid outer walls & roof (occludes interior/back forest from courtyard!)
+	var h_m_occ := _snow_height_at(-29.5, -48.5) + 0.34
+	_add_box_occluder(occ_root, Vector3(-29.5, h_m_occ + 2.15, -56.6), Vector3(21.8, 4.1, 0.18))
+	_add_box_occluder(occ_root, Vector3(-29.5, h_m_occ + 2.15, -40.4), Vector3(21.8, 4.1, 0.18))
+	_add_box_occluder(occ_root, Vector3(-40.6, h_m_occ + 2.15, -48.5), Vector3(0.18, 4.1, 15.8))
+	_add_box_occluder(occ_root, Vector3(-18.4, h_m_occ + 2.15, -53.45), Vector3(0.18, 4.1, 6.1))
+	_add_box_occluder(occ_root, Vector3(-18.4, h_m_occ + 2.15, -43.55), Vector3(0.18, 4.1, 6.1))
+	# Deadline Mall outer concrete shell occluders (west, east, north walls)
+	if mall_group and is_instance_valid(mall_group):
+		var mo := mall_group.position
+		_add_box_occluder(occ_root, mo + Vector3(-27.8, 4.8, 0.0), Vector3(0.24, 9.2, 50.0))
+		_add_box_occluder(occ_root, mo + Vector3(27.8, 4.8, 0.0), Vector3(0.24, 9.2, 50.0))
+		_add_box_occluder(occ_root, mo + Vector3(0.0, 4.8, -25.8), Vector3(54.0, 9.2, 0.24))
 
 
 func _build_voxel_gi() -> void:
@@ -6372,8 +6439,8 @@ func _build_expanded_forest() -> void:
 				# Collision and the saved navigation fingerprint use the renderer-independent heightfield.
 				cs.position = Vector3(px, ground + 2.82, pz)
 				trunks.add_child(cs)
-	var cell := 48.0 if low else 40.0
-	var vis_end := 64.0 if low else 90.0
+	var cell := 26.0 if low else 22.0
+	var vis_end := 60.0 if low else 78.0
 	var bias := 0.7 if low else 1.0
 	_add_glb_forest_chunks(g, "fir_tree", fir, cell, vis_end, bias)
 	_add_glb_forest_chunks(g, "winter_pine", pines, cell, vis_end, bias)
@@ -6537,6 +6604,61 @@ func _build_forest_buildings() -> void:
 	_merge_static_boxes(forest_group, 40.0)
 
 
+func _batch_static_world() -> void:
+	# AAA static geometry consolidation: merges static architectural BoxMeshes per material/cell
+	# and hardware-instances repeated static prop meshes into MultiMeshInstance3D batches per zone.
+	# Colliders, destructibles, interactables, lights, particles, and navmesh fingerprint stay 100% intact.
+	var box_targets := [
+		[lobby_group, 0.0],
+		[boiler_group, 0.0],
+		[staircase_group, 0.0],
+		[alcove_group, 0.0],
+		[tunnel_group, 0.0],
+		[morgue_group, 0.0],
+		[cabin_group, 0.0],
+		[sawmill_group, 18.0],
+		[courtyard_group, 22.0],
+	]
+	for bt in box_targets:
+		var grp: Node3D = bt[0]
+		if grp != null and is_instance_valid(grp):
+			_merge_static_boxes(grp, float(bt[1]))
+	var mm_targets := [
+		[lobby_group, 0.0],
+		[boiler_group, 0.0],
+		[staircase_group, 0.0],
+		[tunnel_group, 0.0],
+		[morgue_group, 0.0],
+		[cabin_group, 0.0],
+		[sawmill_group, 20.0],
+		[courtyard_group, 22.0],
+		[forest_group, 28.0],
+		[mall_group, 22.0],
+	]
+	for mt in mm_targets:
+		var grp2: Node3D = mt[0]
+		if grp2 != null and is_instance_valid(grp2):
+			_batch_static_meshes_to_multimesh(grp2, float(mt[1]))
+
+
+func _is_node_dynamic_or_special(mi: MeshInstance3D, root: Node3D) -> bool:
+	if not mi.visible or mi.has_meta("no_batch") or mi.has_meta("is_dynamic"):
+		return true
+	if mi.skin != null or mi.skeleton != NodePath(""):
+		return true
+	for ch in mi.get_children():
+		if ch is Light3D or ch is GPUParticles3D or ch is CPUParticles3D or ch is AudioStreamPlayer3D or ch is AnimationPlayer or ch is ReflectionProbe or ch is InteractableObject or ch is DestructibleProp:
+			return true
+	var par := mi.get_parent()
+	while par != null and par != root:
+		if par is DestructibleProp or par is DestructibleProp.SwingingLight or par is InteractableObject or par is RigidBody3D or par is CharacterBody3D or par is AnimationPlayer or (par is Node3D and not (par as Node3D).visible):
+			return true
+		if par.has_meta("no_batch") or par.has_meta("is_dynamic"):
+			return true
+		par = par.get_parent()
+	return false
+
+
 func _merge_static_boxes(root: Node3D, cell: float) -> void:
 	# Bakes every visible, opaque, static BoxMesh under root into one ArrayMesh per material (and per cell when
 	# cell > 0). Anything that can move, break or be bought (breakables, pendulums, interactables) is left alone.
@@ -6552,25 +6674,17 @@ func _merge_static_boxes(root: Node3D, cell: float) -> void:
 		var bm := mi.material_override as BaseMaterial3D
 		if bm != null and bm.transparency != BaseMaterial3D.TRANSPARENCY_DISABLED:
 			continue
-		var dynamic := false
-		var par := mi.get_parent()
-		while par != null and par != root:
-			if par is DestructibleProp or par is DestructibleProp.SwingingLight or par is InteractableObject or par is RigidBody3D or not (par as Node3D).visible:
-				dynamic = true
-				break
-			par = par.get_parent()
-		if dynamic:
+		if _is_node_dynamic_or_special(mi, root):
 			continue
 		var xf := inv * mi.global_transform
-		var key := str(mi.material_override.get_instance_id())
+		var key := "%d_%d_%d" % [mi.material_override.get_instance_id(), int(mi.cast_shadow != GeometryInstance3D.SHADOW_CASTING_SETTING_OFF), int(round(mi.visibility_range_end))]
 		if cell > 0.0:
 			key += "_%d_%d" % [floori(xf.origin.x / cell), floori(xf.origin.z / cell)]
 		if not buckets.has(key):
-			buckets[key] = {"st": SurfaceTool.new(), "mat": mi.material_override, "shadow": false}
+			buckets[key] = {"st": SurfaceTool.new(), "mat": mi.material_override, "shadow": mi.cast_shadow != GeometryInstance3D.SHADOW_CASTING_SETTING_OFF, "vis_end": mi.visibility_range_end, "vis_margin": mi.visibility_range_end_margin, "vis_mode": mi.visibility_range_fade_mode, "count": 0}
 		var b: Dictionary = buckets[key]
 		(b["st"] as SurfaceTool).append_from(mi.mesh, 0, xf)
-		if mi.cast_shadow != GeometryInstance3D.SHADOW_CASTING_SETTING_OFF:
-			b["shadow"] = true
+		b["count"] = int(b["count"]) + 1
 		merged.append(mi)
 	for key in buckets.keys():
 		var b: Dictionary = buckets[key]
@@ -6579,12 +6693,85 @@ func _merge_static_boxes(root: Node3D, cell: float) -> void:
 		out.mesh = (b["st"] as SurfaceTool).commit()
 		out.material_override = b["mat"]
 		out.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if bool(b["shadow"]) else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		var ve := float(b["vis_end"])
+		if ve > 0.0:
+			out.visibility_range_end = ve
+			out.visibility_range_end_margin = float(b["vis_margin"])
+			out.visibility_range_fade_mode = int(b["vis_mode"]) as GeometryInstance3D.VisibilityRangeFadeMode
 		root.add_child(out)
 	for mi in merged:
 		for ch in mi.get_children():
 			ch.reparent(root)
 		mi.get_parent().remove_child(mi)
 		mi.queue_free()
+
+
+func _batch_static_meshes_to_multimesh(root: Node3D, cell: float) -> void:
+	# Hardware-instances repeated static GLB / procedural meshes (>= 2 identical instances per cell) into
+	# single MultiMeshInstance3D draw calls while preserving exact transforms, materials, LODs, shadows & colliders.
+	if root == null:
+		return
+	var inv := root.global_transform.affine_inverse()
+	var buckets := {}
+	for n in root.find_children("*", "MeshInstance3D", true, false):
+		var mi := n as MeshInstance3D
+		if mi.mesh == null or mi.mesh is BoxMesh:
+			continue
+		if _is_node_dynamic_or_special(mi, root):
+			continue
+		# Skip meshes with multi-surface per-instance overrides (keep single-material overrides & native mesh mats)
+		var has_surf_ov := false
+		for si in range(mi.get_surface_override_material_count()):
+			if mi.get_surface_override_material(si) != null:
+				has_surf_ov = true
+				break
+		if has_surf_ov:
+			continue
+		var xf := inv * mi.global_transform
+		var m_id := mi.mesh.get_rid().get_id()
+		var ov_id := mi.material_override.get_instance_id() if mi.material_override != null else 0
+		var key := "%d_%d_%d_%d_%d" % [m_id, ov_id, int(mi.cast_shadow), int(round(mi.visibility_range_end)), int(round(mi.lod_bias * 10.0))]
+		if cell > 0.0:
+			key += "_%d_%d" % [floori(xf.origin.x / cell), floori(xf.origin.z / cell)]
+		if not buckets.has(key):
+			buckets[key] = {
+				"mesh": mi.mesh, "mat": mi.material_override, "shadow": mi.cast_shadow,
+				"vis_end": mi.visibility_range_end, "vis_margin": mi.visibility_range_end_margin,
+				"vis_mode": mi.visibility_range_fade_mode, "lod_bias": mi.lod_bias,
+				"xfs": [] as Array[Transform3D], "nodes": [] as Array[MeshInstance3D],
+			}
+		var b: Dictionary = buckets[key]
+		(b["xfs"] as Array[Transform3D]).append(xf)
+		(b["nodes"] as Array[MeshInstance3D]).append(mi)
+	for key in buckets.keys():
+		var b: Dictionary = buckets[key]
+		var nodes: Array[MeshInstance3D] = b["nodes"]
+		if nodes.size() < 2:
+			continue
+		var xfs: Array[Transform3D] = b["xfs"]
+		var mm := MultiMesh.new()
+		mm.transform_format = MultiMesh.TRANSFORM_3D
+		mm.mesh = _get_foliage_mesh(b["mesh"] as Mesh)
+		mm.instance_count = xfs.size()
+		for i in range(xfs.size()):
+			mm.set_instance_transform(i, xfs[i])
+		var mmi := MultiMeshInstance3D.new()
+		mmi.name = "InstBatch"
+		mmi.multimesh = mm
+		mmi.material_override = b["mat"]
+		mmi.cast_shadow = int(b["shadow"]) as GeometryInstance3D.ShadowCastingSetting
+		mmi.lod_bias = float(b["lod_bias"])
+		var ve := float(b["vis_end"])
+		if ve > 0.0:
+			mmi.visibility_range_end = ve
+			mmi.visibility_range_end_margin = float(b["vis_margin"])
+			mmi.visibility_range_fade_mode = int(b["vis_mode"]) as GeometryInstance3D.VisibilityRangeFadeMode
+		root.add_child(mmi)
+		for mi in nodes:
+			for ch in mi.get_children():
+				ch.reparent(root)
+			mi.get_parent().remove_child(mi)
+			mi.queue_free()
 
 
 func _build_farmhouse() -> void:

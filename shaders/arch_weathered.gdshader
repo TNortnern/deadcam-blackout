@@ -84,11 +84,11 @@ void fragment() {
 		w_view = normalize(cam_pos - w_pos);
 		raw_ndotv = max(abs(dot(w_view, wn)), 0.0);
 	}
-	float pom_grazing = smoothstep(0.18, 0.45, raw_ndotv);
-	float eff_pom = pom_depth * pom_quality * pom_grazing * (1.0 - smoothstep(4.5, 8.5, cam_dist));
+	float pom_grazing = smoothstep(0.22, 0.48, raw_ndotv);
+	float eff_pom = pom_depth * pom_quality * pom_grazing * (1.0 - smoothstep(3.2, 5.8, cam_dist));
 
 	if (eff_pom > 0.001) {
-		int steps = (cam_dist < 4.5) ? 6 : 3;
+		int steps = (cam_dist < 3.4) ? 4 : 2;
 		float fsteps = float(steps);
 		float ndotv = max(raw_ndotv, 0.28);
 		vec2 ray_step_uv = vec2(0.0);
@@ -107,7 +107,7 @@ void fragment() {
 		float cur_d = 0.0;
 		vec2 cur_uv = base_uv;
 		float h_sample = textureGrad(disp_tex, cur_uv, uv_dx, uv_dy).r;
-		for (int i = 0; i < 6; i++) {
+		for (int i = 0; i < 4; i++) {
 			if (i >= steps || cur_d >= (1.0 - h_sample)) {
 				break;
 			}
@@ -125,7 +125,11 @@ void fragment() {
 #endif
 
 	vec3 base_col = texture(albedo_tex, base_uv).rgb;
-	vec3 det_col = texture(albedo_tex, base_uv * (detail_scale / max(uv_scale, 0.05)) + vec2(3.7, 1.9)).rgb;
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+	vec3 det_col = base_col;
+#else
+	vec3 det_col = (cam_dist < 16.0) ? texture(albedo_tex, base_uv * (detail_scale / max(uv_scale, 0.05)) + vec2(3.7, 1.9)).rgb : base_col;
+#endif
 	float base_r = texture(rough_tex, base_uv).r;
 	float base_ao = texture(ao_tex, base_uv).r;
 	float disp_h = texture(disp_tex, base_uv).r;

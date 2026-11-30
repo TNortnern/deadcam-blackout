@@ -2,23 +2,25 @@
 
 importer="texture"
 type="CompressedTexture2D"
-uid="uid://dxhxiurk0nd0f"
-path="res://.godot/imported/winter_infected_bark_pine_rough.jpg-02361f64c0f105d325c69dc71364c9d3.ctex"
+uid="uid://dl5j8wxlhydsv"
+path.s3tc="res://.godot/imported/fir_tree_fir_tree_01_twig_diff_1k.jpg-614a79df992dbb72f24ebd4a2b2cb56b.s3tc.ctex"
+path.etc2="res://.godot/imported/fir_tree_fir_tree_01_twig_diff_1k.jpg-614a79df992dbb72f24ebd4a2b2cb56b.etc2.ctex"
 metadata={
-"vram_texture": false
+"imported_formats": ["s3tc_bptc", "etc2_astc"],
+"vram_texture": true
 }
 generator_parameters={
-"md5": "1ab87160d0ca44fd19fa52e31393e0d5"
+"md5": "8f7a621f97478b12dc415b72e8f43ac4"
 }
 
 [deps]
 
-source_file="res://assets/models/winter_infected_bark_pine_rough.jpg"
-dest_files=["res://.godot/imported/winter_infected_bark_pine_rough.jpg-02361f64c0f105d325c69dc71364c9d3.ctex"]
+source_file="res://assets/models/fir_tree_fir_tree_01_twig_diff_1k.jpg"
+dest_files=["res://.godot/imported/fir_tree_fir_tree_01_twig_diff_1k.jpg-614a79df992dbb72f24ebd4a2b2cb56b.s3tc.ctex", "res://.godot/imported/fir_tree_fir_tree_01_twig_diff_1k.jpg-614a79df992dbb72f24ebd4a2b2cb56b.etc2.ctex"]
 
 [params]
 
-compress/mode=0
+compress/mode=2
 compress/high_quality=false
 compress/lossy_quality=0.7
 compress/uastc_level=0

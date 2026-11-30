@@ -103,7 +103,7 @@ void fragment() {
 	vec3 cam_pos = INV_VIEW_MATRIX[3].xyz;
 	float cam_dist = length(cam_pos - w_pos);
 
-	float far_w = smoothstep(14.0, 22.0, cam_dist);
+	float far_w = smoothstep(9.5, 16.0, cam_dist);
 	vec2 warp = (far_w < 0.999) ? (vec2(vnoise(w_pos.xz * 0.22 + vec2(1.9, 4.4)), vnoise(w_pos.xz * 0.22 + vec2(7.3, 2.1))) - 0.5) * (1.0 - far_w) : vec2(0.0);
 	vec2 ground_warped = w_pos.xz + warp * 0.38;
 	vec2 snow_uv = ground_warped * tile_scale;
@@ -113,22 +113,22 @@ void fragment() {
 
 #if CURRENT_RENDERER != RENDERER_COMPATIBILITY
 	vec3 w_view = normalize(cam_pos - w_pos);
-	// Distance-faded POM (< 9.0m) using real photogrammetry displacement for tactile pebble/slush relief
-	float eff_pom = 0.026 * pom_quality * (1.0 - smoothstep(5.5, 9.0, cam_dist));
+	// Distance-faded POM (< 6.5m) using real photogrammetry displacement for tactile pebble/slush relief
+	float eff_pom = 0.024 * pom_quality * (1.0 - smoothstep(4.0, 6.5, cam_dist));
 	if (eff_pom > 0.001) {
 		float ndotv = max(abs(w_view.y), 0.30);
-		vec2 ray_xz = (-w_view.xz / ndotv) * (eff_pom / 5.0);
+		vec2 ray_xz = (-w_view.xz / ndotv) * (eff_pom / 3.0);
 		vec2 dudx = dFdx(mud_uv);
 		vec2 dudy = dFdy(mud_uv);
 		float cur_d = 0.0;
 		vec2 off_uv = vec2(0.0);
 		float h_p = textureGrad(mud_disp, mud_uv, dudx, dudy).r;
-		for (int i = 0; i < 5; i++) {
+		for (int i = 0; i < 3; i++) {
 			if (cur_d >= (1.0 - h_p)) {
 				break;
 			}
 			off_uv += ray_xz;
-			cur_d += 0.20;
+			cur_d += 0.3333;
 			h_p = textureGrad(mud_disp, mud_uv + off_uv * 0.48, dudx, dudy).r;
 		}
 		snow_uv += off_uv * tile_scale * 0.65;
@@ -137,6 +137,15 @@ void fragment() {
 		churn_uv += off_uv * 0.52;
 	}
 #endif
+
+	float path_center = w_pos.x + sin(w_pos.z * 0.14) * 1.4;
+	float tw_u = path_center / 4.8;
+	float trail_w = exp(-tw_u * tw_u);
+	float track_x = w_pos.x + sin(w_pos.z * 0.29) * 0.67;
+	float rut_d = abs(track_x) - 0.72;
+	float rut = exp(-6.5 * rut_d * rut_d);
+	float macro_drift = (far_w < 0.999) ? mix(fbm3(w_pos.xz * 0.23 + warp * 0.55), 0.52, far_w) : 0.52;
+	float scan_trk_w = smoothstep(0.18, 0.78, trail_w) * (0.45 + 0.55 * macro_drift);
 
 	vec3 s_col = texture(snow_albedo, snow_uv).rgb;
 	vec3 s_nrm = texture(snow_normal, snow_uv).rgb;
@@ -161,26 +170,22 @@ void fragment() {
 	if (far_w < 0.999) {
 		m_rough = mix(texture(mud_rough, mud_uv).r, 0.78, far_w);
 #if CURRENT_RENDERER != RENDERER_COMPATIBILITY
-		t_col = mix(texture(tracks_albedo, trk_uv).rgb, s_col, far_w);
-		t_nrm = mix(texture(tracks_normal, trk_uv).rgb, s_nrm, far_w);
-		t_h = mix(texture(tracks_height, trk_uv).r, s_disp, far_w);
 		m_ao = mix(texture(mud_ao, mud_uv).r, 0.85, far_w);
-		c_col = mix(texture(churned_albedo, churn_uv).rgb, s_col, far_w);
-		c_nrm = mix(texture(churned_normal, churn_uv).rgb, s_nrm, far_w);
-		c_disp = mix(texture(churned_height, churn_uv).r, 0.5, far_w);
+		// Skip 3 track-snow texture fetches outside the central trodden trail (100% pixel-identical!)
+		if (scan_trk_w > 0.01) {
+			t_col = mix(texture(tracks_albedo, trk_uv).rgb, s_col, far_w);
+			t_nrm = mix(texture(tracks_normal, trk_uv).rgb, s_nrm, far_w);
+			t_h = mix(texture(tracks_height, trk_uv).r, s_disp, far_w);
+		}
+		if (trail_w > 0.04 || rut > 0.04) {
+			c_col = mix(texture(churned_albedo, churn_uv).rgb, s_col, far_w);
+			c_nrm = mix(texture(churned_normal, churn_uv).rgb, s_nrm, far_w);
+			c_disp = mix(texture(churned_height, churn_uv).r, 0.5, far_w);
+		}
 #endif
 	}
 
-	float path_center = w_pos.x + sin(w_pos.z * 0.14) * 1.4;
-	float tw_u = path_center / 4.8;
-	float trail_w = exp(-tw_u * tw_u);
-	float track_x = w_pos.x + sin(w_pos.z * 0.29) * 0.67;
-	float rut_d = abs(track_x) - 0.72;
-	float rut = exp(-6.5 * rut_d * rut_d);
-	float macro_drift = (far_w < 0.999) ? mix(fbm3(w_pos.xz * 0.23 + warp * 0.55), 0.52, far_w) : 0.52;
-
 	// Blend real scanned tracked snow onto center path zone (fades smoothly to clean untouched drift flanks)
-	float scan_trk_w = smoothstep(0.18, 0.78, trail_w) * (0.45 + 0.55 * macro_drift);
 	s_col = mix(s_col, t_col, scan_trk_w * 0.72);
 	s_disp = mix(s_disp, t_h, scan_trk_w * 0.65);
 

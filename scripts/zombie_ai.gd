@@ -4127,12 +4127,13 @@ func _physics_process(delta: float) -> void:
 			var to_z := global_position - cam.global_position
 			var dist_sq := to_z.length_squared()
 			var fwd := -cam.global_transform.basis.z
-			var in_cone := (dist_sq < 484.0) and (dist_sq < 4.0 or to_z.normalized().dot(fwd) > 0.20)
+			var shad_r2 := 225.0 if OS.has_feature("web") else 400.0
+			var in_cone := (dist_sq < shad_r2) and (dist_sq < 4.0 or to_z.normalized().dot(fwd) > 0.22)
 			_set_shadow_casting(in_cone)
-			# Distance LOD (24 m+): throttled animation, nav refresh, LOS and secondary springs. Movement stays per-frame.
+			# Distance LOD (18 m+ / 30 m+): throttled animation, nav refresh, LOS and secondary springs. Movement stays per-frame.
 			var far_lod := 0
-			if dist_sq > 576.0:
-				far_lod = 2 if (OS.has_feature("web") or dist_sq > 1444.0) else 1
+			if dist_sq > 324.0:
+				far_lod = 2 if (OS.has_feature("web") or dist_sq > 900.0) else 1
 			if is_boss and far_lod > 1:
 				far_lod = 1
 			_lod_level = far_lod
