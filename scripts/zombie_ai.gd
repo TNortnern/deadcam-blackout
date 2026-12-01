@@ -742,6 +742,101 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 				sh_ll = Vector3(0.55 * b + _tr(t, f, 0.6) * 0.04 * amp, 0.0, 0.0)
 				sh_drop = 0.06 * b
 
+	# ---- Variant body shaping. Applied every frame on top of the animation and never persisted (Skeleton3D restores the
+	# pose after the modifiers run), so it is gone the moment the body dies / ragdolls. Each bone gets a target GLOBAL scale
+	# (bone-local axes, +Y along the bone); its pose scale is that target divided by its nearest scaled ancestor's, so
+	# swelling never compounds down the chain. Bones with rotated children (spine2, shoulders) stay uniform so the
+	# counter-scale cannot shear the arms / neck.
+	var _shape_bones: Array[int] = []
+	var _shape_parent: Array[int] = [] # index into _shape_bones of the nearest shaped ancestor, -1 = none
+	var _breath_ph: float = 0.0
+
+	func _shape_setup(sk: Skeleton3D) -> void:
+		var z := zombie
+		_shape_bones = []
+		for b in [z.spine_bone, z.spine1_bone, z.spine2_bone, z.neck_bone, z.head_bone, z.l_shoulder_bone, z.r_shoulder_bone,
+				z.l_arm_bone, z.r_arm_bone, z.l_forearm_bone, z.r_forearm_bone, z.l_upleg_bone, z.r_upleg_bone, z.l_leg_bone, z.r_leg_bone]:
+			_shape_bones.append(int(b))
+		_shape_parent = []
+		for i in _shape_bones.size():
+			var found := -1
+			var b := _shape_bones[i]
+			var p := sk.get_bone_parent(b) if b >= 0 else -1
+			while p >= 0 and found < 0:
+				var k := _shape_bones.find(p)
+				if k >= 0:
+					found = k
+				p = sk.get_bone_parent(p)
+			_shape_parent.append(found)
+
+	func _apply_body_shape(sk: Skeleton3D, d: float) -> void:
+		var z := zombie
+		if _shape_bones.is_empty():
+			_shape_setup(sk)
+		var g: Array[Vector3] = []
+		if z.variant == Variant.EXPLODER:
+			# Gas-swollen gut breathing: slow heaving pants that turn into fast, ragged gasps as it is shot up or overcharged
+			var dmg_k := 1.0 - clampf(z.health / maxf(z.max_health, 1.0), 0.0, 1.0)
+			var over := clampf(z._shock_accum / 2.2, 0.0, 1.0) * z._shock_blend
+			_breath_ph += d * TAU * (0.55 + 1.6 * dmg_k * dmg_k + 2.4 * over)
+			var br := sin(_breath_ph)
+			var gut := 1.0 + (0.035 + 0.02 * dmg_k) * br
+			var chest := 1.0 + 0.016 * sin(_breath_ph - 0.5)
+			g = [Vector3(1.12, 1.0, 1.16), Vector3(1.18 * gut, 1.0, 1.24 * gut), Vector3.ONE * 1.10 * chest,
+				Vector3(1.22, 1.0, 1.20), Vector3(1.07, 1.02, 1.05),                       # neck, head (jowls)
+				Vector3.ONE * 1.07, Vector3.ONE * 1.07,                                    # shoulders
+				Vector3(1.14, 1.0, 1.14), Vector3(1.14, 1.0, 1.14),                        # swollen upper arms
+				Vector3(1.05, 1.0, 1.05), Vector3(1.05, 1.0, 1.05),                        # forearms
+				Vector3(1.13, 1.0, 1.13), Vector3(1.13, 1.0, 1.13),                        # heavy thighs
+				Vector3(1.04, 1.0, 1.04), Vector3(1.04, 1.0, 1.04)]                        # calves
+		else:
+			# Runner: starved, wasp-waisted torso and stringy limbs (the chest stays uniform so the arms never shear)
+			g = [Vector3(0.93, 1.0, 0.90), Vector3(0.90, 1.0, 0.84), Vector3.ONE * 0.97,
+				Vector3(0.88, 1.0, 0.88), Vector3.ONE,
+				Vector3.ONE * 0.97, Vector3.ONE * 0.97,
+				Vector3(0.90, 1.0, 0.90), Vector3(0.90, 1.0, 0.90),
+				Vector3(0.92, 1.0, 0.92), Vector3(0.92, 1.0, 0.92),
+				Vector3(0.92, 1.0, 0.92), Vector3(0.92, 1.0, 0.92),
+				Vector3(0.94, 1.0, 0.94), Vector3(0.94, 1.0, 0.94)]
+		for i in _shape_bones.size():
+			var b := _shape_bones[i]
+			if b < 0:
+				continue
+			var gp: Vector3 = g[_shape_parent[i]] if _shape_parent[i] >= 0 else Vector3.ONE
+			sk.set_bone_pose_scale(b, sk.get_bone_pose_scale(b) * (g[i] / gp))
+		if z.is_crawler or z._lod_level >= 2 or z.deterministic_pose:
+			return
+		var moving := z.state == State.CHASE
+		if not moving:
+			return
+		var rig_basis := z.rig_root.global_transform.basis.orthonormalized()
+		var skb := sk.global_transform.basis.orthonormalized()
+		var ph := z.anim_phase
+		if z.variant == Variant.EXPLODER:
+			# Wide-legged waddle: thighs splayed round the overhanging gut, the torso leaning back against its weight and
+			# rolling side to side over each planted foot, the belly swinging a beat behind
+			var sway := sin(ph)
+			_rotate_bone_char(sk, rig_basis, skb, z.spine_bone, Vector3(-0.07, 0.0, 0.075 * sway))
+			_rotate_bone_char(sk, rig_basis, skb, z.spine1_bone, Vector3(0.02 * sin(ph * 2.0 - 0.9), 0.045 * sin(ph - 0.7), -0.035 * sin(ph - 0.7)))
+			_rotate_bone_char(sk, rig_basis, skb, z.head_bone, Vector3(0.06, 0.0, -0.05 * sway))
+			_rotate_bone_char(sk, rig_basis, skb, z.l_upleg_bone, Vector3(0.0, 0.0, -0.10))
+			_rotate_bone_char(sk, rig_basis, skb, z.r_upleg_bone, Vector3(0.0, 0.0, 0.10))
+			_rotate_bone_char(sk, rig_basis, skb, z.l_leg_bone, Vector3(0.0, 0.0, 0.06))
+			_rotate_bone_char(sk, rig_basis, skb, z.r_leg_bone, Vector3(0.0, 0.0, -0.06))
+			_rotate_bone_char(sk, rig_basis, skb, z.l_arm_bone, Vector3(0.0, 0.0, -0.16))
+			_rotate_bone_char(sk, rig_basis, skb, z.r_arm_bone, Vector3(0.0, 0.0, 0.16))
+		else:
+			# Predatory sprint crouch: spine bowed forward, shoulders rolled in, head craned up to keep the eyes on the prey
+			var spd := clampf(Vector2(z.velocity.x, z.velocity.z).length() / 3.6, 0.35, 1.0)
+			var bob := sin(ph * 2.0) * 0.03 * spd
+			_rotate_bone_char(sk, rig_basis, skb, z.spine_bone, Vector3(0.12 * spd + bob, 0.0, 0.0))
+			_rotate_bone_char(sk, rig_basis, skb, z.spine1_bone, Vector3(0.12 * spd, 0.0, 0.0))
+			_rotate_bone_char(sk, rig_basis, skb, z.spine2_bone, Vector3(0.10 * spd, 0.0, 0.0))
+			_rotate_bone_char(sk, rig_basis, skb, z.neck_bone, Vector3(-0.12 * spd, 0.0, 0.0))
+			_rotate_bone_char(sk, rig_basis, skb, z.head_bone, Vector3(-0.20 * spd - bob, 0.0, 0.0))
+			_rotate_bone_char(sk, rig_basis, skb, z.l_shoulder_bone, Vector3(0.0, 0.10 * spd, 0.0))
+			_rotate_bone_char(sk, rig_basis, skb, z.r_shoulder_bone, Vector3(0.0, -0.10 * spd, 0.0))
+
 	func add_spring_impulse(bone_idx: int, char_rot_vel: Vector3) -> void:
 		if bone_idx < 0 or (zombie != null and zombie._lod_level >= 2):
 			return # far LOD: a 40 m flinch is sub-pixel, skip the secondary spring entirely
@@ -783,13 +878,15 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 				var loc := rig_basis.inverse() * to_t
 				want.x = clampf(atan2(loc.x, loc.z), -0.55, 0.55)
 				want.y = clampf(-atan2(loc.y, Vector2(loc.x, loc.z).length()), -0.32, 0.28)
-		var lock := 1.0 if z.state == State.WINDUP else 0.62
-		_look = _look.lerp(want * lock, 1.0 - exp(-d * (9.0 if z.state == State.WINDUP else 4.5)))
+		var feral: bool = z.variant == Variant.RUNNER
+		var lock := 1.0 if (z.state == State.WINDUP or feral) else 0.62
+		# The Runner snaps its head onto the prey (fast, bird-like tracking) and ticks with constant nervous jerks
+		_look = _look.lerp(want * lock, 1.0 - exp(-d * (9.0 if z.state == State.WINDUP else (11.0 if feral else 4.5))))
 		z._twitch_cd -= d
 		if z._twitch_cd <= 0.0:
-			z._twitch_cd = randf_range(1.4, 5.2)
+			z._twitch_cd = randf_range(0.35, 1.3) if feral else randf_range(1.4, 5.2)
 			if z.state == State.CHASE:
-				var tw := Vector3(randf_range(-2.4, 1.4), randf_range(-4.6, 4.6), randf_range(-3.6, 3.6))
+				var tw := Vector3(randf_range(-2.4, 1.4), randf_range(-4.6, 4.6), randf_range(-3.6, 3.6)) * (1.35 if feral else 1.0)
 				add_spring_impulse(z.head_bone, tw)
 				add_spring_impulse(z.neck_bone, tw * 0.45)
 				if randf() < 0.3:
@@ -858,11 +955,13 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 		if not _bones_ready or zombie == null or zombie.dead:
 			return
 		var is_shocked := zombie._shock_blend > 0.002
-		# Deterministic (contact-sheet) poses still take the electrocution layer so a frozen convulsion can be captured
-		if zombie.deterministic_pose and not is_shocked:
-			return
 		var sk := get_skeleton()
 		if sk == null:
+			return
+		if zombie.variant == Variant.EXPLODER or zombie.variant == Variant.RUNNER:
+			_apply_body_shape(sk, clampf(delta, 0.0, 0.05))
+		# Deterministic (contact-sheet) poses still take the electrocution layer so a frozen convulsion can be captured
+		if zombie.deterministic_pose and not is_shocked:
 			return
 		var st_now := int(zombie.state)
 		if st_now != _last_state:
@@ -1384,7 +1483,7 @@ func _ready() -> void:
 			_lunge_speed = 4.8
 			_chest_armor_mult = 1.15
 			_impulse_scale = 1.10
-			_model_scale_val = 1.10 # swollen gut / chest / shoulder humps: reads bulky, still fits doorways
+			_model_scale_val = 1.12 # swollen gut / chest / shoulder humps: reads bulky, still fits doorways
 			kill_points = 120
 		Variant.SPITTER:
 			_is_tactical = false
@@ -1768,6 +1867,8 @@ func _build_body() -> void:
 		rig_root.scale = Vector3.ONE * 1.32
 	elif variant == Variant.RUNNER and used_baked:
 		rig_root.scale = Vector3.ONE * 0.94 # gaunt, wiry sprinter frame (uniform: ragdoll bodies need it)
+	elif variant == Variant.EXPLODER and used_baked:
+		rig_root.scale = Vector3.ONE * 1.12 # heavy, bloated frame (uniform: ragdoll bodies need it); the gut swells further per bone
 	if packed == null:
 		var glb_path := "res://assets/models/zombie_tactical.glb" if _is_tactical else "res://assets/models/zombie_runner.glb"
 		packed = _get_scene(glb_path)
@@ -1808,7 +1909,13 @@ func _is_heavy() -> bool:
 ## the Spitter's jaundiced olive skin and hazmat-ochre cloth. The baked scenes share their materials with the
 ## Asylum Patient, so each variant gets its own cached duplicates (made once per source material).
 const VARIANT_PALETTES := {
-	Variant.RUNNER: {"skin": Color(0.70, 0.72, 0.76), "skin_gamma": 0.92, "skin_desat": 0.78, "cloth": Color(0.22, 0.14, 0.11), "cloth_blood": 0.95},
+	# Runner: starved, bloodless grey-white pallor with dark necrotic veining and sunken black eye hollows, so it pops
+	# hard in a flashlight beam; blood-soaked rags
+	Variant.RUNNER: {"skin": Color(1.08, 1.08, 1.12), "skin_gamma": 0.72, "skin_desat": 0.82, "cloth": Color(0.22, 0.12, 0.10), "cloth_blood": 1.0,
+		"veins": 0.55, "vein_tint": Color(0.34, 0.24, 0.30), "hollow": 0.55},
+	# Bloater: bruised, livid greenish-grey bloat with sickly ochre mottling and dark green-black gas veining
+	Variant.EXPLODER: {"skin": Color(1.02, 1.04, 0.80), "skin_gamma": 0.76, "skin_desat": 0.35, "cloth": Color(0.50, 0.46, 0.34), "cloth_blood": 0.85,
+		"veins": 0.46, "vein_tint": Color(0.46, 0.58, 0.34), "hollow": 0.60},
 	Variant.SPITTER: {"skin": Color(0.84, 0.92, 0.50), "skin_gamma": 0.88, "cloth": Color(0.46, 0.37, 0.15), "cloth_blood": 0.60},
 	# Banshee: bloodless, waxy, hollow-eyed pallor (lifted gamma + heavy desaturation) under the grey-olive gown
 	Variant.SCREAMER: {"skin": Color(0.97, 0.96, 1.0), "skin_gamma": 0.74, "skin_desat": 0.88, "cloth": Color(0.44, 0.46, 0.40), "cloth_blood": 1.0},
@@ -1843,6 +1950,13 @@ func _apply_variant_palette(root: Node) -> void:
 					dup.set_shader_parameter("skin_tint", pal["skin"])
 					dup.set_shader_parameter("albedo_gamma", float(pal["skin_gamma"]))
 					dup.set_shader_parameter("skin_desat", float(pal.get("skin_desat", 0.0)))
+					if pal.has("veins"):
+						dup.set_shader_parameter("vein_strength", float(pal["veins"]))
+						dup.set_shader_parameter("vein_tint", pal["vein_tint"])
+					if pal.has("hollow"):
+						dup.set_shader_parameter("socket_hollow", float(pal["hollow"]))
+					if pal.has("blood"):
+						dup.set_shader_parameter("blood_wetness", float(pal["blood"]))
 				else:
 					dup.set_shader_parameter("fabric_tint", pal["cloth"])
 					dup.set_shader_parameter("blood_stain_strength", float(pal["cloth_blood"]))
@@ -2241,6 +2355,13 @@ func raycast_skeleton(ray_orig: Vector3, ray_dir: Vector3, max_dist: float) -> D
 		if t_sac >= 0.0 and t_sac < best_t:
 			best_t = t_sac
 			best_zone = "CHEST"
+		for gut_pn in ["Spine1__DistendedGut", "Spine__BloatedBelly"]:
+			if _kit_parts.has(gut_pn) and is_instance_valid(_kit_parts[gut_pn]):
+				var gc := _part_world_center(_kit_parts[gut_pn])
+				var t_gut := _ray_capsule_hit(ray_orig, rd, gc - Vector3(0, 0.07, 0), gc + Vector3(0, 0.07, 0), 0.24 * s, best_t)
+				if t_gut >= 0.0 and t_gut < best_t:
+					best_t = t_gut
+					best_zone = "CHEST"
 	elif variant == Variant.SPITTER and _kit_parts.has("Neck__GoitreSac") and not dismembered.has("HEAD"):
 		# The bile sac is the spitter's weak point: a hit there counts as a headshot
 		var gp_sac := _part_world_center(_kit_parts["Neck__GoitreSac"])
@@ -3592,6 +3713,7 @@ func _tick_status_effects(delta: float) -> void:
 			_set_burn_fx_visible(false)
 		return
 	if variant == Variant.EXPLODER and _exploder_sac and is_instance_valid(_exploder_sac):
+		_tick_bloater_glow()
 		var pulse := 1.0 + 0.14 * sin(Time.get_ticks_msec() * 0.012)
 		var shk := _shock_blend
 		if _kit_parts.is_empty():
@@ -4712,7 +4834,7 @@ func _physics_process(delta: float) -> void:
 			var can_windup := dist <= _trigger_range and absf(dy_player) < 1.35 and attack_cd <= 0.0 and shock_timer <= 0.0
 			if can_windup and has_los and _request_token():
 				if variant == Variant.BRUISER and not is_crawler and _slam_cd <= 0.0 and randf() < (0.85 if boss_phase == 2 else 0.6):
-					_start_special("slam", 0.85)
+					_start_special("slam", 0.72 if (boss_archetype == "warden" and boss_phase == 2) else 0.85)
 					return
 				if variant == Variant.BUTCHER and not is_crawler:
 					# Telegraphed cleaver: overhead chop (parryable) or a wide horizontal sweep
@@ -5007,13 +5129,20 @@ func apply_shot(hits: Array, weapon_idx: int) -> Dictionary:
 				else:
 					zone_mult = 2.65 * _mastery_hs_k(weapon_idx)
 					poise_mult = 2.4
+					if boss_archetype == "warden":
+						# Juggernaut skull and neck: the bare head is a weak spot, never a two-second melt
+						zone_mult = minf(zone_mult, WARDEN_HEADSHOT_CAP)
+						poise_mult = 1.2
 					any_hs = true
 					primary_zone = "HEAD"
 					head_dmg += amt
 			"CHEST":
-				zone_mult = 1.0 * _chest_armor_mult
-				poise_mult = 1.0 * _chest_armor_mult
-				if _chest_armor_mult < 0.7:
+				var cm := _chest_armor_mult
+				if boss_archetype == "warden" and ap_hit:
+					cm = minf(1.0, cm * 1.4) # armour-piercing rounds punch through the riot plate
+				zone_mult = 1.0 * cm
+				poise_mult = 1.0 * cm
+				if cm < 0.7:
 					armor_block = true
 			"ARM_L", "ARM_R":
 				zone_mult = 0.72
@@ -5123,12 +5252,19 @@ func apply_shot(hits: Array, weapon_idx: int) -> Dictionary:
 		head_thresh = 62.0 / maxf(sever, 0.05)
 	var limb_thresh := 42.0 if (is_shotgun and min_dist < 6.5) else ((58.0 / maxf(sever, 0.05)) if is_heavy_melee else 78.0)
 	var did_dismember := false
+	# Bosses and heavy elites are never decapitated (or, for bosses, disarmed) by an accumulated-damage threshold while
+	# they still have health: head_dmg / arm damage pile up over a long fight and one charged axe blow would end a
+	# 3,400 HP boss at 98%. Their head comes off only on the genuinely lethal blow.
+	var dism_guard := is_boss or _is_heavy()
+	var limb_guard := is_boss and health > 0.0
 	for hz_k in zone_pos.keys():
 		var hz_s := str(hz_k)
 		var z_pt: Vector3 = zone_pos[hz_k]
-		if hz_s == "HEAD" and not dismembered.has("HEAD") and ((health <= 0.0 and not is_bow) or head_dmg >= head_thresh):
+		if hz_s == "HEAD" and not dismembered.has("HEAD") and ((health <= 0.0 and not is_bow) or (head_dmg >= head_thresh and not dism_guard)):
 			did_dismember = _dismember_zone("HEAD", z_pt, hd_world) or did_dismember
 			health = 0.0
+		elif limb_guard and (hz_s == "ARM_L" or hz_s == "ARM_R" or hz_s == "LEG_L" or hz_s == "LEG_R"):
+			pass
 		elif hz_s == "ARM_L" and not dismembered.has("ARM_L") and l_arm_dmg >= limb_thresh:
 			did_dismember = _dismember_zone("ARM_L", z_pt, hd_world) or did_dismember
 			poise = poise_max
@@ -5147,7 +5283,7 @@ func apply_shot(hits: Array, weapon_idx: int) -> Dictionary:
 				enter_crawler()
 	if not is_crawler and health > 0.0 and ((left_leg_dmg >= max_health * 0.48 and _leg_hits_l >= 2) or (right_leg_dmg >= max_health * 0.48 and _leg_hits_r >= 2)):
 		enter_crawler()
-	if dismembered.has("ARM_L") and dismembered.has("ARM_R"):
+	if dismembered.has("ARM_L") and dismembered.has("ARM_R") and not is_boss:
 		health = 0.0
 
 	var imp_allow := clampf(1.35 - _pellet_impulse_accum, 0.25, 1.0)
@@ -5486,6 +5622,14 @@ func boss_weakpoint_label() -> String:
 const BOSS_STROBE_UP := 0.13
 const BOSS_STROBE_SIDE := 0.11
 const BOSS_STROBE_SINK := 0.004 # how far the strobe base presses into the strap so it never floats
+## Warden Juggernaut durability: melee damage / poise taken, the bare-head multiplier cap (vs 2.65x on regular zombies)
+## and the cracked riot plate's soak once phase 2 starts.
+const WARDEN_MELEE_DMG_K := 0.55
+const WARDEN_MELEE_POISE_K := 0.45
+const WARDEN_HEADSHOT_CAP := 1.55
+const WARDEN_PHASE2_ARMOR := 0.72
+## Every boss: the most one melee blow may take off, as a fraction of max health (>= 8 heavy blows to kill)
+const BOSS_MELEE_HIT_CAP := 0.12
 
 ## Turns this zombie into the Warden Juggernaut. Safe to call before or after the node enters the tree:
 ## if the body is not built yet the call re-runs once _ready() has finished.
@@ -5495,15 +5639,22 @@ func make_boss_warden() -> void:
 		if not ready.is_connected(make_boss_warden):
 			ready.connect(make_boss_warden, CONNECT_ONE_SHOT)
 		return
+	if boss_archetype == "warden":
+		return # already a Warden (the ready-deferred re-run must not stack the poise / damage buffs)
 	boss_archetype = "warden"
 	rig_root.scale = Vector3.ONE * 1.30 # uniform: ragdoll bodies cannot take a non-uniform scale
-	max_health = 1900.0 * clampf(_wave_hp_k, 1.0, 2.2)
+	var wk := clampf(_wave_hp_k, 1.0, 2.4)
+	max_health = 3400.0 * wk
 	health = max_health
-	_helmet_hp = 260.0 * sqrt(clampf(_wave_hp_k, 1.0, 2.2))
+	_helmet_hp = 520.0 * sqrt(wk)
 	_helmet_max = _helmet_hp
 	_helmet_knocked = false
-	kill_points = 500
-	_impulse_scale = 0.25
+	# Reinforced riot plate: half of every un-armour-piercing body shot is soaked until phase 2 cracks it
+	_chest_armor_mult = 0.50
+	poise_max *= 1.75
+	attack_damage *= 1.15
+	kill_points = 650
+	_impulse_scale = 0.22
 	_build_boss_beacon()
 
 
@@ -5909,6 +6060,7 @@ func _setup_variant_identity() -> void:
 				for pn in _kit_parts.keys():
 					if _exploder_sac == null:
 						_exploder_sac = _kit_parts[pn]
+				_setup_bloater_sac_glow()
 			else:
 				_attach_exploder_visuals()
 			if _exploder_sac != null and not OS.has_feature("web") and _exploder_light == null:
@@ -5924,6 +6076,43 @@ func _setup_variant_identity() -> void:
 				add_child(el)
 				_exploder_light = el
 	_helmet_max = _helmet_hp
+
+
+## Per-instance copies of the Bloater's translucent gas-sac material (only the sac surfaces, not the ulcer flesh) so each
+## body's sacs pulse on their own clock, faster and hotter as it is shot up or overcharged.
+func _setup_bloater_sac_glow() -> void:
+	for pn in _kit_parts.keys():
+		var mi := _kit_parts[pn] as MeshInstance3D
+		if mi == null or mi.mesh == null:
+			continue
+		for si in mi.mesh.get_surface_count():
+			var src := mi.get_active_material(si) as BaseMaterial3D
+			if src == null or not ("pustulesac" in str(src.resource_name).to_lower()):
+				continue
+			var m := src.duplicate() as BaseMaterial3D
+			m.emission_enabled = true
+			if m.albedo_texture and m.emission_texture == null:
+				m.emission_texture = m.albedo_texture
+			mi.set_surface_override_material(si, m)
+			_glow_mats.append(m)
+
+
+func _tick_bloater_glow() -> void:
+	if _glow_mats.is_empty():
+		return
+	var t := float(Time.get_ticks_msec()) * 0.001 + anim_phase * 0.31
+	var dmg_k := 1.0 - clampf(health / maxf(max_health, 1.0), 0.0, 1.0)
+	var over := clampf(_shock_accum / 2.2, 0.0, 1.0) * _shock_blend
+	var rate := 1.1 + 5.5 * dmg_k * dmg_k + 9.0 * over
+	var beat := 0.5 + 0.5 * sin(t * TAU * rate)
+	beat = beat * beat
+	var e := 0.10 + 0.16 * beat + (0.55 * beat + 0.15) * dmg_k + 1.4 * over * beat
+	# Toxic amber at rest, souring to a sickly green-yellow as the gas builds toward detonation
+	var col := Color(1.0, 0.56, 0.12).lerp(Color(0.70, 1.0, 0.22), clampf(dmg_k * 0.8 + over, 0.0, 1.0))
+	for m in _glow_mats:
+		if m:
+			m.emission = col
+			m.emission_energy_multiplier = e
 
 
 func _part_world_center(n: Node3D) -> Vector3:
@@ -6115,13 +6304,34 @@ func apply_melee(hit: Dictionary, opts: Dictionary) -> Dictionary:
 	var armoured_chest := zone == "CHEST" and _chest_armor_mult < 1.0
 	if ap > 1.0 and armoured_chest:
 		hit["dmg"] = float(hit["dmg"]) * ap
-	if bool(opts.get("armor_break", false)) and bool(opts.get("heavy", false)) and armoured_chest:
+	# A single plate-breaking blow strips a regular heavy's armour; a boss's plate only ever cracks in phase 2
+	if bool(opts.get("armor_break", false)) and bool(opts.get("heavy", false)) and armoured_chest and not is_boss:
 		_break_chest_armor()
 	if state == State.KNOCKDOWN:
 		hit["dmg"] = float(hit["dmg"]) * 2.5 # ground execution
+	var warden_k := 1.0
+	if boss_archetype == "warden" and not bool(opts.get("shove", false)):
+		# Juggernaut mass: melee (above all a charged heavy) lands at 0.55x damage and 0.45x poise
+		warden_k = WARDEN_MELEE_DMG_K
+		hit["dmg"] = float(hit["dmg"]) * warden_k
+	if is_boss:
+		# No single melee blow (charged heavy, parry counter, backstab) takes more than BOSS_MELEE_HIT_CAP of a boss's
+		# health: estimate the zone multiplier apply_shot() will use and clamp the raw damage to fit
+		var zk := 1.0
+		match zone:
+			"HEAD":
+				zk = 0.22 if _helmet_hp > 0.0 else (WARDEN_HEADSHOT_CAP if boss_archetype == "warden" else 2.65 * _mastery_hs_k(3))
+			"CHEST":
+				zk = _chest_armor_mult
+			"ARM_L", "ARM_R":
+				zk = 0.72
+			"LEG_L", "LEG_R":
+				zk = 0.68
+		zk *= 1.45 if _boss_vuln_t > 0.0 else 1.0
+		hit["dmg"] = minf(float(hit["dmg"]), max_health * BOSS_MELEE_HIT_CAP / maxf(zk, 0.05))
 	hit["sever"] = float(opts.get("sever", 1.0))
 	var is_shove := bool(opts.get("shove", false))
-	poise += float(opts.get("poise", 40.0)) * (0.35 if (_is_heavy() and is_shove) else 1.0)
+	poise += float(opts.get("poise", 40.0)) * (0.35 if (_is_heavy() and is_shove) else 1.0) * (WARDEN_MELEE_POISE_K if warden_k < 1.0 else 1.0)
 	var hp_before := health
 	var was_full := health >= max_health - 0.5
 	var dism_before := dismembered.duplicate()
@@ -6299,6 +6509,9 @@ func apply_head_stomp(attacker: Node3D = null) -> Dictionary:
 		fl.y = 0.0
 		if fl.length_squared() > 0.01:
 			down = (Vector3(0.0, -1.0, 0.0) + fl.normalized() * 0.25).normalized()
+	if is_boss:
+		# Never an execution on a boss: a heavy boot to the skull, nothing more
+		return apply_shot([{"zone": "HEAD", "pos": hpos, "dir": down, "dmg": 120.0, "dist": 0.8, "sever": 0.0}], 3)
 	_helmet_hp = 0.0
 	var res := apply_shot([{"zone": "HEAD", "pos": hpos, "dir": down, "dmg": maxf(health * 3.0 + 80.0, 320.0), "dist": 0.8, "sever": 8.0}], 3)
 	if not dismembered.has("HEAD"):
@@ -6394,7 +6607,7 @@ func _start_special(kind: String, dur: float) -> void:
 			_play_voice(_snarl_streams[0] if not _snarl_streams.is_empty() else null, 0.58, 3.0)
 			if boss_archetype == "warden" and boss_phase == 2 and CombatDirector.instance:
 				# Phase 2: amplified shockwave slam with a wide floor warning ring
-				CombatDirector.instance.show_slam_telegraph(global_position + Vector3(sin(rotation.y), 0.0, cos(rotation.y)) * 1.25, 4.4, dur, self, "slam")
+				CombatDirector.instance.show_slam_telegraph(global_position + Vector3(sin(rotation.y), 0.0, cos(rotation.y)) * 1.25, 5.2, dur, self, "slam")
 		"surgeon_dash":
 			_play_tele(_sfx_siege_vent, 1.65, 4.0)
 			_play_voice(_snarl_streams[0] if not _snarl_streams.is_empty() else null, 1.25, 2.0)
@@ -6451,16 +6664,21 @@ func _finish_special(dir_to_player: Vector3, dist: float) -> void:
 		"slam":
 			var fwd := Vector3(sin(rotation.y), 0.0, cos(rotation.y))
 			var amp := boss_phase == 2 and (boss_archetype == "warden" or boss_archetype == "incinerator")
+			var w_amp := amp and boss_archetype == "warden"
+			var slam_r := 5.2 if w_amp else (4.4 if amp else 3.0)
 			if CombatDirector.instance:
-				CombatDirector.instance.ground_slam(global_position + fwd * 1.25, 4.4 if amp else 3.0, attack_damage * (1.15 if amp else 0.95), self)
+				CombatDirector.instance.ground_slam(global_position + fwd * 1.25, slam_r, attack_damage * (1.30 if w_amp else (1.15 if amp else 0.95)), self)
 			if amp and target and is_instance_valid(target) and target.has_method("apply_external_impulse"):
 				var tp := target.global_position - (global_position + fwd * 1.25)
-				if Vector2(tp.x, tp.z).length() < 4.4 and absf(tp.y) < 1.4:
-					target.apply_external_impulse(Vector3(tp.x, 0.0, tp.z).normalized() * 5.0 + Vector3(0.0, 1.5, 0.0)) # heavier shockwave shove
+				if Vector2(tp.x, tp.z).length() < slam_r and absf(tp.y) < 1.4:
+					# heavier shockwave shove (the enraged Warden throws the player clean off their feet)
+					target.apply_external_impulse(Vector3(tp.x, 0.0, tp.z).normalized() * (6.8 if w_amp else 5.0) + Vector3(0.0, 2.0 if w_amp else 1.5, 0.0))
+			if w_amp and target and is_instance_valid(target) and "trauma" in target and global_position.distance_to(target.global_position) < 9.0:
+				target.trauma = minf(1.0, float(target.trauma) + 0.35)
 			state = State.RECOVER
-			state_timer = 1.05
-			attack_cd = 1.5
-			_slam_cd = 3.2 if amp else 5.0
+			state_timer = 0.80 if w_amp else 1.05
+			attack_cd = 1.1 if w_amp else 1.5
+			_slam_cd = 2.5 if w_amp else (3.2 if amp else 5.0)
 		"surgeon_dash":
 			# Blazing low lunge along a led line through the player
 			var aim := dir_to_player
@@ -7714,8 +7932,14 @@ func _enter_boss_phase2() -> void:
 	boss_phase = 2
 	match boss_archetype:
 		"warden":
-			move_speed *= 1.12
+			# ENRAGED JUGGERNAUT: the riot plate cracks (body shots bite harder), but he hunts faster, hits harder and
+			# chains wider shockwave slams
+			move_speed *= 1.22
 			attack_damage *= 1.15
+			_lunge_speed *= 1.25
+			_windup_dur *= 0.85
+			_recover_dur *= 0.80
+			_chest_armor_mult = maxf(_chest_armor_mult, WARDEN_PHASE2_ARMOR)
 			_slam_cd = 0.0
 		"ravager":
 			move_speed *= 1.10

@@ -2,7 +2,7 @@
 
 importer="texture"
 type="CompressedTexture2D"
-uid="uid://ca7qkg7tv36fv"
+uid="uid://d1vinhoogs8x"
 path.s3tc="res://.godot/imported/zombie_kit_runner_runner_RunnerSteel_base.jpg-4fb9d0334b199868572ac4be836f6586.s3tc.ctex"
 path.etc2="res://.godot/imported/zombie_kit_runner_runner_RunnerSteel_base.jpg-4fb9d0334b199868572ac4be836f6586.etc2.ctex"
 metadata={
@@ -10,7 +10,7 @@ metadata={
 "vram_texture": true
 }
 generator_parameters={
-"md5": "f7047446ffc7e009eb0b30686ea21d7e"
+"md5": "c0b70248581d58ec8a342a05fcb25946"
 }
 
 [deps]

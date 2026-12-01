@@ -2,12 +2,15 @@
 
 importer="texture"
 type="CompressedTexture2D"
-uid="uid://brsebdmtgbieo"
+uid="uid://citeldp2c20um"
 path.s3tc="res://.godot/imported/zombie_kit_bloater_bloater_PustuleSac_normal.jpg-a0d2cb6e6d9c790468ba519fe6bee85d.s3tc.ctex"
 path.etc2="res://.godot/imported/zombie_kit_bloater_bloater_PustuleSac_normal.jpg-a0d2cb6e6d9c790468ba519fe6bee85d.etc2.ctex"
 metadata={
 "imported_formats": ["s3tc_bptc", "etc2_astc"],
 "vram_texture": true
+}
+generator_parameters={
+"md5": "1e72251222e0a42c0ffea4a2850abb05"
 }
 
 [deps]

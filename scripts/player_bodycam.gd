@@ -8963,8 +8963,8 @@ func _apply_counter_hit() -> void:
 	}
 	_melee_swing_hits[z] = true
 	var res: Dictionary = z.apply_melee({"zone": "HEAD", "pos": hpos, "dir": dir, "dmg": dmg, "dist": 1.0}, opts)
-	if not z.dead and z.variant != ZombieAI.Variant.BRUISER:
-		# The counter is an execution: edges take the head clean off, blunt caves the skull in
+	if not z.dead and z.variant != ZombieAI.Variant.BRUISER and not z.is_boss:
+		# The counter is an execution: edges take the head clean off, blunt caves the skull in (bosses only take the hit)
 		var r2 := z.apply_shot([{"zone": "HEAD", "pos": hpos, "dir": dir, "dmg": z.health * 3.0 + 120.0, "dist": 1.0, "sever": 8.0 if edged else 0.0}], 3)
 		if not z.dismembered.has("HEAD"):
 			z._dismember_zone("HEAD", hpos, dir)

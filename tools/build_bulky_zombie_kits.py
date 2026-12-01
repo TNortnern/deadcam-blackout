@@ -71,12 +71,23 @@ K.SRC_SPECS.update({
     "s_visor": dict(final="SiegeVisor", tex="src_visor.jpg", scale=6.0, tint=(1.00, 0.62, 0.20), rough=(0.32, 0.10), lum_range=(0.15, 0.6),
                     bump=0.5, bump_dist=0.003),
     # ---- runner
-    "r_suit": dict(final="RunnerTatters", tex="src_canvas.jpg", scale=4.5, hsv=(0.5, 1.0, 1.0), tint=(0.80, 0.30, 0.10), rough=(0.96, 0.76), bump=1.0, bump_dist=0.006,
-                   blood=dict(amount=0.95, lo=0.50, scale=6.0, rough=0.5, color=(0.20, 0.010, 0.008)),
-                   grime=dict(amount=0.55, color=(0.10, 0.04, 0.025), scale=4.0)),
-    "r_strap": dict(final="RunnerTatters", tex="src_leather.jpg", scale=6.0, rough=(0.86, 0.56), tint=(0.30, 0.12, 0.09), bump=0.9, bump_dist=0.006,
-                    wear=dict(color=(0.30, 0.16, 0.10), amount=0.5, rough=0.72, radius=0.002), blood=dict(amount=0.5, lo=0.58)),
+    # heavy asylum straitjacket canvas: filthy off-white, soaked with old brown and fresh arterial blood
+    "r_suit": dict(final="RunnerTatters", tex="src_canvas.jpg", scale=4.5, hsv=(0.5, 0.40, 1.0), tint=(0.66, 0.62, 0.54), rough=(0.96, 0.76), bump=1.1, bump_dist=0.006,
+                   blood=dict(amount=1.0, lo=0.46, scale=5.0, rough=0.42, color=(0.16, 0.008, 0.006)),
+                   grime=dict(amount=0.62, color=(0.16, 0.12, 0.08), scale=4.0, rough=0.95)),
+    "r_strap": dict(final="RunnerTatters", tex="src_leather.jpg", scale=6.0, rough=(0.84, 0.52), tint=(0.27, 0.16, 0.11), bump=1.0, bump_dist=0.006,
+                    wear=dict(color=(0.34, 0.20, 0.12), amount=0.55, rough=0.70, radius=0.002), blood=dict(amount=0.6, lo=0.56),
+                    grime=dict(amount=0.35, scale=6.0)),
     "r_steel": dict(final="RunnerSteel", **_IRON),
+    "r_brass": dict(final="RunnerSteel", tex="src_brass.jpg", scale=7.0, rough=(0.74, 0.36), metal=(0.55, 0.96), lum_range=(0.15, 0.7),
+                    tint=(0.78, 0.64, 0.42), bump=0.6, bump_dist=0.004, wear=dict(color=(0.70, 0.52, 0.20), amount=0.5, rough=0.3, metal=1.0, radius=0.0015),
+                    grime=dict(amount=0.45, scale=5.0)),
+    # raw, wet sinew and vertebrae showing through the torn back
+    "r_sinew": dict(final="RunnerFlesh", tex="src_infected_flesh.jpg", scale=3.4, rough=(0.50, 0.20), bump=1.6, bump_dist=0.006,
+                    hsv=(0.5, 1.10, 0.80), tint=(0.62, 0.20, 0.17),
+                    veins=dict(scale=12.0, width=0.03, amount=0.45, color=(0.05, 0.008, 0.012), warp=0.14),
+                    blood=dict(amount=0.70, lo=0.48, scale=11.0, rough=0.22, color=(0.10, 0.006, 0.004)),
+                    prox=dict(color=SKIN_EDGE, rough=0.80, lo=0.35, hi=0.95, breakup=0.45)),
     # ---- spitter hazmat companion
     "h_suit": dict(final="HazmatTatters", tex="src_canvas.jpg", scale=4.0, tint=(0.80, 0.62, 0.18), rough=(0.80, 0.52), bump=0.9, bump_dist=0.006,
                    blood=dict(amount=0.55, lo=0.60, color=(0.18, 0.20, 0.03), rough=0.3),
@@ -358,7 +369,7 @@ def body_radius_max(body, c, pole, lateral, p0, p1, a_half, rmax=0.26, n=9, full
 
 
 def torso_cloth(body, name, mat, cx, cz, y_lo_fn, y_hi_fn, a0, a1, na=64, nv=20, clear=0.006, slack=0.006, rmax=0.30,
-                tear=None, holes=0.0, seed=1, thick=0.0026, flutter=0.004):
+                tear=None, holes=0.0, seed=1, thick=0.0026, flutter=0.004, cut=None):
     """Cloth wrapped round the torso (vertical axis through (cx, cz)).  Angle 0 faces +Z, +pi/2 is the character's left.
     y_lo_fn / y_hi_fn(angle) give the ragged hem and top edge; holes > 0 punches noise-shaped tears."""
     closed = abs((a1 - a0) - 2 * math.pi) < 1e-6
@@ -413,6 +424,8 @@ def torso_cloth(body, name, mat, cx, cz, y_lo_fn, y_hi_fn, a0, a1, na=64, nv=20,
                 continue
             keep.append(f)
         faces = keep
+    if cut is not None:                  # explicit rips: drop every face whose centre the callback claims
+        faces = [f for f in faces if not cut(sum((verts[k] for k in f), V((0, 0, 0))) / float(len(f)))]
     ob = K.new_obj(name, verts, faces, mat)
     K.fix_normals(ob, away_from=V((cx, (ylo + yhi) * 0.5, cz)))
     K.mod(ob, 'SOLIDIFY', thickness=thick, offset=1.0, use_even_offset=True)
@@ -1119,30 +1132,151 @@ def kit_siege(body):
 
 
 # =========================================================================== RUNNER (runner body)
+def _bent_bar(p0, p1, bend_dir, bend, n=14):
+    """Polyline from p0 to p1 that bows / kinks along bend_dir (bend metres at the far end, growing quadratically)."""
+    pts = []
+    for t in K.linspace(0.0, 1.0, n):
+        pts.append(p0.lerp(p1, t) + bend_dir * (bend * t * t))
+    return pts
+
+
+def _snapped_end(buf, tip, axis, r, seed):
+    """Jagged sheared stump on a snapped steel bar: a short tapered tube with a crooked tooth."""
+    rnd = random.Random(seed)
+    a = axis.normalized()
+    side = a.orthogonal().normalized()
+    jag = tip + a * (r * 1.6) + side * (r * rnd.uniform(-0.6, 0.6))
+    buf.add(K.tube([tip - a * (r * 0.5), tip + a * (r * 0.6), jag], r * 0.82, 6))
+
+
+def _limb_ring(body, c, a, u, w, n=28, rmax=0.13, clear=0.006):
+    angs = [2 * math.pi * i / n for i in range(n)]
+    raw = K.fill_none(K.polar_radii(body, c, u, w, angs, R=0.25, rmax=rmax), True, 0.05)
+    raw = K.smooth_list(raw, 2, True)
+    return angs, [r + clear for r in raw]
+
+
+def _sleeve(body, side, rnd):
+    """Torn straitjacket sleeve stump round the upper arm, ragged hem around mid-biceps."""
+    s0, h = body.bone(side + "Arm"), body.bone(side + "ForeArm")
+    a, u, w = K.frame_from(h - s0, Y)
+    L = (h - s0).length
+    n, nv = 30, 12
+    rings = []
+    for j in range(nv):
+        s = lerp(0.10, 0.62, j / (nv - 1))
+        angs, rr = _limb_ring(body, s0 + a * (s * L), a, u, w, n, rmax=0.12, clear=0.007 + 0.006 * (j / (nv - 1)))
+        rings.append((s, rr))
+    verts, faces = [], []
+    hem = [0.42 + 0.14 * noise.noise(V((math.cos(t) * 1.8, math.sin(t) * 1.8, 3.0 + (side == "Left") * 5.0)))
+           - 0.10 * max(0.0, noise.noise(V((math.cos(t) * 5.0, math.sin(t) * 5.0, 1.0)))) for t in angs]
+    for j, (s, rr) in enumerate(rings):
+        for i, t in enumerate(angs):
+            d = u * math.cos(t) + w * math.sin(t)
+            sj = min(s, lerp(0.10, hem[i] + 0.12, j / (nv - 1)))
+            fold = 0.004 * noise.noise(V((math.cos(t) * 3.0, sj * 14.0, math.sin(t) * 3.0)))
+            verts.append(s0 + a * (sj * L) + d * (rr[i] + fold))
+    for j in range(nv - 1):
+        for i in range(n):
+            p_, q_ = j * n + i, j * n + (i + 1) % n
+            faces.append((p_, q_, q_ + n, p_ + n))
+    ob = K.new_obj(side + "_sleeve", verts, faces, "r_suit")
+    K.fix_normals(ob, away_from=s0 + a * (0.3 * L))
+    K.mod(ob, 'SOLIDIFY', thickness=0.0028, offset=1.0, use_even_offset=True)
+    K.shade(ob, 60)
+    return ob
+
+
+def _shackle(body, f, h, s_c, sx, seed, heavy=1.0, n_links=6, droop_hint=None, snapped=True):
+    """Heavy rusted steel cuff round a limb at fraction s_c of f -> h, with hinge, lock box, rivets and a dangling
+    chain of thick links whose last link is sheared open."""
+    Lf = (h - f).length
+    a, u, w = K.frame_from(h - f, Y)
+    c0 = f + a * (s_c * Lf)
+    nt_ = 32
+    angs_ = [2 * math.pi * i / nt_ for i in range(nt_)]
+    raw = K.fill_none(K.polar_radii(body, c0, u, w, angs_, R=0.25, rmax=0.13), True, 0.05)
+    r_cuff = max(raw) + 0.009
+    steel_b = K.Buf()
+    hw, th = 0.026 * heavy, 0.014 * heavy
+    prof = [(-hw, 0.0), (hw, 0.0), (hw, th * 0.72), (hw - 0.004, th), (-hw + 0.004, th), (-hw, th * 0.72)]
+    ring = [c0 + (u * math.cos(t) + w * math.sin(t)) * r_cuff for t in angs_]
+    rn = [(u * math.cos(t) + w * math.sin(t)) for t in angs_]
+    steel_b.add(K.sweep(ring, rn, prof, closed=True))
+    # raised edge beads (forged lips) both sides
+    for sgn in (-1, 1):
+        lip = [c0 + a * (sgn * (hw - 0.002)) + d * (r_cuff + th + 0.0012) for d in rn]
+        steel_b.add(K.tube(lip, 0.0022 * heavy, 6, closed=True))
+    hp_ = c0 + u * (r_cuff + th * 0.55)
+    steel_b.add(K.tube([hp_ - a * hw * 1.05, hp_ + a * hw * 1.05], 0.0095 * heavy, 10))
+    lb = c0 - u * (r_cuff + 0.011 * heavy)
+    lv = []
+    for (dx, dy, dz) in ((-1, -1, -1), (1, -1, -1), (1, 1, -1), (-1, 1, -1), (-1, -1, 1), (1, -1, 1), (1, 1, 1), (-1, 1, 1)):
+        lv.append(lb + a * (dx * 0.019 * heavy) + w * (dy * 0.026 * heavy) - u * (dz * 0.012 * heavy - 0.004))
+    lf_ = [(0, 1, 2, 3), (4, 7, 6, 5), (0, 4, 5, 1), (1, 5, 6, 2), (2, 6, 7, 3), (3, 7, 4, 0)]
+    lock = K.new_obj("lock", lv, lf_, "r_steel")
+    K.fix_normals(lock, away_from=lb + u * 0.01)
+    K.mod(lock, 'BEVEL', width=0.0025, segments=2)
+    K.shade(lock, 40)
+    steel_b.add(K.dome(lb - u * (0.017 * heavy), -u, 0.0050, 0.0016, seg=8, rings=1))        # keyhole boss
+    for t in (RAD(55), RAD(-55), RAD(125), RAD(-125), RAD(180)):
+        p = c0 + (u * math.cos(t) + w * math.sin(t)) * (r_cuff + th)
+        steel_b.add(K.dome(p, (u * math.cos(t) + w * math.sin(t)), 0.0046, 0.0026, seg=8, rings=1))
+    t_eye = RAD(-150) if sx > 0 else RAD(150)
+    en = (u * math.cos(t_eye) + w * math.sin(t_eye))
+    eye_p = c0 + en * (r_cuff + th * 0.6)
+    ep, ec = eye_bolt(eye_p, en, a, r=0.011 * heavy, wire=0.0042 * heavy)
+    steel_b.add_all(ep)
+    droop = droop_hint if droop_hint is not None else (a * 0.55 - u * 0.80)
+    droop = droop.normalized()
+    links, _endp = chain(ec + droop * 0.004, droop, n_links, link_len=0.040 * heavy, link_w=0.025 * heavy, wire=0.0052 * heavy, seed=seed)
+    steel_b.add_all(links[:-1] if snapped else links)
+    if snapped:
+        # sheared last link: half a link, the cut ends left jagged
+        lv_, lf2 = links[-1]
+        half = [fc for fc in lf2 if all(k < len(lv_) // 2 for k in fc)]
+        steel_b.add((lv_, half))
+    return steel_b, lock
+
+
 def kit_runner(body):
+    """Feral asylum escapee: busted riveted leather-and-steel bite-muzzle with its jaw bars ripped open, a shredded,
+    blood-soaked straitjacket with dangling buckled restraint straps and brass D-rings, the gaunt spine ridge showing
+    raw through the torn back, heavy snapped wrist shackles and a broken ankle restraint dragging its chain."""
     parts = []
     rnd = random.Random(21)
     cx, cz = 0.005, -0.010
 
+    # ------------------------------------------------------------------ straitjacket: shredded canvas, slit up the back
     def lo(a):          # ragged hem above the waistband, hanging lower at the back
         c = math.cos(a)
-        return 1.355 - 0.020 * (1.0 - c) + 0.040 * noise.noise(V((math.sin(a) * 2.6, 3.1, c * 2.6))) - 0.035 * max(0.0, noise.noise(V((math.sin(a) * 6.0, 1.7, c * 6.0))))
+        return 1.340 - 0.020 * (1.0 - c) + 0.040 * noise.noise(V((math.sin(a) * 2.6, 3.1, c * 2.6))) - 0.040 * max(0.0, noise.noise(V((math.sin(a) * 6.0, 1.7, c * 6.0))))
 
-    def hi(a):          # shredded top: armpit height, dipping into a torn V at the front
+    def hi(a):          # high collar at the back / sides, torn open in a deep V at the throat
         c, s = math.cos(a), math.sin(a)
-        v_neck = 0.10 * math.exp(-(math.atan2(s, c) / 0.36) ** 2)
-        return 1.705 - v_neck + 0.022 * noise.noise(V((s * 5.0, 7.7, c * 5.0)))
+        v_neck = 0.12 * math.exp(-(math.atan2(s, c) / 0.40) ** 2)
+        return 1.735 - v_neck + 0.020 * noise.noise(V((s * 5.0, 7.7, c * 5.0)))
 
-    tat, rad, angs = torso_cloth(body, "tatters", "r_suit", cx, cz, lo, hi, 0.0, 2 * math.pi, na=72, nv=22, clear=0.006, slack=0.010,
-                                 rmax=0.26, holes=0.20, seed=3, thick=0.0028, flutter=0.006)
-    straps, steel = K.Buf(), K.Buf()
-    # hanging torn strips off the hem
+    def back_rip(p):    # ragged slit torn up the back from the hem to the shoulder blades: the spine ridge shows through
+        a = math.atan2(p.x - cx, p.z - cz)
+        da = abs(math.atan2(math.sin(a - math.pi), math.cos(a - math.pi)))
+        y = p.y
+        w = 0.55 + 0.28 * smoothstep(1.66, 1.38, y) + 0.06 * noise.noise(V((y * 18.0, 2.0, 5.0))) \
+            + 0.09 * max(0.0, noise.noise(V((y * 41.0, 7.0, 1.0))))
+        return y < 1.70 + 0.03 * noise.noise(V((a * 3.0, 4.0, 0.0))) and da < w
+
+    tat, rad, angs = torso_cloth(body, "jacket", "r_suit", cx, cz, lo, hi, 0.0, 2 * math.pi, na=72, nv=22, clear=0.006, slack=0.010,
+                                 rmax=0.26, holes=0.10, seed=3, thick=0.0034, flutter=0.006, cut=back_rip)
+    straps, steel, brass = K.Buf(), K.Buf(), K.Buf()
+    # hanging torn canvas strips off the hem
     for k in range(9):
         a = 2 * math.pi * (k + rnd.uniform(-0.25, 0.25)) / 9
+        if abs(math.atan2(math.sin(a - math.pi), math.cos(a - math.pi))) < 0.45:
+            continue                                    # not inside the back rip
         d = V((math.sin(a), 0, math.cos(a)))
         y0 = lo(a) + 0.03
         top = V((cx, y0, cz)) + d * (rad(y0, int(round(a / (2 * math.pi) * 72)) % 72) + 0.011)
-        ln = rnd.uniform(0.08, 0.16)
+        ln = rnd.uniform(0.08, 0.15)
         wd = rnd.uniform(0.022, 0.040)
         pts = [top + V((0, -ln * t, 0)) + d * (0.010 * t + 0.012 * t * t) for t in K.linspace(0, 1, 8)]
         verts, faces = [], []
@@ -1156,78 +1290,209 @@ def kit_runner(body):
             faces.append((i * 2, i * 2 + 1, i * 2 + 3, i * 2 + 2))
         so = K.new_obj("strip", verts, faces, "r_suit")
         K.fix_normals(so, toward_dir=d)
-        K.mod(so, 'SOLIDIFY', thickness=0.0024, offset=1.0)
+        K.mod(so, 'SOLIDIFY', thickness=0.0026, offset=1.0)
         K.shade(so, 60)
         straps.add((list(v.co for v in so.data.vertices), [tuple(p.vertices) for p in so.data.polygons]))
         bpy.data.objects.remove(so)
     strips = straps.obj("r_strips", "r_suit", 60)
-    # strait-harness: two leather bands round the chest + a cross strap with roller buckles
-    hb = K.Buf()
-    for y in (1.47, 1.60):
-        vf, pts, nr, an = loop_strap(body, V((cx, y, cz)), Z, X, 72, 0.038, 0.0045, R=0.5, rmax=0.30, clearance=0.012, smooth=4)
-        hb.add(vf)
-        i = nearest_index(pts, lambda p: abs(p.x + 0.07) + (0 if p.z > 0 else 9))
-        steel.add_all(K.buckle(pts[i] + nr[i] * 0.0045, nr[i], pts[(i + 1) % 72] - pts[(i - 1) % 72], w=0.052, h=0.036, bar=0.0058, lift=0.002))
-        tail = [pts[(i + k) % 72] + nr[(i + k) % 72] * (0.0055 + (0.006 if k >= 4 else 0)) - Y * (0.010 if k >= 5 else 0) for k in range(1, 7)]
-        hb.add(K.strap(tail, [nr[(i + k) % 72] for k in range(1, 7)], 0.032, 0.004))
-    # diagonal strap over the right shoulder to the left hip (cut and flapping at the back)
-    c = V((cx, 1.55, cz))
-    e1 = V((0.0, 0.0, 1.0))
-    e2 = V((-0.45, 1.0, 0.0)).normalized()
-    pts, nr, an = K.arc_path(body, c, e1, e2, RAD(-60), RAD(215), 70, R=0.5, clearance=0.020, smooth=5, rmax=0.36)
-    hb.add(K.strap(pts, nr, 0.034, 0.0045))
-    for i in (8, 30):
-        steel.add(K.dome(pts[i] + nr[i] * 0.0045, nr[i], 0.0058, 0.0034, seg=8, rings=1))
-    harness = hb.obj("r_harness", "r_strap", 50)
-    parts.append(("Spine2__RunnerTatters", K.join([tat, strips, harness, steel.obj("r_buckles", "r_steel", 40)], "Spine2__RunnerTatters")))
+    parts.append(("Spine2__TornStraitjacket", K.join([o for o in (tat, strips) if o is not None], "Spine2__TornStraitjacket")))
+    for side in ("Left", "Right"):                       # torn sleeve stumps ride the upper-arm bones
+        sl = _sleeve(body, side, rnd)
+        sl.name = side + "Arm__TornSleeve"
+        parts.append((side + "Arm__TornSleeve", sl))
 
-    # broken wrist shackles with dangling chain
+    # ------------------------------------------------------------------ restraint straps: buckled chest belts, cross strap,
+    # dangling cut straps with roller buckles and brass D-rings
+    hb = K.Buf()
+    for y, side_x in ((1.475, -0.07), (1.600, 0.08)):
+        vf, pts, nr, an = loop_strap(body, V((cx, y, cz)), Z, X, 72, 0.042, 0.0055, R=0.5, rmax=0.30, clearance=0.014, smooth=4)
+        hb.add(vf)
+        i = nearest_index(pts, lambda p: abs(p.x - side_x) + (0 if p.z > 0 else 9))
+        steel.add_all(K.buckle(pts[i] + nr[i] * 0.0055, nr[i], pts[(i + 1) % 72] - pts[(i - 1) % 72], w=0.056, h=0.040, bar=0.0062, lift=0.002))
+        tail = [pts[(i + k) % 72] + nr[(i + k) % 72] * (0.0065 + (0.006 if k >= 4 else 0)) - Y * (0.012 * max(0, k - 4)) for k in range(1, 8)]
+        hb.add(K.strap(tail, [nr[(i + k) % 72] for k in range(1, 8)], 0.036, 0.0048))
+        # brass D-rings riveted to the belt on both flanks
+        for side_s in (-1, 1):
+            j = nearest_index(pts, lambda p, side_s=side_s: abs(p.x - side_s * 0.16) + abs(p.z + 0.01) * 0.5)
+            dn = nr[j]
+            dc = pts[j] + dn * 0.012
+            along = (pts[(j + 1) % 72] - pts[(j - 1) % 72]).normalized()
+            ring_pts = [dc - Y * 0.016 + (along * math.cos(t) * 0.020 + (-Y) * math.sin(t) * 0.018) for t in K.linspace(-math.pi * 0.5, math.pi * 1.5, 20)]
+            brass.add(K.tube(ring_pts[:-1], 0.0034, 6, closed=True))
+            brass.add(K.dome(pts[j] + dn * 0.0055, dn, 0.0050, 0.0028, seg=8, rings=1))
+    # diagonal strap over the right shoulder to the left hip
+    c = V((cx, 1.55, cz))
+    pts, nr, an = K.arc_path(body, c, V((0.0, 0.0, 1.0)), V((-0.45, 1.0, 0.0)).normalized(), RAD(-60), RAD(215), 70, R=0.5, clearance=0.022, smooth=5, rmax=0.36)
+    hb.add(K.strap(pts, nr, 0.036, 0.0050))
+    for i in (8, 30, 52):
+        steel.add(K.dome(pts[i] + nr[i] * 0.0050, nr[i], 0.0060, 0.0034, seg=8, rings=1))
+    # cut restraint straps dangling off the hem at the hips, each with a roller buckle on its free end
+    for k, a in enumerate((RAD(62), RAD(-58), RAD(118), RAD(-125))):
+        d = V((math.sin(a), 0, math.cos(a)))
+        y0 = lo(a) + 0.045
+        top = V((cx, y0, cz)) + d * (rad(y0, int(round((a % (2 * math.pi)) / (2 * math.pi) * 72)) % 72) + 0.016)
+        ln = 0.16 + 0.05 * (k % 2)
+        pp = [top + V((0, -ln * t, 0)) + d * (0.012 * t + 0.016 * t * t) for t in K.linspace(0, 1, 10)]
+        nn = [d for _ in pp]
+        hb.add(K.strap(pp, nn, 0.034, 0.0046))
+        end = pp[-1]
+        steel.add_all(K.buckle(end + d * 0.0046, d, -Y, w=0.044, h=0.034, bar=0.0056, lift=0.001))
+        steel.add(K.dome(top + d * 0.0046, d, 0.0060, 0.0032, seg=8, rings=1))
+    harness = hb.obj("r_harness", "r_strap", 50)
+    parts.append(("Spine1__StraitStraps", K.join([o for o in (harness, steel.obj("r_buckles", "r_steel", 40), brass.obj("r_drings", "r_brass", 40)) if o is not None],
+                                                "Spine1__StraitStraps")))
+
+    # ------------------------------------------------------------------ gaunt spine ridge + raw sinew through the back rip
+    def ridge(y0, y1, node, seed):
+        blobs, strands = [], []
+        ys = K.linspace(y0, y1, max(3, int((y1 - y0) / 0.021) + 1))
+        for j, y in enumerate(ys):
+            hit = body.ray(V((cx, y, -0.5)), (0, 0, 1), 0.6)
+            if hit is None:
+                continue
+            loc, nrm, _d = body.near(hit)
+            n = nrm.normalized()
+            t1 = V((1, 0, 0))
+            t2 = n.cross(t1).normalized()
+            fr = (t1, t2, n)
+            blobs.append(dict(c=loc + n * 0.002, r=0.017, frame=fr, scale=(1.20, 0.95, 0.62), lump=0.10, freq=6.0))       # spinous process
+            blobs.append(dict(c=loc - n * 0.001, r=0.020, frame=fr, scale=(1.5, 1.4, 0.40), lump=0.20, freq=7.0))         # raw torn tissue bed
+            for sgn in (-1, 1):                                                                                        # torn erector sinew
+                blobs.append(dict(c=loc + t1 * (sgn * 0.026) + n * (-0.002), r=0.013, frame=fr, scale=(0.9, 1.9, 0.55), lump=0.22, freq=9.0))
+            if j % 2 == 0:
+                for sgn in (-1, 1):                                                                                    # starved rib stubs
+                    blobs.append(dict(c=loc + t1 * (sgn * 0.050) - Y * 0.006 + n * (-0.004), r=0.010, frame=(n.cross(Y).normalized() * sgn, Y, n),
+                                      scale=(1.8, 0.55, 0.45), lump=0.15, freq=8.0))
+        ob = K.blob_union(node + "_ridge", blobs, "r_sinew", voxel=0.0024, smooth=2, tris=2600, seed=seed)
+        K.cull_inside(ob, body, 0.004)
+        _decimate_to(ob, 1500)
+        K.shade(ob)
+        K.set_prox(ob, body, 0.0, 0.012)
+        return ob
+
+    parts.append(("Spine1__SpineRidge", ridge(1.365, 1.585, "Spine1__SpineRidge", 61)))
+    parts.append(("Spine2__SpineRidge", ridge(1.585, 1.765, "Spine2__SpineRidge", 62)))
+
+    # ------------------------------------------------------------------ busted bite-muzzle: riveted leather straps + steel cage
+    lea, iron, brs = K.Buf(), K.Buf(), K.Buf()
+    hc = V((0.005, 1.90, 0.020))
+    # nose band: across the bridge of the nose under the eyes, rising behind the ears
+    tilt_u = RAD(-12.0)
+    nf = V((0, math.sin(tilt_u), math.cos(tilt_u)))
+    npts, nn_, _na = K.arc_path(body, V((0.005, 1.995, 0.000)), nf, X, 0, 0, 64, R=0.30, clearance=0.0040, smooth=3, closed=True, rmax=0.20)
+    lea.add(K.strap(npts, nn_, 0.030, 0.0050, closed=True))
+    # chin band: under the jaw and round the nape
+    tilt = RAD(-26.0)
+    jf = V((0, math.sin(tilt), math.cos(tilt)))
+    jpts, jn, _ja = K.arc_path(body, V((0.005, 1.905, 0.000)), jf, X, 0, 0, 64, R=0.30, clearance=0.008, smooth=4, closed=True, rmax=0.20)
+    lea.add(K.strap(jpts, jn, 0.028, 0.0050, closed=True))
+    # steel rim plates riveted along the front of both bands
+    for (bp, bn) in ((npts, nn_), (jpts, jn)):
+        front = [i for i in range(64) if bp[i].z > 0.04]
+        front.sort(key=lambda i: math.atan2(bp[i].x - hc.x, bp[i].z - hc.z))
+        fp = [bp[i] + bn[i] * 0.0052 for i in front]
+        fn = [bn[i] for i in front]
+        if len(fp) >= 3:
+            iron.add(K.strap(fp, fn, 0.014, 0.0030))
+            for i in range(0, len(fp), 3):
+                iron.add(K.dome(fp[i] + fn[i] * 0.0030, fn[i], 0.0038, 0.0024, seg=8, rings=1))
+    # cage bars from the nose band to the chin band, bowed 18 mm off the face; the middle three are ripped open:
+    # their upper halves wrenched forward and out, the lower stubs bent down, sheared ends jagged
+    for k, az in enumerate((RAD(-62), RAD(-36), RAD(-12), RAD(12), RAD(36), RAD(62))):
+        d = V((math.sin(az), 0.0, math.cos(az)))
+        ib_ = nearest_index(npts, lambda p: (V((p.x - hc.x, 0, p.z - hc.z)).normalized() - d).length if p.z > -0.03 else 9)
+        ij_ = nearest_index(jpts, lambda p: (V((p.x - hc.x, 0, p.z - hc.z)).normalized() - d).length if p.z > -0.03 else 9)
+        top = npts[ib_] + nn_[ib_] * 0.006
+        bot = jpts[ij_] + jn[ij_] * 0.006
+        need = 0.0
+        for t in K.linspace(0.08, 0.92, 22):
+            cpt = bot.lerp(top, t)
+            h = body.ray(cpt + d * 0.30, -d, 0.30)
+            if h is not None:
+                o = (h - cpt).dot(d) + 0.018
+                need = max(need, o / (4.0 * t * (1.0 - t)))
+        bow = lambda t: bot.lerp(top, t) + d * (need * 4.0 * t * (1.0 - t))
+        broken = k in (2, 3) or (k == 1)
+        if not broken:
+            pts_ = [bow(t) for t in K.linspace(0, 1, 22)]
+            iron.add(K.tube(pts_, 0.0040, 6))
+        else:
+            out = (d + V((math.copysign(0.55, az if az != 0 else 1.0), 0.0, 0.0))).normalized()
+            t_cut = 0.50 + 0.10 * rnd.uniform(-1, 1)
+            upper = [bow(t) for t in K.linspace(1.0, t_cut + 0.05, 12)]
+            upper = [p + out * (0.040 * ((1.0 - tt) / (1.0 - t_cut)) ** 2) - Y * (0.010 * ((1.0 - tt) / (1.0 - t_cut)) ** 2)
+                     for p, tt in zip(upper, K.linspace(1.0, t_cut + 0.05, 12))]
+            iron.add(K.tube(upper, 0.0040, 6))
+            _snapped_end(iron, upper[-1], upper[-1] - upper[-2], 0.0040, 70 + k)
+            lower = [bow(t) for t in K.linspace(0.0, t_cut - 0.12, 7)]
+            lower = [p + out * (0.016 * (tt / max(t_cut - 0.12, 0.05)) ** 2) - Y * (0.012 * (tt / max(t_cut - 0.12, 0.05)) ** 2)
+                     for p, tt in zip(lower, K.linspace(0.0, t_cut - 0.12, 7))]
+            iron.add(K.tube(lower, 0.0040, 6))
+            _snapped_end(iron, lower[-1], lower[-1] - lower[-2], 0.0040, 80 + k)
+        iron.add(K.dome(top + nn_[ib_] * 0.0034, nn_[ib_], 0.0058, 0.0034, hex_head=True))
+        iron.add(K.dome(bot + jn[ij_] * 0.0034, jn[ij_], 0.0058, 0.0034, hex_head=True))
+    # horizontal mouth bar: snapped in the middle, both halves bent outward
+    ym = 1.905
+    for sgn in (-1, 1):
+        azs = K.linspace(RAD(64) * sgn, RAD(16) * sgn, 10)
+        mp = []
+        for az in azs:
+            d = V((math.sin(az), 0.0, math.cos(az)))
+            h = body.ray(V((hc.x, ym, hc.z)) + d * 0.30, -d, 0.30)
+            r = ((h - V((hc.x, ym, hc.z))).length if h is not None else 0.13) + 0.026
+            mp.append(V((hc.x, ym, hc.z)) + d * r)
+        rr = K.smooth_list([(p - V((hc.x, ym, hc.z))).length for p in mp], 2)
+        mp = [V((hc.x, ym, hc.z)) + V((math.sin(az), 0, math.cos(az))) * (r + 0.003) for az, r in zip(azs, rr)]
+        n_b = len(mp)
+        mp = [p + V((math.sin(az), 0, math.cos(az))) * (0.030 * max(0.0, (i - 4) / (n_b - 5)) ** 2) - Y * (0.006 * max(0.0, (i - 4) / (n_b - 5)) ** 2)
+              for i, (p, az) in enumerate(zip(mp, azs))]
+        iron.add(K.tube(mp, 0.0046, 6))
+        _snapped_end(iron, mp[-1], mp[-1] - mp[-2], 0.0046, 90 + sgn)
+    # crown strap ear to ear over the scalp + back strap, buckled
+    hcc = V((0.006, 1.985, 0.000))
+    i_l = nearest_index(npts, lambda p: abs(p.x - 0.09) + abs(p.z) * 0.6 + (9 if p.x < 0 else 0))
+    i_r = nearest_index(npts, lambda p: abs(p.x + 0.09) + abs(p.z) * 0.6 + (9 if p.x > 0 else 0))
+    a0, a1 = K.ang(hcc, X, Y, npts[i_l]), K.ang(hcc, X, Y, npts[i_r])
+    if a1 < a0:
+        a1 += 2 * math.pi
+    kpts, kn, _ka = K.arc_path(body, hcc, X, Y, a0, a1, 40, R=0.30, clearance=0.0030, smooth=3, rmax=0.22)
+    lea.add(K.strap(kpts, kn, 0.026, 0.0045))
+    ik = len(kpts) // 2 + 7
+    brs.add_all(K.buckle(kpts[ik] + kn[ik] * 0.0045, kn[ik], kpts[ik + 1] - kpts[ik - 1], w=0.036, h=0.028, bar=0.0046, lift=0.002))
+    i_b = nearest_index(npts, lambda p: abs(p.x - 0.005) + (9 if p.z > -0.02 else 0))
+    i_b2 = nearest_index(jpts, lambda p: abs(p.x - 0.005) + (9 if p.z > -0.02 else 0))
+    bk = [npts[i_b] + nn_[i_b] * 0.005, jpts[i_b2] + jn[i_b2] * 0.005]
+    bpts = [bk[0].lerp(bk[1], t) for t in K.linspace(0, 1, 10)]
+    bn_ = []
+    for i, p in enumerate(bpts):
+        hit = body.ray(V((p.x, p.y, -0.40)), (0, 0, 1), 0.6)
+        if hit is not None and hit.z > p.z - 0.004:
+            bpts[i] = V((p.x, p.y, hit.z - 0.004))
+        bn_.append(V((0, 0, -1)))
+    lea.add(K.strap(bpts, bn_, 0.024, 0.0045))
+    for p_ in (bk[0], bk[1]):
+        brs.add(K.dome(p_ - Z * 0.004, -Z, 0.0055, 0.0030, seg=8, rings=1))
+    muzzle = [lea.obj("m_leather", "r_strap", 50), iron.obj("m_iron", "r_steel", 40), brs.obj("m_buckle", "r_brass", 40)]
+    parts.append(("Head__BrokenMuzzle", K.join([o for o in muzzle if o is not None], "Head__BrokenMuzzle")))
+
+    # ------------------------------------------------------------------ heavy snapped wrist shackles (names kept: __Shackle)
     for side, sx in (("Left", 1), ("Right", -1)):
         f, h = body.bone(side + "ForeArm"), body.bone(side + "Hand")
-        Lf = (h - f).length
-        a, u, w = K.frame_from(h - f, Y)
-        s_c = 0.90
-        nt_ = 32
-        angs_ = [2 * math.pi * i / nt_ for i in range(nt_)]
-        raw = K.fill_none(K.polar_radii(body, f + a * (s_c * Lf), u, w, angs_, R=0.25, rmax=0.13), True, 0.05)
-        r_cuff = max(raw) + 0.008
-        steel_b = K.Buf()
-        prof = [(-0.020, 0.0), (0.020, 0.0), (0.020, 0.0085), (0.016, 0.0115), (-0.016, 0.0115), (-0.020, 0.0085)]
-        ring = [f + a * (s_c * Lf) + (u * math.cos(t) + w * math.sin(t)) * r_cuff for t in angs_]
-        rn = [(u * math.cos(t) + w * math.sin(t)) for t in angs_]
-        steel_b.add(K.sweep(ring, rn, prof, closed=True))
-        # hinge knuckle (top), lock box (underside), rivets
-        hp_ = f + a * (s_c * Lf) + u * (r_cuff + 0.006)
-        steel_b.add(K.tube([hp_ - a * 0.024, hp_ + a * 0.024], 0.0085, 10))
-        lb = f + a * (s_c * Lf) - u * (r_cuff + 0.010)
-        lv, lf_ = [], []
-        for (dx, dy, dz) in ((-1, -1, -1), (1, -1, -1), (1, 1, -1), (-1, 1, -1), (-1, -1, 1), (1, -1, 1), (1, 1, 1), (-1, 1, 1)):
-            lv.append(lb + a * (dx * 0.016) + w * (dy * 0.022) - u * (dz * 0.010 - 0.004))
-        lf_ = [(0, 1, 2, 3), (4, 7, 6, 5), (0, 4, 5, 1), (1, 5, 6, 2), (2, 6, 7, 3), (3, 7, 4, 0)]
-        lock = K.new_obj("lock", lv, lf_, "r_steel")
-        K.fix_normals(lock, away_from=lb + u * 0.01)
-        K.mod(lock, 'BEVEL', width=0.0022, segments=2)
-        K.shade(lock, 40)
-        steel_b.add(K.dome(lb - u * 0.0145, -u, 0.0045, 0.0015, seg=8, rings=1))
-        for t in (RAD(60), RAD(-60), RAD(120), RAD(-120)):
-            p = f + a * (s_c * Lf) + (u * math.cos(t) + w * math.sin(t)) * (r_cuff + 0.0115)
-            steel_b.add(K.dome(p, (u * math.cos(t) + w * math.sin(t)), 0.0042, 0.0024, seg=8, rings=1))
-        # chain: eye on the cuff side, 4 links drooping toward the hand, the last one snapped open
-        eye_p = f + a * (s_c * Lf) + w * (r_cuff + 0.010) * sx * 0 + (u * math.cos(RAD(-150)) + w * math.sin(RAD(-150))) * (r_cuff + 0.006)
-        en = (u * math.cos(RAD(-150)) + w * math.sin(RAD(-150)))
-        ep, ec = eye_bolt(eye_p, en, a, r=0.009, wire=0.0034)
-        steel_b.add_all(ep)
-        droop = (a * 0.55 - u * 0.80).normalized()
-        links, endp = chain(ec + droop * 0.004, droop, 4, link_len=0.030, link_w=0.019, wire=0.0038, seed=31 if sx > 0 else 33)
-        steel_b.add_all(links[:-1])
-        # snapped last link: an open C
-        lv_, lf2 = links[-1]
-        cut = len(lv_) // 6
-        lv2, lf3 = lv_, [fc for fc in lf2 if all(k >= 6 * 2 for k in fc) and len(fc) == 4][:-12]
-        steel_b.add((lv2, lf3))
+        steel_b, lock = _shackle(body, f, h, 0.88, sx, 31 if sx > 0 else 33, heavy=1.0, n_links=6)
         node = side + "ForeArm__Shackle"
         parts.append((node, K.join([steel_b.obj("s_" + side, "r_steel", 40), lock], node)))
+
+    # ------------------------------------------------------------------ snapped ankle restraint with a dragging chain stub
+    f, h = body.bone("LeftLeg"), body.bone("LeftFoot")
+    steel_b, lock = _shackle(body, f, h, 0.86, 1, 41, heavy=1.05, n_links=3, droop_hint=V((0.15, -0.55, -0.82)))
+    parts.append(("LeftLeg__AnkleShackle", K.join([steel_b.obj("s_ankle", "r_steel", 40), lock], "LeftLeg__AnkleShackle")))
     return parts
+
+
+def _decimate_to(ob, tris):
+    n = K.tri_count(ob)
+    if n > tris:
+        K.mod(ob, 'DECIMATE', ratio=tris / n)
 
 
 # =========================================================================== SPITTER hazmat companion (patient body)
@@ -1424,9 +1689,14 @@ KITS = {
                                       ("h_back", (0, 0.72, 0.0), (-0.5, 0.25, -0.8), 0.60, (900, 900)),
                                       ("t_front", (0, 0.30, 0.0), (0, 0, 1), 1.20, (900, 900)), ("t_34", (0, 0.30, 0.0), (0.62, 0.3, 0.72), 1.20, (900, 900)),
                                       ("t_back", (0, 0.35, -0.1), (-0.35, 0.3, -1), 1.00, (900, 900)), ("t_backside", (0, 0.35, -0.2), (-1, 0.2, -0.35), 1.00, (900, 900))])),
-    "runner": dict(variant="runner", build=kit_runner, file="zombie_kit_runner.glb", bake=dict(ao_tint=0.40),
+    # <= 2.2 MB: canvas/leather + steel/brass at 1024, raw sinew at 512, bake quality 72
+    "runner": dict(variant="runner", build=kit_runner, file="zombie_kit_runner.glb",
+                   bake=dict(ao_tint=0.40, quality=64, res_map={"RunnerFlesh": 512}),
                    shots=[("front", (0, 1.08, 0), (0, 0, 1), 2.40, (1000, 1000)), ("34", (0, 1.08, 0), (0.62, 0.22, 0.75), 2.40, (1000, 1000)),
                           ("back", (0, 1.08, 0), (-0.3, 0.2, -1), 2.40, (1000, 1000)),
+                          ("h_front", (0, 1.95, 0.05), (0, 0.05, 1), 0.42, (900, 900)), ("h_34", (0, 1.95, 0.05), (0.62, 0.15, 0.75), 0.42, (900, 900)),
+                          ("h_side", (0, 1.95, 0.05), (1, 0.05, 0.1), 0.42, (900, 900)), ("h_back", (0, 1.95, 0.0), (-0.4, 0.2, -1), 0.42, (900, 900)),
+                          ("ankle", (0.12, 0.22, -0.05), (0.6, 0.25, 0.75), 0.40, (900, 900)),
                           ("t_front", (0, 1.55, 0.0), (0, 0, 1), 0.80, (900, 900)), ("t_34", (0, 1.55, 0.0), (0.62, 0.22, 0.75), 0.80, (900, 900)),
                           ("t_back", (0, 1.55, 0.0), (-0.3, 0.2, -1), 0.80, (900, 900)),
                           ("a_right", (-0.85, 1.70, 0.0), (-0.3, 0.3, 1), 0.40, (900, 900)), ("a_left", (0.85, 1.70, 0.0), (0.3, -0.2, 1), 0.40, (900, 900))]),

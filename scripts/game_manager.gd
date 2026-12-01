@@ -203,6 +203,7 @@ func _sync_hud_graphics_state() -> void:
 		"preset": QUALITY_NAMES[quality_preset],
 		"upscaler": up_lbl,
 		"res_scale": RES_SCALE_NAMES[res_scale_idx],
+		"vsync": ("BROWSER LOCKED" if OS.has_feature("web") else opt_vsync),
 		"ssr": world.user_ssr_enabled,
 		"ssao": world.user_ssao_enabled,
 		"vol_fog": world.user_vol_fog_enabled,
@@ -225,6 +226,15 @@ func _on_hud_graphics_action(key: String) -> void:
 		"res_scale":
 			res_scale_idx = (res_scale_idx + 1) % RES_SCALE_VALS.size()
 			_apply_viewport_perf()
+		"vsync":
+			if OS.has_feature("web"):
+				if hud:
+					hud.show_toast("V-SYNC IS CONTROLLED BY THE BROWSER ON WEB", 2.4)
+			else:
+				opt_vsync = not opt_vsync
+				DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_ENABLED if opt_vsync else DisplayServer.VSYNC_DISABLED)
+				Engine.max_fps = 0
+				_save_settings()
 		"ssr":
 			world.user_ssr_enabled = not world.user_ssr_enabled
 			world.apply_graphics_toggles()
@@ -1174,6 +1184,10 @@ func _on_zombie_died(z: ZombieAI, was_headshot: bool) -> void:
 		if hud:
 			hud.push_points(bonus, "%s DOWN" % z.variant_label())
 			hud.show_banner("%s DOWN" % z.variant_label(), "+%d PTS" % bonus, Color(0.96, 0.76, 0.34), 3.0)
+	if z.is_boss and extraction_active and game_active:
+		# A boss kill settles the extraction on the spot (lead pay-out, and victory once the countdown is out) instead
+		# of waiting for the next _process tick, which a pause / deterministic frame could skip
+		_update_extraction(0.0)
 	kills += 1
 	_wave_kills += 1
 	if was_headshot:
@@ -2071,6 +2085,7 @@ var opt_hud_immersive: bool = false
 var opt_invert_y: bool = false
 var opt_bodycam: int = 100
 var opt_grain: int = 2
+var opt_vsync: bool = true
 var best_wave: int = 0
 var best_kills: int = 0
 var run_time: float = 0.0
@@ -2176,6 +2191,7 @@ func _load_settings() -> void:
 	opt_invert_y = bool(cf.get_value("game", "invert_y", opt_invert_y))
 	opt_bodycam = clampi(int(cf.get_value("game", "bodycam", opt_bodycam)), 0, 100)
 	opt_grain = clampi(int(cf.get_value("game", "grain", opt_grain)), 0, 2)
+	opt_vsync = bool(cf.get_value("game", "vsync", opt_vsync))
 	best_wave = int(cf.get_value("record", "wave", 0))
 	best_kills = int(cf.get_value("record", "kills", 0))
 
@@ -2195,6 +2211,7 @@ func _save_settings() -> void:
 	cf.set_value("game", "invert_y", opt_invert_y)
 	cf.set_value("game", "bodycam", opt_bodycam)
 	cf.set_value("game", "grain", opt_grain)
+	cf.set_value("game", "vsync", opt_vsync)
 	cf.set_value("record", "wave", best_wave)
 	cf.set_value("record", "kills", best_kills)
 	cf.save(SETTINGS_PATH)
@@ -2205,6 +2222,9 @@ func get_fisheye_strength() -> float:
 
 
 func _apply_options() -> void:
+	if not OS.has_feature("web") and not bench_mode:
+		DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_ENABLED if opt_vsync else DisplayServer.VSYNC_DISABLED)
+		Engine.max_fps = 0
 	if player:
 		player.mouse_sens = 0.0022 * opt_sens
 		player.ads_sens_mult = opt_ads_sens

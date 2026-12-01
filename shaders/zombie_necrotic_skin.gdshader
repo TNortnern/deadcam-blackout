@@ -18,6 +18,11 @@ uniform float detail_strength = 0.72;
 uniform float blood_wetness = 0.90;
 uniform float gore_seed = 0.0;
 uniform float burn_char : hint_range(0.0, 1.0) = 0.0;
+// Per-variant necrotic veining (strength + darkening tint) and sunken eye-socket / mouth hollows (darkens the deep
+// crevices of the source albedo on the head): defaults reproduce the original look exactly
+uniform float vein_strength = 0.34;
+uniform vec3 vein_tint = vec3(0.52, 0.44, 0.50); // raw multiplier (no sRGB hint: the default must stay bit-identical)
+uniform float socket_hollow : hint_range(0.0, 1.0) = 0.0;
 
 // Locked bind-pose rest coordinates decoded from UV2 (x, y) + COLOR (z, normal.y) so gore/veins NEVER swim!
 varying vec3 rest_pos;
@@ -77,7 +82,11 @@ void fragment() {
 	float wet_blood = clamp(max(red_excess, proc_gore * blood_wetness), 0.0, 1.0);
 
 	vec3 dead_skin = mix(lifted * vec3(0.92, 0.96, 1.02), lifted * vec3(0.66, 0.60, 0.64), mottle * 0.40);
-	dead_skin = mix(dead_skin, dead_skin * vec3(0.52, 0.44, 0.50), veins * 0.34);
+	dead_skin = mix(dead_skin, dead_skin * vein_tint, veins * vein_strength);
+	if (is_head && socket_hollow > 0.0) {
+		float hollow = (1.0 - smoothstep(0.012, 0.06, lum_raw)) * socket_hollow; // only the deepest crevices: sockets, nostrils, mouth
+		dead_skin = mix(dead_skin, dead_skin * vec3(0.16, 0.08, 0.09), hollow);
+	}
 	dead_skin = clamp(dead_skin, vec3(0.01), vec3(0.64));
 
 	vec3 blood_col = mix(vec3(0.18, 0.012, 0.010), vec3(0.055, 0.004, 0.004), smoothstep(0.45, 0.95, blood_noise));

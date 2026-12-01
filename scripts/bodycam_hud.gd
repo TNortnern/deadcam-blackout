@@ -1374,14 +1374,14 @@ func _build_settings_overlay() -> void:
 	# GRAPHICS tab
 	var gfx_tab := VBoxContainer.new()
 	gfx_tab.set_anchors_preset(Control.PRESET_FULL_RECT)
-	gfx_tab.add_theme_constant_override("separation", 5)
+	gfx_tab.add_theme_constant_override("separation", 4)
 	_settings_renderer_lbl = _label("", 12, COL_GREEN)
 	gfx_tab.add_child(_settings_renderer_lbl)
 	_settings_res_lbl = _label("", 11, COL_DIM)
 	gfx_tab.add_child(_settings_res_lbl)
-	for k in ["preset", "upscaler", "res_scale", "ssr", "ssao", "vol_fog", "voxel_gi", "pom", "telemetry"]:
+	for k in ["preset", "upscaler", "res_scale", "vsync", "ssr", "ssao", "vol_fog", "voxel_gi", "pom", "telemetry"]:
 		var b := Button.new()
-		b.custom_minimum_size = Vector2(620, 30)
+		b.custom_minimum_size = Vector2(620, 28)
 		b.alignment = HORIZONTAL_ALIGNMENT_LEFT
 		_style_button(b, false, 12)
 		var captured_k: String = k
@@ -1517,7 +1517,7 @@ func update_settings_labels(state: Dictionary) -> void:
 	var on_off := func(v) -> String: return "ON" if v else "OFF"
 	var rows := {
 		"preset": "QUALITY PRESET  [F8]", "upscaler": "UPSCALER / ANTI-ALIASING", "res_scale": "3D RESOLUTION SCALE",
-		"ssr": "SCREEN-SPACE REFLECTIONS", "ssao": "AMBIENT OCCLUSION", "vol_fog": "VOLUMETRIC FOG",
+		"vsync": "V-SYNC", "ssr": "SCREEN-SPACE REFLECTIONS", "ssao": "AMBIENT OCCLUSION", "vol_fog": "VOLUMETRIC FOG",
 		"voxel_gi": "VOXEL GI INDIRECT BOUNCE", "pom": "PARALLAX BRICK & GROUND", "telemetry": "PERFORMANCE TELEMETRY  [F3]",
 	}
 	for k in rows.keys():

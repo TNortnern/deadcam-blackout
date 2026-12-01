@@ -40,9 +40,10 @@ K.SRC_SPECS.update({
                   grime=dict(scale=5.0, amount=0.50, color=(0.052, 0.046, 0.022), rough=0.80),
                   prox=dict(color=SKIN_EDGE, rough=0.72, lo=0.25, hi=0.85, breakup=0.45)),
     # ---- bloater: livid stretched gut skin, translucent amber gas sacs, raw crimson ulcers, torn gown
-    "bloatskin": dict(final="BloaterSkin", tex="src_belly_skin.jpg", scale=2.2, offset=(0.30, 0.10, 0.20), rough=(0.90, 0.78), lum_range=(0.15, 0.85),
-                      bump=3.0, bump_dist=0.006, hsv=(0.5, 0.85, 0.80), tint=(0.255, 0.225, 0.250),
-                      veins=dict(scale=7.0, width=0.022, amount=0.60, color=(0.035, 0.012, 0.05), warp=0.26, warp_scale=6.0, break_scale=3.5, lift=0.10),
+    "bloatskin": dict(final="BloaterSkin", tex="src_belly_skin.jpg", scale=2.2, offset=(0.30, 0.10, 0.20), rough=(0.88, 0.70), lum_range=(0.15, 0.85),
+                      bump=3.2, bump_dist=0.006, hsv=(0.5, 0.80, 0.82), tint=(0.240, 0.236, 0.190),          # livid olive-grey bloat
+                      # bulging subdermal gas veins: sickly yellow-green under the stretched skin
+                      veins=dict(scale=7.0, width=0.026, amount=0.70, color=(0.150, 0.180, 0.030), warp=0.26, warp_scale=6.0, break_scale=3.5, lift=0.18),
                       grime=dict(scale=4.0, amount=0.42, color=(0.070, 0.038, 0.052), rough=0.88),
                       prox=dict(tex="src_infected_flesh.jpg", scale=3.0, hsv=(0.5, 0.85, 0.72), tint=(0.40, 0.30, 0.34), rough=0.74, lo=0.42, hi=0.92, breakup=0.55)),
     "pustule": dict(final="PustuleSac", tex="src_pustule.jpg", scale=2.0, offset=(0.55, 0.05, 0.0), rough=(0.28, 0.14), bump=1.4, bump_dist=0.005,
@@ -529,8 +530,9 @@ def _sac_cluster(patch, sacs, node, field, tris_sac, tris_base, seed, rnd):
     return K.join([sac_ob, base_ob], node), placed
 
 
-def _cysts(body, specs, node, seed, tris_flesh, tris_heads):
-    """Swollen boils pushed out of the skin (flared roots laid on the body) with pus heads."""
+def _cysts(body, specs, node, seed, tris_flesh, tris_heads, flat=0.92, root=1.30):
+    """Swollen boils pushed out of the skin (flared roots laid on the body) with pus heads.
+    flat < 0.92 / root > 1.3 give low, broad swellings (jowls, goitre) that melt into the skin instead of reading as balls."""
     flesh, heads = [], []
     r2 = random.Random(seed)
     for (p0, r, k_head) in specs:
@@ -538,8 +540,10 @@ def _cysts(body, specs, node, seed, tris_flesh, tris_heads):
         n = nrm.normalized()
         t1 = n.orthogonal().normalized()
         fr = (t1, n.cross(t1), n)
-        flesh.append(dict(c=loc + n * (0.05 * r), r=r, frame=fr, scale=(r2.uniform(0.92, 1.08), r2.uniform(0.92, 1.08), 0.92), lump=0.12, freq=4.5))
-        flesh.append(dict(c=loc - n * (0.10 * r), r=r * 1.30, frame=fr, scale=(1.0, 1.0, 0.42), lump=0.14, freq=6.0))
+        fl = flat if k_head <= 0.0 else 0.92
+        flesh.append(dict(c=loc + n * (0.05 * r) - n * (r * (0.92 - fl) * 0.6), r=r, frame=fr,
+                          scale=(r2.uniform(0.92, 1.08), r2.uniform(0.92, 1.08), fl), lump=0.12, freq=4.5))
+        flesh.append(dict(c=loc - n * (0.10 * r), r=r * (root if k_head <= 0.0 else 1.30), frame=fr, scale=(1.0, 1.0, 0.42), lump=0.14, freq=6.0))
         if k_head > 0.0:
             heads.append(dict(c=loc + n * (r * 0.78), r=r * k_head, frame=fr, scale=(1.0, 1.0, 0.85), lump=0.07, freq=5.0))
     f_ob = K.blob_union(node + "_flesh", flesh, "bloatskin", voxel=0.0024, smooth=3, tris=int(tris_flesh * 1.6), seed=seed)
@@ -563,92 +567,179 @@ def _n(x, y, z, s=1.0, off=(0.0, 0.0, 0.0)):
     return noise.noise(V((x * s + off[0], y * s + off[1], z * s + off[2])))
 
 
+def _limb_patch(body, p0, p1, s0, s1, nu=40, nv=26, reach=0.11, rlim=(0.025, 0.105)):
+    """Closed height field round a limb segment p0 -> p1 (u = angle round the bone, v = fraction along it)."""
+    import numpy as np
+    ax = p1 - p0
+    L = ax.length
+    ax = ax.normalized()
+    _t, e1, e2 = K.frame_from(ax, Y_UP)
+    us = [2 * math.pi * i / nu for i in range(nu)]
+    vs = K.linspace(s0, s1, nv)
+    R = np.full((nv, nu), np.nan)
+    for j, s in enumerate(vs):
+        c = p0 + ax * (s * L)
+        for i, t in enumerate(us):
+            d = e1 * math.cos(t) + e2 * math.sin(t)
+            hit = body.ray(c + d * reach, -d, reach)
+            r = (hit - c).dot(d) if hit is not None else None
+            if r is None or not (rlim[0] <= r <= rlim[1]):
+                loc, _n, _dd = body.near(c + d * 0.07)
+                r = (loc - c).dot(d)
+                if not (rlim[0] <= r <= rlim[1]):
+                    continue
+            R[j, i] = r
+    for j in range(nv):
+        row = R[j]
+        med = np.nanmedian(row) if np.any(~np.isnan(row)) else 0.05
+        R[j] = np.where(np.isnan(row), med, row)
+    Rs = np.maximum(_blur(R, 5, wrap=True), R - 0.003)
+    base, dirs = [], []
+    for j, s in enumerate(vs):
+        c = p0 + ax * (s * L)
+        brow, drow = [], []
+        for i, t in enumerate(us):
+            d = e1 * math.cos(t) + e2 * math.sin(t)
+            brow.append(c + d * Rs[j, i])
+            drow.append(d)
+        base.append(brow)
+        dirs.append(drow)
+    pt = Patch(us, vs, base, dirs, closed=True, metric=(float(np.mean(Rs)), L))
+    pt.axis, pt.e1, pt.e2, pt.p0, pt.L = ax, e1, e2, p0, L
+    return pt
+
+
 def kit_bloater(body):
+    """A grotesquely gas-bloated patient: a huge overhanging belly apron (Spine) under a distended gas gut (Spine1), a
+    swollen chest / hunched dorsal mass with the volatile sac cluster (Spine2), necrotic swollen shoulder masses and upper
+    arms, puffed jowls / split cheek boils and a pustule goitre.  Every swelling is a height field grown out of the body
+    surface (so it is seated on the skin and tucks into it at its edge); sacs sit in ulcer craters carved into them."""
     rnd = random.Random(41)
     parts = []
     gauss = lambda d, w: math.exp(-(d / w) ** 2)
     wrap = lambda a: math.atan2(math.sin(a), math.cos(a))
+    sph = lambda ph, y, s, off: _n(math.sin(ph) * 0.25, y, math.cos(ph) * 0.25, s, off)
 
-    # ------------------------------------------------------------------ Spine1: distended necrotic gut
-    PH_G = 2.15
-    gut_y = lambda ph: (1.262, lerp(1.705, 1.575, smoothstep(0.85, 1.55, abs(ph))))   # low on the flanks: clear of the lats
-    gut = _torso_patch(body, K.linspace(-PH_G, PH_G, 120), K.linspace(0.0, 1.0, 66), False, gut_y)
-    gut_major = [(0.78, 0.30, 0.040), (1.02, 0.44, 0.032), (0.60, 0.16, 0.026), (-0.42, 0.21, 0.030), (0.30, 0.52, 0.022)]
-    gut_sacs = _plan_sacs(gut_major, 9, gut, rnd, 0.012, 0.024, keep=lambda u, v: abs(u) < 1.35 and 0.08 < v < 0.66)
+    # ------------------------------------------------------------------ Spine: sagging belly apron over the waistband
+    PH_B = 2.05
+    B_LO, B_HI = 1.170, 1.470
+    belly = _torso_patch(body, K.linspace(-PH_B, PH_B, 116), K.linspace(0.0, 1.0, 58), False, lambda ph: (B_LO, B_HI))
+    belly_sacs = _plan_sacs([(0.55, 0.42, 0.024), (-0.70, 0.36, 0.020), (1.25, 0.46, 0.017)], 4, belly, rnd, 0.010, 0.016,
+                            keep=lambda u, v: abs(u) < 1.6 and 0.25 < v < 0.62)
+
+    def belly_h(ph, v):
+        y = belly.y_of(ph, v)
+        a = abs(ph)
+        f_ph = 0.82 * gauss(ph - 0.03, 1.00) + 0.18 * gauss(a - 1.30, 0.40)     # front apron + love handles
+        # rounded lobe: swells out of the waistband, peaks ~1.33 and slides in under the gas gut at the top
+        prof = math.exp(-((y - 1.335) / (0.092 if y < 1.335 else 0.075)) ** 2)
+        up = smoothstep(B_LO, 1.255, y)
+        down = 1.0 - smoothstep(1.40, B_HI, y)
+        h = 0.222 * f_ph * prof * up * down
+        h += 0.022 * gauss(ph + 0.48, 0.34) * gauss(y - 1.285, 0.045)          # asymmetric right lobe
+        h *= 1.0 - 0.14 * gauss(y - 1.252, 0.015) * smoothstep(1.7, 0.6, a)    # skin-fold crease across the apron
+        h *= 1.0 + 0.08 * sph(ph, y, 7.0, (1.3, 4.2, 2.6)) + 0.035 * sph(ph, y, 19.0, (4.0, 1.0, 8.0))
+        wn = 0.05 * sph(ph, y, 11.0, (2.0, 9.0, 5.0))
+        win = smoothstep(PH_B, PH_B - 0.50, a + wn * 4.0) * smoothstep(B_LO, B_LO + 0.03, y + wn * 0.3) \
+            * smoothstep(B_HI, B_HI - 0.045, y - wn * 0.4)
+        h = h * win - 0.009 * (1.0 - win)
+        return h + _crater(belly_sacs, belly.metric, ph, v) * smoothstep(0.004, 0.03, h)
+
+    # the apron hangs: its lower half is dragged down over the shorts by its own weight
+    belly.set_height(belly_h, lambda ph, v, h: 0.26 * max(h, 0.0) * (1.0 - smoothstep(1.26, 1.42, belly.y_of(ph, v))))
+
+    def belly_bruise(ph, v):
+        y = belly.y_of(ph, v)
+        b = 0.80 + 0.22 * sph(ph, y, 5.5, (3.0, 2.0, 7.0))           # same livid bruising as the gut it hangs from
+        b += 0.45 * gauss(y - 1.252, 0.02) + 0.35 * gauss(y - 1.43, 0.03)      # raw chafed creases (waistband, gut fold)
+        for s in belly_sacs:
+            b += 0.9 * gauss(math.hypot((ph - s["u"]) * 0.21, belly.y_of(s["u"], s["v"]) - y), s["r"] * 2.6)
+        return min(max(b, 0.0), 1.0)
+
+    belly_skin = _swelling(belly, "belly_skin", 2600, belly_bruise, body)
+    belly_field = K.MeshField(belly_skin)
+    belly_sac_ob, _bp = _sac_cluster(belly, belly_sacs, "belly_sacs", belly_field, 900, 400, 31, rnd)
+    parts.append(("Spine__BloatedBelly", K.join([belly_skin, belly_sac_ob], "Spine__BloatedBelly")))
+
+    # ------------------------------------------------------------------ Spine1: distended gas gut (rides over the apron)
+    PH_G = 2.20
+    gut_y = lambda ph: (1.300, lerp(1.712, 1.580, smoothstep(0.85, 1.55, abs(ph))))   # low on the flanks: clear of the lats
+    gut = _torso_patch(body, K.linspace(-PH_G, PH_G, 120), K.linspace(0.0, 1.0, 64), False, gut_y)
+    gut_major = [(0.80, 0.42, 0.042), (1.05, 0.55, 0.034), (0.60, 0.28, 0.028), (-0.45, 0.33, 0.032), (0.30, 0.62, 0.024)]
+    gut_sacs = _plan_sacs(gut_major, 8, gut, rnd, 0.012, 0.024, keep=lambda u, v: abs(u) < 1.35 and 0.18 < v < 0.72)
 
     def gut_h(ph, v):
         y = gut.y_of(ph, v)
         a = abs(ph)
-        f_ph = 0.84 * gauss(ph - 0.04, 1.10) + 0.16 * gauss(ph, 1.95)
-        up = smoothstep(1.262, 1.40, y) ** 0.75
-        down = (1.0 - smoothstep(1.42, gut_y(ph)[1], y)) ** 1.15
-        h = 0.138 * f_ph * up * down
-        h += 0.026 * gauss(ph - 0.92, 0.42) * gauss(y - 1.37, 0.06)          # sagging left flank lobe
-        h += 0.016 * gauss(ph + 0.62, 0.36) * gauss(y - 1.50, 0.05)          # right upper lobe
-        h *= 1.0 - 0.17 * gauss(y - 1.552, 0.024) * smoothstep(1.4, 0.4, a)   # fold where the chest mass sits on the gut
-        lump = 1.0 + 0.085 * _n(math.sin(ph) * 0.25, y, math.cos(ph) * 0.25, 7.0, (3.1, 1.7, 7.3)) \
-            + 0.035 * _n(math.sin(ph) * 0.25, y, math.cos(ph) * 0.25, 19.0, (9.0, 2.0, 4.0))
-        h *= lump
-        dn = math.hypot((ph - 0.05) * 0.21, y - 1.405)
-        h += -0.017 * gauss(dn, 0.015) + 0.005 * gauss(dn - 0.022, 0.008)  # stretched, everted navel
-        wn = 0.05 * _n(math.sin(ph) * 0.25, y, math.cos(ph) * 0.25, 11.0, (6.0, 3.0, 9.0))
+        f_ph = 0.80 * gauss(ph - 0.04, 1.15) + 0.20 * gauss(ph, 2.0)
+        up = smoothstep(1.300, 1.445, y) ** 0.70
+        down = (1.0 - smoothstep(1.47, gut_y(ph)[1], y)) ** 1.10
+        h = 0.205 * f_ph * up * down
+        h += 0.034 * gauss(ph - 0.92, 0.42) * gauss(y - 1.45, 0.065)         # sagging left flank lobe
+        h += 0.024 * gauss(ph + 0.62, 0.36) * gauss(y - 1.54, 0.055)         # right upper lobe
+        h *= 1.0 - 0.17 * gauss(y - 1.565, 0.024) * smoothstep(1.4, 0.4, a)  # fold where the chest mass sits on the gut
+        h *= 1.0 + 0.085 * sph(ph, y, 7.0, (3.1, 1.7, 7.3)) + 0.035 * sph(ph, y, 19.0, (9.0, 2.0, 4.0))
+        dn = math.hypot((ph - 0.05) * 0.21, y - 1.452)
+        h += -0.019 * gauss(dn, 0.016) + 0.006 * gauss(dn - 0.024, 0.008)    # stretched, everted navel
+        wn = 0.05 * sph(ph, y, 11.0, (6.0, 3.0, 9.0))
         y_top = gut_y(ph)[1]
-        win = smoothstep(PH_G, PH_G - 0.45, a + wn * 4.0) * smoothstep(1.262, 1.29, y + wn * 0.3) * smoothstep(y_top, y_top - 0.05, y - wn * 0.5)
+        win = smoothstep(PH_G, PH_G - 0.45, a + wn * 4.0) * smoothstep(1.300, 1.33, y + wn * 0.3) * smoothstep(y_top, y_top - 0.05, y - wn * 0.5)
         h = h * win - 0.009 * (1.0 - win)
         return h + _crater(gut_sacs, gut.metric, ph, v) * smoothstep(0.004, 0.03, h)
 
-    gut.set_height(gut_h, lambda ph, v, h: 0.26 * max(h, 0.0) * (1.0 - smoothstep(1.34, 1.56, gut.y_of(ph, v))))
+    gut.set_height(gut_h, lambda ph, v, h: 0.24 * max(h, 0.0) * (1.0 - smoothstep(1.40, 1.60, gut.y_of(ph, v))))
 
-    def gut_open(ph, v):                                  # > 0 where the gown still covers
+    def gut_open(ph, v):                                  # > 0 where the gown still covers (it burst open down the front)
         y = gut.y_of(ph, v)
-        w = K.catmull_f([0.50, 0.78, 0.93, 0.82, 0.68, 0.62], smoothstep(1.262, 1.705, y))
+        w = K.catmull_f([0.62, 0.92, 1.02, 0.88, 0.70, 0.62], smoothstep(1.300, 1.712, y))
         rag = 0.10 * _n(ph * 0.4, y * 9.0, 0.0, 1.0, (4.4, 0.0, 2.2)) + 0.05 * _n(ph * 1.5, y * 31.0, 1.0, 1.0, (1.0, 7.0, 0.0))
         rag += 0.10 * max(0.0, _n(0.0, y * 22.0, 5.0 + (ph > 0) * 3.0)) ** 2 * 3.0    # torn tongues
         return (abs(ph - 0.05) - w - rag) * 0.21
 
     def gut_bruise(ph, v):
         y = gut.y_of(ph, v)
-        b = 0.45 + 0.55 * _n(math.sin(ph) * 0.3, y, math.cos(ph) * 0.3, 6.0, (2.0, 5.0, 1.0))
+        b = 0.22 + 0.45 * sph(ph, y, 6.0, (2.0, 5.0, 1.0))
         for s in gut_sacs:
             b += 0.9 * gauss(math.hypot((ph - s["u"]) * 0.21, gut.y_of(s["u"], s["v"]) - y), s["r"] * 2.6)
-        b += 0.6 * gauss(max(gut_open(ph, v), 0.0), 0.02)  # bruised where the torn gown cuts in
+        b += 0.45 * gauss(max(gut_open(ph, v), 0.0), 0.02)  # bruised where the torn gown cuts in
         return min(max(b, 0.0), 1.0)
 
-    gut_skin = _swelling(gut, "gut_skin", 4500, gut_bruise, body)
-    gut_gown = _gown(gut, "gut_gown", gut_open, 1500)
+    gut_skin = _swelling(gut, "gut_skin", 3000, gut_bruise, body)
+    gut_gown = _gown(gut, "gut_gown", gut_open, 1100)
     gut_field = K.MeshField(gut_skin)
-    gut_sac_ob, _gp = _sac_cluster(gut, gut_sacs, "Spine1__SacCluster", gut_field, 2600, 1000, 13, rnd)
-    parts.append(("Spine1__BloaterGut", K.join([gut_skin, gut_gown], "Spine1__BloaterGut")))
+    gut_sac_ob, _gp = _sac_cluster(gut, gut_sacs, "Spine1__SacCluster", gut_field, 1800, 800, 13, rnd)
+    parts.append(("Spine1__DistendedGut", K.join([gut_skin, gut_gown], "Spine1__DistendedGut")))
     parts.append(("Spine1__SacCluster", gut_sac_ob))
 
-    # ------------------------------------------------------------------ Spine2: swollen chest + dorsal hump (closed ring)
+    # ------------------------------------------------------------------ Spine2: swollen chest, hunched dorsal mass, fat collar
     def ring_y(ph):
         a = abs(wrap(ph))
         side = gauss(a - math.pi / 2, 0.60)                 # under the armpits the ring stays low
-        y0 = lerp(1.505, 1.615, smoothstep(0.5, math.pi, a))
-        y1 = lerp(lerp(1.845, 1.825, smoothstep(0.0, math.pi, a)), 1.665, side)
+        y0 = lerp(1.515, 1.615, smoothstep(0.5, math.pi, a))
+        y1 = lerp(lerp(1.850, 1.835, smoothstep(0.0, math.pi, a)), 1.665, side)
         return y0, y1
 
-    nring = 168
+    nring = 160
     ring = _torso_patch(body, [-math.pi + 2 * math.pi * i / nring for i in range(nring)], K.linspace(0.0, 1.0, 46), True, ring_y)
-    chest_major = [(-0.42, 0.62, 0.050), (-0.70, 0.74, 0.038), (-0.20, 0.80, 0.032), (0.10, 0.70, 0.030), (-0.62, 0.45, 0.034), (0.36, 0.60, 0.026)]
-    back_major = [(math.pi - 0.30, 0.62, 0.044), (-math.pi + 0.35, 0.70, 0.038), (math.pi - 0.75, 0.50, 0.032), (-math.pi + 0.80, 0.55, 0.030),
+    chest_major = [(-0.42, 0.62, 0.052), (-0.70, 0.74, 0.040), (-0.20, 0.80, 0.032), (0.10, 0.70, 0.032), (-0.62, 0.45, 0.034), (0.38, 0.60, 0.026)]
+    back_major = [(math.pi - 0.30, 0.62, 0.046), (-math.pi + 0.35, 0.70, 0.040), (math.pi - 0.75, 0.50, 0.032), (-math.pi + 0.80, 0.55, 0.030),
                   (math.pi - 0.05, 0.80, 0.028)]
-    ring_sacs = _plan_sacs(chest_major, 10, ring, rnd, 0.012, 0.026, keep=lambda u, v: abs(u) < 0.95 and 0.25 < v < 0.92)
-    back_sacs = _plan_sacs(back_major, 7, ring, rnd, 0.012, 0.022, keep=lambda u, v: abs(u) > 2.15 and 0.25 < v < 0.92)
+    ring_sacs = _plan_sacs(chest_major, 8, ring, rnd, 0.012, 0.026, keep=lambda u, v: abs(u) < 0.95 and 0.25 < v < 0.92)
+    back_sacs = _plan_sacs(back_major, 6, ring, rnd, 0.012, 0.022, keep=lambda u, v: abs(u) > 2.15 and 0.25 < v < 0.92)
     all_ring_sacs = ring_sacs + back_sacs
 
     def ring_h(ph, v):
         y = ring.y_of(ph, v)
         a = abs(wrap(ph))
-        front = 0.068 * gauss(ph + 0.10, 0.88) * gauss(y - 1.715, 0.10)
-        front += 0.022 * gauss(ph + 0.58, 0.40) * gauss(y - 1.69, 0.06)      # right breast mass under the sac cluster
-        back = 0.060 * gauss(a - math.pi, 0.62) * gauss(y - 1.745, 0.075)
-        back += 0.020 * gauss(wrap(ph - 2.75), 0.35) * gauss(y - 1.66, 0.05)
-        h = front + back
+        front = 0.104 * gauss(ph + 0.08, 0.92) * gauss(y - 1.705, 0.105)
+        front += 0.034 * gauss(ph + 0.58, 0.40) * gauss(y - 1.69, 0.06)      # right breast mass under the sac cluster
+        back = 0.096 * gauss(a - math.pi, 0.66) * gauss(y - 1.745, 0.080)     # hunched dorsal bloat
+        back += 0.030 * gauss(wrap(ph - 2.75), 0.35) * gauss(y - 1.66, 0.05)
+        collar = 0.040 * gauss(a - math.pi, 1.05) * gauss(y - 1.815, 0.035)   # fatty collar / trapezius roll behind the neck
+        h = front + back + collar
         h *= 1.0 - gauss(a - math.pi / 2, 1.0) * smoothstep(1.56, 1.70, y)         # arm-joint keep-out
-        h *= 1.0 + 0.10 * _n(math.sin(ph) * 0.25, y, math.cos(ph) * 0.25, 8.0, (5.5, 8.1, 2.2)) + 0.04 * _n(math.sin(ph) * 0.25, y, math.cos(ph) * 0.25, 21.0)
-        wn = 0.06 * _n(math.sin(ph) * 0.25, y, math.cos(ph) * 0.25, 10.0, (1.0, 6.0, 4.0))
+        h *= 1.0 + 0.10 * sph(ph, y, 8.0, (5.5, 8.1, 2.2)) + 0.04 * sph(ph, y, 21.0, (0.0, 0.0, 0.0))
+        wn = 0.06 * sph(ph, y, 10.0, (1.0, 6.0, 4.0))
         win = smoothstep(0.0, 0.20, v + wn) * smoothstep(1.0, 0.82, v + wn)
         h = h * win - 0.009 * (1.0 - win)
         return h + _crater(all_ring_sacs, ring.metric, ph, v) * smoothstep(0.004, 0.025, h)
@@ -657,48 +748,47 @@ def kit_bloater(body):
 
     def ring_open(ph, v):
         y = ring.y_of(ph, v)
-        w = lerp(0.58, 0.98, smoothstep(1.52, 1.84, y))
+        w = lerp(0.62, 1.02, smoothstep(1.52, 1.84, y))
         rag = 0.10 * _n(ph * 0.5, y * 9.0, 3.0, 1.0, (1.4, 0.0, 6.2)) + 0.05 * _n(ph * 1.7, y * 33.0, 4.0)
         rag += 0.09 * max(0.0, _n(0.0, y * 24.0, 9.0 + (ph > 0) * 3.0)) ** 2 * 3.0
         m_front = abs(ph + 0.05) - w - rag
         a = wrap(ph - math.pi)
-        e = math.hypot(a / 0.78, (y - 1.735) / 0.105)      # torn hole across the back where the dorsal cysts erupt
+        e = math.hypot(a / 0.82, (y - 1.735) / 0.11)       # burst seam across the back where the dorsal cysts erupt
         m_back = (e - 1.0) * 0.55 - 0.08 * _n(a * 2.0, y * 14.0, 7.0)
         return min(m_front, m_back) * 0.21
 
     def ring_bruise(ph, v):
         y = ring.y_of(ph, v)
-        b = 0.40 + 0.55 * _n(math.sin(ph) * 0.3, y, math.cos(ph) * 0.3, 6.0, (8.0, 1.0, 3.0))
+        b = 0.22 + 0.45 * sph(ph, y, 6.0, (8.0, 1.0, 3.0))
         for s in all_ring_sacs:
             b += 0.9 * gauss(math.hypot(wrap(ph - s["u"]) * 0.21, ring.y_of(s["u"], s["v"]) - y), s["r"] * 2.6)
         b += 0.6 * gauss(max(ring_open(ph, v), 0.0), 0.02)
         return min(max(b, 0.0), 1.0)
 
-    ring_skin = _swelling(ring, "ring_skin", 4200, ring_bruise, body)
-    ring_gown = _gown(ring, "ring_gown", ring_open, 1800)
+    ring_skin = _swelling(ring, "ring_skin", 3000, ring_bruise, body)
+    ring_gown = _gown(ring, "ring_gown", ring_open, 1200)
     ring_field = K.MeshField(ring_skin)
-    ring_sac_ob, _rp = _sac_cluster(ring, all_ring_sacs, "Spine2__SacCluster", ring_field, 4600, 1800, 5, rnd)
+    ring_sac_ob, _rp = _sac_cluster(ring, all_ring_sacs, "Spine2__SacCluster", ring_field, 2400, 1000, 5, rnd)
     parts.append(("Spine2__BloaterChest", K.join([ring_skin, ring_gown], "Spine2__BloaterChest")))
     parts.append(("Spine2__SacCluster", ring_sac_ob))
 
-    # ------------------------------------------------------------------ shoulders: asymmetric necrotic humps
+    # ------------------------------------------------------------------ shoulders: swollen necrotic masses (asymmetric)
     for side, sx, big in (("Right", -1, True), ("Left", 1, False)):
-        xs = K.linspace(0.080, 0.228, 30) if sx > 0 else K.linspace(-0.228, -0.080, 30)
-        zs = K.linspace(-0.168, 0.060, 40)                      # off the scapula (it slides when the arm comes up)
+        xs = K.linspace(0.080, 0.232, 30) if sx > 0 else K.linspace(-0.232, -0.080, 30)
+        zs = K.linspace(-0.172, 0.064, 40)                      # off the scapula (it slides when the arm comes up)
         hp = _top_patch(body, xs, zs)
-        cx, cz = 0.152 * sx, -0.078
-        H0 = 0.072 if big else 0.048
+        cx, cz = 0.154 * sx, -0.078
+        H0 = 0.094 if big else 0.074
         if big:
-            hs_major = [(-0.165, -0.100, 0.032), (-0.135, -0.035, 0.025), (-0.195, -0.055, 0.020)]
-            h_sacs = _plan_sacs(hs_major, 6, hp, rnd, 0.010, 0.019)
+            h_sacs = _plan_sacs([(-0.165, -0.100, 0.032), (-0.135, -0.035, 0.025), (-0.195, -0.055, 0.020)], 5, hp, rnd, 0.010, 0.019)
         else:
-            h_sacs = _plan_sacs([(0.155, -0.090, 0.020), (0.190, -0.045, 0.015)], 3, hp, rnd, 0.008, 0.013)
+            h_sacs = _plan_sacs([(0.155, -0.095, 0.022), (0.190, -0.045, 0.017), (0.125, -0.030, 0.014)], 3, hp, rnd, 0.008, 0.013)
 
         def hump_h(x, z, sx=sx, cx=cx, cz=cz, H0=H0, big=big, h_sacs=h_sacs, xs=xs, zs=zs):
             dx, dz = (x - cx), (z - cz)
-            h = H0 * gauss(math.hypot(dx / 1.0, dz / 1.25), 0.072)
-            h += (0.030 if big else 0.018) * gauss(math.hypot(x - (cx + 0.035 * sx), z - (cz - 0.065)), 0.045)    # lobe over the shoulder blade
-            h += (0.016 if big else 0.010) * gauss(math.hypot(x - (cx - 0.035 * sx), z - (cz + 0.06)), 0.035)
+            h = H0 * gauss(math.hypot(dx / 1.0, dz / 1.25), 0.076)
+            h += (0.036 if big else 0.028) * gauss(math.hypot(x - (cx + 0.035 * sx), z - (cz - 0.065)), 0.046)    # lobe over the shoulder blade
+            h += (0.020 if big else 0.016) * gauss(math.hypot(x - (cx - 0.035 * sx), z - (cz + 0.06)), 0.036)
             h *= 1.0 + 0.12 * _n(x, 0.0, z, 22.0, (sx * 3.0, 1.0, 0.0)) + 0.05 * _n(x, 1.0, z, 55.0)
             u = (x - xs[0]) / (xs[-1] - xs[0]) * 2.0 - 1.0
             w = (z - zs[0]) / (zs[-1] - zs[0]) * 2.0 - 1.0
@@ -710,36 +800,72 @@ def kit_bloater(body):
         hp.set_height(hump_h)
 
         def hump_open(x, z, sx=sx, cx=cx, cz=cz, big=big):
-            e = math.hypot((x - cx) / (0.068 if big else 0.052), (z - (cz - 0.02)) / (0.092 if big else 0.070))
+            e = math.hypot((x - cx) / (0.070 if big else 0.060), (z - (cz - 0.02)) / (0.095 if big else 0.080))
             m = (e - 1.0) * 0.06 - 0.010 * _n(x, 2.0, z, 60.0, (sx, 0.0, 3.0)) - 0.006 * _n(x, 3.0, z, 140.0)
             return min(m, (abs(x) - 0.112) * 0.5)
 
         def hump_bruise(x, z, h_sacs=h_sacs, hump_open=hump_open):
-            b = 0.45 + 0.5 * _n(x, 4.0, z, 18.0)
+            b = 0.26 + 0.45 * _n(x, 4.0, z, 18.0)
             for s in h_sacs:
                 b += 0.9 * gauss(math.hypot(x - s["u"], z - s["v"]), s["r"] * 2.6)
             b += 0.6 * gauss(max(hump_open(x, z), 0.0), 0.015)
             return min(max(b, 0.0), 1.0)
 
-        hs = _swelling(hp, side + "_hump_skin", 1600, hump_bruise, body)
-        hg = _gown(hp, side + "_hump_gown", hump_open, 700, lift=0.003, soak=0.03)
+        hs = _swelling(hp, side + "_hump_skin", 1300, hump_bruise, body)
+        hg = _gown(hp, side + "_hump_gown", hump_open, 600, lift=0.003, soak=0.03)
         hfield = K.MeshField(hs)
-        node = side + "Shoulder__BloaterHump"
+        node = side + "Shoulder__BloatedMass"
         if big:
-            sac_ob, _ = _sac_cluster(hp, h_sacs, "RightShoulder__SacCluster", hfield, 1500, 600, 9, rnd)
+            sac_ob, _ = _sac_cluster(hp, h_sacs, "RightShoulder__SacCluster", hfield, 1100, 450, 9, rnd)
             parts.append((node, K.join([hs, hg], node)))
             parts.append(("RightShoulder__SacCluster", sac_ob))
         else:
-            sac_ob, _ = _sac_cluster(hp, h_sacs, side + "_cysts", hfield, 700, 320, 17, rnd)
+            sac_ob, _ = _sac_cluster(hp, h_sacs, side + "_cysts", hfield, 550, 250, 17, rnd)
             parts.append((node, K.join([hs, hg, sac_ob], node)))
 
-    # ------------------------------------------------------------------ head + neck: swollen jaw / cheek / throat boils
-    head_cysts = [((-0.066, 1.990, 0.092), 0.019, 0.40), ((-0.070, 1.945, 0.036), 0.025, 0.36), ((-0.074, 1.972, -0.014), 0.015, 0.0),
-                  ((0.068, 2.035, 0.066), 0.011, 0.45)]
-    parts.append(("Head__BloaterCysts", _cysts(body, head_cysts, "Head__BloaterCysts", 23, 1200, 400)))
-    neck_cysts = [((-0.058, 1.900, -0.010), 0.024, 0.40), ((-0.022, 1.893, -0.082), 0.020, 0.42), ((-0.036, 1.880, 0.050), 0.015, 0.0),
-                  ((0.050, 1.895, -0.060), 0.014, 0.45)]
-    parts.append(("Neck__BloaterCysts", _cysts(body, neck_cysts, "Neck__BloaterCysts", 29, 900, 320)))
+    # ------------------------------------------------------------------ upper arms: swollen necrotic tissue + blister clusters
+    for side, sx in (("Left", 1), ("Right", -1)):
+        a0, a1 = body.bone(side + "Arm"), body.bone(side + "ForeArm")
+        ap = _limb_patch(body, a0, a1, 0.16, 0.90, nu=40, nv=26)
+        mid = ap.L
+        majors = [(math.pi * (0.55 if sx > 0 else 0.45), 0.52, 0.016), (math.pi * 1.5, 0.62, 0.013)]
+        a_sacs = _plan_sacs(majors, 3, ap, rnd, 0.007, 0.011, keep=lambda u, v: 0.38 < v < 0.76)
+
+        def arm_h(t, s, ap=ap, a_sacs=a_sacs, sx=sx):
+            d = ap.e1 * math.cos(t) + ap.e2 * math.sin(t)
+            back = max(0.0, -d.z) * 0.5 + max(0.0, -d.y) * 0.6 + 0.4                       # triceps / under-arm hang heaviest
+            win = smoothstep(0.17, 0.36, s) * smoothstep(0.89, 0.70, s)
+            h = 0.034 * back * win * (1.0 + 0.16 * _n(d.x * 2.0, s * 6.0, d.z * 2.0, 1.0, (sx * 2.0, 0.0, 3.0)))
+            h += 0.010 * gauss(s - 0.55, 0.10) * win * max(0.0, -d.y)                       # sagging under-arm wattle
+            wn = 0.05 * _n(t, s * 9.0, sx * 3.0)
+            win2 = smoothstep(0.16, 0.24, s + wn) * smoothstep(0.90, 0.82, s + wn)
+            h = h * win2 - 0.006 * (1.0 - win2)
+            return h + _crater(a_sacs, ap.metric, t, s) * smoothstep(0.003, 0.012, h)
+
+        ap.set_height(arm_h, lambda t, s, h: 0.18 * max(h, 0.0))
+
+        def arm_bruise(t, s, a_sacs=a_sacs):
+            b = 0.26 + 0.45 * _n(t * 0.5, s * 7.0, 2.0)
+            for q in a_sacs:
+                b += 0.9 * gauss(math.hypot(wrap(t - q["u"]) * ap.metric[0], (s - q["v"]) * ap.metric[1]), q["r"] * 2.6)
+            return min(max(b, 0.0), 1.0)
+
+        arm_skin = _swelling(ap, side + "_arm_skin", 900, arm_bruise, body)
+        afield = K.MeshField(arm_skin)
+        arm_sacs, _ = _sac_cluster(ap, a_sacs, side + "_arm_sacs", afield, 420, 200, 23 + sx, rnd)
+        node = side + "Arm__SwollenArm"
+        parts.append((node, K.join([arm_skin, arm_sacs], node)))
+
+    # ------------------------------------------------------------------ head: puffed jowls, swollen cheeks, split cheek boils
+    head_cysts = [((-0.064, 1.986, 0.084), 0.024, 0.0), ((0.062, 1.990, 0.080), 0.022, 0.0),            # swollen cheeks
+                  ((-0.056, 1.944, 0.056), 0.025, 0.0), ((0.054, 1.944, 0.054), 0.023, 0.0),            # heavy jowls
+                  ((-0.072, 1.966, 0.066), 0.020, 0.44), ((0.072, 2.010, 0.068), 0.011, 0.48),          # split boils
+                  ((-0.058, 2.018, 0.074), 0.010, 0.50), ((-0.074, 1.972, -0.012), 0.016, 0.0)]
+    parts.append(("Head__SwollenJowls", _cysts(body, head_cysts, "Head__SwollenJowls", 23, 1100, 320, flat=0.42, root=2.0)))
+    neck_cysts = [((0.000, 1.918, 0.068), 0.038, 0.0), ((-0.040, 1.906, 0.044), 0.030, 0.40),           # goitre under the jaw
+                  ((0.042, 1.902, 0.040), 0.026, 0.0), ((-0.058, 1.900, -0.010), 0.024, 0.40),
+                  ((-0.022, 1.893, -0.082), 0.020, 0.42), ((0.050, 1.895, -0.060), 0.016, 0.45)]
+    parts.append(("Neck__BloaterGoitre", _cysts(body, neck_cysts, "Neck__BloaterGoitre", 29, 1000, 320, flat=0.66, root=1.6)))
     return parts
 
 
@@ -2091,7 +2217,9 @@ KITS = {
                            ("c_front", (0, 1.66, 0.1), (0, 0, 1), 0.95, (900, 900)), ("c_left", (0, 1.66, 0.1), (1, 0, 0), 0.95, (900, 900)),
                            ("c_34", (0, 1.66, 0.1), (0.62, 0.22, 0.75), 0.95, (900, 900)), ("c_34r", (0, 1.66, 0.1), (-0.7, 0.1, 0.7), 0.95, (900, 900)),
                            ("c_low", (0, 1.62, 0.1), (0.3, -0.5, 0.8), 0.95, (900, 900))]),
-    "bloater": dict(variant="patient", build=kit_bloater, file="zombie_kit_bloater.glb", bake=dict(ao_dist=0.10),
+    # <= 2.5 MB: hero skin / sac atlases at 1024, gown + ulcer at 512, bake quality 70, metadata-free JPEGs
+    "bloater": dict(variant="patient", build=kit_bloater, file="zombie_kit_bloater.glb", clean=True,
+                    bake=dict(ao_dist=0.10, quality=64, res_map={"BloaterGown": 512, "PustuleFlesh": 512}),
                     shots=[("front", (0, 1.12, 0), (0, 0, 1), 2.45, (1000, 1000)), ("left", (0, 1.12, 0), (1, 0, 0), 2.45, (700, 1000)),
                            ("34", (0, 1.12, 0), (-0.62, 0.22, 0.75), 2.45, (1000, 1000)),
                            ("c_front", (0.0, 1.62, 0.0), (0, 0, 1), 0.95, (900, 900)), ("c_right", (0.0, 1.62, 0.0), (-1, 0, 0), 0.95, (900, 900)),
