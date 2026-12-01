@@ -4216,6 +4216,8 @@ func _spawn_trap(parent_grp: Node3D, node_name: String, t_type: String, t_label:
 		var fire_sh := load("res://shaders/realistic_fire.gdshader") as Shader
 		if fire_sh and ResourceLoader.exists("res://assets/textures/fire_noise_256.png"):
 			fire_sh.set_default_texture_parameter(&"noise_tex", load("res://assets/textures/fire_noise_256.png") as Texture2D)
+		if fire_sh and ResourceLoader.exists("res://assets/textures/fire_plume_sheet_64.png"):
+			fire_sh.set_default_texture_parameter(&"plume_tex", load("res://assets/textures/fire_plume_sheet_64.png") as Texture2D)
 		var fire_tex: Texture2D = load("res://assets/textures/fire_plume_sheet.png") as Texture2D if ResourceLoader.exists("res://assets/textures/fire_plume_sheet.png") else null
 		var f_idx := 0
 		var heights := [1.65, 2.18, 1.92, 2.30, 1.80, 2.20, 1.72, 2.05]
@@ -4226,7 +4228,8 @@ func _spawn_trap(parent_grp: Node3D, node_name: String, t_type: String, t_label:
 				sm.shader = fire_sh
 				if fire_tex:
 					sm.set_shader_parameter("fire_tex", fire_tex)
-					sm.set_shader_parameter("has_fire_tex", 1.0)
+					sm.set_shader_parameter("has_fire_tex", 0.0)
+				sm.set_shader_parameter("use_plume", 1.0)
 				sm.set_shader_parameter("atlas_fps", 16.0 + float(f_idx % 3) * 3.0)
 				sm.set_shader_parameter("flip_x", -1.0 if (f_idx % 2 == 1) else 1.0)
 				sm.set_shader_parameter("flame_speed", 3.1 + float(f_idx % 3) * 0.55)
@@ -4253,7 +4256,9 @@ func _spawn_trap(parent_grp: Node3D, node_name: String, t_type: String, t_label:
 				bsm.shader = fire_sh
 				if fire_tex:
 					bsm.set_shader_parameter("fire_tex", fire_tex)
-					bsm.set_shader_parameter("has_fire_tex", 1.0)
+					bsm.set_shader_parameter("has_fire_tex", 0.0)
+				bsm.set_shader_parameter("use_plume", 1.0)
+				bsm.set_shader_parameter("low_lick", 1.0)
 				bsm.set_shader_parameter("atlas_fps", 18.0 + absf(bx_o) * 2.5)
 				bsm.set_shader_parameter("flip_x", -1.0 if bx_o < 0.0 else 1.0)
 				bsm.set_shader_parameter("flame_speed", 2.8 + absf(bx_o) * 0.4)

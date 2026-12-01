@@ -1,5 +1,5 @@
 shader_type spatial;
-render_mode blend_mix, depth_draw_never, cull_disabled, unshaded, shadows_disabled, fog_disabled;
+render_mode blend_premul_alpha, depth_draw_never, cull_disabled, unshaded, shadows_disabled, fog_disabled;
 
 // Dense procedural blackbody brush fire (Forward+ & WebGL2 Compatibility).
 //
@@ -354,51 +354,76 @@ vec4 flame_tongue(vec2 uv, float t) {
 }
 
 vec3 plume_frame(float f, vec2 cuv) {
-	f = mod(f, 64.0);
-	vec2 cell = vec2(mod(f, 8.0), floor(f * 0.125));
-	return texture(plume_tex, (cell + cuv) * 0.125).rgb;
+	// 4 x 8 seamless looping wide-base practical gasoline fire atlas (32 frames, 256 x 128 px each)
+	f = mod(f, 32.0);
+	vec2 cell = vec2(mod(f, 4.0), floor(f * 0.25));
+	return texture(plume_tex, (cell + cuv) * vec2(0.25, 0.125)).rgb;
 }
 
-// Rising fire from the video plume. Its luminance drives the calibrated heat ramp (crisp white-gold core -> rich
-// amber-orange body -> deep crimson tips), so the plate's own peach cast never reaches the screen on either renderer.
-vec4 flame_plume(vec2 uv, float t) {
+// Rising fire from the wide-base practical gasoline video plate. Returns premultiplied RGB + luminous occlusion alpha
+// so thin fiery tongues & sparks glow semi-additively while dense hot cores & soot smoke properly occlude!
+vec4 flame_plume(vec2 uv, float t, out float out_occ) {
 	float sd = phase_seed;
 	float ik = pow(max(intensity, 0.0), 0.65);
-	float h = 1.0 - uv.y; // 0 at the fuel surface
+	float h = 1.0 - uv.y; // 0 at the fuel surface, 1 at top
 	vec2 cuv = uv;
 	if (flip_x < 0.0) {
 		cuv.x = 1.0 - cuv.x;
 	}
-	// Heat shimmer rising through the flame body (the root stays planted on the fuel)
-	vec2 w = vec2(fire_gnoise(vec2(uv.x * 3.1 + sd, h * 2.4 - t * 1.3)), fire_gnoise(vec2(uv.x * 2.7 - sd, h * 2.0 - t * 1.1) + 5.3)) - 0.5;
-	cuv += w * vec2(0.040, 0.028) * smoothstep(0.04, 0.5, h);
-	// Ground-licking variant: only the dense lower body of the plume, spread wide
-	cuv.y = mix(cuv.y, 0.42 + cuv.y * 0.58, low_lick);
-	cuv = clamp(cuv, vec2(0.012), vec2(0.988));
-	float ff = TIME * plume_fps * (0.80 + 0.07 * flame_speed) + sd * 9.71;
+	// Subtle per-card horizontal phase shift & organic heat shimmer so neighbouring flame sheets never repeat
+	float x_shift = fract(sd * 0.173) * 0.14 - 0.07;
+	cuv.x = clamp(cuv.x + x_shift * (1.0 - abs(uv.x - 0.5) * 1.4), 0.01, 0.99);
+	vec2 w = vec2(fire_gnoise(vec2(uv.x * 3.2 + sd, h * 2.4 - t * 1.4)), fire_gnoise(vec2(uv.x * 2.6 - sd, h * 2.1 - t * 1.2) + 5.3)) - 0.5;
+	cuv += w * vec2(0.036, 0.024) * smoothstep(0.04, 0.55, h);
+	// Ground-licking variant: focus on the roaring wide lower base of the gasoline fire wall
+	cuv.y = mix(cuv.y, 0.34 + cuv.y * 0.66, low_lick);
+	cuv = clamp(cuv, vec2(0.008), vec2(0.992));
+
+	float ff = TIME * plume_fps * (0.72 + 0.06 * flame_speed) + sd * 9.71;
 	float fa = floor(ff);
 	vec3 tex = mix(plume_frame(fa, cuv), plume_frame(fa + 1.0, cuv), smoothstep(0.0, 1.0, fract(ff)));
 	float lum = max(tex.r, max(tex.g, tex.b));
-	float fine = fire_gnoise(vec2(uv.x * 9.0 - sd, h * 7.0 - t * 2.6));
-	lum *= 0.86 + 0.28 * fine;
+	float fine = fire_gnoise(vec2(uv.x * 8.5 - sd, h * 6.5 - t * 2.8));
+	lum *= 0.88 + 0.24 * fine;
 
-	float win = (1.0 - smoothstep(0.80, 0.99, abs(uv.x - 0.5) * 2.0)) * (1.0 - smoothstep(0.86, 0.995, h)) * smoothstep(0.0, 0.05, h);
-	float fire_a = smoothstep(0.06, 0.30, lum) * win;
-	float T = pow(lum, 1.25) * 0.93 - smoothstep(0.45, 0.95, h) * 0.14 + (fine - 0.5) * 0.10;
-	// Hot layers burn denser, not whiter: the heat ramp already carries the core, so extra intensity is mostly coverage
-	vec3 col = fire_blackbody(T) * mix(1.0, ik, 0.35);
-	// Faint blue oxygen-rich root where the vapour first ignites over the fuel
-	float bz = (1.0 - smoothstep(0.0, 0.10, h)) * (1.0 - smoothstep(0.08, 0.30, abs(uv.x - 0.5))) * fire_a;
-	col = mix(col, FIRE_BLUE * ik * 0.8, clamp(bz * (base_blue * 0.14 + blue_core), 0.0, 1.0) * 0.7);
+	// Organic softly-curved bottom & side window so flames on zombies, walls, and floors NEVER show a straight bottom cut!
+	float ex = abs(uv.x - 0.5) * 2.0;
+	float x_fade = 1.0 - smoothstep(0.68, 0.98, ex + (fine - 0.5) * 0.14);
+	float base_curve = smoothstep(0.0, 0.06 + 0.22 * ex * ex + (fine - 0.5) * 0.06, h);
+	float win = x_fade * (1.0 - smoothstep(0.84, 0.995, h)) * base_curve;
+	float fire_a = smoothstep(0.05, 0.28, lum) * win;
 
-	// Heavy oily charcoal soot rolling off the flame tips, underlit orange by the blaze below
-	float sh = smoothstep(0.30, 0.70, h) * (1.0 - smoothstep(0.86, 0.995, h));
+	// Blackbody heat ramp: preserve crisp fiery white-gold lower core -> rich orange tongues -> deep crimson tips
+	float T = pow(lum, 1.18) * 0.96 - smoothstep(0.46, 0.95, h) * 0.18 + (fine - 0.5) * 0.10;
+	vec3 col = fire_blackbody(T) * mix(0.92, ik, 0.30);
+	// Faint blue oxygen-rich vapour root along the burning fuel base
+	float bz = (1.0 - smoothstep(0.0, 0.08, h)) * x_fade * fire_a;
+	col = mix(col, FIRE_BLUE * ik * 0.72, clamp(bz * (base_blue * 0.12 + blue_core), 0.0, 1.0) * 0.62);
+
+	// Subtle optical lens halo (keeps WebGL2 fire glowing warmly without washing out high-contrast tongue detail!)
+	vec2 hq = vec2((uv.x - 0.5) * 2.0, (h - 0.34) * 1.45);
+	float halo_r = length(hq);
+	float halo_shape = (1.0 - smoothstep(0.12, 1.0, halo_r)) * smoothstep(0.0, 0.16, h);
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+	float halo_k = 0.095 * clamp(intensity, 0.0, 1.4);
+#else
+	float halo_k = 0.018 * clamp(intensity, 0.0, 1.4);
+#endif
+	vec3 halo_rgb = vec3(1.0, 0.30, 0.03) * halo_shape * halo_shape * halo_k * (0.85 + 0.15 * fine);
+
+	// Rising dark charcoal soot smoke curling off the upper flame tips, underlit orange from below
+	float sh = smoothstep(0.36, 0.72, h) * (1.0 - smoothstep(0.88, 0.995, h));
 	float smoke_n = fire_contrast(fire_fbm2(vec2(uv.x * 2.2 + sd * 0.5, h * 1.7 - t * 0.55)), 2.1);
-	float smoke = sh * smoothstep(0.30, 0.64, smoke_n) * smoke_mix * (1.0 - smoothstep(0.55, 0.95, abs(uv.x - 0.5) * 2.0)) * (1.0 - fire_a);
-	vec3 soot = mix(vec3(0.024, 0.021, 0.020), vec3(0.20, 0.060, 0.014), (1.0 - smoothstep(0.35, 0.80, h)) * 0.8);
-	float a = clamp(max(fire_a, smoke * 0.80), 0.0, 1.0);
-	float fw = fire_a / max(a, 0.001);
-	return vec4(mix(soot, col, clamp(fw, 0.0, 1.0)), a);
+	float smoke_a = sh * smoothstep(0.32, 0.66, smoke_n) * smoke_mix * x_fade * (1.0 - fire_a * 0.85) * 0.68;
+	vec3 soot = mix(vec3(0.020, 0.018, 0.018), vec3(0.24, 0.068, 0.012), (1.0 - smoothstep(0.38, 0.82, h)) * 0.75);
+
+	// Energy-conserving premultiplied fire: thin tips glow gently semi-additively, while overlapping layers converge
+	// cleanly to rich saturated orange/gold/crimson detail instead of blowing out into flat white fog!
+	float fire_occ = fire_a * mix(0.62, 0.92, smoothstep(0.22, 0.82, lum));
+	vec3 premul_rgb = soot * smoke_a + col * fire_a * (1.0 - smoke_a * 0.40) + halo_rgb;
+	out_occ = clamp(smoke_a + fire_occ * (1.0 - smoke_a), 0.0, 0.96);
+	float vis_mask = max(out_occ, max(premul_rgb.r, max(premul_rgb.g, premul_rgb.b)));
+	return vec4(premul_rgb, vis_mask);
 }
 
 // Burning ground fuel bed: feathered dark scorched soot, dense boiling low flames & fine glowing cinders (ZERO lava cracks!).
@@ -465,11 +490,16 @@ vec4 fuel_sheet(vec2 uv, float t) {
 #endif
 
 	// Softly feathered soot stain so ground edges blend realistically into snow, wood, concrete or carpet
-	float bed_a = smoothstep(0.04, 0.82, pool) * (0.44 + 0.34 * soot_var) * mix(0.60, 1.0, fade_alpha);
+	float bed_a = smoothstep(0.04, 0.82, pool) * (0.36 + 0.30 * soot_var) * mix(0.55, 1.0, fade_alpha);
 
-	vec3 base_col = mix(bed + ember * ik, fcol, fire_a);
-	float a = clamp(max(fire_a * pool, bed_a), 0.0, 1.0);
-	return vec4(base_col, a);
+	// Warm ambient firelight spill bleeding softly onto the surrounding floor (makes ground fire feel grounded on WebGL2!)
+	float spill_r = 1.0 - smoothstep(0.15, 0.98, r);
+	vec3 floor_spill = vec3(0.52, 0.145, 0.016) * spill_r * spill_r * (0.55 + 0.45 * pool) * ik * fade_alpha;
+	vec3 flame_rgb = fcol * (fire_a * pool);
+	vec3 premul = (bed + ember * ik) * bed_a * (1.0 - fire_a * pool * 0.7) + flame_rgb + floor_spill;
+	float occ = clamp(bed_a + fire_a * pool * 0.45 * (1.0 - bed_a), 0.0, 0.90);
+	// Pack premultiplied RGB with occ in alpha (fragment handles ground_fire_mode directly as premul)
+	return vec4(premul, occ);
 }
 
 // Rolling procedural turbulent napalm fireball / flamethrower billow (zero flipbook grid!).
@@ -619,31 +649,62 @@ void fragment() {
 		discard;
 	}
 	float t = TIME * flame_speed * 0.5 + phase_seed * 17.3;
-	vec4 res;
-	if (smoke_plume_mode > 0.5) {
-		res = smoke_plume(UV, t);
-	} else if (ground_fire_mode > 0.5) {
-		res = fuel_sheet(UV, t);
-	} else if (jet_mode > 0.5) {
-#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
-		res = napalm_ball(UV, t);
-#else
-		res = (has_fire_tex > 0.5) ? napalm_sheet(UV, t) : napalm_ball(UV, t);
-#endif
-	} else if (use_plume > 0.5) {
-		res = flame_plume(UV, t);
-	} else {
-		res = flame_tongue(UV, t);
-	}
-	float alpha = res.a * fade_alpha;
+	float vf = 1.0;
 	if (view_fade > 0.5) {
 		// Smooth grazing-angle fade on world-anchored 3D crossed fire planes (eliminates edge slicing when orbiting!)
 		float ndv = abs(dot(normalize(NORMAL), normalize(VIEW)));
-		alpha *= smoothstep(0.14, 0.52, ndv);
+		vf = smoothstep(0.14, 0.52, ndv);
 	}
-	if (alpha < 0.012) {
-		discard;
+	float w_fade = fade_alpha * vf;
+	if (smoke_plume_mode > 0.5) {
+		vec4 res = smoke_plume(UV, t);
+		float a = res.a * w_fade;
+		if (a < 0.012) {
+			discard;
+		}
+		ALBEDO = res.rgb * a;
+		ALPHA = a;
+	} else if (ground_fire_mode > 0.5) {
+		vec4 res = fuel_sheet(UV, t);
+		vec3 premul = res.rgb * w_fade;
+		float a = res.a * w_fade;
+		if (a < 0.006 && max(premul.r, max(premul.g, premul.b)) < 0.008) {
+			discard;
+		}
+		ALBEDO = premul;
+		ALPHA = a;
+	} else if (jet_mode > 0.5) {
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+		vec4 res = napalm_ball(UV, t);
+#else
+		vec4 res = (has_fire_tex > 0.5) ? napalm_sheet(UV, t) : napalm_ball(UV, t);
+#endif
+		float a = res.a * w_fade;
+		if (a < 0.012) {
+			discard;
+		}
+		// Luminous premultiplied fireball: hot bright regions glow semi-additively instead of opaque paint
+		float luma = max(res.r, max(res.g, res.b));
+		ALBEDO = res.rgb * a;
+		ALPHA = a * mix(0.88, 0.52, smoothstep(0.25, 0.95, luma));
+	} else if (use_plume > 0.5) {
+		float occ = 0.0;
+		vec4 res = flame_plume(UV, t, occ);
+		vec3 premul = res.rgb * w_fade;
+		float a = occ * w_fade;
+		if (res.a * w_fade < 0.008) {
+			discard;
+		}
+		ALBEDO = premul;
+		ALPHA = a;
+	} else {
+		vec4 res = flame_tongue(UV, t);
+		float a = res.a * w_fade;
+		if (a < 0.012) {
+			discard;
+		}
+		float luma = max(res.r, max(res.g, res.b));
+		ALBEDO = res.rgb * a;
+		ALPHA = a * mix(0.86, 0.48, smoothstep(0.25, 0.95, luma));
 	}
-	ALBEDO = res.rgb;
-	ALPHA = alpha;
 }

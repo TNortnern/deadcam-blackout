@@ -95,6 +95,8 @@ TIERS = {
     "lean": {"fp_core": (512, 384, 256), "fp": (384, 256, 192), "zombie": (384, 256, 192), "arch": (384, 256, 192), "prop": (256, 192, 128)},
 }
 FX_TEXTURE_LIMIT = 512
+# Multi-frame combat fire flipbooks need full 1024px so individual frames stay sharp on WebGL2 (only ~0.35 MB extra Brotli)
+FX_FULL_RES_TEXTURES = {"fire_plume_sheet_64.png", "napalm_jet_sheet_32.png"}
 # Textures only sampled in Forward+ shaders (#if CURRENT_RENDERER != RENDERER_COMPATIBILITY).
 # Keeping them at 64 px (~2.7 KB each) keeps every GDScript load()/preload() 100% valid with ~0 MB cost on Web.
 WEB_FORWARD_PLUS_ONLY_TEXTURES = {
@@ -262,6 +264,8 @@ def apply_texture_budget(proj: Path, tier: dict):
                 capped += 1
             if folder == "textures" and src.name.lower() in WEB_FORWARD_PLUS_ONLY_TEXTURES:
                 role, kind, limit = "fp_only_stub", "data", 64
+            elif folder == "textures" and src.name.lower() in FX_FULL_RES_TEXTURES:
+                role, kind, limit = "fx_hq", "color", 1024
             elif folder == "textures" and not PBR_SUFFIX.search(src.name):
                 role, kind, limit = "fx", "color", FX_TEXTURE_LIMIT
             else:

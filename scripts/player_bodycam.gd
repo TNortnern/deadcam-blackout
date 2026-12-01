@@ -690,7 +690,7 @@ const RIB_V0 := 15.5 # m/s muzzle velocity of the gelled fuel
 const RIB_DRAG := 0.32 # 1/s
 const RIB_GRAV := 4.5 # m/s^2 sag of the heavy fuel rope
 const RIB_REACH := 11.5
-const RIB_CARDS := 12 # camera-facing cross-section cards carrying the stream body when it is seen down its axis
+const RIB_CARDS := 16 # camera-facing cross-section cards carrying the stream body when it is seen down its axis
 var _rib_mi: MeshInstance3D = null
 var _rib_cards_mi: MultiMeshInstance3D = null
 var _rib_cards_mm: MultiMesh = null
@@ -1126,15 +1126,17 @@ var _cam_follow_lag: float = 3.3 # 1/s: how fast the torso camera catches up wit
 # centred low-chest hip framing, chest-cam "punch-out" point-shoot ADS (no eye-level teleport), boosted harness roll /
 # CQB cant, and a flashlight riding the weapon rail. CLASSIC TACTICAL (false) keeps every previous value exactly.
 var real_bodycam_mode: bool = false
-# Weapon-class free-aim cones in REAL BODYCAM mode (pistols swing wide on outstretched arms; shouldered rifles stay tighter)
-const RB_FREE_AIM_HIP_PISTOL := Vector2(0.384, 0.262)  # ±22.0° yaw x ±15.0° pitch
-const RB_FREE_AIM_ADS_PISTOL := Vector2(0.175, 0.122)  # ±10.0° yaw x ±7.0° pitch
-const RB_FREE_AIM_HIP_SMG := Vector2(0.297, 0.209)     # ±17.0° yaw x ±12.0° pitch
-const RB_FREE_AIM_ADS_SMG := Vector2(0.131, 0.096)     # ±7.5°  yaw x ±5.5° pitch
-const RB_FREE_AIM_HIP := Vector2(0.236, 0.166)         # ±13.5° yaw x ±9.5° pitch (rifles / shotguns)
-const RB_FREE_AIM_ADS := Vector2(0.096, 0.070)         # ±5.5°  yaw x ±4.0° pitch
+# Weapon-class free-aim cones in REAL BODYCAM mode:
+# Hipfire swings wide and organic on outstretched wrists (authentic Bodycam low-ready);
+# ADS tightens sharply so front & rear iron sights lock cleanly straight forward onto the target!
+const RB_FREE_AIM_HIP_PISTOL := Vector2(0.350, 0.240)  # ±20.0° yaw x ±13.8° pitch
+const RB_FREE_AIM_ADS_PISTOL := Vector2(0.030, 0.022)  # ±1.7°  yaw x ±1.25° pitch (tight sight-aligned bodycam inertia)
+const RB_FREE_AIM_HIP_SMG := Vector2(0.280, 0.195)     # ±16.0° yaw x ±11.2° pitch
+const RB_FREE_AIM_ADS_SMG := Vector2(0.026, 0.020)     # ±1.5°  yaw x ±1.15° pitch
+const RB_FREE_AIM_HIP := Vector2(0.225, 0.158)         # ±12.9° yaw x ±9.0° pitch (rifles / shotguns)
+const RB_FREE_AIM_ADS := Vector2(0.022, 0.016)         # ±1.25° yaw x ±0.9° pitch
 const RB_FREE_AIM_HIP_HEAVY := Vector2(0.175, 0.131)   # ±10.0° yaw x ±7.5° pitch (M249 / flamer / RPG)
-const RB_FREE_AIM_ADS_HEAVY := Vector2(0.070, 0.052)   # ±4.0°  yaw x ±3.0° pitch
+const RB_FREE_AIM_ADS_HEAVY := Vector2(0.020, 0.015)   # ±1.15° yaw x ±0.85° pitch
 const RB_FREE_AIM_DIRECT := 0.18 # fallback chest share (real mode scales by weapon class + deadzone rim proximity)
 const RB_ALIGN_MOVING := 0.85 # 1/s: the chest lazily squares up with the gun while walking / sprinting
 const RB_ALIGN_RIM := 0.14 # 1/s: standing still, only a gun parked at the very outer rim drifts slowly back
@@ -1143,7 +1145,7 @@ const RB_CAM_CROUCH := 0.94
 const RB_STERNUM_X := 0.032
 const RB_ROLL_K := 1.85
 const RB_LEAN_CANT := 0.45 # ~26 deg CQB weapon cant at full lean (classic 0.22)
-const RB_ADS_FOV_DROP := 9.0
+const RB_ADS_FOV_DROP := 11.0
 var _rb_sternum: float = 0.0
 var _vm_rest_rot: Vector3 = Vector3.ZERO # hip/ADS rest rotation of the weapon this frame (flashlight rail reference)
 var _rb_mount_w: float = 1.0 # 1 = flashlight rides the weapon rail, 0 = chest lens (melee / grenade stow)
@@ -3406,8 +3408,8 @@ func _update_flashlight_and_iris(delta: float) -> void:
 	var k := 1.0 - exp(-delta * 10.0)
 	_ads_blend = lerpf(_ads_blend, 1.0 if is_ads else 0.0, 1.0 - exp(-delta * 14.0))
 	var rb := real_bodycam_mode
-	# Real bodycam: the lens never leaves the chest on ADS (only the scoped sniper lifts to the eyepiece)
-	camera.position.y = lerpf(0.0, 0.065, _ads_blend if (not rb or current_weapon == 7) else 0.0)
+	# Real bodycam: raise smoothly into cheek-weld / sight-line height on ADS so iron sights & optics align 1:1 with the aim ray
+	camera.position.y = lerpf(0.0, 0.065, _ads_blend)
 
 	var flash_rim := 0.14 if muzzle_elapsed < 0.05 else 0.0
 	var base_rim := 0.46 if is_reloading else lerpf(0.22, 0.28, _ads_blend)
@@ -3507,8 +3509,8 @@ func _update_flashlight_and_iris(delta: float) -> void:
 			exp_tgt = minf(exp_tgt, 1.0)
 		cam_attrs.exposure_multiplier = lerpf(cam_attrs.exposure_multiplier, exp_tgt, 1.0 - exp(-delta * 6.5))
 	if rb:
-		# Slight downward throw of the rail light so the hot spot lands on the aim point at room distances
-		var rb_xf := mount_xf * Transform3D(Basis.from_euler(Vector3(lerpf(-0.030, -0.006, _ads_blend), 0.0, 0.0)), Vector3.ZERO)
+		# Slight downward throw at hip so the hot spot lands on the aim point; dead-center straight behind the front sight in ADS
+		var rb_xf := mount_xf * Transform3D(Basis.from_euler(Vector3(lerpf(-0.030, 0.0, _ads_blend), 0.0, 0.0)), Vector3.ZERO)
 		flashlight.transform = rb_xf
 		# The volumetric cone mesh rides the same rail (tip at the emitter, opening down the beam)
 		flashlight_cone.transform = rb_xf * Transform3D(Basis.from_euler(Vector3(-PI * 0.5, 0.0, 0.0)), Vector3(0.0, 0.0, -2.51))
@@ -4222,9 +4224,11 @@ func _apply_free_aim_input(dx: float, dy: float) -> void:
 	var lim := _free_aim_limits(ads)
 	var direct := lerpf(FREE_AIM_DIRECT, 1.0, ads)
 	if _rb_active():
-		# Smoothly ramp chest turn from near-zero in the inner deadzone to 0.55 near the outer rim (no hard wall bump!)
+		# Smoothly ramp chest turn from near-zero in the inner hip deadzone to 0.55 near the outer rim;
+		# in ADS blend directly up to 0.90 so aiming down iron sights tracks crisply with subtle organic inertia
 		var rim_f := maxf(absf(_free_aim.x) / maxf(lim.x, 1e-4), absf(_free_aim.y) / maxf(lim.y, 1e-4))
-		direct = lerpf(_rb_inner_direct(), 0.55, smoothstep(0.55, 1.0, rim_f))
+		var hip_direct := lerpf(_rb_inner_direct(), 0.55, smoothstep(0.55, 1.0, rim_f))
+		direct = lerpf(hip_direct, 0.90, ads)
 	if grabbed_by != null or _rb_scoped():
 		direct = 1.0
 	yaw += dx * direct
@@ -4246,11 +4250,12 @@ func _update_free_aim(delta: float) -> void:
 	var cy := clampf(_free_aim.y, -lim.y, lim.y)
 	var kf := 1.0 - exp(-delta * lerpf(_cam_follow_lag, 9.0, ads) * (1.35 if is_sprinting else 1.0))
 	if _rb_active():
-		# Real bodycam: the gun STAYS where it was aimed. Walking squares the chest up with it; standing still only a gun
-		# parked on the outer rim drifts back, very slowly. Aim (yaw + free aim) is conserved either way.
+		# Real bodycam: at the hip the gun stays where aimed (walking lazily squares up);
+		# raising into ADS pulls the camera cleanly behind the iron sights so the barrel aims straight forward!
 		var moving := Vector2(velocity.x, velocity.z).length() > 0.6
 		var rim := maxf(absf(cx) / maxf(lim.x, 1e-4), absf(cy) / maxf(lim.y, 1e-4))
 		var rate := RB_ALIGN_MOVING * (1.3 if is_sprinting else 1.0) if moving else RB_ALIGN_RIM * smoothstep(0.82, 1.0, rim)
+		rate = lerpf(rate, 8.5, ads)
 		kf = 1.0 - exp(-delta * rate)
 	var tx := (_free_aim.x - cx) + cx * kf
 	var ty := (_free_aim.y - cy) + cy * kf
@@ -5627,14 +5632,17 @@ func _process(delta: float) -> void:
 	var hip_r: Vector3 = w["hip_rot"]
 	var rb_frame := rb and current_weapon != 3 and current_weapon != 4 and not bool(w.get("is_melee", false))
 	if rb_frame:
-		# Centred low-chest framing: both silhouetted forearms meet bottom-centre of the chest lens
+		# Authentic Bodycam low-ready hipfire: low centred stance with subtle inward left pistol cant (~15 deg);
+		# ADS raises decisively up to dead-center upright iron-sight / optic alignment pointing straight forward!
 		var is_hg := _weapon_weight_class(current_weapon) == 0
-		hip_p = Vector3(hip_p.x * 0.40, hip_p.y - (0.005 if is_hg else 0.025), hip_p.z)
-		hip_r = hip_r + Vector3(0.0, 0.012, 0.0)
-		if current_weapon != 7 and current_weapon != 16 and current_weapon != 17:
-			# Chest-cam punch-out ADS: arms drive forward into a centred point-shoot stance with the sights held
-			# ~9.5 cm under the lens instead of teleporting the rear sight onto it (scoped sniper / launchers excepted)
-			ads_p_eff = Vector3(ads_p_eff.x + 0.015, ads_p_eff.y - (0.078 if is_hg else 0.095), hip_p.z - 0.045)
+		if is_hg:
+			hip_p = Vector3(hip_p.x * 0.48, hip_p.y - 0.012, hip_p.z + 0.012)
+			hip_r = hip_r + Vector3(-0.04, 0.025, 0.26)
+			# Centered upright two-handed ADS: extends slightly forward with front sight post dead-on screen center!
+			ads_p_eff = Vector3(ads_p_eff.x, ads_p_eff.y + 0.022, ads_p_eff.z - 0.022)
+		else:
+			hip_p = Vector3(hip_p.x * 0.42, hip_p.y - 0.026, hip_p.z)
+			hip_r = hip_r + Vector3(0.0, 0.014, 0.08)
 	var base_pos: Vector3 = hip_p.lerp(ads_p_eff, _ads_blend)
 	var base_rot: Vector3 = hip_r.lerp(w["ads_rot"] as Vector3, _ads_blend)
 	_vm_rest_rot = base_rot
@@ -5759,16 +5767,19 @@ func _process(delta: float) -> void:
 	var lean_c := _lean_cur * lerpf(1.0, 0.25, ads_k)
 	var cant_k := 0.22
 	if rb:
-		# The barrel visibly tracks the full free aim (also in chest-cam ADS); CQB lean cants the weapon hard
+		# Barrel tracks free aim (wide at hip, tight micro-inertia in ADS); CQB lean cants the weapon naturally
 		fa_w = _free_aim_vis * (1.0 - (sniper_scope_alpha if current_weapon == 7 else 0.0))
-		lean_c = _lean_cur * lerpf(1.0, 0.6, ads_k)
+		lean_c = _lean_cur * lerpf(1.0, 0.45, ads_k)
 		cant_k = RB_LEAN_CANT
 	var hb_tremor := heart * 0.0016
 	var is_handgun := _weapon_weight_class(current_weapon) == 0
-	var fa_tx := (0.29 if is_handgun else 0.32) if rb else 0.32
-	var fa_ty := (0.27 if is_handgun else 0.25) if rb else 0.24
-	var fa_tz := (0.015 if is_handgun else 0.015) if rb else 0.0
-	var fa_roll := (0.42 if is_handgun else 0.35) if rb else 0.35
+	# In ADS damp lateral parallax translation and wrist roll so front & rear iron sights stay dead-aligned straight forward!
+	var ads_par := lerpf(1.0, 0.14, ads_k) if rb else 1.0
+	var ads_roll_d := lerpf(1.0, 0.06, ads_k) if rb else 1.0
+	var fa_tx := ((0.29 if is_handgun else 0.32) * ads_par) if rb else 0.32
+	var fa_ty := ((0.27 if is_handgun else 0.25) * ads_par) if rb else 0.24
+	var fa_tz := (0.015 * ads_par) if rb else 0.0
+	var fa_roll := ((0.40 if is_handgun else 0.34) * ads_roll_d) if rb else 0.35
 	var fx_p := _rec_pos + _equip_p + tuck_p + _vm_spring_p * lerpf(1.0, 0.4, ads_k) + _flame_vib_p \
 			+ Vector3(-fa_w.x * fa_tx - lean_c * 0.012, fa_w.y * fa_ty - 0.006 * absf(lean_c) + hb_tremor, absf(fa_w.x) * fa_tz)
 	var fx_r := _rec_rot + _equip_r + tuck_r + _vm_spring_r * lerpf(1.0, 0.35, ads_k) + _flame_vib_r \
@@ -13241,13 +13252,13 @@ func _update_flame_feel(delta: float, firing: bool, t_now: float) -> void:
 			_flame_light.global_position = pos
 			_flame_light.light_energy = energy
 	elif is_instance_valid(_fx_flash_light):
-		# Compatibility / WebGL2: borrow the pooled flash light while no blast is using it (zero new lights)
-		if lit and _fx_flash_dur <= 0.0:
+		# Compatibility / WebGL2: borrow the pooled flash light while spraying (only yield to bright blast flashes!)
+		if lit and (_fx_flash_dur <= 0.0 or _fx_flash_peak <= 10.0):
 			_flame_light_owns_flash = true
 			_fx_flash_light.global_position = pos
-			_fx_flash_light.light_color = Color(1.0, 0.50, 0.15)
-			_fx_flash_light.omni_range = 8.0
-			_fx_flash_light.light_energy = energy * 0.75
+			_fx_flash_light.light_color = Color(1.0, 0.48, 0.12)
+			_fx_flash_light.omni_range = 12.0
+			_fx_flash_light.light_energy = energy * 1.15
 		elif _flame_light_owns_flash:
 			_flame_light_owns_flash = false
 			if _fx_flash_dur <= 0.0:
@@ -13279,7 +13290,7 @@ func _spawn_soot(pos: Vector3, vel: Vector3, dur: float, size: float) -> void:
 		_soot_mat.billboard_keep_scale = true
 		_soot_mat.disable_receive_shadows = true
 		_soot_mat.albedo_texture = tex
-		_soot_mat.albedo_color = Color(0.085, 0.074, 0.066, 0.92)
+		_soot_mat.albedo_color = Color(0.085, 0.074, 0.066, 0.58)
 		_soot_quad = QuadMesh.new()
 		_soot_quad.size = Vector2.ONE
 		_soot_quad.material = _soot_mat
@@ -13643,13 +13654,13 @@ func _spawn_hazard_pool(kind: String, pos: Vector3, dur: float, radius: float, f
 				mid_cnt = 3
 				lick_cnt = 3
 			if is_web or _is_compat_renderer:
-				# WebGL2 / Compatibility: fewer, wider LUT-accelerated flame layers keep fillrate locked at 60 FPS!
-				core_cnt = 2
-				mid_cnt = 1 if (from_flamer or satellite) else 2
-				lick_cnt = 1
+				# WebGL2 / Compatibility: crisp 1-sample video-plume fire sheets (3+3+2 = 8 overlapping wide flames -> seamless roaring blaze at 60 FPS!)
+				core_cnt = 3
+				mid_cnt = 2 if (from_flamer or satellite) else 3
+				lick_cnt = 1 if satellite else 2
 			var plume_cnt := core_cnt + mid_cnt + lick_cnt
 			var snow_seat := _is_snow_floor(root_n.position)
-			var web_w := 1.24 if (is_web or _is_compat_renderer) else 1.0
+			var web_w := 1.28 if (is_web or _is_compat_renderer) else 1.0
 			for fi in range(plume_cnt):
 				var sm := ShaderMaterial.new()
 				sm.shader = _fire_shader
@@ -13838,7 +13849,12 @@ func _update_hazards(delta: float) -> void:
 			var flick := 0.88 + 0.12 * sin(_fx_flash_age * 29.0)
 			_fx_flash_light.light_energy = _fx_flash_peak * (1.0 - uf) * (1.0 - uf) * flick
 	if _hazards.is_empty():
+		if (_is_compat_renderer or OS.has_feature("web")) and is_instance_valid(_fx_flash_light) and _fx_flash_dur <= 0.0 and not _flame_light_owns_flash:
+			_fx_flash_light.light_energy = 0.0
 		return
+	var best_fire_d := 18.0
+	var best_fire_pos := Vector3.INF
+	var best_fire_e := 0.0
 	var i := _hazards.size() - 1
 	while i >= 0:
 		var h: Dictionary = _hazards[i]
@@ -13982,6 +13998,12 @@ func _update_hazards(delta: float) -> void:
 					fn.scale = Vector3(ex, ex, 1.0)
 					fn.position.y += delta * 1.6
 		if kind == "fire":
+			var fpos_l: Vector3 = h["pos"]
+			var fd_l := global_position.distance_to(fpos_l)
+			if fd_l < best_fire_d:
+				best_fire_d = fd_l
+				best_fire_pos = fpos_l + Vector3(0.0, 0.80, 0.0)
+				best_fire_e = 6.4 * fade * clampf(float(h["radius"]) / 2.6, 0.65, 1.35)
 			h["tick"] = float(h["tick"]) + delta
 			if float(h["tick"]) >= 0.30:
 				h["tick"] = 0.0
@@ -13998,6 +14020,18 @@ func _update_hazards(delta: float) -> void:
 				if not dead and global_position.distance_to(pos) <= rad * 0.82 and absf(global_position.y - pos.y) <= 1.8:
 					take_blast_damage(10.0, pos)
 		i -= 1
+	# Compatibility / WebGL2: keep the nearest live fire pool bathing the surrounding walls/floor in flickering firelight
+	# for its ENTIRE duration via the persistent pooled _fx_flash_light (zero new lights, zero shader recompiles!)
+	if (_is_compat_renderer or OS.has_feature("web")) and is_instance_valid(_fx_flash_light) and _fx_flash_dur <= 0.0 and not _flame_light_owns_flash:
+		if best_fire_pos.is_finite() and best_fire_e > 0.05:
+			var t_f := Time.get_ticks_msec() * 0.001
+			var flk := 0.82 + 0.12 * sin(t_f * 23.0) + 0.06 * sin(t_f * 41.0 + 1.3)
+			_fx_flash_light.global_position = best_fire_pos
+			_fx_flash_light.light_color = Color(1.0, 0.44, 0.09)
+			_fx_flash_light.omni_range = 10.5
+			_fx_flash_light.light_energy = best_fire_e * flk
+		else:
+			_fx_flash_light.light_energy = 0.0
 
 
 const FLAME_JET_SPEED_MIN := 13.5
@@ -14523,11 +14557,11 @@ func _update_napalm_ribbon(delta: float) -> void:
 		var u := float(i) / float(RIB_N - 1)
 		var s := lerpf(tail_s, head_s, u)
 		_rib_spine[i] = _rib_point(_rib_tof(s), s, s / RIB_REACH)
-		# A real jet flares fast out of the shroud (~0.55 m wide 2 m out), then billows on toward the impact
-		var wu := pow(s / RIB_REACH, 0.48)
-		var w := lerpf(0.11, far_w, wu)
-		if _rib_hit and u > 0.72:
-			w *= 1.0 + (u - 0.72) * 2.2 # the jet blooms out where it splashes
+		# A real jet flares fast out of the shroud (~0.65 m wide 2 m out), then billows violently toward the impact
+		var wu := pow(s / RIB_REACH, 0.42)
+		var w := lerpf(0.18, far_w * 1.12, wu)
+		if _rib_hit and u > 0.70:
+			w *= 1.0 + (u - 0.70) * 2.4 # the jet blooms out where it splashes
 		_rib_width[i] = w
 	for i in range(RIB_N):
 		var pa := _rib_spine[maxi(i - 1, 0)]
@@ -14571,7 +14605,8 @@ func _update_ribbon_cards(cam_p: Vector3) -> void:
 		return
 	var any := false
 	for j in range(RIB_CARDS):
-		var u := lerpf(0.20, 0.97, float(j) / float(RIB_CARDS - 1))
+		# Start right out of the nozzle (u = 0.05) so first-person spraying has ZERO pinched neck or floating gap!
+		var u := lerpf(0.05, 0.98, float(j) / float(RIB_CARDS - 1))
 		var fi := u * float(RIB_N - 1)
 		var i0 := mini(int(fi), RIB_N - 2)
 		var f := fi - float(i0)
@@ -14580,13 +14615,13 @@ func _update_ribbon_cards(cam_p: Vector3) -> void:
 		tng = tng.normalized() if tng.length_squared() > 1e-8 else Vector3.FORWARD
 		var to_cam := cam_p - c
 		var axial := absf(tng.dot(to_cam.normalized())) if to_cam.length_squared() > 1e-6 else 1.0
-		var wgt := smoothstep(0.72, 0.97, axial) * 0.85
-		var size := lerpf(_rib_width[i0], _rib_width[i0 + 1], f) * 1.30
-		if _rib_hit and u > 0.70:
+		var wgt := smoothstep(0.55, 0.92, axial) * lerpf(0.75, 0.92, u)
+		var size := lerpf(_rib_width[i0], _rib_width[i0 + 1], f) * lerpf(1.18, 1.48, u)
+		if _rib_hit and u > 0.68:
 			# Splash billow: the fuel piles up and rolls out into a big fireball where it strikes
-			var sb := smoothstep(0.70, 0.95, u)
-			wgt = maxf(wgt, 0.80 * sb)
-			size *= 1.0 + 0.75 * sb
+			var sb := smoothstep(0.68, 0.95, u)
+			wgt = maxf(wgt, 0.85 * sb)
+			size *= 1.0 + 0.82 * sb
 		if wgt < 0.01:
 			size = 0.001
 		else:

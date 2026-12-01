@@ -172,19 +172,29 @@ void fragment() {
 	// Subtle filmic highlight shoulder so intense flashes/fire never hard-clip to flat plastic white
 	col = col / (1.0 + max(col - vec3(0.92), vec3(0.0)) * 0.28);
 
-	// Real bodycam CMOS: ~65% cold slate desaturation that leaves saturated reds (blood, emergency lamps) alone,
-	// S-curve toe crush, and a cheap-sensor shoulder that drives close flashlight hits into flat clipped white
+	// Real bodycam CMOS: ~65% cold slate desaturation that leaves saturated reds (blood, emergency lamps) AND
+	// incandescent fire/amber/gold hues alone, S-curve toe crush, and a cheap-sensor shoulder that clips close
+	// flashlight hits into white without bleaching rich fire orange/gold into muddy peach.
 	float grain_shadow_k = 1.0;
 	if (raw_bodycam_mix > 0.001) {
 		vec3 src = max(col, vec3(0.0));
 		float lr = dot(src, vec3(0.2126, 0.7152, 0.0722));
 		float red_keep = smoothstep(0.08, 0.28, src.r - max(src.g, src.b));
-		vec3 graded = mix(src, vec3(lr) * vec3(0.93, 0.985, 1.06), 0.65 * (1.0 - red_keep));
-		graded = mix(graded, src * vec3(1.10, 0.90, 0.90), red_keep * 0.85);
+		// Warm incandescent fire / amber / gold preservation (R > G > B with strong warm chroma)
+		float warm_chroma = min(src.r - src.b, (src.r + src.g) * 0.5 - src.b);
+		float warm_fire_keep = smoothstep(0.10, 0.34, warm_chroma) * smoothstep(0.02, 0.14, src.r - src.b) * smoothstep(0.03, 0.18, src.g - src.b * 0.85);
+		float chroma_keep = clamp(max(red_keep, warm_fire_keep), 0.0, 1.0);
+		vec3 graded = mix(src, vec3(lr) * vec3(0.93, 0.985, 1.06), 0.65 * (1.0 - chroma_keep));
+		float blood_only = red_keep * (1.0 - warm_fire_keep * 0.85);
+		graded = mix(graded, src * vec3(1.10, 0.90, 0.90), blood_only * 0.85);
+		// Keep fire & amber bounce saturated and golden-rich instead of muddy peach-grey
+		graded = mix(graded, src * vec3(1.06, 1.01, 0.92), warm_fire_keep * 0.65);
 		graded = graded * graded / (graded + vec3(0.055)) * 1.055;
 		float hot = smoothstep(0.58, 0.96, lr);
 		graded *= 1.0 + 0.24 * hot;
-		graded = mix(graded, vec3(1.0), smoothstep(0.86, 1.12, lr) * 0.55);
+		// Clip neutral/cold flashlight hotspots to white, but preserve warm white-gold inside fire cores
+		float white_clip = smoothstep(0.86, 1.12, lr) * 0.55 * (1.0 - warm_fire_keep * 0.68);
+		graded = mix(graded, vec3(1.0), white_clip);
 		col = mix(col, graded, raw_bodycam_mix);
 		grain_shadow_k = mix(1.0, mix(1.85, 0.50, clamp(lr * 3.2, 0.0, 1.0)), raw_bodycam_mix);
 	}

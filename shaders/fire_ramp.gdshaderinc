@@ -10,9 +10,9 @@
 const vec3 FIRE_K0 = vec3(0.150, 0.034, 0.012);
 const vec3 FIRE_K1 = vec3(0.577, 0.151, 0.020);
 const vec3 FIRE_K2 = vec3(0.876, 0.209, 0.025);
-const vec3 FIRE_K3 = vec3(1.035, 0.347, 0.058);
-const vec3 FIRE_K4 = vec3(1.190, 0.572, 0.138);
-const vec3 FIRE_K5 = vec3(2.100, 0.700, 0.120);
+const vec3 FIRE_K3 = vec3(1.040, 0.370, 0.052);
+const vec3 FIRE_K4 = vec3(1.180, 0.640, 0.125);
+const vec3 FIRE_K5 = vec3(1.480, 1.060, 0.340);
 // Incandescent white-hot napalm core and its faint electric-cyan lip. Compatibility clips each channel near 1.6, so
 // the core stays balanced below that (an over-driven red channel is exactly what reads as salmon-pink).
 const vec3 FIRE_CORE_WHITE = vec3(1.40, 1.30, 1.06);

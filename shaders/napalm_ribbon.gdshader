@@ -112,36 +112,50 @@ void fragment() {
 		lum = max(lum, shape * (0.16 + 0.22 * nz.g) * smoothstep(0.15, 0.45, tu));
 	}
 
-	// Heat cools down the stream: incandescent at the nozzle, gold mid-stream, deep amber-red rolling tip
-	float cool = smoothstep(0.10, 1.0, tu);
-	float T = lum * mix(1.16, 0.80, cool) + (nz2.r - 0.5) * 0.10;
+	// Heat cools down the stream: incandescent white-gold at the nozzle, blazing gold mid-stream, fiery amber-red rolling tip
+	float cool = smoothstep(0.14, 1.0, tu);
+	float T = lum * mix(1.24, 0.86, cool) + (nz2.r - 0.5) * 0.10;
 	T = clamp(T, 0.0, 1.0);
 	vec3 col = fire_blackbody(T);
 
-	// White-hot pressurised core leaving the nozzle (u < ~0.18) with a faint electric-cyan outer lip
-	float core_zone = 1.0 - smoothstep(0.06, 0.20, tu);
-	float core = core_zone * smoothstep(0.42, 0.85, lum);
-	col = mix(col, FIRE_CORE_WHITE, core * 0.88);
-	float lip = core_zone * smoothstep(0.12, 0.30, abs(across)) * (1.0 - smoothstep(0.30, 0.46, abs(across)));
-	col = mix(col, FIRE_CYAN_LIP, lip * smoothstep(0.08, 0.40, lum) * 0.30);
+	// White-hot pressurised core leaving the nozzle (u < ~0.24) with an electric-cyan outer lip
+	float core_zone = 1.0 - smoothstep(0.08, 0.26, tu);
+	float core = core_zone * smoothstep(0.36, 0.82, lum);
+	col = mix(col, FIRE_CORE_WHITE, core * 0.92);
+	float lip = core_zone * smoothstep(0.10, 0.28, abs(across)) * (1.0 - smoothstep(0.28, 0.46, abs(across)));
+	col = mix(col, FIRE_CYAN_LIP, lip * smoothstep(0.08, 0.38, lum) * 0.34);
 
-	float a = smoothstep(0.035, 0.30, lum) * shape * card_w;
+	float a = smoothstep(0.030, 0.26, lum) * shape * card_w;
 	// Soft feathered edges across the planes, organic (noise-eroded) rather than straight
 	if (card_mode < 0.5) {
-		a *= 1.0 - smoothstep(0.74 - 0.20 * nz.g, 1.0, abs(across) * 2.0);
+		a *= 1.0 - smoothstep(0.72 - 0.20 * nz.g, 1.0, abs(across) * 2.0);
 	}
 	// The flame front / impact tip fades out cleanly, the nozzle end grows in over the first few centimetres
-	a *= 1.0 - smoothstep(0.82 - 0.10 * nz2.b, 1.0, u);
-	a *= smoothstep(0.0, 0.02, u);
+	a *= 1.0 - smoothstep(0.84 - 0.10 * nz2.b, 1.0, u);
+	a *= smoothstep(0.0, 0.015, u);
 	// Released trigger: the detached tail burns away from the nozzle end first
 	a *= smoothstep(tail_cut, tail_cut + 0.18, u + (nz.g - 0.5) * 0.12 * step(0.001, tail_cut));
 	a *= stream_alpha;
-	if (a < 0.006) {
+
+	// Subtle optical bloom halo on WebGL2 (calibrated so stacked cross-section cards keep crisp fiery contrast!)
+	float halo_env = (card_mode > 0.5)
+		? (1.0 - smoothstep(0.18, 0.98, length(UV * 2.0 - 1.0))) * card_w
+		: (1.0 - smoothstep(0.12, 0.98, abs(across) * 2.0)) * smoothstep(0.0, 0.04, u) * (1.0 - smoothstep(0.82, 1.0, u));
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+	float halo_k = (card_mode > 0.5) ? 0.055 : 0.095;
+#else
+	float halo_k = 0.012;
+#endif
+	vec3 halo_rgb = vec3(1.0, 0.32, 0.03) * halo_env * halo_env * halo_k * stream_alpha * (0.75 + 0.25 * nz.b);
+
+	if (a < 0.006 && max(halo_rgb.r, halo_rgb.g) < 0.006) {
 		discard;
 	}
-	// Overlapping layers share the stream: each carries about half the energy so their sum stays calibrated
-	vec3 rgb = col * intensity * 0.55;
-	// Dense flame occludes what is behind it: a see-through red layer over a pale wall is exactly what reads as pink
-	ALBEDO = rgb * a;
-	ALPHA = a * mix(0.70, 0.96, smoothstep(0.25, 0.75, lum));
+	// Energy-conserving premultiplied stacking: converged brightness stays rich golden-orange -> crimson tongues
+	// with a blinding white-hot nozzle core instead of blowing out to featureless white mist when 16 cards align!
+	vec3 rgb = col * intensity * (card_mode > 0.5 ? 0.44 : 0.56);
+	ALBEDO = rgb * a + halo_rgb;
+	float occ_lo = (card_mode > 0.5) ? 0.48 : 0.56;
+	float occ_hi = (card_mode > 0.5) ? 0.84 : 0.92;
+	ALPHA = a * mix(occ_lo, occ_hi, smoothstep(0.28, 0.82, lum));
 }
