@@ -157,11 +157,18 @@ void fragment() {
 		// Deeply recessed dark damp lime mortar
 		col *= mix(1.0, 0.44, mortar_mask);
 #if CURRENT_RENDERER == RENDERER_COMPATIBILITY
-		// Uniform-safe close-up fired-clay / mortar micro-normal (outside non-uniform if-branch for WebGL2!)
-		vec3 det_n = texture(normal_tex, base_uv * 4.5 + vec2(0.37, 0.61)).rgb;
-		vec3 nm_u = unpack_nrm(n_map);
-		vec3 dn_u = unpack_nrm(det_n);
-		n_map = normalize(vec3(nm_u.xy + dn_u.xy * (mix(0.24, 0.36, mortar_mask) * det_w), nm_u.z)) * 0.5 + 0.5;
+		// Close-up fired-clay / mortar micro-normal, distance-gated like Forward+: the UV derivatives are taken in
+		// uniform control flow (is_brick is a uniform) and the fetch uses textureGrad, so skipping it per pixel beyond
+		// 7.5 m (det_w == 0, where it contributed nothing) stays derivative-safe on WebGL2
+		vec2 det_uv = base_uv * 4.5 + vec2(0.37, 0.61);
+		vec2 det_dx = dFdx(det_uv);
+		vec2 det_dy = dFdy(det_uv);
+		if (det_w > 0.01) {
+			vec3 det_n = textureGrad(normal_tex, det_uv, det_dx, det_dy).rgb;
+			vec3 nm_u = unpack_nrm(n_map);
+			vec3 dn_u = unpack_nrm(det_n);
+			n_map = normalize(vec3(nm_u.xy + dn_u.xy * (mix(0.24, 0.36, mortar_mask) * det_w), nm_u.z)) * 0.5 + 0.5;
+		}
 #else
 		// Ultra-crisp high-frequency fired-clay / coarse sand micro-normal for close-up flashlight detail
 		if (det_w > 0.01) {

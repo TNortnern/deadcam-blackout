@@ -28,6 +28,347 @@
 	};
 }());
 </script>
+<script>
+// ---- WebGL2 boot/frame shims (installed before index.js creates its context) ------------------------------------
+// Kill switches: ?noshim=1 disables both, ?nolazy=1 / ?noscissor=1 disable one. Counters: window.__dcShim.
+(function () {
+	'use strict';
+	var q = new URLSearchParams(window.location.search);
+	if (q.get('noshim') === '1' || typeof WebGL2RenderingContext === 'undefined') {
+		return;
+	}
+	var P = WebGL2RenderingContext.prototype;
+	var S = window.__dcShim = { skippedPrograms: 0, materialized: 0, materializeMs: 0, scissorAnswers: 0 };
+
+	// (1) Frame-sync shim. emscripten_webgl_commit_frame -> blitOffscreenFramebuffer reads SCISSOR_TEST and
+	// DRAW_FRAMEBUFFER_BINDING with gl.getParameter every frame; in Chrome that is a synchronous GPU-process round trip
+	// (~8 ms). Shadow both states per context and answer from the shadow.
+	if (q.get('noscissor') !== '1') {
+		var st = new WeakMap();
+		var stOf = function (c) {
+			var s = st.get(c);
+			if (!s) {
+				s = { scissor: false, drawFb: null };
+				st.set(c, s);
+			}
+			return s;
+		};
+		var oEnable = P.enable, oDisable = P.disable, oBindFb = P.bindFramebuffer, oDelFb = P.deleteFramebuffer;
+		var oGetParam = P.getParameter, oIsEnabled = P.isEnabled;
+		P.enable = function (cap) {
+			if (cap === 0x0C11) { stOf(this).scissor = true; }
+			return oEnable.call(this, cap);
+		};
+		P.disable = function (cap) {
+			if (cap === 0x0C11) { stOf(this).scissor = false; }
+			return oDisable.call(this, cap);
+		};
+		P.bindFramebuffer = function (target, fb) {
+			if (target === 0x8D40 || target === 0x8CA9) { stOf(this).drawFb = fb || null; }
+			return oBindFb.call(this, target, fb);
+		};
+		P.deleteFramebuffer = function (fb) {
+			var s = stOf(this);
+			if (fb && s.drawFb === fb) { s.drawFb = null; }
+			return oDelFb.call(this, fb);
+		};
+		P.getParameter = function (pn) {
+			if (pn === 0x0C11) { S.scissorAnswers++; return stOf(this).scissor; }
+			if (pn === 0x8CA6) { S.scissorAnswers++; return stOf(this).drawFb; }
+			return oGetParam.call(this, pn);
+		};
+		P.isEnabled = function (cap) {
+			if (cap === 0x0C11) { return stOf(this).scissor; }
+			return oIsEnabled.call(this, cap);
+		};
+	}
+
+	// (2) Deferred default-specialization scene programs. Godot 4.7's ShaderGLES3::_initialize_version eagerly links the
+	// default specialization of every scene-shader variant. Without lightmaps those programs are never drawn with
+	// (default spec lacks DISABLE_LIGHTMAP), and each costs ~1.25 s of link time on ANGLE. They are recorded instead of
+	// compiled; uniform locations / block indices / uniform values are virtualised from the GLSL source, and if such a
+	// program is ever bound for a draw it is compiled, linked and fed every recorded uniform on the spot, so the draw
+	// renders exactly as it would have without the shim.
+	if (q.get('nolazy') === '1') {
+		return;
+	}
+	var o = {};
+	['shaderSource', 'compileShader', 'getShaderParameter', 'getShaderInfoLog', 'deleteShader', 'attachShader', 'detachShader',
+		'bindAttribLocation', 'transformFeedbackVaryings', 'linkProgram', 'getProgramParameter', 'getProgramInfoLog',
+		'getUniformBlockIndex', 'uniformBlockBinding', 'getUniformLocation', 'getActiveUniform', 'getAttribLocation',
+		'useProgram', 'deleteProgram', 'drawElements', 'drawArrays', 'drawElementsInstanced', 'drawArraysInstanced',
+		'drawRangeElements'].forEach(function (n) { o[n] = P[n]; });
+
+	var isEagerDefault = function (s) {
+		return s.indexOf('MAX_FORWARD_LIGHTS') >= 0 && s.indexOf('#define DISABLE_LIGHTMAP') < 0;
+	};
+	// Non-block uniforms declared in a GLSL source: [{name, size}] (array uniforms report "name[0]").
+	var parseUniforms = function (src) {
+		var defs = {};
+		src.replace(/^[ \t]*#define[ \t]+(\w+)[ \t]+(\d+)[ \t]*$/gm, function (m, k, v) { defs[k] = parseInt(v, 10); return m; });
+		var code = src.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/\/\/[^\n]*/g, ' ')
+			.replace(/\buniform\s+\w+\s*\{[^}]*\}\s*\w*\s*;/g, ' ');
+		var out = [];
+		var re = /\buniform\s+(?:(?:lowp|mediump|highp)\s+)?\w+\s+([^;{}]+);/g;
+		var m;
+		while ((m = re.exec(code)) !== null) {
+			m[1].split(',').forEach(function (decl) {
+				var d = /^\s*(\w+)\s*(?:\[\s*(\w+)\s*\])?\s*$/.exec(decl);
+				if (!d) { return; }
+				var size = 1;
+				if (d[2] !== undefined) {
+					size = /^\d+$/.test(d[2]) ? parseInt(d[2], 10) : (defs[d[2]] || 1);
+				}
+				out.push({ name: size > 1 || d[2] !== undefined ? d[1] + '[0]' : d[1], size: Math.max(1, size) });
+			});
+		}
+		return out;
+	};
+	function LazyLoc(p, name) { this.p = p; this.name = name; this.real = undefined; this.__lz = true; }
+	var shaderInfo = new WeakMap();   // lazy WebGLShader -> {uniforms, deleted}
+	var progInfo = new WeakMap();     // lazy WebGLProgram -> state
+	var current = null;               // state of the lazy program the engine believes is bound
+	var curCtx = null;
+
+	P.shaderSource = function (sh, s) {
+		if (typeof s === 'string' && isEagerDefault(s)) {
+			shaderInfo.set(sh, { uniforms: parseUniforms(s), deleted: false });
+		} else if (shaderInfo.has(sh)) {
+			shaderInfo.delete(sh);
+		}
+		return o.shaderSource.call(this, sh, s);
+	};
+	P.compileShader = function (sh) {
+		if (shaderInfo.has(sh)) { return; }
+		return o.compileShader.call(this, sh);
+	};
+	P.getShaderParameter = function (sh, pn) {
+		if (shaderInfo.has(sh)) {
+			if (pn === 0x8B81) { return true; }      // COMPILE_STATUS
+			if (pn === 0x8B4F) { return o.getShaderParameter.call(this, sh, pn); } // SHADER_TYPE
+			if (pn === 0x8B80) { return shaderInfo.get(sh).deleted; }
+		}
+		return o.getShaderParameter.call(this, sh, pn);
+	};
+	P.getShaderInfoLog = function (sh) { return shaderInfo.has(sh) ? '' : o.getShaderInfoLog.call(this, sh); };
+	P.deleteShader = function (sh) {
+		var info = sh && shaderInfo.get(sh);
+		if (info && info.owner && !info.owner.done) { info.deleted = true; return; } // kept alive for a later compile
+		return o.deleteShader.call(this, sh);
+	};
+	P.attachShader = function (pr, sh) {
+		var info = sh && shaderInfo.get(sh);
+		if (info) {
+			var p = progInfo.get(pr);
+			if (!p) {
+				p = { prog: pr, shaders: [], uniforms: [], blocks: [], blockBind: {}, tfv: null, attribs: [], values: new Map(), linked: false, done: false, real: false };
+				progInfo.set(pr, p);
+			}
+			p.shaders.push(sh);
+			info.owner = p;
+			info.uniforms.forEach(function (u) {
+				if (!p.uniforms.some(function (x) { return x.name === u.name; })) { p.uniforms.push(u); }
+			});
+			return;
+		}
+		return o.attachShader.call(this, pr, sh);
+	};
+	P.detachShader = function (pr, sh) {
+		var p = progInfo.get(pr);
+		if (p && !p.real) {
+			p.shaders = p.shaders.filter(function (x) { return x !== sh; });
+			return;
+		}
+		return o.detachShader.call(this, pr, sh);
+	};
+	var lazyOf = function (pr) {
+		var p = pr ? progInfo.get(pr) : null;
+		return p && !p.real ? p : null;
+	};
+	P.bindAttribLocation = function (pr, i, n) {
+		var p = lazyOf(pr);
+		if (p) { p.attribs.push([i, n]); return; }
+		return o.bindAttribLocation.call(this, pr, i, n);
+	};
+	P.transformFeedbackVaryings = function (pr, v, m) {
+		var p = lazyOf(pr);
+		if (p) { p.tfv = [v.slice ? v.slice() : v, m]; return; }
+		return o.transformFeedbackVaryings.call(this, pr, v, m);
+	};
+	P.linkProgram = function (pr) {
+		var p = lazyOf(pr);
+		if (p) {
+			// A program mixing a deferred and a normal shader is not something Godot produces; compile it for real.
+			if (p.shaders.length !== 2) { materialize(this, p, false); return; }
+			p.linked = true;
+			S.skippedPrograms++;
+			return;
+		}
+		return o.linkProgram.call(this, pr);
+	};
+	P.getProgramParameter = function (pr, pn) {
+		var p = lazyOf(pr);
+		if (p) {
+			switch (pn) {
+				case 0x8B82: return p.linked;               // LINK_STATUS
+				case 0x8B83: return true;                   // VALIDATE_STATUS
+				case 0x8B80: return false;                  // DELETE_STATUS
+				case 0x8B85: return p.shaders.length;       // ATTACHED_SHADERS
+				case 0x8B86: return p.uniforms.length;      // ACTIVE_UNIFORMS
+				case 0x8A36: return p.blocks.length;        // ACTIVE_UNIFORM_BLOCKS
+				case 0x8C7F: return p.tfv ? p.tfv[1] : 0x8C8C; // TRANSFORM_FEEDBACK_BUFFER_MODE
+				default: return 0;
+			}
+		}
+		return o.getProgramParameter.call(this, pr, pn);
+	};
+	P.getProgramInfoLog = function (pr) { return lazyOf(pr) ? '' : o.getProgramInfoLog.call(this, pr); };
+	P.getActiveUniform = function (pr, i) {
+		var p = lazyOf(pr);
+		if (p) {
+			var u = p.uniforms[i];
+			return u ? { name: u.name, size: u.size, type: 0 } : null;
+		}
+		return o.getActiveUniform.call(this, pr, i);
+	};
+	P.getUniformLocation = function (pr, n) {
+		var p = lazyOf(pr);
+		if (p) { return new LazyLoc(p, n); }
+		return o.getUniformLocation.call(this, pr, n);
+	};
+	P.getAttribLocation = function (pr, n) {
+		var p = lazyOf(pr);
+		if (p) {
+			for (var i = 0; i < p.attribs.length; i++) { if (p.attribs[i][1] === n) { return p.attribs[i][0]; } }
+			return -1;
+		}
+		return o.getAttribLocation.call(this, pr, n);
+	};
+	P.getUniformBlockIndex = function (pr, n) {
+		var p = lazyOf(pr);
+		if (p) {
+			var idx = p.blocks.indexOf(n);
+			if (idx < 0) { idx = p.blocks.push(n) - 1; }
+			return idx;
+		}
+		return o.getUniformBlockIndex.call(this, pr, n);
+	};
+	P.uniformBlockBinding = function (pr, i, b) {
+		var p = lazyOf(pr);
+		if (p) { if (p.blocks[i] !== undefined) { p.blockBind[p.blocks[i]] = b; } return; }
+		return o.uniformBlockBinding.call(this, pr, i, b);
+	};
+	P.useProgram = function (pr) {
+		var p = lazyOf(pr);
+		if (p) {
+			current = p;
+			curCtx = this;
+			return o.useProgram.call(this, null);
+		}
+		current = null;
+		return o.useProgram.call(this, pr);
+	};
+	P.deleteProgram = function (pr) {
+		var p = progInfo.get(pr);
+		if (p && !p.real) {
+			p.done = true;
+			var gl = this;
+			p.shaders.forEach(function (sh) {
+				var info = shaderInfo.get(sh);
+				if (info && info.deleted) { o.deleteShader.call(gl, sh); }
+			});
+			if (current === p) { current = null; }
+		}
+		return o.deleteProgram.call(this, pr);
+	};
+
+	// Uniform setters: values aimed at a deferred program are recorded (last value per location) and replayed when it
+	// compiles; once compiled, the virtual locations the engine cached resolve to the real ones.
+	var copyArgs = function (name, args) {
+		var a = Array.prototype.slice.call(args);
+		var di = name.indexOf('Matrix') >= 0 ? 2 : 1;
+		var data = a[di];
+		if (data && ArrayBuffer.isView(data)) {
+			var off = a[di + 1] || 0;
+			var len = a[di + 2] || (data.length - off);
+			a = a.slice(0, di).concat([data.slice(off, off + len)]);
+		} else if (Array.isArray(data)) {
+			a[di] = data.slice();
+		}
+		return a;
+	};
+	Object.getOwnPropertyNames(P).forEach(function (name) {
+		if (!/^uniform(Matrix)?\d/.test(name) || typeof P[name] !== 'function') { return; }
+		var orig = P[name];
+		P[name] = function (loc) {
+			if (loc && loc.__lz === true) {
+				var p = loc.p;
+				if (!p.real) {
+					p.values.set(loc.name + '|' + name, [loc, name, copyArgs(name, arguments)]);
+					return;
+				}
+				if (loc.real === undefined) { loc.real = o.getUniformLocation.call(this, p.prog, loc.name); }
+				if (loc.real === null) { return; }
+				var a = Array.prototype.slice.call(arguments);
+				a[0] = loc.real;
+				return orig.apply(this, a);
+			}
+			return orig.apply(this, arguments);
+		};
+		o[name] = orig;
+	});
+
+	function materialize(gl, p, bind) {
+		if (p.real) { return; }
+		var t = performance.now();
+		p.real = true;
+		var pr = p.prog;
+		p.shaders.forEach(function (sh) {
+			o.compileShader.call(gl, sh);
+			o.attachShader.call(gl, pr, sh);
+		});
+		p.attribs.forEach(function (a) { o.bindAttribLocation.call(gl, pr, a[0], a[1]); });
+		if (p.tfv) { o.transformFeedbackVaryings.call(gl, pr, p.tfv[0], p.tfv[1]); }
+		o.linkProgram.call(gl, pr);
+		if (!o.getProgramParameter.call(gl, pr, 0x8B82)) {
+			console.warn('[dcShim] deferred program failed to link: ' + o.getProgramInfoLog.call(gl, pr));
+		}
+		if (bind !== false) { o.useProgram.call(gl, pr); }
+		Object.keys(p.blockBind).forEach(function (bn) {
+			var ri = o.getUniformBlockIndex.call(gl, pr, bn);
+			if (ri !== 0xFFFFFFFF) { o.uniformBlockBinding.call(gl, pr, ri, p.blockBind[bn]); }
+		});
+		if (bind === false) { p.values.clear(); }
+		p.values.forEach(function (v) {
+			var loc = v[0];
+			if (loc.real === undefined) { loc.real = o.getUniformLocation.call(gl, pr, loc.name); }
+			if (loc.real === null) { return; }
+			var a = v[2].slice();
+			a[0] = loc.real;
+			o[v[1]].apply(gl, a);
+		});
+		p.values.clear();
+		p.shaders.forEach(function (sh) {
+			var info = shaderInfo.get(sh);
+			shaderInfo.delete(sh);
+			if (info && info.deleted) { o.deleteShader.call(gl, sh); }
+		});
+		S.materialized++;
+		S.materializeMs += performance.now() - t;
+	}
+	['drawElements', 'drawArrays', 'drawElementsInstanced', 'drawArraysInstanced', 'drawRangeElements'].forEach(function (n) {
+		var orig = o[n];
+		P[n] = function () {
+			if (current !== null && curCtx === this) {
+				var p = current;
+				current = null;
+				materialize(this, p, true);
+			}
+			return orig.apply(this, arguments);
+		};
+	});
+}());
+</script>
 <style>
 :root {
 	--bg: #07090C;
@@ -548,6 +889,8 @@ const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 						fromCache = true;
 						return new Response(file.stream(), { status: 200, headers: { 'Content-Type': type, 'Content-Length': String(file.size) } });
 					}
+					// Truncated or foreign archive under the current name: drop it and download again.
+					await dir.removeEntry(name).catch(() => {});
 				} catch (e) { /* miss */ }
 			} else if (!isPck && canCache) {
 				try {
@@ -572,80 +915,144 @@ const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 				return resp;
 			}
 			if (isPck && canOpfs && await hasOpfsQuota()) {
-				// Stream each incoming chunk straight to Godot immediately while writing asynchronously to a temp OPFS file
-				// (never blocks Godot on disk I/O; if disk stalls, OPFS write aborts and download keeps flying!)
-				let writer = null;
-				let opfsOk = false;
+				// Stream every chunk to Godot immediately and copy it into a temp OPFS file in ~2 MB batches. Writes are
+				// bounded by BYTES in flight (not call count, which tripped on fast links and left a 0-byte .part):
+				// past 24 MB pending the stream waits for the disk to catch up instead of aborting the archive. The
+				// .part only becomes the archive after its size matches the decoded pack size.
+				const expected = (DEADCAM_BUILD.sizes && DEADCAM_BUILD.sizes[name]) ? DEADCAM_BUILD.sizes[name].raw : 0;
 				const tmpName = name + '.part';
+				let writer = null;
 				try {
 					const dir = await navigator.storage.getDirectory();
+					await dir.removeEntry(tmpName).catch(() => {});
 					const fh = await dir.getFileHandle(tmpName, { create: true });
 					if (typeof fh.createWritable === 'function' && typeof fh.move === 'function') {
 						writer = await fh.createWritable();
-						opfsOk = true;
 					} else {
 						dir.removeEntry(tmpName).catch(() => {});
 					}
 				} catch (e) {
 					writer = null;
-					opfsOk = false;
 				}
-				if (opfsOk && writer) {
+				if (writer) {
+					const BATCH = 2 * 1024 * 1024;
+					const MAX_PENDING = 24 * 1024 * 1024;
 					let writeChain = Promise.resolve();
-					let pendingWrites = 0;
+					let pendingBytes = 0;
+					let written = 0;
+					let batch = [];
+					let batchBytes = 0;
+					let opfsOk = true;
+					const dropArchive = () => {
+						if (!opfsOk) {
+							return;
+						}
+						opfsOk = false;
+						const w = writer;
+						writer = null;
+						batch = [];
+						if (w) {
+							w.abort().catch(() => {}).then(async () => {
+								try {
+									const dir = await navigator.storage.getDirectory();
+									await dir.removeEntry(tmpName);
+								} catch (e) {}
+							});
+						}
+					};
+					const flush = () => {
+						if (!opfsOk || batchBytes === 0) {
+							return;
+						}
+						let buf;
+						if (batch.length === 1) {
+							buf = batch[0];
+						} else {
+							buf = new Uint8Array(batchBytes);
+							let o = 0;
+							for (const c of batch) {
+								buf.set(c, o);
+								o += c.byteLength;
+							}
+						}
+						const n = batchBytes;
+						batch = [];
+						batchBytes = 0;
+						pendingBytes += n;
+						writeChain = writeChain.then(() => (opfsOk && writer) ? writer.write(buf) : null).then(() => {
+							pendingBytes -= n;
+							written += n;
+						}, () => {
+							pendingBytes -= n;
+							dropArchive();
+						});
+					};
 					const reader = resp.body.getReader();
 					const passThrough = new ReadableStream({
 						async pull(controller) {
-							const { done, value } = await reader.read();
-							if (done) {
-								controller.close();
-								if (opfsOk && writer) {
-									writeChain.then(async () => {
-										try {
-											await writer.close();
-											const dir = await navigator.storage.getDirectory();
-											const tmpFh = await dir.getFileHandle(tmpName);
-											if (typeof tmpFh.move === 'function') {
-												await tmpFh.move(name);
-											} else {
-												await dir.removeEntry(tmpName).catch(() => {});
-											}
-										} catch (e) {
-											try {
-												const dir = await navigator.storage.getDirectory();
-												await dir.removeEntry(tmpName).catch(() => {});
-											} catch (e2) {}
-										}
-									}).catch(() => {});
-								}
+							let res;
+							try {
+								res = await reader.read();
+							} catch (e) {
+								dropArchive();
+								controller.error(e);
 								return;
 							}
+							if (res.done) {
+								controller.close();
+								flush();
+								writeChain.then(async () => {
+									if (!opfsOk || !writer) {
+										return;
+									}
+									try {
+										await writer.close();
+										writer = null;
+										const dir = await navigator.storage.getDirectory();
+										const tmpFh = await dir.getFileHandle(tmpName);
+										const f = await tmpFh.getFile();
+										if (f.size > 0 && f.size === written && (expected === 0 || f.size === expected)) {
+											await tmpFh.move(name);
+										} else {
+											await dir.removeEntry(tmpName).catch(() => {});
+										}
+									} catch (e) {
+										try {
+											const dir = await navigator.storage.getDirectory();
+											await dir.removeEntry(tmpName).catch(() => {});
+										} catch (e2) {}
+									}
+								}).catch(() => {});
+								return;
+							}
+							const value = res.value;
 							controller.enqueue(value);
-							if (opfsOk && writer) {
-								if (pendingWrites > 6) {
-									// Disk is slower than network (e.g. budget laptop): drop OPFS write immediately so download never stalls!
-									opfsOk = false;
-									const wRef = writer;
-									writer = null;
-									wRef.abort().catch(() => {});
-								} else {
-									pendingWrites++;
-									const copy = value;
-									writeChain = writeChain.then(() => writer ? writer.write(copy) : null)
-										.then(() => { pendingWrites = Math.max(0, pendingWrites - 1); })
-										.catch(() => { opfsOk = false; writer = null; });
+							if (opfsOk) {
+								// The chunk was handed to Godot by reference; keep a private copy for the disk write.
+								batch.push(value.slice());
+								batchBytes += value.byteLength;
+								if (batchBytes >= BATCH) {
+									flush();
+								}
+								if (pendingBytes > MAX_PENDING) {
+									await writeChain.catch(() => {});
 								}
 							}
 						},
-						cancel() {
-							reader.cancel().catch(() => {});
-							if (writer) {
-								writer.abort().catch(() => {});
-								writer = null;
-							}
+						cancel(reason) {
+							reader.cancel(reason).catch(() => {});
+							dropArchive();
 						}
 					});
-					return new Response(passThrough, { status: resp.status, statusText: resp.statusText, headers: { 'Content-Type': type } });
+					// Keep the response metadata Godot's loader reads. Content-Length is the decoded pack size when the
+					// build manifest knows it (the wire length of a compressed response would overshoot 100%).
+					const headers = new Headers(resp.headers);
+					headers.set('Content-Type', type);
+					headers.delete('Content-Encoding');
+					if (expected > 0) {
+						headers.set('Content-Length', String(expected));
+					}
+					return new Response(passThrough, { status: resp.status, statusText: resp.statusText, headers: headers });
 				}
 			}
 			return resp;
@@ -662,19 +1069,26 @@ const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 				}
 			})).catch(() => {});
 		}
-		if (canOpfs) {
-			const activePart = DEADCAM_BUILD ? (DEADCAM_BUILD.pck + '.part') : '';
-			navigator.storage.getDirectory().then(async (dir) => {
-				for await (const [entryName] of dir.entries()) {
-					if (entryName.endsWith('.pck') || entryName.endsWith('.part')) {
-						if (archived.indexOf(entryName) < 0 && entryName !== activePart) {
-							dir.removeEntry(entryName).catch(() => {});
-						}
+		pruneOpfs();
+	}
+	// Packs and half-written .part files from other builds (a closed tab mid-download leaves one behind) never get
+	// read again: drop them at boot so they do not eat the quota check. The current build's files are left alone.
+	function pruneOpfs() {
+		if (!canOpfs) {
+			return;
+		}
+		const activePart = DEADCAM_BUILD ? (DEADCAM_BUILD.pck + '.part') : '';
+		navigator.storage.getDirectory().then(async (dir) => {
+			for await (const [entryName] of dir.entries()) {
+				if (entryName.endsWith('.pck') || entryName.endsWith('.part')) {
+					if (archived.indexOf(entryName) < 0 && entryName !== activePart) {
+						dir.removeEntry(entryName).catch(() => {});
 					}
 				}
-			}).catch(() => {});
-		}
+			}
+		}).catch(() => {});
 	}
+	pruneOpfs();
 	const canvasEl = $('canvas');
 	if (canvasEl) {
 		canvasEl.addEventListener('webglcontextlost', (ev) => {

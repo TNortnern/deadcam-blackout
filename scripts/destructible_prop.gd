@@ -21,6 +21,9 @@ static var _sfx_wood: AudioStream = null
 static var _shard_mesh: BoxMesh = null
 static var _shard_mat: StandardMaterial3D = null
 static var _shard_pm: ParticleProcessMaterial = null
+# WebGL2: glass bursts are CPU-animated MultiMesh shards (recycled), not GPUParticles3D. The first GPUParticles3D
+# links a transform-feedback process program (~1.3-1.5 s on ANGLE); the shard mesh shader is already warm.
+static var _burst_pool: Array[MultiMeshInstance3D] = []
 
 @export var prop_type: String = "crate"
 var max_hp: float = 45.0
@@ -128,6 +131,26 @@ static func _ensure_shared() -> void:
 		_shard_pm.damping_min = 0.4
 		_shard_pm.damping_max = 1.2
 		_shard_pm.particle_flag_rotate_y = true
+
+
+## Loading-screen warmup: one frame of the glass shard mesh (burst + floor scatter share it) in front of the camera.
+## Returns the temporary node; the caller frees it after the frame.
+static func warm_glass_fx(parent: Node, at: Vector3) -> Node3D:
+	_ensure_shared()
+	if _shard_mesh == null or parent == null:
+		return null
+	var mm := MultiMesh.new()
+	mm.transform_format = MultiMesh.TRANSFORM_3D
+	mm.mesh = _shard_mesh
+	mm.instance_count = 4
+	for i in range(4):
+		mm.set_instance_transform(i, Transform3D(Basis(Vector3.UP, float(i)), Vector3(0.05 * float(i), 0.0, 0.0)))
+	var mmi := MultiMeshInstance3D.new()
+	mmi.multimesh = mm
+	mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	parent.add_child(mmi)
+	mmi.global_position = at
+	return mmi
 
 
 func center_global() -> Vector3:
@@ -256,10 +279,14 @@ func _break_lamp(dir: Vector3) -> void:
 
 
 func _kill_lights() -> void:
+	var web := OS.has_feature("web")
 	for l in linked_lights:
 		if is_instance_valid(l):
 			l.light_energy = 0.0
-			l.visible = false
+			# WebGL2: hiding a light changes the per-object light set, which switches nearby draws to another shader
+			# specialization (a blocking program link). A visible light at zero energy contributes nothing.
+			if not web:
+				l.visible = false
 	for m in glow_mats:
 		if m:
 			m.emission_energy_multiplier = 0.0
@@ -397,6 +424,9 @@ func _freeze_body(body) -> void:
 
 
 func _spawn_glass_burst(c: Vector3, dir: Vector3, scale_mult: float) -> void:
+	if OS.has_feature("web"):
+		_spawn_glass_burst_lite(c, dir, scale_mult)
+		return
 	var p := GPUParticles3D.new()
 	p.one_shot = true
 	p.explosiveness = 1.0
@@ -413,6 +443,73 @@ func _spawn_glass_burst(c: Vector3, dir: Vector3, scale_mult: float) -> void:
 	var tw := create_tween()
 	tw.tween_interval(p.lifetime + 0.4)
 	tw.tween_callback(p.queue_free)
+
+
+func _spawn_glass_burst_lite(c: Vector3, dir: Vector3, scale_mult: float) -> void:
+	if not is_inside_tree():
+		return
+	var n := int(12 * scale_mult)
+	var mmi: MultiMeshInstance3D = null
+	while mmi == null and not _burst_pool.is_empty():
+		var cand: MultiMeshInstance3D = _burst_pool.pop_back()
+		if is_instance_valid(cand):
+			mmi = cand
+	if mmi == null:
+		mmi = MultiMeshInstance3D.new()
+		mmi.multimesh = MultiMesh.new()
+		mmi.multimesh.transform_format = MultiMesh.TRANSFORM_3D
+		mmi.multimesh.mesh = _shard_mesh
+		mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		mmi.top_level = true
+		mmi.custom_aabb = AABB(Vector3(-3, -3, -3), Vector3(6, 6, 6))
+	var mm := mmi.multimesh
+	if mm.instance_count != n:
+		mm.instance_count = n
+	if mmi.get_parent() != self:
+		if mmi.get_parent():
+			mmi.get_parent().remove_child(mmi)
+		add_child(mmi)
+	mmi.global_transform = Transform3D(Basis.IDENTITY, c)
+	mmi.visible = true
+	# Same launch envelope as _shard_pm: 75 degree cone around dir, 1.4-4.2 m/s, gravity, light damping, tumbling
+	var b := _basis_toward(dir)
+	var shards: Array = []
+	for i in range(n):
+		var yaw := randf() * TAU
+		var tilt := deg_to_rad(randf() * 75.0)
+		var d := b * Vector3(sin(tilt) * cos(yaw), cos(tilt), sin(tilt) * sin(yaw))
+		shards.append([d * randf_range(1.4, 4.2), Vector3(randf_range(-1, 1), randf_range(-1, 1), randf_range(-1, 1)).normalized(),
+			deg_to_rad(randf_range(-720.0, 720.0)), randf_range(0.55, 1.6), randf_range(0.4, 1.2)])
+	var tw := create_tween()
+	tw.tween_method(_animate_burst.bind(mmi, shards), 0.0, 0.85, 0.85)
+	tw.tween_callback(_recycle_burst.bind(mmi))
+
+
+func _animate_burst(t: float, mmi, shards: Array) -> void:
+	if not is_instance_valid(mmi):
+		return
+	var mm := (mmi as MultiMeshInstance3D).multimesh
+	for i in range(mini(shards.size(), mm.instance_count)):
+		var sh: Array = shards[i]
+		var v0: Vector3 = sh[0]
+		var damp: float = sh[4]
+		# Damped ballistic flight: v(t) = v0 * e^(-k t) + g t
+		var k := maxf(damp, 0.01)
+		var drift := v0 * ((1.0 - exp(-k * t)) / k)
+		var pos := drift + Vector3(0.0, -4.9 * t * t, 0.0)
+		var sc: float = sh[3]
+		var bas := Basis(sh[1] as Vector3, float(sh[2]) * t).scaled(Vector3(sc, sc, sc))
+		mm.set_instance_transform(i, Transform3D(bas, pos))
+
+
+func _recycle_burst(mmi) -> void:
+	if not is_instance_valid(mmi):
+		return
+	(mmi as MultiMeshInstance3D).visible = false
+	if _burst_pool.size() < 8:
+		_burst_pool.append(mmi)
+	else:
+		(mmi as Node).queue_free()
 
 
 func _basis_toward(dir: Vector3) -> Basis:

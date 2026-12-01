@@ -215,6 +215,34 @@ def decal_label(name, title, sub, poison=False):
     im.filter(ImageFilter.GaussianBlur(0.9)).resize((W // 2, H // 2), Image.LANCZOS).save(os.path.join(DECAL, name + ".png"))
 
 
+def decal_hazard(name, head, lines, size=(768, 512), head_bg=(176, 22, 18), bolt=False):
+    """Stencilled enamel hazard placard: red DANGER band over a cream field with black lettering."""
+    W, H = size
+    im = Image.new("RGB", (W, H), (226, 220, 200))
+    d = ImageDraw.Draw(im)
+    d.rectangle([10, 10, W - 10, H - 10], outline=(22, 20, 18), width=10)
+    band = int(H * 0.34)
+    d.rectangle([24, 24, W - 24, band], fill=head_bg)
+    # black-and-yellow chevron edge under the band
+    y0, y1 = band + 8, band + 34
+    k = 0
+    for x in range(24, W - 24, 36):
+        poly = [(x, y1), (x + 18, y0), (x + 36, y0), (x + 18, y1)]
+        d.polygon(poly, fill=(232, 182, 32) if k % 2 == 0 else (20, 18, 16))
+        k += 1
+    _ctext(d, (W / 2, (24 + band) / 2 + 4), head, _font(int(band * 0.62), True, serif=False), (240, 236, 222))
+    n = len(lines)
+    top = y1 + 10
+    for i, (s_, px) in enumerate(lines):
+        y = top + (H - 24 - top) * (i + 0.5) / n
+        _ctext(d, (W / 2, y), s_, _font(px, True, serif=False), (20, 18, 16))
+    if bolt:
+        cx, cy = 70, (top + H - 24) / 2
+        d.polygon([(cx + 6, cy - 44), (cx - 22, cy + 6), (cx - 2, cy + 6), (cx - 10, cy + 46), (cx + 22, cy - 6), (cx + 2, cy - 6)],
+                  fill=(20, 18, 16))
+    im.filter(ImageFilter.GaussianBlur(1.0)).resize((W // 2, H // 2), Image.LANCZOS).save(os.path.join(DECAL, name + ".png"))
+
+
 def decals():
     os.makedirs(DECAL, exist_ok=True)
     decal_dial("dial_steam", "STEAM", "HARTWELL & SONS  ENGINEERS", 0, 200, 40, 10, 160, 6, "LBS PER SQ. INCH")
@@ -227,6 +255,12 @@ def decals():
     decal_plate("plate_cold", [("MORTUARY", 64, True), ("COLD CHAMBER", 50, True), ("PATENT No. 20391", 34, False)],
                 size=(768, 384), oval=False)
     decal_plate("plate_dispense", [("DISPENSE", 70, True)], size=(640, 160), fg=(40, 30, 16), bg=(176, 138, 66), oval=False)
+    # trap activators (tools/build_env_props.py: trap_switch, trap_tesla, trap_ripsaw)
+    decal_dial("dial_amps", "AMPERES", "WESTON ELECTRICAL INSTR. CO.", 0, 50, 10, 2, 40, 4, "A.C.")
+    decal_hazard("placard_trap", "DANGER", [("TRAP CONTROL", 64), ("440 VOLTS  -  KEEP CLEAR", 40)], bolt=True)
+    decal_hazard("placard_hv", "DANGER", [("HIGH VOLTAGE", 70), ("11,000 V  -  KEEP OFF", 46)], size=(640, 512), bolt=True)
+    decal_hazard("placard_saw", "DANGER", [("RIP SAW", 72), ("STAND CLEAR WHEN RUNNING", 38)], size=(768, 448),
+                 head_bg=(196, 120, 16))
     decal_label("label_a", "TINCT. OPII", "Laudanum")
     decal_label("label_b", "ÆTHER", "Sulph. Rect.")
     decal_label("label_c", "ACID. CARBOL.", "Liq. 1 in 20", poison=True)

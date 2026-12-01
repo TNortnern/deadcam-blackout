@@ -58,12 +58,24 @@ var trap_sparks: Array[GPUParticles3D] = []
 var trap_motor: AudioStreamPlayer3D = null
 var trap_light: OmniLight3D = null
 var _trap_owner_player: Node = null
+# Photoreal activator parts (prop_trap_switch / prop_trap_ripsaw, wired by WorldBuilder)
+var trap_lever: Node3D = null                      # ThrowLever, pivot axis X: 0 = READY, +70 deg = thrown
+var trap_lamp_ready_mat: StandardMaterial3D = null # green READY pilot dome
+var trap_lamp_active_mat: StandardMaterial3D = null # red ACTIVE pilot dome (amber during cooldown)
+var trap_warning_mats: Array[StandardMaterial3D] = [] # rip-saw beacons: flash while the blades run
+var _lever_angle: float = 0.0
+var _trap_warming: bool = false
+const LEVER_THROW := deg_to_rad(70.0)
 
 # Explicit Mystery Box state machine (IDLE -> CYCLING -> READY_CLAIM -> CLOSING)
 var box_state: BoxState = BoxState.IDLE
 var _box_timer: float = 0.0
 var _cycle_tick: float = 0.0
 var _preview_holder: Node3D = null
+# Stripped, normalised weapon previews built once per weapon and reused by every later roll (instancing a weapon
+# GLB, stripping its arms and walking its meshes for the AABB was repeated ~10x per roll before)
+var _preview_pivots: Dictionary = {} # weapon index -> Node3D pivot under _preview_holder
+var _roll_new_builds: int = 0
 var _rolled_weapon_idx: int = -1
 var _rolled_lucky_mod: String = ""
 var _rolled_owner_player: Node = null
@@ -163,7 +175,54 @@ func _process(delta: float) -> void:
 			drawer_node.position.z = _drawer_rest_z + sin(clampf(_drawer_t / 1.2, 0.0, 1.0) * PI) * 0.16
 
 
+## Lever + pilot lamps: READY (lever home, green lamp breathing) -> ACTIVE (lever snaps thrown 70 deg, red lamp
+## strobing) -> COOLDOWN (lever spring-returns slowly, ACTIVE dome glows amber) -> READY.
+func _update_trap_activator(delta: float) -> void:
+	var t := float(Time.get_ticks_msec()) * 0.001
+	var target := 0.0
+	var speed := 2.4
+	if trap_state == TrapState.ACTIVE or _trap_warming:
+		target = LEVER_THROW
+		speed = 14.0
+	elif trap_state == TrapState.COOLDOWN:
+		# ratchets home over the first part of the cooldown
+		target = LEVER_THROW * clampf((trap_timer - trap_cooldown * 0.55) / maxf(trap_cooldown * 0.45, 0.01), 0.0, 1.0)
+		speed = 3.0
+	_lever_angle = move_toward(_lever_angle, target, delta * speed)
+	if trap_lever and is_instance_valid(trap_lever):
+		trap_lever.rotation.x = _lever_angle
+	var ready_e := 0.0
+	var act_e := 0.0
+	var act_col := Color(1.0, 0.10, 0.05)
+	if trap_state == TrapState.ACTIVE or _trap_warming:
+		act_e = 5.5 if fmod(t, 0.36) < 0.22 else 1.2
+	elif trap_state == TrapState.COOLDOWN:
+		act_col = Color(1.0, 0.52, 0.08)
+		act_e = 1.6 + 0.5 * sin(t * 3.2)
+	else:
+		ready_e = 2.4 + 0.7 * sin(t * 4.0)
+	if trap_lamp_ready_mat:
+		trap_lamp_ready_mat.emission_energy_multiplier = ready_e
+	if trap_lamp_active_mat:
+		trap_lamp_active_mat.emission = act_col
+		trap_lamp_active_mat.emission_energy_multiplier = act_e
+	if not trap_warning_mats.is_empty():
+		var running := trap_state == TrapState.ACTIVE or _trap_warming
+		var be := (6.0 if fmod(t, 0.42) < 0.26 else 0.4) if running else 0.0
+		for wm in trap_warning_mats:
+			wm.emission_energy_multiplier = be
+
+
+## Loading-screen warmup: shows the activator lit / thrown and the beacons flashing for the warmup frames.
+func warm_trap_visuals(on: bool) -> void:
+	_trap_warming = on
+	if not on:
+		_lever_angle = LEVER_THROW if trap_state == TrapState.ACTIVE else 0.0
+	_update_trap_activator(1.0)
+
+
 func _update_trap(delta: float) -> void:
+	_update_trap_activator(delta)
 	if trap_state == TrapState.ACTIVE:
 		trap_timer -= delta
 		var msec := float(Time.get_ticks_msec()) * 0.001
@@ -196,9 +255,7 @@ func _update_trap(delta: float) -> void:
 			trap_timer = trap_cooldown
 			if trap_fx_node and is_instance_valid(trap_fx_node):
 				trap_fx_node.visible = false
-			if trap_light and is_instance_valid(trap_light):
-				trap_light.visible = false
-				trap_light.light_energy = 0.0
+			_trap_light_off()
 			if glow_light and is_instance_valid(glow_light):
 				glow_light.light_color = Color(1.0, 0.62, 0.12)
 				glow_light.light_energy = 0.45
@@ -218,6 +275,15 @@ func _update_trap(delta: float) -> void:
 		if glow_light and is_instance_valid(glow_light):
 			glow_light.light_color = Color(0.28, 0.96, 0.42)
 			glow_light.light_energy = 1.15 + 0.2 * sin(Time.get_ticks_msec() * 0.004)
+
+
+## WebGL2: an OmniLight3D toggling visibility changes the light set of every nearby draw, which switches them to
+## another shader specialization (a blocking program link on first use). On the web the trap light stays visible
+## at zero energy instead.
+func _trap_light_off() -> void:
+	if trap_light and is_instance_valid(trap_light):
+		trap_light.light_energy = 0.0
+		trap_light.visible = OS.has_feature("web")
 
 
 func _set_saw_active(on: bool) -> void:
@@ -330,8 +396,7 @@ func _update_mystery_box(delta: float) -> void:
 		_cycle_tick -= delta
 		if _cycle_tick <= 0.0:
 			_cycle_tick = 0.14
-			var fake_idx: int = BOX_POOL[randi() % BOX_POOL.size()]
-			_set_box_preview(fake_idx, 0.56)
+			_set_box_preview(_pick_cycle_preview(), 0.56)
 			_play_spatial(_sfx_cycle, randf_range(1.18, 1.38))
 		if _preview_holder and is_instance_valid(_preview_holder):
 			_preview_holder.rotation.y += delta * 5.2
@@ -365,9 +430,7 @@ func _update_mystery_box(delta: float) -> void:
 			_preview_holder.position.y = lerpf(_preview_holder.position.y, 0.35, delta * 9.0)
 			_preview_holder.scale = _preview_holder.scale.lerp(Vector3.ONE * 0.05, delta * 10.0)
 		if _box_timer <= 0.0:
-			if _preview_holder and is_instance_valid(_preview_holder):
-				_preview_holder.queue_free()
-				_preview_holder = null
+			_hide_box_preview()
 			_rolled_weapon_idx = -1
 			_rolled_owner_player = null
 			box_state = BoxState.IDLE
@@ -394,9 +457,7 @@ func reset_state() -> void:
 	_rolled_weapon_idx = -1
 	_rolled_lucky_mod = ""
 	_rolled_owner_player = null
-	if _preview_holder and is_instance_valid(_preview_holder):
-		_preview_holder.queue_free()
-		_preview_holder = null
+	_hide_box_preview()
 	if lid_node and is_instance_valid(lid_node):
 		lid_node.rotation.x = 0.0
 	if kind == Kind.MELEE_PICKUP:
@@ -426,9 +487,7 @@ func reset_state() -> void:
 		_trap_owner_player = null
 		if trap_fx_node and is_instance_valid(trap_fx_node):
 			trap_fx_node.visible = false
-		if trap_light and is_instance_valid(trap_light):
-			trap_light.visible = false
-			trap_light.light_energy = 0.0
+		_trap_light_off()
 		if glow_light and is_instance_valid(glow_light):
 			glow_light.light_color = Color(0.28, 0.96, 0.42)
 			glow_light.light_energy = 1.2
@@ -475,25 +534,64 @@ func _compute_local_aabb(root: Node3D) -> AABB:
 	return box
 
 
-func _set_box_preview(weapon_idx: int, target_y: float) -> void:
-	var prev_yaw := _preview_holder.rotation.y if (_preview_holder and is_instance_valid(_preview_holder)) else 0.0
-	var prev_y := _preview_holder.position.y if (_preview_holder and is_instance_valid(_preview_holder)) else 0.44
+func _hide_box_preview() -> void:
 	if _preview_holder and is_instance_valid(_preview_holder):
-		_preview_holder.queue_free()
-		_preview_holder = null
+		_preview_holder.visible = false
+
+
+## Weapon shown on the next flash of a roll: already-built previews (or weapons whose GLB is already in memory)
+## are free to show; at most one brand-new preview is built per roll, so a roll never loads the whole pool.
+func _pick_cycle_preview() -> int:
+	var ready: Array[int] = []
+	for idx: int in BOX_POOL:
+		if _preview_pivots.has(idx):
+			ready.append(idx)
+		elif idx < PlayerBodycam.WEAPONS.size():
+			var glb_p := str(PlayerBodycam.WEAPONS[idx].get("glb", ""))
+			if glb_p != "" and (_preview_scene_cache.has(glb_p) or ResourceLoader.has_cached(glb_p)):
+				ready.append(idx)
+	if _roll_new_builds < 1 or ready.size() < 2:
+		_roll_new_builds += 1
+		return BOX_POOL[randi() % BOX_POOL.size()]
+	return ready[randi() % ready.size()]
+
+
+func _set_box_preview(weapon_idx: int, target_y: float) -> void:
 	if weapon_idx < 0 or weapon_idx >= PlayerBodycam.WEAPONS.size():
 		return
+	if _preview_holder == null or not is_instance_valid(_preview_holder):
+		_preview_holder = Node3D.new()
+		_preview_holder.position = Vector3(0.0, 0.44, 0.0)
+		_preview_pivots.clear()
+		add_child(_preview_holder)
+	if not _preview_holder.visible:
+		# Fresh roll: rise from inside the chest again
+		_preview_holder.visible = true
+		_preview_holder.position = Vector3(0.0, 0.44, 0.0)
+		_preview_holder.scale = Vector3.ONE
+	_preview_holder.position.y = lerpf(_preview_holder.position.y, target_y, 0.35)
+	var pivot := _preview_pivots.get(weapon_idx) as Node3D
+	if pivot == null or not is_instance_valid(pivot):
+		pivot = _build_box_preview(weapon_idx)
+		if pivot == null:
+			return
+		_preview_pivots[weapon_idx] = pivot
+		_preview_holder.add_child(pivot)
+	for k in _preview_pivots:
+		var pv := _preview_pivots[k] as Node3D
+		if pv and is_instance_valid(pv):
+			pv.visible = (pv == pivot)
+
+
+func _build_box_preview(weapon_idx: int) -> Node3D:
 	var glb_p := str(PlayerBodycam.WEAPONS[weapon_idx].get("glb", ""))
 	if glb_p == "" or not ResourceLoader.exists(glb_p):
-		return
+		return null
 	if not _preview_scene_cache.has(glb_p):
 		_preview_scene_cache[glb_p] = load(glb_p)
 	var packed := _preview_scene_cache[glb_p] as PackedScene
 	if packed == null:
-		return
-	_preview_holder = Node3D.new()
-	_preview_holder.position = Vector3(0.0, lerpf(prev_y, target_y, 0.35), 0.0)
-	_preview_holder.rotation.y = prev_yaw
+		return null
 	var inst := packed.instantiate() as Node3D
 	_strip_preview_arms(inst)
 	if weapon_idx == 13:
@@ -513,8 +611,7 @@ func _set_box_preview(weapon_idx: int, target_y: float) -> void:
 	var pivot := Node3D.new()
 	pivot.rotation.y = PI * 0.5
 	pivot.add_child(inst)
-	_preview_holder.add_child(pivot)
-	add_child(_preview_holder)
+	return pivot
 
 
 func _get_box_action(player: Node) -> Dictionary:
@@ -837,6 +934,7 @@ func interact(game_manager: Node, player: Node) -> String:
 					_rolled_lucky_mod = mods[randi() % mods.size()]
 			var wname: String = str(w_dict["name"])
 			box_state = BoxState.CYCLING
+			_roll_new_builds = 0
 			_box_timer = BOX_CYCLE_DUR
 			_cycle_tick = 0.0
 			_play_spatial(_sfx_latch, 1.05)

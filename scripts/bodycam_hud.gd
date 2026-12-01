@@ -212,6 +212,9 @@ var _clean_capture: bool = false
 
 # --- Snapshot of game state the canvases draw from ---
 var _sig: int = -1
+var _panel_redraw_cd: float = 0.0
+var _reticle_sig: int = -1
+var _reticle_safety: float = 0.0
 var _hp: float = 100.0
 var _hp_max: float = 100.0
 var _hp_ghost: float = 100.0
@@ -1938,10 +1941,14 @@ func update_hud(delta: float, player: PlayerBodycam, wave: int, points: int, zom
 	sig += (1 if _reloading else 0) * 97 + (1 if _regen else 0) * 89 + (1 if _slowed else 0) * 83 + _gren_count * 71 + hash(_objective) % 9973 + hash(_w_name + _w_tags + _gren_label + _melee_label) % 7907
 	sig += _perk_tags.size() * 1999 + int(_hp_max)
 	sig += int(_heading * 0.5) * 3 + int(_obj_dist) + (int(_intermission * 4.0) if _intermission >= 0.0 else -1) * 13 + _slots.size() * 5 + (1 if _god else 0)
-	if sig != _sig:
+	# Health regen ticks the HP bar every frame; repaint the panels at most 20 times a second while it runs
+	_panel_redraw_cd = maxf(0.0, _panel_redraw_cd - delta)
+	if sig != _sig and (not _regen or _panel_redraw_cd <= 0.0):
 		_sig = sig
 		_panels.queue_redraw()
-	_reticle.queue_redraw()
+		if _regen:
+			_panel_redraw_cd = 0.05
+	_queue_reticle_redraw_if_dirty(delta)
 
 	var banner_active := _banner_age < _banner_dur
 	if banner_active:
@@ -2217,6 +2224,23 @@ func _draw_melee_cues(ci: CanvasItem, c: Vector2, t_now: float) -> void:
 		_txt(ci, _font_b, Vector2(x0, cy), cue, fs, Color(cue_col, pulse))
 		if key != "":
 			_keycap(ci, Vector2(x0 + tw + 6.0, cy - 5.0), key, 11, cue_col)
+
+
+## The reticle layer is rebuilt only when something it draws changed, or every frame while one of its
+## time-animated elements (damage arcs, popups, splatter, grab/counter/stomp pulses, blinking hints) is up.
+## A 0.25 s safety repaint covers any input the signature does not track.
+func _queue_reticle_redraw_if_dirty(delta: float) -> void:
+	if not _reticle.visible:
+		return
+	var animated := not _dmg_arcs.is_empty() or not _popups.is_empty() or _blood_splash > 0.01 or _grab >= 0.0 		or _parry_flash > 0.01 or _can_counter or _can_stomp or _melee_charge > 0.01 or _stamina_frac < 0.98 		or (not _is_melee and not _reloading and _mag <= 0)
+	_reticle_safety -= delta
+	var rs := hash([_reticle.size, snappedf(_ads, 0.01), snappedf(_sprint, 0.02), snappedf(_scope, 0.01), _reloading,
+		snappedf(_reload_frac, 0.005), snappedf(_spread_px, 0.25), _is_melee, _melee_focus, _melee_zone, _shotgun,
+		_blocking, _mag, _reserve, _mag_size, _prompt, _prompt_detail, show_crosshair, immersive_hud, show_ads_reticle])
+	if animated or rs != _reticle_sig or _reticle_safety <= 0.0:
+		_reticle_sig = rs
+		_reticle_safety = 0.25
+		_reticle.queue_redraw()
 
 
 func _draw_reticle(ci: CanvasItem) -> void:

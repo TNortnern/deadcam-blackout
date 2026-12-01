@@ -64,6 +64,9 @@ var _shock_smoke_t: float = 0.0
 var _shock_mist_t: float = 0.0
 var _shock_strobe_hz: float = 45.0
 var _shock_last_draw_frame: int = -100
+static var _lite_fx: int = -1 # 1 on WebGL2 / Compatibility (lazy)
+static var _ragdoll_frame: int = -1
+static var _ragdolls_this_frame: int = 0
 var _shock_rng: RandomNumberGenerator = null
 var _shock_nodes: Array[Dictionary] = [] # arc endpoints: {"bone": int, "local": Vector3 (bone space), "part": Node3D?}
 var _shock_pairs: Array[Vector3i] = [] # (node a, node b, 1 = kit hotspot pair)
@@ -324,6 +327,7 @@ var _los_ok: bool = false
 var _nav_path: PackedVector3Array = PackedVector3Array()
 var _nav_idx: int = 0
 var _nav_timer: float = 0.0
+var _nav_retry_ms: int = 0 # a failed path query is not repeated before this time (ms)
 var _nav_goal: Vector3 = Vector3.ZERO
 static var nav_map: RID = RID()
 static var nav_enabled: bool = false
@@ -1148,7 +1152,9 @@ static func preload_baked_assets() -> void:
 
 static func _get_scene(path: String) -> PackedScene:
 	if not _scene_cache.has(path):
-		_scene_cache[path] = load(path)
+		# The web export drops the raw zombie base GLBs when their baked .scn exists (tools/export_web.py), so a
+		# fallback path may be absent there: answer null instead of logging a load error.
+		_scene_cache[path] = load(path) if ResourceLoader.exists(path) else null
 	return _scene_cache[path]
 
 
@@ -3011,8 +3017,18 @@ func _on_shock_skeleton_updated() -> void:
 
 
 ## Rebuilds the arc ribbons from the final (animated + convulsion-posed or ragdoll) bone poses.
+static func _is_lite_fx() -> bool:
+	if _lite_fx < 0:
+		_lite_fx = 1 if (OS.has_feature("web") or RenderingServer.get_current_rendering_method() == "gl_compatibility") else 0
+	return _lite_fx == 1
+
+
 func _draw_shock_arcs() -> void:
 	if _shock_fx_mesh == null:
+		return
+	# WebGL2 / Compatibility: rebuild the ImmediateMesh ribbons every 3rd frame (staggered per zombie) while they
+	# are live; each rebuild re-uploads a vertex buffer. Clearing them (shock over) still happens at once.
+	if _is_lite_fx() and _shock_fx_on and not _shock_arcs.is_empty() and _shock_fx_mesh.get_surface_count() > 0 			and (Engine.get_process_frames() + int(get_instance_id() % 3)) % 3 != 0:
 		return
 	_shock_last_draw_frame = Engine.get_process_frames()
 	_shock_fx_mesh.clear_surfaces()
@@ -3921,12 +3937,37 @@ func _freeze_ragdoll_to_static() -> void:
 	set_process(false)
 
 
+## Web only: at most 2 ragdolls are built per physics frame (each adds ~11 PhysicalBone3D bodies + joints).
+func _should_defer_ragdoll() -> bool:
+	if not OS.has_feature("web") or variant == Variant.HELLHOUND:
+		return false
+	var f := Engine.get_physics_frames()
+	if f != _ragdoll_frame:
+		_ragdoll_frame = f
+		_ragdolls_this_frame = 0
+	return _ragdolls_this_frame >= 2
+
+
+func _enter_ragdoll_deferred(shot_dir: Vector3, total_dmg: float, primary_zone: String, hit_dist: float, weapon_idx: int) -> void:
+	if not is_inside_tree() or _ragdoll_active:
+		return
+	if _should_defer_ragdoll():
+		get_tree().physics_frame.connect(_enter_ragdoll_deferred.bind(shot_dir, total_dmg, primary_zone, hit_dist, weapon_idx), CONNECT_ONE_SHOT)
+		return
+	_enter_ragdoll(shot_dir, total_dmg, primary_zone, hit_dist, weapon_idx)
+
+
 func _enter_ragdoll(shot_dir: Vector3, _total_dmg: float, primary_zone: String, hit_dist: float, weapon_idx: int) -> void:
 	if variant == Variant.HELLHOUND:
 		_enter_hound_death(shot_dir, _total_dmg)
 		return
 	if _ragdoll_active or skeleton == null:
 		return
+	var pf := Engine.get_physics_frames()
+	if pf != _ragdoll_frame:
+		_ragdoll_frame = pf
+		_ragdolls_this_frame = 0
+	_ragdolls_this_frame += 1
 	_ragdoll_active = true
 	_ragdoll_age = 0.0
 	_ragdoll_settle_timer = 0.0
@@ -5061,7 +5102,11 @@ func apply_shot(hits: Array, weapon_idx: int) -> Dictionary:
 			growl_player.pitch_scale = randf_range(0.90, 1.08)
 			growl_player.volume_db = -1.5
 			growl_player.play()
-		_enter_ragdoll(hd_world, total_dmg, primary_zone, min_dist, weapon_idx)
+		if not was_shocked and _should_defer_ragdoll():
+			# WebGL2 crowd kill: a third+ ragdoll in one frame waits for the next physics frame
+			get_tree().physics_frame.connect(_enter_ragdoll_deferred.bind(hd_world, total_dmg, primary_zone, min_dist, weapon_idx), CONNECT_ONE_SHOT)
+		else:
+			_enter_ragdoll(hd_world, total_dmg, primary_zone, min_dist, weapon_idx)
 		if was_shocked:
 			_shock_death_finisher()
 		_register_corpse(self)
@@ -5224,6 +5269,24 @@ static func preload_kits() -> void:
 	for kp2 in [RAVAGER_KIT_PATH, HOUND_MODEL_PATH]:
 		if not _kit_cache.has(kp2) and ResourceLoader.exists(kp2):
 			_kit_cache[kp2] = load(kp2)
+
+
+## Asset paths a variant pulls in on its first spawn (kits / hound model), for staged prewarming.
+static func variant_asset_paths(v: int) -> Array[String]:
+	var out: Array[String] = []
+	for kp in KIT_PATHS.get(v, []):
+		out.append(str(kp))
+	if v == Variant.HELLHOUND:
+		out.append(HOUND_MODEL_PATH)
+	return out
+
+
+## Loads one kit / model into the kit cache (no-op when already cached). Returns true if it did any work.
+static func prewarm_asset(path: String) -> bool:
+	if _kit_cache.has(path) or not ResourceLoader.exists(path):
+		return false
+	_kit_cache[path] = load(path)
+	return true
 
 
 func variant_label() -> String:
@@ -6349,11 +6412,17 @@ func _nav_waypoint(tp: Vector3) -> Variant:
 		return null
 	_nav_timer -= get_physics_process_delta_time()
 	var gp := global_position
-	if _nav_timer <= 0.0 or _nav_path.is_empty() or _nav_goal.distance_squared_to(tp) > 2.25:
+	var now_ms := Time.get_ticks_msec()
+	# An empty path (target off-mesh, mid-jump, ...) waits out a 0.45 s backoff instead of re-querying the
+	# NavigationServer every physics tick
+	if _nav_timer <= 0.0 or (_nav_path.is_empty() and now_ms >= _nav_retry_ms) or _nav_goal.distance_squared_to(tp) > 2.25:
 		_nav_timer = (0.32 + float(int(get_instance_id()) % 9) * 0.02) * (1.0 if _lod_level == 0 else (2.2 if _lod_level == 1 else 3.2))
 		_nav_goal = tp
 		_nav_path = NavigationServer3D.map_get_path(nav_map, gp, tp, true)
 		_nav_idx = 0
+		if _nav_path.size() < 2:
+			_nav_retry_ms = now_ms + 450
+			_nav_timer = maxf(_nav_timer, 0.45)
 	if _nav_path.size() < 2:
 		return null
 	# The path must actually end near the player, otherwise the target is off-mesh (e.g. standing on a prop)

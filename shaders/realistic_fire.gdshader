@@ -562,6 +562,17 @@ vec4 smoke_plume(vec2 uv, float t) {
 }
 
 void fragment() {
+	// Napalm billows and smoke plumes are round: their alpha is exactly 0 outside the unit circle of the quad
+	// ((1 - smoothstep(0.84|0.86, 1.0, rad)) factor), so those corner pixels (~21% of every quad) are discarded
+	// before any noise is evaluated. Flame tongues and fuel sheets keep their own envelopes.
+	bool round_mode = smoke_plume_mode > 0.5 || (ground_fire_mode <= 0.5 && jet_mode > 0.5
+#if CURRENT_RENDERER != RENDERER_COMPATIBILITY
+		&& has_fire_tex <= 0.5
+#endif
+	);
+	if (round_mode && dot(UV - 0.5, UV - 0.5) >= 0.25) {
+		discard;
+	}
 	float t = TIME * flame_speed * 0.5 + phase_seed * 17.3;
 	vec4 res;
 	if (smoke_plume_mode > 0.5) {

@@ -635,7 +635,8 @@ const WORLD_GLB_LIST := [
 	"zombie_tactical", "zombie_runner",
 	"watchtower_aaa", "sawmill_log_stack", "diesel_generator_aaa", "sawmill_shed_aaa",
 	"evidence_chest_aaa", "upgrade_bench_aaa", "modular_pipes",
-	"prop_boiler", "prop_morgue_table", "prop_morgue_drawers", "prop_breach_gate", "prop_perk_cabinet", "prop_stair_collapse", "prop_gurney"
+	"prop_boiler", "prop_morgue_table", "prop_morgue_drawers", "prop_breach_gate", "prop_perk_cabinet", "prop_stair_collapse", "prop_gurney",
+	"prop_trap_switch", "prop_trap_flame", "prop_trap_tesla", "prop_trap_ripsaw"
 ]
 
 
@@ -3292,15 +3293,25 @@ func _spawn_trap(parent_grp: Node3D, node_name: String, t_type: String, t_label:
 	tr.position = switch_pos
 	(parent_grp if parent_grp != null else self).add_child(tr)
 
-	# Solid grounded wall/pedestal control switch box (flush on floor!)
+	# Solid grounded pedestal control switch (collider unchanged: the baked navmesh fingerprints it)
 	var col := CollisionShape3D.new()
 	var sh := BoxShape3D.new(); sh.size = Vector3(0.46, 1.35, 0.46)
 	col.shape = sh; col.position = Vector3(0.0, -0.58, 0.0)
 	tr.add_child(col)
-	_add_box(tr, Vector3(0.0, -0.625, 0.0), Vector3(0.24, 1.25, 0.24), mats["metal"], Vector3.ZERO, false)
-	var sw_m := StandardMaterial3D.new()
-	sw_m.albedo_color = Color(0.58, 0.14, 0.10); sw_m.metallic = 0.45; sw_m.roughness = 0.42
-	_add_box(tr, Vector3(0.0, 0.08, 0.0), Vector3(0.36, 0.46, 0.26), sw_m, Vector3.ZERO, false)
+	var has_switch_glb := _has_prop("prop_trap_switch")
+	if has_switch_glb:
+		# Photoreal activator (tools/build_env_props.py trap_switch): cast base on the floor, NEMA disconnect facing
+		# away from the kill zone toward the operator, throw lever + READY / ACTIVE pilot lamps driven by the trap
+		var to_op := Vector2(switch_pos.x - zone_center.x, switch_pos.z - zone_center.z)
+		var sw_yaw := atan2(to_op.x, to_op.y) if to_op.length_squared() > 0.01 else 0.0
+		var sw := _add_glb(tr, "prop_trap_switch", Vector3(0.0, -1.25, 0.0), Vector3(0.0, sw_yaw, 0.0))
+		if sw:
+			_wire_trap_switch(tr, sw)
+	else:
+		_add_box(tr, Vector3(0.0, -0.625, 0.0), Vector3(0.24, 1.25, 0.24), mats["metal"], Vector3.ZERO, false)
+		var sw_m := StandardMaterial3D.new()
+		sw_m.albedo_color = Color(0.58, 0.14, 0.10); sw_m.metallic = 0.45; sw_m.roughness = 0.42
+		_add_box(tr, Vector3(0.0, 0.08, 0.0), Vector3(0.36, 0.46, 0.26), sw_m, Vector3.ZERO, false)
 	var ind_l := OmniLight3D.new()
 	ind_l.light_color = Color(0.28, 0.96, 0.42)
 	ind_l.light_energy = 1.2
@@ -3308,7 +3319,7 @@ func _spawn_trap(parent_grp: Node3D, node_name: String, t_type: String, t_label:
 	ind_l.shadow_enabled = false
 	ind_l.light_cull_mask = 0xFFFFD
 	ind_l.light_volumetric_fog_energy = 0.0
-	ind_l.position = Vector3(0.0, 0.36, 0.22)
+	ind_l.position = Vector3(0.0, 0.36, 0.22) if not has_switch_glb else Vector3(0.0, 0.24, 0.0)
 	tr.add_child(ind_l)
 	tr.glow_light = ind_l
 
@@ -3325,16 +3336,22 @@ func _spawn_trap(parent_grp: Node3D, node_name: String, t_type: String, t_label:
 	tr.trap_fx_node = fx_root
 
 	if t_type == "flame":
-		# Industrial twin floor gas-jet manifold pipes seated FLUSH on y=0.0 floor (zone_center.y = 1.0 -> local y = -0.93 with height 0.14 -> world 0.00..0.14m!)
-		for fz_o: float in [-1.25, 1.25]:
-			_add_box(frame_root, Vector3(0.0, -0.93, fz_o), Vector3(zone_he.x * 1.55, 0.14, 0.16), mats["metal"], Vector3.ZERO, false)
-			for fx_n: float in [-1.45, -0.50, 0.50, 1.45]:
-				var noz := MeshInstance3D.new()
-				var ncm := CylinderMesh.new(); ncm.top_radius = 0.055; ncm.bottom_radius = 0.075; ncm.height = 0.14; ncm.radial_segments = 10
-				ncm.material = mats["metal"]; noz.mesh = ncm
-				noz.position = Vector3(fx_n, -0.82, fz_o)
-				noz.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-				frame_root.add_child(noz)
+		# Twin black-iron gas headers with 8 brass venturi nozzles seated on the boiler-room floor (frame-local y -1.0).
+		# Nozzle mouths sit 0.34 m above the floor; the flame sheets start just inside them.
+		var flame_base := -0.86
+		if _has_prop("prop_trap_flame"):
+			_add_glb(frame_root, "prop_trap_flame", Vector3(0.0, -1.0, 0.0))
+			flame_base = -0.66
+		else:
+			for fz_o: float in [-1.25, 1.25]:
+				_add_box(frame_root, Vector3(0.0, -0.93, fz_o), Vector3(zone_he.x * 1.55, 0.14, 0.16), mats["metal"], Vector3.ZERO, false)
+				for fx_n: float in [-1.45, -0.50, 0.50, 1.45]:
+					var noz := MeshInstance3D.new()
+					var ncm := CylinderMesh.new(); ncm.top_radius = 0.055; ncm.bottom_radius = 0.075; ncm.height = 0.14; ncm.radial_segments = 10
+					ncm.material = mats["metal"]; noz.mesh = ncm
+					noz.position = Vector3(fx_n, -0.82, fz_o)
+					noz.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+					frame_root.add_child(noz)
 		var fire_sh := load("res://shaders/realistic_fire.gdshader") as Shader
 		if fire_sh and ResourceLoader.exists("res://assets/textures/fire_noise_256.png"):
 			fire_sh.set_default_texture_parameter(&"noise_tex", load("res://assets/textures/fire_noise_256.png") as Texture2D)
@@ -3365,7 +3382,7 @@ func _spawn_trap(parent_grp: Node3D, node_name: String, t_type: String, t_label:
 				qm.material = sm
 				var flame_q := MeshInstance3D.new()
 				flame_q.mesh = qm
-				flame_q.position = Vector3(fx_o + (0.06 if (f_idx % 2 == 0) else -0.06), -0.86 + fh * 0.46, fz_o)
+				flame_q.position = Vector3(fx_o + (0.06 if (f_idx % 2 == 0) else -0.06), flame_base + fh * 0.46, fz_o)
 				flame_q.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 				fx_root.add_child(flame_q)
 				f_idx += 1
@@ -3390,14 +3407,21 @@ func _spawn_trap(parent_grp: Node3D, node_name: String, t_type: String, t_label:
 				bqm.material = bsm
 				var bq := MeshInstance3D.new()
 				bq.mesh = bqm
-				bq.position = Vector3(bx_o, -0.44, fz_o)
+				bq.position = Vector3(bx_o, -0.44 + (flame_base + 0.86), fz_o)
 				bq.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 				fx_root.add_child(bq)
 				f_idx += 1
 	elif t_type == "electric":
-		# Twin high-voltage Tesla coil pylons + animated glowing plasma arcs!
+		# Twin high-voltage stand-off pylons (electrodes facing each other) + animated plasma arcs between the balls
+		var arc_len := zone_he.z * 1.64
+		var has_tesla := _has_prop("prop_trap_tesla")
 		for ez_s: float in [-zone_he.z * 0.82, zone_he.z * 0.82]:
-			_add_box(frame_root, Vector3(0.0, 0.05, ez_s), Vector3(0.22, 2.25, 0.22), mats["metal"], Vector3.ZERO, false)
+			if has_tesla:
+				_add_glb(frame_root, "prop_trap_tesla", Vector3(0.0, -1.0, ez_s), Vector3(0.0, 0.0 if ez_s < 0.0 else PI, 0.0))
+			else:
+				_add_box(frame_root, Vector3(0.0, 0.05, ez_s), Vector3(0.22, 2.25, 0.22), mats["metal"], Vector3.ZERO, false)
+		if has_tesla:
+			arc_len = zone_he.z * 1.64 - 2.0 * TESLA_ELECTRODE_REACH
 		var e_mat := StandardMaterial3D.new()
 		e_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 		e_mat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
@@ -3410,13 +3434,13 @@ func _spawn_trap(parent_grp: Node3D, node_name: String, t_type: String, t_label:
 		e_halo.albedo_color = Color(0.16, 0.62, 1.0, 0.36)
 		for ey: float in [-0.42, 0.14, 0.68]:
 			var arc := MeshInstance3D.new()
-			var acm := CylinderMesh.new(); acm.top_radius = 0.018; acm.bottom_radius = 0.018; acm.height = zone_he.z * 1.64; acm.radial_segments = 8
+			var acm := CylinderMesh.new(); acm.top_radius = 0.018; acm.bottom_radius = 0.018; acm.height = arc_len; acm.radial_segments = 8
 			acm.material = e_mat; arc.mesh = acm
 			arc.position = Vector3(0.0, ey, 0.0); arc.rotation.x = PI * 0.5
 			arc.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 			fx_root.add_child(arc)
 			var halo := MeshInstance3D.new()
-			var hcm := CylinderMesh.new(); hcm.top_radius = 0.055; hcm.bottom_radius = 0.055; hcm.height = zone_he.z * 1.64; hcm.radial_segments = 8
+			var hcm := CylinderMesh.new(); hcm.top_radius = 0.055; hcm.bottom_radius = 0.055; hcm.height = arc_len; hcm.radial_segments = 8
 			hcm.material = e_halo; halo.mesh = hcm
 			halo.position = Vector3(0.0, ey, 0.0); halo.rotation.x = PI * 0.5
 			halo.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
@@ -3438,6 +3462,40 @@ func _spawn_trap(parent_grp: Node3D, node_name: String, t_type: String, t_label:
 
 	interactables.append(tr)
 	return tr
+
+
+## Electrode ball centre distance from the pylon mast axis (prop_trap_tesla: Electrode_n nodes)
+const TESLA_ELECTRODE_REACH := 0.428
+
+
+## Hooks the activator GLB's animated parts to the trap: ThrowLever (pivot axis X) and the READY / ACTIVE
+## pilot lamp domes, which get their own emissive copy of the atlas material so they can light independently.
+func _wire_trap_switch(tr: InteractableObject, sw: Node3D) -> void:
+	tr.trap_lever = _find_named(sw, "ThrowLever")
+	tr.trap_lamp_ready_mat = _emissive_part_material(_find_named(sw, "LampReady"), Color(0.30, 1.0, 0.42))
+	tr.trap_lamp_active_mat = _emissive_part_material(_find_named(sw, "LampActive"), Color(1.0, 0.10, 0.05))
+
+
+## Duplicates a GLB part's PBR material with emission enabled (energy 0 = unlit) and assigns it as the part's
+## override. Emission stays enabled in every state, so lighting the lamp never changes the shader.
+func _emissive_part_material(n: Node3D, col: Color) -> StandardMaterial3D:
+	if not (n is MeshInstance3D) or (n as MeshInstance3D).mesh == null:
+		return null
+	var mi := n as MeshInstance3D
+	var src := mi.get_active_material(0) as BaseMaterial3D
+	var m: StandardMaterial3D = null
+	if src is StandardMaterial3D:
+		m = (src as StandardMaterial3D).duplicate() as StandardMaterial3D
+	else:
+		m = StandardMaterial3D.new()
+		m.albedo_color = col * 0.6
+		m.roughness = 0.25
+	m.emission_enabled = true
+	m.emission = col
+	m.emission_energy_multiplier = 0.0
+	m.emission_operator = BaseMaterial3D.EMISSION_OP_ADD
+	mi.material_override = m
+	return m
 
 
 func _build_interactables() -> void:
@@ -6526,7 +6584,7 @@ func _web_cull_forest_clutter() -> void:
 		if gi.visibility_range_end > 0.0 and gi.visibility_range_end <= WEB_FOREST_CLUTTER_RANGE:
 			continue
 		var bm := gi.material_override as BaseMaterial3D
-		if bm != null and bm.emission_enabled:
+		if bm != null and WebMaterialCanon.emits(bm):
 			continue # lantern bulbs stay visible as distant wayfinding glints
 		var ext := gi.get_aabb().size * gi.global_transform.basis.get_scale()
 		if maxf(ext.x, maxf(ext.y, ext.z)) > WEB_FOREST_CLUTTER_MAX_EXTENT:
@@ -7409,6 +7467,53 @@ func _saw_teeth(side: float) -> ArrayMesh:
 	return st.commit()
 
 
+## Photoreal rip-saw gantry (tools/build_env_props.py trap_ripsaw): I-beam columns + header, belt-driven arbors,
+## two toothed 2.4 m blades spinning on their authored pivots, flashing beacons and the cantilevered work light.
+## The column colliders are identical to the primitive build's (same frame-local boxes), so the navmesh stays valid.
+func _build_rip_saw_glb(tr: InteractableObject, frame: Node3D, fx: Node3D) -> void:
+	var inst := _add_glb(frame, "prop_trap_ripsaw", Vector3(0.0, -1.45, 0.0))
+	for side: float in [-1.0, 1.0]:
+		_add_blocker(frame, Vector3(side * 3.0, 0.28, 0.0), Vector3(0.34, 3.5, 0.55), Vector3.ZERO, "metal")
+	if inst:
+		tr.trap_blade_node = _find_named(inst, "Blade_L")
+		tr.trap_second_blade = _find_named(inst, "Blade_R")
+		for bn in ["Beacon_L", "Beacon_R"]:
+			var bm := _emissive_part_material(_find_named(inst, bn), Color(1.0, 0.06, 0.03))
+			if bm:
+				tr.trap_warning_mats.append(bm)
+		var wl := _emissive_part_material(_find_named(inst, "WorkLamp"), Color(1.0, 0.86, 0.66))
+		if wl:
+			wl.emission_energy_multiplier = 2.6
+	var work_light := SpotLight3D.new()
+	frame.add_child(work_light)
+	work_light.position = Vector3(0, 2.31, 1.34)
+	work_light.look_at(frame.to_global(Vector3(0, 0.08, 0)))
+	work_light.spot_angle = 69
+	work_light.spot_range = 8.0
+	work_light.spot_attenuation = 0.5
+	work_light.light_color = Color(0.79, 0.91, 1.0)
+	work_light.light_energy = 7.0
+	work_light.shadow_enabled = false
+	for side: float in [-1.0, 1.0]:
+		var cx := side * 1.37
+		var sparks := _mall_particles(fx, Vector3(cx + side * 1.18, -0.38, 0), 48 if OS.has_feature("web") else 96, 0.68,
+			Vector3(0.022, 0.085, 0.018), Color(1, 0.52, 0.10), Vector3(-side, 0.72, 0.34),
+			Vector2(2.6, 5.4), Vector3.DOWN * 7.0, 21.0)
+		sparks.emitting = false
+		tr.trap_sparks.append(sparks)
+	for path: String in ["res://assets/audio/saw_trap_rev.wav", "res://assets/audio/reload_mech.wav"]:
+		if ResourceLoader.exists(path):
+			var motor := AudioStreamPlayer3D.new()
+			motor.stream = load(path)
+			motor.max_distance = 36.0
+			motor.unit_size = 7.0
+			frame.add_child(motor)
+			motor.finished.connect(func():
+				if tr.trap_state == InteractableObject.TrapState.ACTIVE: motor.play())
+			tr.trap_motor = motor
+			break
+
+
 func _build_rip_saw(tr: InteractableObject, frame: Node3D, fx: Node3D) -> void:
 	var steel := _trim_mat("steel")
 	var dark := _trim_mat("iron_dark")
@@ -7431,6 +7536,9 @@ func _build_rip_saw(tr: InteractableObject, frame: Node3D, fx: Node3D) -> void:
 	edge.cull_mode = BaseMaterial3D.CULL_DISABLED
 	var warning := _emissive_finish(Color(1.0, 0.035, 0.018), 3.2)
 	var axis := Basis(Vector3.RIGHT, PI * 0.5)
+	if _has_prop("prop_trap_ripsaw"):
+		_build_rip_saw_glb(tr, frame, fx)
+		return
 	_trim(frame, Vector3(0, 2.16, 0), Vector3(6.38, 0.34, 0.52), dark)
 	_beam(frame, Vector3(0,2.22,0),Vector3(0,2.46,1.35),0.12,0.14,steel)
 	_trim(frame,Vector3(0,2.44,1.35),Vector3(1.16,0.16,0.32),dark)

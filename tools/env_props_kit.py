@@ -1339,6 +1339,10 @@ class Prop:
             m = surf == sid
             ra, rr, rm, rh = fn(tx.sub(m))
             alb[m], rough[m], metal[m], hgt[m] = ra, rr, rm, rh
+        # optional per-prop finishing pass over the composited texels (e.g. machined finishes the tiles can't give)
+        post = self.opts.get("post")
+        if post is not None:
+            alb, rough, metal, hgt = post(tx, a, alb, rough, metal, hgt)
         # per-part normal intensity compensation for scaled islands
         uvs = np.array([p.uvscale for p in self.parts], np.float32)[part]
         hgt = hgt * uvs
@@ -1439,6 +1443,13 @@ class Prop:
             t0 = time.time()
             A, NM, ORM = self._composite(a, bakes[a], areas[a])
             base = self.name.replace("prop_", "") + "_" + an
+            aux = self.opts.get("aux_res", RES)      # big props: normal + ORM at half res to fit the download budget
+            if aux < RES:
+                f = RES // aux
+                NM = NM.reshape(aux, f, aux, f, 3).mean(axis=(1, 3))
+                nv = NM * 2.0 - 1.0
+                NM = nv / np.maximum(np.linalg.norm(nv, axis=-1, keepdims=True), 1e-6) * 0.5 + 0.5
+                ORM = ORM.reshape(aux, f, aux, f, 3).mean(axis=(1, 3))
             ia = _save_png(base + "_albedo", A, True, tex_dir)
             inn = _save_png(base + "_normal", NM, False, tex_dir)
             io = _save_png(base + "_orm", ORM, False, tex_dir)
@@ -1504,7 +1515,8 @@ class Prop:
                                       export_extras=False, export_attributes=False)
             clean_glb(path)
             mb = os.path.getsize(path) / 1048576.0
-            if mb <= 4.4 or q <= 60:
+            # max_mb: per-prop download budget (trap activators ship <= 1.2 MB each)
+            if mb <= self.opts.get("max_mb", 4.4) or q <= self.opts.get("min_q", 60):
                 break
             q -= 6
         self.info.update(file_mb=round(mb, 2), jpeg_q=q, tris=self.tris)

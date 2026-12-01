@@ -24,6 +24,9 @@ var upscaler_mode_idx: int = 0
 var res_scale_idx: int = 0
 var bench_mode: bool = false
 var _warmup_done: bool = false
+## True while the web shader warmup owns render_vp (160x90 size, FOV, camera): viewport sizing and DRS must wait
+var _warmup_active: bool = false
+var _viewport_perf_pending: bool = false
 var _perf_accum: float = 0.0
 var wave: int = 1
 var points: int = 600
@@ -55,6 +58,15 @@ var _drs_ms_ema: float = 16.6
 var _drs_timer: float = 0.0
 var _drs_scale: float = 0.80
 var _drs_web_scale: float = 1.0
+# WebGL2 DRS: discrete buckets, stepped down only under sustained overload (each step reallocates the MSAA FBOs)
+const WEB_DRS_BUCKETS: Array[float] = [1.0, 0.85, 0.72]
+var _drs_web_bucket: int = 0
+var _drs_web_over_s: float = 0.0
+var _drs_web_cooldown: float = 0.0
+var _gpu_adapter_cache: String = ""
+# Wave intermission: special-zombie kits for the coming waves load here, one per tick, instead of on first spawn
+var _kit_prewarm_queue: Array[String] = []
+var _kit_prewarm_t: float = 0.0
 static var _spawn_cue_streams: Array[AudioStream] = []
 
 
@@ -97,6 +109,7 @@ func _ready() -> void:
 	world.name = "World"
 	render_vp.add_child(world)
 	world.build_world()
+	_enable_web_material_canon() # no-op on desktop unless run with the --web-canon test flag
 
 	vfx = VFXManager.new()
 	vfx.name = "VFXManager"
@@ -474,22 +487,49 @@ func _is_integrated_or_low_gpu() -> bool:
 	if _gpu_tier_checked:
 		return _is_low_gpu
 	_gpu_tier_checked = true
-	var adapter := RenderingServer.get_video_adapter_name().to_lower()
+	var adapter := gpu_adapter_name().to_lower()
 	if adapter.is_empty():
 		_is_low_gpu = OS.has_feature("web")
 		return _is_low_gpu
-	for kw in ["adreno", "uhd", "hd graphics", "iris", "vega", "radeon(tm) graphics", "mali", "swiftshader", "llvmpipe", "microsoft basic", "angle"]:
+	# "angle" is NOT a tier hint: every Chrome / Edge renderer string on Windows is "ANGLE (<vendor>, <gpu>, D3D11)",
+	# dedicated RTX / Radeon RX cards included.
+	for kw in ["adreno", "uhd", "hd graphics", "iris", "vega", "radeon(tm) graphics", "radeon graphics", "mali",
+			"powervr", "swiftshader", "llvmpipe", "softpipe", "microsoft basic", "basic render"]:
 		if kw in adapter:
 			_is_low_gpu = true
 			return true
+	# Other Intel parts are integrated, except the Arc discrete cards
+	if "intel" in adapter and not (" arc" in adapter):
+		_is_low_gpu = true
+		return true
 	_is_low_gpu = false
 	return false
+
+
+## Real GPU name. On the web RenderingServer reports the masked "WebKit WebGL"; the unmasked renderer string comes
+## from WEBGL_debug_renderer_info (falls back to the masked name when the browser withholds it). Queried once.
+func gpu_adapter_name() -> String:
+	if not _gpu_adapter_cache.is_empty():
+		return _gpu_adapter_cache
+	var adapter := RenderingServer.get_video_adapter_name()
+	if OS.has_feature("web") and ClassDB.class_exists("JavaScriptBridge"):
+		var js := "(function(){try{var c=document.createElement('canvas');var g=c.getContext('webgl2');if(!g){return '';}" 			+ "var e=g.getExtension('WEBGL_debug_renderer_info');var r=e?g.getParameter(e.UNMASKED_RENDERER_WEBGL):'';" 			+ "var l=g.getExtension('WEBGL_lose_context');if(l){l.loseContext();}return String(r||'');}catch(x){return '';}})()"
+		var r: Variant = JavaScriptBridge.eval(js, true)
+		if typeof(r) == TYPE_STRING and not (r as String).is_empty():
+			adapter = r
+	_gpu_adapter_cache = adapter
+	return adapter
 
 
 func _apply_viewport_perf() -> void:
 	var win_vp := get_viewport()
 	if win_vp == null or render_vp == null:
 		return
+	if _warmup_active:
+		# The warmup renders at 160x90 on purpose; canvas resizes during it are applied once it hands back
+		_viewport_perf_pending = true
+		return
+	_viewport_perf_pending = false
 	var win_size := Vector2(win_vp.size)
 	if OS.has_feature("web"):
 		# The browser canvas can be resized after boot (CSS layout, HiDPI): trust the larger of the two reports so
@@ -609,13 +649,16 @@ func _update_dynamic_resolution(delta: float) -> void:
 	_drs_timer = 0.0
 	var is_web_or_compat := OS.has_feature("web") or RenderingServer.get_current_rendering_method() == "gl_compatibility"
 	if is_web_or_compat:
-		var want_web := _drs_web_scale
-		if _drs_ms_ema > 21.0 and want_web > 0.70:
-			want_web = maxf(0.70, want_web - 0.06)
-		elif _drs_ms_ema < 14.2 and want_web < 1.0:
-			want_web = minf(1.0, want_web + 0.04)
-		if absf(want_web - _drs_web_scale) >= 0.03:
-			_drs_web_scale = want_web
+		# Resizing render_vp reallocates its (MSAA) WebGL2 framebuffers, a 30-120 ms hitch each time, so the size is
+		# locked during play. Only a sustained overload (average > 35 ms for 4 s) steps it down one bucket, at most
+		# once every 10 s; it never climbs back mid-session.
+		_drs_web_cooldown = maxf(0.0, _drs_web_cooldown - 0.55)
+		_drs_web_over_s = _drs_web_over_s + 0.55 if _drs_ms_ema > 35.0 else 0.0
+		if _drs_web_over_s >= 4.0 and _drs_web_cooldown <= 0.0 and _drs_web_bucket < WEB_DRS_BUCKETS.size() - 1:
+			_drs_web_bucket += 1
+			_drs_web_scale = WEB_DRS_BUCKETS[_drs_web_bucket]
+			_drs_web_over_s = 0.0
+			_drs_web_cooldown = 10.0
 			_apply_viewport_perf()
 		return
 	var max_sc := 0.82 if quality_preset <= 1 else 0.90
@@ -809,8 +852,12 @@ func _unhandled_input(event: InputEvent) -> void:
 			elif hud and hud.settings_panel:
 				# Grab the clean gameplay frame before the pause overlay is drawn (Report Feedback screenshot)
 				if feedback:
-					if game_active:
+					if game_active and not OS.has_feature("web"):
 						feedback.capture_pre_pause()
+					elif game_active:
+						# WebGL2: a full-window glReadPixels on every ESC stalls the GPU pipeline. The report screenshot
+						# is taken from the world view only when REPORT FEEDBACK is actually opened.
+						feedback.invalidate_pre_pause()
 					else:
 						# Title / defeat screen: no gameplay frame to keep, the screenshot falls back to the clean world view
 						feedback.invalidate_pre_pause()
@@ -1289,7 +1336,9 @@ func _process(delta: float) -> void:
 			hud.show_banner("WAVE %02d CLEARED" % wave, "+%d PTS   ·   +1 %s GRENADE   ·   RELOAD AND RESUPPLY" % [clear_bonus, PlayerBodycam.GRENADE_LABELS[g_pick]], Color(0.56, 0.90, 0.62), 4.0)
 			hud.play_ui("wave_clear")
 			wave_pause_timer = 0.0001
+			_queue_kit_prewarm(wave + 1)
 		wave_pause_timer += delta
+		_tick_kit_prewarm(delta)
 		if wave_pause_timer >= wave_intermission_dur:
 			wave_pause_timer = 0.0
 			_start_wave(wave + 1)
@@ -1303,6 +1352,7 @@ func _run_web_async_boot() -> void:
 	world.name = "World"
 	render_vp.add_child(world)
 	await world.build_world_web_async(hud)
+	_enable_web_material_canon()
 
 	hud.set_loading_status("ALLOCATING COMBAT VFX POOLS...", 0.45, 2, "MUZZLE FLASH, FIRE, BLOOD & SHOCK FX")
 	vfx = VFXManager.new()
@@ -1363,10 +1413,40 @@ func _run_web_async_boot() -> void:
 	await _run_web_shader_warmup()
 
 
-func _run_web_shader_warmup() -> void:
-	if _warmup_done:
+# WebGL2: collapse inert StandardMaterial3D feature permutations into a few canonical shaders (see
+# web_material_canon.gd). The world is processed once it is fully built and batched; everything added later
+# (zombies, kits, weapons, FX) is processed at the end of the frame it enters the tree, before it is drawn.
+var _canon_pending: Array[Node] = []
+
+func _enable_web_material_canon() -> void:
+	WebMaterialCanon.setup()
+	if not WebMaterialCanon.enabled:
 		return
-	_warmup_done = true
+	WebMaterialCanon.apply_tree(world)
+	var tree := get_tree()
+	if not tree.node_added.is_connected(_on_canon_node_added):
+		tree.node_added.connect(_on_canon_node_added)
+
+
+func _on_canon_node_added(n: Node) -> void:
+	if n is GeometryInstance3D:
+		if _canon_pending.is_empty():
+			_flush_canon_pending.call_deferred()
+		_canon_pending.append(n)
+
+
+func _flush_canon_pending() -> void:
+	var batch := _canon_pending
+	_canon_pending = []
+	for n in batch:
+		if is_instance_valid(n) and n.is_inside_tree():
+			WebMaterialCanon.apply_tree(n)
+
+
+func _run_web_shader_warmup() -> void:
+	if _warmup_done or _warmup_active:
+		return
+	_warmup_active = true
 	var tree := get_tree()
 	var saved_lock := world.debug_lock_env
 	world.debug_lock_env = true
@@ -1385,16 +1465,17 @@ func _run_web_shader_warmup() -> void:
 	var warmup_weapons := [1, 2, 3, 0]
 	var forest_views := _web_forest_warm_views()
 	var mall_views := _web_mall_warm_views()
-	var step := 0
-	var total_steps := 1 + warmup_weapons.size() + 11 + mini(forest_views.size(), 2) + mini(mall_views.size(), 2)
+	# GDScript lambdas capture ints by value: the counter lives in a 1-element array so every step advances it
+	var step := [0]
+	var total_steps := 1 + warmup_weapons.size() + 12 + mini(forest_views.size(), 2) + mini(mall_views.size(), 2)
 	var _render_step := func(label: String) -> void:
-		step += 1
+		step[0] += 1
 		if hud:
-			var frac := clampf(float(step) / float(maxi(total_steps, 1)), 0.0, 1.0)
+			var frac := clampf(float(step[0]) / float(maxi(total_steps, 1)), 0.0, 1.0)
 			var pct := 0.66 + pow(frac, 0.68) * 0.33
-			var sub := "PIPELINE %d / %d  ·  %s" % [step, total_steps, label]
+			var sub := "PIPELINE %d / %d  ·  %s" % [step[0], total_steps, label]
 			if frac >= 0.85:
-				sub = "FINALIZING SECTOR SHADERS  ·  ALMOST READY (%d/%d)" % [step, total_steps]
+				sub = "FINALIZING SECTOR SHADERS  ·  ALMOST READY (%d/%d)" % [step[0], total_steps]
 			hud.set_loading_status("WARMING GPU SHADERS: %s" % label, pct, 4, sub)
 
 	# Step 1: Compile core zombie skin & tactical-gear shaders using ONLY the 3 baked base bodies (zero heavy kit GLB load!)
@@ -1455,6 +1536,24 @@ func _run_web_shader_warmup() -> void:
 	_render_step.call("IMPACT & GORE FX")
 	await tree.process_frame
 
+	# Flashlight OFF state (Compatibility keeps the spot at near-zero energy): the light set every lit material is
+	# drawn with when the player presses F, plus shattered-glass shards, compiled in their own frame
+	var glass_warm: Node3D = DestructibleProp.warm_glass_fx(render_vp, player.camera.global_position - player.camera.global_transform.basis.z * 1.2)
+	if player.has_method("set_flashlight_silent"):
+		player.set_flashlight_silent(false)
+	_render_step.call("FLASHLIGHT OFF & GLASS")
+	await tree.process_frame
+	if player.has_method("set_flashlight_silent"):
+		player.set_flashlight_silent(true)
+	if glass_warm and is_instance_valid(glass_warm):
+		glass_warm.queue_free()
+
+	# Trap FX (flame jets, arcs, saw sparks, lamps) must be visible BEFORE their rooms are rendered
+	for inter: InteractableObject in world.interactables:
+		if inter.kind == InteractableObject.Kind.TRAP and inter.trap_fx_node and is_instance_valid(inter.trap_fx_node):
+			inter.trap_fx_node.visible = true
+			inter.warm_trap_visuals(true)
+
 	# Steps 10+: Complete 122° wide-FOV multi-angle sweep across EVERY playable zone so walking into ANY new area
 	# has ZERO doorway shader-compile stutter! (force_update_transform ensures camera & portal culling match!)
 	player.camera.fov = 122.0
@@ -1474,8 +1573,13 @@ func _run_web_shader_warmup() -> void:
 		world.lightning_light.visible = true
 		world.lightning_light.light_energy = 0.05
 	_warm_aim(Vector3(0.0, 0.25, -42.0), Vector3(0.0, 1.8, -72.0))
+	# First step onto the courtyard snow: boot print decal + powder puffs (pools built here, not on that step)
+	if player.has_method("warm_snow_fx"):
+		player.warm_snow_fx(player.global_position + (-player.camera.global_transform.basis.z * Vector3(1, 0, 1)).normalized() * 1.6)
 	_render_step.call("WINTER COURTYARD")
 	await tree.process_frame
+	if player.has_method("end_snow_fx_warmup"):
+		player.end_snow_fx_warmup()
 	_warm_aim(Vector3(0.0, 0.25, -46.0), Vector3(0.0, 1.8, -22.0))
 	_render_step.call("COURTYARD SOUTH")
 	await tree.process_frame
@@ -1488,9 +1592,6 @@ func _run_web_shader_warmup() -> void:
 	_render_step.call("TIMBER CABIN")
 	await tree.process_frame
 
-	for inter: InteractableObject in world.interactables:
-		if inter.kind == InteractableObject.Kind.TRAP and inter.trap_fx_node and is_instance_valid(inter.trap_fx_node):
-			inter.trap_fx_node.visible = true
 	_warm_aim(Vector3(11.0, 0.5, -80.0), Vector3(11.0, 2.0, -104.0))
 	_render_step.call("FROZEN SAWMILL")
 	await tree.process_frame
@@ -1510,11 +1611,14 @@ func _run_web_shader_warmup() -> void:
 	for inter: InteractableObject in world.interactables:
 		if inter.kind == InteractableObject.Kind.TRAP and inter.trap_fx_node and is_instance_valid(inter.trap_fx_node):
 			inter.trap_fx_node.visible = false
+			inter.warm_trap_visuals(false)
 	_warmup_view_lock = false
 
-	# Restore full gameplay viewport resolution & FOV before revealing the Lobby!
+	# Restore full gameplay viewport resolution & FOV before revealing the Lobby, then hand render_vp back
 	player.camera.fov = saved_fov
 	render_vp.size = saved_vp_size
+	_warmup_active = false
+	_warmup_done = true
 	_apply_viewport_perf()
 
 	# Restore clean initial lobby state
@@ -1625,7 +1729,7 @@ func _warm_grenade_and_shock_fx(warm_z: Array[ZombieAI]) -> void:
 
 
 func _run_startup_warmup() -> void:
-	if _warmup_done:
+	if _warmup_done or _warmup_active:
 		return
 	_warmup_done = true
 	if deterministic_mode or bench_mode or hud == null or not hud.title_panel.visible:
@@ -2077,6 +2181,33 @@ func _alive_of(v: ZombieAI.Variant) -> int:
 		if c is ZombieAI and not c.dead and c.variant == v:
 			n += 1
 	return n
+
+
+## Next wave's scripted specials first (Butcher w2, Siege Brute + Hellhounds w3, Riot Bruiser + Shield w4),
+## then every other kit that wave's roster can roll.
+func _queue_kit_prewarm(next_wave: int) -> void:
+	var order: Array = []
+	match next_wave:
+		2: order = [ZombieAI.Variant.BUTCHER, ZombieAI.Variant.EXPLODER, ZombieAI.Variant.SPITTER]
+		3: order = [ZombieAI.Variant.SIEGE_BRUTE, ZombieAI.Variant.HELLHOUND, ZombieAI.Variant.RUNNER, ZombieAI.Variant.SCREAMER]
+		_: order = [ZombieAI.Variant.BRUISER, ZombieAI.Variant.SHIELD_TROOPER, ZombieAI.Variant.HELLHOUND, ZombieAI.Variant.RUNNER, ZombieAI.Variant.SCREAMER]
+	for v in order + ZombieAI.KIT_PATHS.keys():
+		for pth in ZombieAI.variant_asset_paths(int(v)):
+			if not _kit_prewarm_queue.has(pth):
+				_kit_prewarm_queue.append(pth)
+	_kit_prewarm_t = 0.6
+
+
+func _tick_kit_prewarm(delta: float) -> void:
+	if _kit_prewarm_queue.is_empty():
+		return
+	_kit_prewarm_t -= delta
+	if _kit_prewarm_t > 0.0:
+		return
+	_kit_prewarm_t = 0.35
+	while not _kit_prewarm_queue.is_empty():
+		if ZombieAI.prewarm_asset(_kit_prewarm_queue.pop_front()):
+			break
 
 
 func _pick_wave_variant() -> ZombieAI.Variant:

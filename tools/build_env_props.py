@@ -4,7 +4,7 @@
     blender -b -P tools/build_env_props.py -- [prop ...] [--out DIR] [--nocache] [--samples N]
 
 Builds assets/models/prop_*.glb (boiler, morgue_table, morgue_drawers, breach_gate, perk_cabinet,
-stair_collapse, gurney). Texture sources are prepared by tools/gen_env_prop_sources.py into the
+stair_collapse, gurney, and the trap activators trap_switch / trap_flame / trap_tesla / trap_ripsaw). Texture sources are prepared by tools/gen_env_prop_sources.py into the
 scratch dir; geometry + bake + wear compositing live in tools/env_props_kit.py.
 
 Conventions: metres, +Y up, origin on the floor at the footprint centre (breach gate: hinge edge),
@@ -1658,6 +1658,592 @@ def build_stair_collapse():
     return P
 
 
+# =============================================================================================
+# 8-11. Trap activators and emitters (switch, boiler gas manifold, morgue HV pylon, sawmill rip-saw gantry)
+# =============================================================================================
+def i_section(part, flange_w, depth, tf, tw, length, m, bevel=0.0015):
+    """Rolled steel I-beam: section in local XY (flanges along X at +-depth/2), extruded along local Z, centred."""
+    B, D = flange_w / 2, depth / 2
+    poly = [(-B, -D), (B, -D), (B, -D + tf), (tw / 2, -D + tf), (tw / 2, D - tf), (B, D - tf), (B, D), (-B, D),
+            (-B, D - tf), (-tw / 2, D - tf), (-tw / 2, -D + tf), (-B, -D + tf)]
+    return part.extrude(poly, length, m=m, bevel=bevel)
+
+
+def armored_conduit(part, pts, r, pitch=0.007, bend=0.06):
+    """BX armoured cable: interlocked spiral armour read as a tube whose radius steps every `pitch` metres."""
+    path = round_path(pts, bend, n=6)
+    dense = [path[0]]
+    for a, b in zip(path[:-1], path[1:]):
+        seg = b - a
+        n = max(1, int(seg.length / pitch))
+        for k in range(1, n + 1):
+            dense.append(a + seg * (k / n))
+    scales = [1.0 if (i // 1) % 2 == 0 else 0.84 for i in range(len(dense))]
+    sec = [(r * math.cos(2 * PI * j / 8), r * math.sin(2 * PI * j / 8)) for j in range(8)]
+    part.sweep(dense, sec, scales=scales, caps=True)
+
+
+def caged_lamp(P, node, centre, col, scale=1.0):
+    """Ribbed glass pilot dome (its own node, origin at the dome base) on a cast collar inside a wire guard."""
+    lx, ly, lz_ = centre
+    s = scale
+    lb = P.part(IRON, col=[0.75, 0.75, 0.75], rust=1.0, sharp=42)
+    lb.lathe([(0.050 * s, 0.0), (0.050 * s, 0.007 * s), (0.041 * s, 0.012 * s), (0.036 * s, 0.020 * s), (0.029 * s, 0.022 * s)],
+             segs=16, m=T(lx, ly, lz_))
+    P.node(node, T(lx, ly + 0.020 * s, lz_))
+    lamp = P.part(LAMP, node=node, col=col, sharp=60, uvscale=1.6)
+    prof = [(0.029 * s, 0.0)]
+    for k in range(4):
+        yy = (0.005 + k * 0.009) * s
+        prof += [(0.0280 * s - k * 0.0018 * s, yy), (0.0300 * s - k * 0.0020 * s, yy + 0.0045 * s)]
+    prof += [(0.020 * s, 0.046 * s), (0.010 * s, 0.053 * s), (0.0, 0.055 * s)]
+    lamp.lathe(prof, segs=14, m=T(lx, ly + 0.020 * s, lz_))
+    cage = P.part(STEEL, rust=1.2, sharp=70)
+    rc = 0.041 * s
+    for k in range(4):
+        a = k * PI / 2 + PI / 4
+        pts = [V(lx + rc * math.cos(a), ly + 0.010 * s, lz_ + rc * math.sin(a)),
+               V(lx + rc * math.cos(a), ly + 0.050 * s, lz_ + rc * math.sin(a))]
+        pts += [V(lx + rc * math.cos(a) * cosd(t), ly + 0.050 * s + 0.034 * s * sind(t), lz_ + rc * math.sin(a) * cosd(t))
+                for t in (25, 50, 75, 90)]
+        cage.tube(pts, 0.0024 * s, segs=5, caps=False)
+    cage.ring((lx, ly + 0.040 * s, lz_), (0, 1, 0), rc, 0.0024 * s, segs=16, tsegs=5)
+    cage.lathe([(0.007 * s, 0.083 * s), (0.007 * s, 0.090 * s), (0.0, 0.092 * s)], segs=6, m=T(lx, ly, lz_))
+
+
+def plate_decal(P, img, w, h, m, kind="enamel", rivets=STEEL, atlas=0, r=0.006):
+    """Enamel / stencil plate in its local XY plane (+Z out), with corner rivets."""
+    d = P.part(DECAL, atlas=atlas, img=img, kind=kind, w=w, h=h, uvscale=2.0)
+    d.rrloft(w, h, r, [(0.0, 0.0), (0.0, 0.002), (0.0015, 0.003)], n=2, caps=(False, True), m=R('X', 90))
+    d.xf(m)
+    if rivets is not None:
+        rv = P.part(rivets, atlas=atlas, rust=1.2, sharp=80)
+        for sx in (-1, 1):
+            for sy in (-1, 1):
+                p = m @ V(sx * (w / 2 - 0.009), sy * (h / 2 - 0.009), 0.003)
+                rv.rivet(tuple(p), tuple((m.to_3x3() @ V(0, 0, 1)).normalized()), r=0.0042, segs=6)
+    return d
+
+
+def build_trap_switch():
+    """Floor-standing trap activator: cast base, steel pedestal, NEMA disconnect with knife-switch throw lever."""
+    P = K.Prop("prop_trap_switch", ["switch"], edge_r=0.005, ao_dist=0.25, cav_dist=0.018, voxel=0.008,
+               streak_len=0.16, dust=0.35, seed=21, max_mb=1.2, min_q=50)
+    RED = [0.50, 0.072, 0.050]
+    GREY = [0.17, 0.19, 0.18]
+    rng = random.Random(21)
+    # --- cast-iron floor plate with a raised seat boss and four hex anchor bolts
+    bp = P.part(IRON, col=[0.9, 0.9, 0.9], rust=0.9, sharp=45)
+    bp.rrloft(0.40, 0.40, 0.03, [(0.0, 0.0), (0.0, 0.015), (0.005, 0.022)], n=3, caps=(True, True))
+    bp.lathe([(0.082, 0.020), (0.082, 0.030), (0.070, 0.040), (0.046, 0.042), (0.0, 0.042)], segs=24)
+    bl = P.part(STEEL, rust=1.6, sharp=50)
+    for sx in (-1, 1):
+        for sz in (-1, 1):
+            bl.hexbolt((sx * 0.155, 0.022, sz * 0.155), (0, 1, 0), r=0.013, h=0.011, spin=rng.uniform(0, 1))
+            bl.lathe([(0.0062, 0.0), (0.0062, 0.016), (0.0045, 0.019), (0.0, 0.019)], segs=8,
+                     m=T(sx * 0.155, 0.031, sz * 0.155))
+    # --- 65 mm steel pedestal with welded foot collar and top saddle flange
+    pd = P.part(PAINT, col=GREY, wear=1.5, rust=1.4, gloss=0.30, sharp=40)
+    pd.lathe([(0.046, 0.040), (0.046, 0.052), (0.0325, 0.066), (0.0325, 0.884), (0.040, 0.892), (0.060, 0.892),
+              (0.060, 0.904), (0.0, 0.904)], segs=22)
+    pd.box(0.24, 0.014, 0.15, m=T(0, 0.911, 0.0), bevel=0.003)                       # enclosure mounting saddle
+    for sx in (-1, 1):
+        pd.extrude([(0.0, 0.0), (0.0, 0.074), (0.05, 0.074)], 0.008, m=T(sx * 0.0325, 0.818, 0) @ R('Y', 0 if sx > 0 else 180))
+    sb = P.part(STEEL, rust=1.0, sharp=50)
+    for sx in (-1, 1):
+        for sz in (-1, 1):
+            sb.hexbolt((sx * 0.095, 0.918, sz * 0.055), (0, 1, 0), r=0.007, h=0.006)
+    # --- deep-drawn NEMA disconnect enclosure, hazard-red enamel
+    ZF = 0.085
+    enc = P.part(PAINT, col=RED, wear=1.9, rust=1.5, gloss=0.46, sharp=38)
+    enc.rrloft(0.30, 0.17, 0.016, [(0.004, 0.918), (0.0, 0.924), (0.0, 1.346), (0.003, 1.352), (0.009, 1.355)], n=3,
+               caps=(True, True))
+    # hinged door, slightly proud of the box with its own raised field and a rain lip on top
+    dr = P.part(PAINT, col=RED, wear=1.7, rust=1.3, gloss=0.46, sharp=36)
+    dr.box(0.272, 0.392, 0.010, m=T(0, 1.137, ZF + 0.005), bevel=0.0035, segs=2)
+    dr.box(0.214, 0.300, 0.004, m=T(0, 1.122, ZF + 0.011), bevel=0.0025, segs=2)
+    dr.box(0.284, 0.010, 0.022, m=T(0, 1.338, ZF + 0.009), bevel=0.003)
+    hg = P.part(STEEL, rust=1.3, sharp=50)
+    for hy in (1.02, 1.25):
+        hg.lathe([(0.0, -0.045), (0.0062, -0.045), (0.0062, 0.045), (0.0, 0.045)], segs=8, m=T(-0.141, hy, ZF + 0.008))
+        hg.lathe([(0.0025, 0.045), (0.0025, 0.051), (0.0, 0.053)], segs=6, m=T(-0.141, hy, ZF + 0.008))
+    # quarter-turn latches
+    lt = P.part(STEEL, rust=1.0, sharp=50)
+    for ly in (1.00, 1.27):
+        lt.lathe([(0.012, 0.0), (0.012, 0.004), (0.009, 0.007), (0.0, 0.0075)], segs=12, m=orient((0.112, ly, ZF + 0.010), (0, 0, 1)))
+        lt.box(0.009, 0.034, 0.007, m=T(0.112, ly, ZF + 0.020) @ R('Z', 18), bevel=0.0018)
+    # recessed ammeter: chrome bezel ring around a glass-fronted card dial
+    ax, ay = -0.035, 1.236
+    bz = P.part(STEEL, col=[1.25, 1.25, 1.25], rust=0.4, sharp=55)
+    bz.lathe([(0.044, -0.002), (0.044, 0.004), (0.041, 0.0075), (0.036, 0.0085), (0.0335, 0.006), (0.0335, 0.001)],
+             segs=28, m=orient((ax, ay, ZF + 0.012), (0, 0, 1)))
+    dial = P.part(DECAL, img="dial_amps", kind="dial", w=0.068, h=0.068, uvscale=2.4, sharp=60)
+    dial.lathe([(0.0345, 0.0), (0.0345, 0.0015), (0.0, 0.0015)], segs=28, m=R('X', 90))
+    dial.xf(T(ax, ay, ZF + 0.0125))
+    # small selector / reset knob beside the meter
+    kn = P.part(RUBBER, col=[0.22, 0.21, 0.2], sharp=50)
+    kn.lathe([(0.016, 0.0), (0.016, 0.006), (0.013, 0.016), (0.010, 0.020), (0.0, 0.020)], segs=12,
+             m=orient((0.062, ay, ZF + 0.013), (0, 0, 1)))
+    kn.box(0.004, 0.026, 0.006, m=T(0.062, ay, ZF + 0.034), bevel=0.0012)
+    # stencilled hazard placard on the lower door field
+    plate_decal(P, "placard_trap", 0.176, 0.117, T(0, 1.040, ZF + 0.013))
+    # cable gland where the armoured feed enters the bottom of the box
+    gl = P.part(GALV, rust=1.0, sharp=45)
+    gl.lathe([(0.020, -0.002), (0.020, 0.010), (0.016, 0.014), (0.016, 0.026), (0.013, 0.030), (0.0, 0.030)], segs=6,
+             m=T(0.085, 0.918, -0.035) @ R('X', 180))
+    cd = P.part(GALV, col=[0.82, 0.82, 0.8], rust=1.6, sharp=30)
+    armored_conduit(cd, [V(0.085, -0.04, -0.225), V(0.085, 0.10, -0.225), V(0.085, 0.24, -0.075), V(0.085, 0.89, -0.035)],
+                    0.0115, bend=0.09)
+    # cast floor fitting where the armoured feed drops through the slab
+    ff = P.part(IRON, col=[0.75, 0.75, 0.75], rust=1.0, sharp=45)
+    ff.lathe([(0.0, 0.0), (0.030, 0.0), (0.030, 0.006), (0.020, 0.012), (0.016, 0.026), (0.0, 0.026)], segs=12,
+             m=T(0.085, 0.0, -0.225))
+    ff.hexbolt((0.085 + 0.024, 0.006, -0.225), (0, 1, 0), r=0.004, h=0.003, washer=False)
+    ff.hexbolt((0.085 - 0.024, 0.006, -0.225), (0, 1, 0), r=0.004, h=0.003, washer=False)
+    cl = P.part(STEEL, rust=1.3, sharp=50)
+    for cy in (0.42, 0.70):
+        cl.ring((0.085, cy, -0.035), (0, 1, 0), 0.0145, 0.0026, segs=12, tsegs=5)
+        cl.box(0.040, 0.012, 0.010, m=T(0.050, cy, -0.035), bevel=0.002)
+        cl.ring((0.0, cy, 0.0), (0, 1, 0), 0.036, 0.0030, segs=20, tsegs=5)
+    # --- twin caged pilot lamps on the roof: green READY, red ACTIVE
+    roof = 1.355
+    for lx, node, col in ((-0.075, "LampReady", [0.06, 0.42, 0.11]), (0.075, "LampActive", [0.55, 0.05, 0.04])):
+        caged_lamp(P, node, (lx, roof, 0.0), col, 0.9)
+    # --- side-mounted heavy knife-switch throw lever on a rotary hub (pivot axis X)
+    HX, HY = 0.150, 1.170
+    side = P.part(STEEL, rust=1.0, sharp=45)
+    side.lathe([(0.046, 0.0), (0.046, 0.008), (0.040, 0.013), (0.024, 0.014), (0.024, 0.026), (0.0, 0.026)], segs=20,
+               m=orient((HX, HY, 0.0), (1, 0, 0)))
+    # travel quadrant with OFF / ON stop pins
+    sector = [(0.0, 0.0)] + [(0.082 * math.cos(math.radians(a)), 0.082 * math.sin(math.radians(a))) for a in range(15, 166, 10)]
+    side.extrude(sector, 0.004, m=T(HX + 0.006, HY, 0.0) @ R('Y', 90), bevel=0.001)
+    for a in (110.0, 32.0):          # stops just past the READY (-16 deg) and ACTIVE (+54 deg) lever positions
+        side.lathe([(0.0055, 0.0), (0.0055, 0.022), (0.0045, 0.025), (0.0, 0.025)], segs=8,
+                   m=orient((HX + 0.008, HY + 0.074 * math.sin(math.radians(a)), 0.074 * math.cos(math.radians(a))), (1, 0, 0)))
+    pivot = V(HX + 0.040, HY, 0.0)
+    P.node("ThrowLever", T(*pivot))
+    lv = P.part(STEEL, node="ThrowLever", col=[0.9, 0.9, 0.92], rust=0.9, sharp=45)
+    rest = T(*pivot) @ R('X', -16) @ T(*(-pivot))       # READY pose: handle up, tipped back 16 degrees
+    lv.lathe([(0.030, -0.018), (0.030, 0.018), (0.024, 0.022), (0.0, 0.022)], segs=18, m=orient(tuple(pivot), (1, 0, 0)))
+    lv.lathe([(0.011, -0.038), (0.011, 0.0)], segs=10, m=orient(tuple(pivot), (1, 0, 0)))
+    lv.box(0.014, 0.250, 0.032, m=rest @ T(pivot.x, pivot.y + 0.125, 0.0), bevel=0.003)
+    lv.box(0.020, 0.040, 0.044, m=rest @ T(pivot.x, pivot.y + 0.012, 0.0), bevel=0.004)
+    lv.hexbolt(tuple(pivot + V(0.022, 0, 0)), (1, 0, 0), r=0.011, h=0.008)
+    grip = P.part(RUBBER, node="ThrowLever", col=[0.62, 0.09, 0.06], sharp=50)
+    gc = rest @ V(pivot.x, pivot.y + 0.262, 0.0)
+    gprof = [(0.0, -0.010), (0.016, -0.010)]
+    for k in range(6):
+        y0 = 0.002 + k * 0.015
+        gprof += [(0.0175, y0), (0.0160, y0 + 0.0075)]
+    gprof += [(0.0175, 0.094), (0.012, 0.100), (0.0, 0.101)]
+    grip.lathe(gprof, segs=14, m=orient(tuple(gc - V(0.004, 0, 0)), (1, 0, 0)))
+
+    def hook(tx, a):
+        Pp = tx.P
+        n1 = tx.fbm(2.2, 3, 2101)
+        tx.F["rust"] = (ss(0.22, 0.02, Pp[:, 1]) * 0.30 + (n1 - 0.5) * 0.25).astype(np.float32)
+        tx.F["dirt"] = (ss(0.30, 0.02, Pp[:, 1]) * 0.6 + ss(0.45, 0.85, n1) * 0.2).astype(np.float32)
+    P.hook = hook
+    return P
+
+
+NOZZLE_X = (-1.45, -0.50, 0.50, 1.45)
+NOZZLE_Z = (-1.25, 1.25)
+
+
+def build_trap_flame():
+    """Boiler-room floor gas burner: twin black-iron headers, 8 venturi nozzles, copper pilot, handwheel shutoff."""
+    P = K.Prop("prop_trap_flame", ["manifold"], edge_r=0.005, ao_dist=0.35, cav_dist=0.025, voxel=0.012,
+               streak_len=0.18, dust=0.25, seed=22, max_mb=1.2, min_q=50, uv_margin=0.003)
+    YC, RP = 0.078, 0.0302                       # 2" schedule-40 header centre height / outer radius
+    X0, X1 = -1.74, 1.62
+    for zi, z in enumerate(NOZZLE_Z):
+        hd = P.part(IRON, col=[0.62, 0.62, 0.62], rust=1.5, sharp=40)
+        hd.lathe([(0.0, 0.0), (RP, 0.0), (RP, X1 - X0)], segs=16, m=T(X0, YC, z) @ R('Z', -90))
+        # threaded couplings and a domed end cap
+        for xc in (-0.98, 0.0, 0.98):
+            hd.lathe([(RP, -0.032), (RP + 0.005, -0.028), (RP + 0.0058, 0.028), (RP, 0.032)], segs=16,
+                     m=T(xc, YC, z) @ R('Z', -90))
+        hd.lathe([(RP + 0.006, 0.0), (RP + 0.006, 0.030), (RP * 0.7, 0.046), (0.0, 0.050)], segs=16,
+                 m=T(X1 - 0.004, YC, z) @ R('Z', -90))
+        # saddle clamps: anchor plate, cast saddle, U-bolt over the pipe
+        cp = P.part(STEEL, rust=1.7, sharp=45)
+        for xc in (-1.20, 0.0, 1.20):
+            xc2 = xc + 0.22
+            cp.box(0.105, 0.012, 0.15, m=T(xc2, 0.006, z), bevel=0.002)
+            cp.box(0.060, YC - RP - 0.012 + 0.004, 0.080, m=T(xc2, 0.012 + (YC - RP - 0.012) / 2, z), bevel=0.003)
+            arc = [V(xc2, YC + (RP + 0.005) * math.sin(math.radians(a)), z + (RP + 0.005) * math.cos(math.radians(a)))
+                   for a in range(0, 181, 15)]
+            ub = [V(xc2, 0.020, z + RP + 0.005)] + arc + [V(xc2, 0.020, z - RP - 0.005)]
+            cp.tube(ub, 0.0048, segs=6)
+            for sz in (-1, 1):
+                cp.hexbolt((xc2, 0.012, z + sz * (RP + 0.005)), (0, 1, 0), r=0.0085, h=0.008)
+                cp.hexbolt((xc2 + 0.038 * sz, 0.012, z + 0.058 * (-sz)), (0, 1, 0), r=0.008, h=0.007)
+        # venturi burner nozzles: tee boss, hex nipple, air shutter, flared brass venturi (each its own node)
+        for xi, x in enumerate(NOZZLE_X):
+            idx = zi * 4 + xi
+            tee = P.part(IRON, col=[0.6, 0.6, 0.6], rust=1.4, sharp=40)
+            tee.lathe([(0.021, YC + 0.010), (0.021, YC + RP + 0.022), (0.024, YC + RP + 0.025), (0.024, YC + RP + 0.040),
+                       (0.0, YC + RP + 0.040)], segs=12, m=T(x, 0, z))
+            tee.lathe([(0.0175, YC + RP + 0.040), (0.0175, YC + RP + 0.062), (0.0, YC + RP + 0.062)], segs=6, m=T(x, 0, z))
+            y0 = YC + RP + 0.062
+            tip = y0 + 0.170
+            node = "Nozzle_%d" % idx
+            P.node(node, T(x, tip, z))
+            sh = P.part(STEEL, node=node, rust=1.0, sharp=50)
+            sh.lathe([(0.0215, y0), (0.0215, y0 + 0.028), (0.0, y0 + 0.028)], segs=12, m=T(x, 0, z))
+            for k in range(4):
+                a = k * PI / 2
+                sh.box(0.004, 0.016, 0.010, m=T(x + 0.0205 * math.cos(a), y0 + 0.014, z + 0.0205 * math.sin(a)) @ R('Y', -math.degrees(a)))
+            vz = P.part(BRASS, node=node, col=[0.95, 0.80, 0.62], sharp=40)
+            vz.lathe([(0.0175, y0 + 0.028), (0.0145, y0 + 0.060), (0.0125, y0 + 0.085), (0.0150, y0 + 0.115), (0.0215, y0 + 0.148),
+                      (0.0280, y0 + 0.166), (0.0300, y0 + 0.170), (0.0262, y0 + 0.172), (0.0225, y0 + 0.150), (0.0, y0 + 0.140)],
+                     segs=16, m=T(x, 0, z))
+            # burner port ring: a cast flame-retention collar at the mouth
+            vz.ring((x, y0 + 0.165, z), (0, 1, 0), 0.0305, 0.0028, segs=16, tsegs=5)
+        # copper pilot line along the inner side of the header, teed up to every nozzle mouth
+        cu = P.part(BRASS, col=[1.05, 0.58, 0.40], sharp=35)
+        zl = z - math.copysign(0.058, z)
+        cu.tube(round_path([V(X0 + 0.02, -0.02, zl), V(X0 + 0.02, 0.050, zl), V(X1 - 0.08, 0.050, zl)], 0.04, n=5),
+                0.0048, segs=7)
+        for x in NOZZLE_X:
+            br = round_path([V(x + 0.048, 0.050, zl), V(x + 0.048, 0.245, zl), V(x + 0.026, YC + RP + 0.226, z - math.copysign(0.030, z))],
+                            0.03, n=4)
+            cu.tube(br, 0.0032, segs=6)
+            cu.lathe([(0.0055, 0.0), (0.0055, 0.014), (0.004, 0.018), (0.0, 0.018)], segs=8,
+                     m=orient(tuple(br[-1]), tuple((br[-1] - br[-2]).normalized())))
+        stand = P.part(STEEL, rust=1.4, sharp=50)
+        for xc in (-0.98, 0.0, 0.98):
+            stand.box(0.014, 0.010, abs(zl - z) + 0.012, m=T(xc + 0.05, 0.050, (zl + z) / 2), bevel=0.002)
+    # cross feed with the handwheel shutoff valve, fed up through the floor
+    fx = X0 - 0.10
+    fd = P.part(IRON, col=[0.6, 0.6, 0.6], rust=1.6, sharp=40)
+    fd.tube(round_path([V(X0 + 0.01, YC, NOZZLE_Z[0]), V(fx, YC, NOZZLE_Z[0]), V(fx, YC, NOZZLE_Z[1]), V(X0 + 0.01, YC, NOZZLE_Z[1])],
+                       0.075, n=6), RP, segs=14)
+    fd.lathe([(0.0, -0.03), (RP, -0.03), (RP, YC), (0.0, YC)], segs=14, m=T(fx, 0, 0.42))
+    fd.lathe([(RP + 0.006, YC - 0.035), (RP + 0.006, YC + 0.035), (0.0, YC + 0.035)], segs=14, m=T(fx, 0, 0.42))
+    vv = P.part(BRASS, col=[0.62, 0.55, 0.45], sharp=40)
+    vc = valve(vv, (fx, YC, -0.07), (0, 0, 1), r=0.034, L=0.16, wheel=0.0, wheel_axis=(0, 1, 0))
+    # red cast handwheel with four spokes on the bonnet stem
+    wh = P.part(PAINT, col=[0.52, 0.08, 0.05], wear=1.8, rust=1.4, gloss=0.4)
+    wc = V(vc.x, vc.y + 0.034 * 5.2, vc.z)
+    wh.ring(tuple(wc), (0, 1, 0), 0.085, 0.0115, segs=18, tsegs=6)
+    wh.lathe([(0.017, -0.012), (0.017, 0.012), (0.0, 0.012)], segs=10, m=T(*wc))
+    for k in range(4):
+        a = k * PI / 2 + PI / 4
+        wh.tube([wc + V(0.014 * math.cos(a), 0, 0.014 * math.sin(a)), wc + V(0.080 * math.cos(a), 0, 0.080 * math.sin(a))], 0.0068, segs=6)
+
+    def hook(tx, a):
+        Pp = tx.P
+        n1 = tx.fbm(2.0, 3, 2201)
+        soot = np.zeros(len(Pp), np.float32)
+        for x in NOZZLE_X:
+            for z in NOZZLE_Z:
+                d = np.hypot(Pp[:, 0] - x, Pp[:, 2] - z)
+                soot = np.maximum(soot, ss(0.10, 0.025, d) * ss(0.16, 0.31, Pp[:, 1]))
+        tx.F["soot"] = np.clip(soot * (0.75 + 0.5 * n1), 0, 0.96).astype(np.float32)
+        tx.F["rust"] = (ss(0.06, 0.0, Pp[:, 1]) * 0.5 + (n1 - 0.5) * 0.35).astype(np.float32)
+        tx.F["dirt"] = (ss(0.10, 0.0, Pp[:, 1]) * 0.5).astype(np.float32)
+    P.hook = hook
+    return P
+
+
+TESLA_Y = (0.58, 1.14, 1.68)
+
+
+def build_trap_tesla():
+    """Morgue high-voltage stand-off pylon: galvanised mast, glazed porcelain insulators, copper electrodes (+Z)."""
+    P = K.Prop("prop_trap_tesla", ["pylon"], edge_r=0.005, ao_dist=0.35, cav_dist=0.02, voxel=0.01, streak_len=0.25,
+               dust=0.3, seed=23, max_mb=1.2, min_q=50)
+    MW, MT = 0.100, 2.14
+    gp = P.part(GALV, rust=1.2, sharp=40)
+    gp.rrloft(0.34, 0.34, 0.02, [(0.0, 0.0), (0.0, 0.016), (0.004, 0.020)], n=3, caps=(True, True))
+    gp.rrloft(MW, MW, 0.008, [(0.0, 0.020), (0.0, MT), (0.004, MT + 0.004)], n=2, caps=(False, True))
+    gp.box(0.13, 0.012, 0.13, m=T(0, MT + 0.010, 0), bevel=0.003)
+    for k in range(4):        # base gussets
+        gp.extrude([(0.0, 0.0), (0.10, 0.0), (0.0, 0.16)], 0.008, m=T(0, 0.020, 0) @ R('Y', 90 * k) @ T(MW / 2, 0, 0), bevel=0.001)
+    ab = P.part(STEEL, rust=1.5, sharp=50)
+    for sx in (-1, 1):
+        for sz in (-1, 1):
+            ab.hexbolt((sx * 0.13, 0.020, sz * 0.13), (0, 1, 0), r=0.012, h=0.010)
+    # glazed porcelain stand-off insulators with brass corona rings and copper ball electrodes
+    for ei, y in enumerate(TESLA_Y):
+        fl = P.part(GALV, rust=1.0, sharp=40)
+        fl.box(MW + 0.03, 0.10, 0.012, m=T(0, y, MW / 2 + 0.006), bevel=0.002)
+        fl.lathe([(0.046, 0.0), (0.046, 0.010), (0.034, 0.016), (0.030, 0.026), (0.0, 0.026)], segs=16,
+                 m=orient((0, y, MW / 2 + 0.012), (0, 0, 1)))
+        for k in range(4):
+            a = PI / 4 + k * PI / 2
+            fl.hexbolt((0.036 * math.cos(a), y + 0.036 * math.sin(a), MW / 2 + 0.022), (0, 0, 1), r=0.006, h=0.005)
+        ins = P.part(ENAMEL, col=[0.34, 0.15, 0.07], wear=0.5, rust=0.4, sharp=30)
+        prof = [(0.0, 0.0), (0.026, 0.0)]
+        for k in range(5):
+            b = 0.010 + k * 0.040
+            prof += [(0.025, b), (0.058 - k * 0.002, b + 0.014), (0.056 - k * 0.002, b + 0.021), (0.026, b + 0.034)]
+        prof += [(0.025, 0.215), (0.0, 0.216)]
+        z0 = MW / 2 + 0.038
+        ins.lathe(prof, segs=20, m=orient((0, y, z0), (0, 0, 1)))
+        cap = P.part(GALV, rust=0.9, sharp=45)
+        cap.lathe([(0.0, 0.0), (0.031, 0.0), (0.031, 0.026), (0.022, 0.034), (0.0, 0.034)], segs=16,
+                  m=orient((0, y, z0 + 0.208), (0, 0, 1)))
+        zt = z0 + 0.242
+        node = "Electrode_%d" % ei
+        P.node(node, T(0, y, zt + 0.098))
+        el = P.part(BRASS, node=node, col=[1.05, 0.60, 0.42], sharp=40)
+        el.lathe([(0.0, 0.0), (0.013, 0.0), (0.013, 0.070)] +
+                 [(0.030 * math.sin(math.radians(a)), 0.098 - 0.030 * math.cos(math.radians(a))) for a in range(30, 181, 15)],
+                 segs=16, m=orient((0, y, zt), (0, 0, 1)))
+        cr = P.part(BRASS, col=[1.0, 0.88, 0.62], sharp=40)
+        cr.ring((0, y, zt + 0.040), (0, 0, 1), 0.068, 0.0095, segs=24, tsegs=7)
+        for k in range(3):
+            a = PI / 2 + k * 2 * PI / 3
+            cr.tube([V(0.013 * math.cos(a), y + 0.013 * math.sin(a), zt + 0.030),
+                     V(0.060 * math.cos(a), y + 0.060 * math.sin(a), zt + 0.040)], 0.0035, segs=5)
+    # crown toroid on the mast head
+    ct = P.part(BRASS, col=[0.95, 0.85, 0.62], sharp=40)
+    ct.lathe([(0.020, MT + 0.016), (0.020, MT + 0.090), (0.0, MT + 0.090)], segs=14)
+    ct.ring((0, MT + 0.100, 0), (0, 1, 0), 0.115, 0.030, segs=28, tsegs=10)
+    ct.lathe([(0.0, MT + 0.090), (0.088, MT + 0.090), (0.088, MT + 0.098), (0.070, MT + 0.122), (0.040, MT + 0.136), (0.0, MT + 0.140)], segs=24)
+    # braided HV feed up the back of the mast, clamped, with a jumper round to each insulator cap
+    cb = P.part(RUBBER, col=[0.24, 0.22, 0.20], sharp=30)
+    zb = -MW / 2 - 0.016
+    cb.tube(round_path([V(0.0, -0.03, -0.20), V(0.0, 0.04, -0.20), V(0.0, 0.16, zb), V(0.0, TESLA_Y[-1] + 0.10, zb)], 0.07, n=6),
+            0.0115, segs=10)
+    for y in TESLA_Y:
+        z0 = MW / 2 + 0.038
+        jp = round_path([V(0.0, y + 0.06, zb), V(0.075, y + 0.05, zb), V(0.080, y + 0.03, MW / 2 + 0.06),
+                         V(0.050, y + 0.012, z0 + 0.225), V(0.030, y, z0 + 0.225)], 0.035, n=4)
+        cb.tube(jp, 0.0062, segs=8)
+    cs = P.part(STEEL, rust=1.3, sharp=50)
+    for y in (0.36, 0.86, 1.22, 1.86):
+        h_ = MW / 2 + 0.003
+        cs.strap([V(-h_, y, h_), V(-h_, y, zb - 0.014), V(h_, y, zb - 0.014), V(h_, y, h_)], 0.018, 0.003, closed=True)
+    # hazard placards on both side faces, on bolted backing plates
+    for sx in (-1, 1):
+        rot = R('Y', 90 * sx)
+        bp_ = P.part(GALV, rust=1.0, sharp=40)
+        bp_.box(0.012, 0.150, 0.185, m=T(sx * (MW / 2 + 0.006), 1.38, 0), bevel=0.002)
+        plate_decal(P, "placard_hv", 0.16, 0.128, T(sx * (MW / 2 + 0.012), 1.38, 0) @ rot)
+
+    def hook(tx, a):
+        Pp = tx.P
+        n1 = tx.fbm(1.8, 3, 2301)
+        tx.F["rust"] = (ss(0.25, 0.0, Pp[:, 1]) * 0.55 + (n1 - 0.5) * 0.3).astype(np.float32)
+        tx.F["dirt"] = (ss(0.3, 0.0, Pp[:, 1]) * 0.45).astype(np.float32)
+        # ozone-scorched tips: electrodes and corona rings darken and blue toward the sparking end
+        sc = np.zeros(len(Pp), np.float32)
+        for y in TESLA_Y:
+            d = np.hypot(Pp[:, 1] - y, Pp[:, 0])
+            sc = np.maximum(sc, ss(0.05, 0.0, d) * ss(0.30, 0.42, Pp[:, 2]))
+        tx.F["soot"] = (sc * 0.55).astype(np.float32)
+    P.hook = hook
+    return P
+
+
+SAW_CX, SAW_Y, SAW_R = 1.37, 1.59, 1.21
+
+
+def saw_blade(part, carb, cx, mirror, teeth=56):
+    """Hook-tooth rip-saw plate in the XY plane (axis Z) with brazed carbide tips; teeth lead counter-clockwise
+    (mirror=True: clockwise)."""
+    s = -1.0 if mirror else 1.0
+    d = 2 * PI / teeth
+    poly = []
+    tips = []
+    for i in range(teeth):
+        a = i * d
+        for f, r in ((0.00, 1.135), (0.10, 1.128), (0.22, 1.142), (0.80, SAW_R), (0.84, SAW_R - 0.008), (0.90, 1.150)):
+            ang = s * (a + f * d)
+            poly.append((cx + r * math.cos(ang), SAW_Y + r * math.sin(ang)))
+        tips.append(s * (a + 0.80 * d))
+    if mirror:
+        poly.reverse()
+    part.extrude(poly, 0.0055, m=None)
+    for ang in tips:
+        p = V(cx + (SAW_R - 0.008) * math.cos(ang), SAW_Y + (SAW_R - 0.008) * math.sin(ang), 0.0)
+        carb.box(0.020, 0.010, 0.0078, m=T(*p) @ R('Z', math.degrees(ang) + 90 + s * 6))
+
+
+def build_trap_ripsaw():
+    """Sawmill rip-saw gantry: I-beam columns and header, belt-driven arbors, two toothed 2.4 m blades, beacons."""
+    P = K.Prop("prop_trap_ripsaw", ["frame", "blade"], edge_r=0.007, ao_dist=0.6, cav_dist=0.035, voxel=0.02,
+               streak_len=0.35, dust=0.35, seed=24, max_mb=1.2, min_q=60, uv_margin=0.003, aux_res=512)
+    rng = random.Random(24)
+    YB0, YB1 = 3.44, 3.78                     # header beam bottom / top
+    fr = P.part(PAINT, atlas=0, col=[0.20, 0.23, 0.21], wear=1.4, rust=1.8, gloss=0.32, sharp=40, uvscale=0.8)
+    for sx in (-1, 1):
+        x = sx * 3.0
+        i_section(fr, 0.30, 0.50, 0.022, 0.014, YB0 - 0.032, T(x, 0.032 + (YB0 - 0.032) / 2, 0) @ R('X', -90))
+        fr.box(0.34, 0.020, 0.56, m=T(x, YB0 - 0.010, 0), bevel=0.003)           # cap plate under the header
+    i_section(fr, 0.30, YB1 - YB0, 0.020, 0.013, 6.40, T(0, (YB0 + YB1) / 2, 0) @ R('Y', 90))
+    stl = P.part(STEEL, atlas=0, rust=1.8, sharp=45, uvscale=0.8)
+    for sx in (-1, 1):
+        x = sx * 3.0
+        stl.box(0.62, 0.025, 0.82, m=T(x, 0.0125, 0), bevel=0.003)
+        for sz in (-1, 1):
+            stl.extrude([(0.0, 0.0), (0.13, 0.0), (0.0, 0.20)], 0.012, m=T(x, 0.025, sz * 0.25) @ R('Y', 90 if sz < 0 else -90), bevel=0.001)
+            for ex in (-1, 1):
+                stl.hexbolt((x + ex * 0.25, 0.025, sz * 0.34), (0, 1, 0), r=0.016, h=0.014, spin=rng.uniform(0, 1))
+        for sz in (-1, 1):
+            for ex in (-1, 1):
+                stl.hexbolt((x + ex * 0.11, YB0 - 0.020, sz * 0.20), (0, -1, 0), r=0.010, h=0.008)
+        # knee braces (angle iron) in the web plane
+        p0, p1 = V(x - sx * 0.008, 2.55, 0.0), V(sx * 2.08, YB0, 0.0)
+        stl.sweep([p0, p1], [(0.0, 0.0), (0.065, 0.0), (0.065, 0.008), (0.008, 0.008), (0.008, 0.065), (0.0, 0.065)],
+                  up=(0, 0, 1), m=T(0, 0, -0.033))
+        stl.box(0.012, 0.16, 0.16, m=T(x - sx * 0.013, 2.58, 0.0), bevel=0.002)
+    # arbor hangers, pillow blocks, motor shelves, finned TEFC motors and sheet-metal belt guards
+    ylw = [0.62, 0.47, 0.09]
+    for sx in (-1, 1):
+        cx = sx * SAW_CX
+        hg = P.part(PAINT, atlas=0, col=[0.20, 0.23, 0.21], wear=1.3, rust=1.6, gloss=0.32, sharp=40)
+        for px in (-0.24, 0.24):
+            hg.rrloft(0.07, 0.07, 0.006, [(0.0, 1.47), (0.0, YB0)], n=2, caps=(True, False), m=T(cx + px, 0, -0.10))
+        hg.box(0.58, 0.025, 0.58, m=T(cx, 1.465, -0.35), bevel=0.003)          # arbor plate (clear of the back flange)
+        hg.box(0.58, 0.022, 0.48, m=T(cx, 2.73, -0.28), bevel=0.003)           # motor shelf
+        hg.strap([V(cx - 0.24, 2.0, -0.10), V(cx - 0.24, 1.48, -0.60)], 0.05, 0.008)
+        hg.strap([V(cx + 0.24, 2.0, -0.10), V(cx + 0.24, 1.48, -0.60)], 0.05, 0.008)
+        pb = P.part(IRON, atlas=0, col=[0.55, 0.57, 0.55], rust=1.4, sharp=40)
+        for zb in (-0.24, -0.48):
+            pb.box(0.26, 0.030, 0.075, m=T(cx, 1.493, zb), bevel=0.006)
+            pb.box(0.10, 0.05, 0.06, m=T(cx, 1.530, zb), bevel=0.006)
+            pb.lathe([(0.0, -0.034), (0.062, -0.034), (0.068, -0.026), (0.068, 0.026), (0.062, 0.034), (0.0, 0.034)], segs=20,
+                     m=orient((cx, SAW_Y, zb), (0, 0, 1)))
+            for ex in (-1, 1):
+                pb.hexbolt((cx + ex * 0.105, 1.508, zb), (0, 1, 0), r=0.011, h=0.009)
+            pb.lathe([(0.006, 0.0), (0.006, 0.012), (0.0, 0.014)], segs=6, m=T(cx, SAW_Y + 0.068, zb))   # grease nipple
+        mo = P.part(PAINT, atlas=0, col=[0.16, 0.24, 0.30], wear=1.2, rust=1.3, gloss=0.38, sharp=40)
+        mz0, mz1, my, mr = -0.18, -0.48, 2.96, 0.19
+        mo.lathe([(0.0, 0.0), (mr * 0.8, 0.0), (mr, 0.03), (mr, (mz0 - mz1) - 0.03), (mr * 0.85, mz0 - mz1), (0.0, mz0 - mz1)],
+                 segs=28, m=orient((cx, my, mz1), (0, 0, 1)))
+        for k in range(18):
+            a = 2 * PI * k / 18
+            if abs(math.sin(a) + 1.0) < 0.25:
+                continue
+            mo.box(0.010, 0.034, (mz0 - mz1) - 0.07, m=T(cx + (mr + 0.014) * math.cos(a), my + (mr + 0.014) * math.sin(a), (mz0 + mz1) / 2)
+                   @ R('Z', math.degrees(a) - 90), bevel=0.002)
+        mo.lathe([(mr * 0.92, 0.0), (mr * 0.92, 0.06), (mr * 0.6, 0.085), (0.0, 0.09)], segs=24,
+                 m=orient((cx, my, mz0), (0, 0, 1)))                                        # fan cowl (non-drive end)
+        mo.lathe([(0.022, 0.0), (0.022, 0.05), (0.0, 0.05)], segs=10, m=orient((cx, my, mz1), (0, 0, -1)))   # drive shaft
+        mo.box(0.13, 0.10, 0.15, m=T(cx, my + mr + 0.045, (mz0 + mz1) / 2), bevel=0.008)   # terminal box
+        for ex in (-1, 1):
+            mo.box(0.07, 0.022, 0.34, m=T(cx + ex * 0.15, 2.752, (mz0 + mz1) / 2), bevel=0.004)
+        bg = P.part(PAINT, atlas=0, col=ylw, wear=1.6, rust=1.4, gloss=0.42, sharp=40)
+        bg.rrloft(0.34, 0.15, 0.05, [(0.03, 1.49), (0.0, 1.53), (0.0, 3.12), (0.03, 3.17)], n=4, caps=(True, True),
+                  m=T(cx, 0, -0.61))
+        for k in range(7):
+            bg.box(0.22, 0.010, 0.006, m=T(cx, 1.72 + k * 0.17, -0.533), bevel=0.002)
+        # upper blade guard hood: U-channel over the top of the blade, braced back to the hanger posts
+        hd = P.part(PAINT, atlas=0, col=ylw, wear=1.8, rust=1.5, gloss=0.42, sharp=40)
+        ang0, ang1 = 58.0, 122.0
+        path = [V(cx + 1.31 * math.cos(math.radians(a)), SAW_Y + 1.31 * math.sin(math.radians(a)), 0.0)
+                for a in np.linspace(ang0, ang1, 16)]
+        hd.sweep(path, [(0.0, -0.070), (0.0, 0.070), (-0.10, 0.070), (-0.10, 0.064), (-0.006, 0.064), (-0.006, -0.064),
+                        (-0.10, -0.064), (-0.10, -0.070)], up=(0, 0, 1), ups=[(p - V(cx, SAW_Y, 0)).normalized() for p in path],
+                 caps=True)
+        for px in (-0.24, 0.24):
+            hd.strap([V(cx + px, SAW_Y + 1.28, -0.065), V(cx + px * 0.9, SAW_Y + 1.24, -0.10)], 0.04, 0.006)
+    # the two blades: plate, carbide tips, 5-bolt arbor flanges both sides, arbor shaft (all spin on the node)
+    for node, sx in (("Blade_L", -1), ("Blade_R", 1)):
+        cx = sx * SAW_CX
+        P.node(node, T(cx, SAW_Y, 0.0))
+        bl = P.part(STEEL, atlas=1, node=node, col=[1.18, 1.18, 1.2], rust=0.35, sharp=30)
+        carb = P.part(STEEL, atlas=1, node=node, col=[0.42, 0.42, 0.44], rust=0.2, sharp=60)
+        P.opts.setdefault("blade_parts", []).append(bl.index)
+        P.opts.setdefault("carbide_parts", []).append(carb.index)
+        saw_blade(bl, carb, cx, mirror=(sx > 0))
+        fl = P.part(STEEL, atlas=1, node=node, col=[0.78, 0.80, 0.82], rust=0.8, sharp=40)
+        for zs in (1, -1):
+            fl.lathe([(0.0, 0.0), (0.205, 0.0), (0.205, 0.010), (0.19, 0.016), (0.11, 0.022), (0.09, 0.040), (0.0, 0.040)],
+                     segs=28, m=orient((cx, SAW_Y, zs * 0.0028), (0, 0, zs)))
+            for k in range(5):
+                a = PI / 2 + k * 2 * PI / 5
+                fl.hexbolt((cx + 0.15 * math.cos(a), SAW_Y + 0.15 * math.sin(a), zs * 0.0195), (0, 0, zs), r=0.013, h=0.011,
+                           spin=0.3 * k)
+        fl.hexbolt((cx, SAW_Y, 0.043), (0, 0, 1), r=0.040, h=0.030)
+        fl.lathe([(0.0, 0.0), (0.030, 0.0), (0.030, 0.62), (0.0, 0.62)], segs=14, m=orient((cx, SAW_Y, -0.04), (0, 0, -1)))
+        fl.lathe([(0.0, 0.0), (0.085, 0.0), (0.085, 0.06), (0.0, 0.06)], segs=20, m=orient((cx, SAW_Y, -0.58), (0, 0, -1)))   # arbor pulley
+    # warning beacons on the header, and the cantilevered work-light housing
+    for node, sx in (("Beacon_L", -1), ("Beacon_R", 1)):
+        x = sx * 3.0
+        bb = P.part(IRON, atlas=0, col=[0.7, 0.7, 0.7], rust=1.3, sharp=42)
+        bb.lathe([(0.12, YB1), (0.12, YB1 + 0.012), (0.10, YB1 + 0.02), (0.10, YB1 + 0.07), (0.112, YB1 + 0.078),
+                  (0.0, YB1 + 0.080)], segs=20, m=T(x, 0, 0))
+        P.node(node, T(x, YB1 + 0.080, 0.0))
+        lamp = P.part(LAMP, atlas=0, node=node, col=[0.58, 0.05, 0.03], sharp=60, uvscale=1.4)
+        prof = [(0.095, 0.0)]
+        for k in range(5):
+            yy = 0.012 + k * 0.022
+            prof += [(0.093 - k * 0.005, yy), (0.099 - k * 0.0055, yy + 0.011)]
+        prof += [(0.060, 0.135), (0.032, 0.158), (0.0, 0.164)]
+        lamp.lathe(prof, segs=20, m=T(x, YB1 + 0.080, 0))
+        cg = P.part(STEEL, atlas=0, rust=1.3, sharp=70)
+        for k in range(6):
+            a = k * PI / 3
+            pts = [V(x + 0.11 * math.cos(a), YB1 + 0.075, 0.11 * math.sin(a)), V(x + 0.11 * math.cos(a), YB1 + 0.16, 0.11 * math.sin(a))]
+            pts += [V(x + 0.11 * math.cos(a) * cosd(t), YB1 + 0.16 + 0.07 * sind(t), 0.11 * math.sin(a) * cosd(t)) for t in (30, 60, 90)]
+            cg.tube(pts, 0.004, segs=5, caps=False)
+        cg.ring((x, YB1 + 0.13, 0), (0, 1, 0), 0.11, 0.004, segs=20, tsegs=5)
+    arm = P.part(PAINT, atlas=0, col=[0.20, 0.23, 0.21], wear=1.3, rust=1.6, gloss=0.32, sharp=40)
+    arm.box(0.20, 0.16, 0.012, m=T(0, YB0 + 0.17, 0.156), bevel=0.002)
+    arm.strap([V(0, YB0 + 0.22, 0.16), V(0, YB1 + 0.10, 1.30)], 0.07, 0.07)
+    wl = P.part(IRON, atlas=0, col=[0.6, 0.6, 0.6], rust=1.2, sharp=40)
+    hc = V(0.0, YB1 + 0.07, 1.34)
+    look = (V(0.0, 0.0, 0.0) + V(0, 1.2, 0) - hc).normalized()
+    wl.lathe([(0.0, -0.05), (0.07, -0.05), (0.09, 0.0), (0.16, 0.13), (0.168, 0.135)], segs=24, m=orient(tuple(hc), tuple(look)))
+    P.node("WorkLamp", orient(tuple(hc + look * 0.128), tuple(look)))
+    lens = P.part(LAMP, atlas=0, node="WorkLamp", col=[0.80, 0.74, 0.58], sharp=60)
+    lens.lathe([(0.160, 0.0), (0.12, 0.006), (0.0, 0.010)], segs=24, m=orient(tuple(hc + look * 0.128), tuple(look)))
+    # big stencilled warning plate on the header web, replacing the old floating sign
+    plate_decal(P, "placard_saw", 0.46, 0.268, T(0.0, (YB0 + YB1) / 2, 0.0070 + 0.0005), atlas=0)
+
+    def post(tx, a, alb, rough, metal, hgt):
+        """Saw plates: surface-ground tool steel. Concentric grinding lines around the arbor, a faint straw/blue
+        temper band near the rim, sawdust resin and light rust bloom in the gullets; carbide tips dark and dull."""
+        if a != 1:
+            return alb, rough, metal, hgt
+        Pp = tx.P
+        bm = np.isin(tx.part, P.opts.get("blade_parts", []))
+        cm = np.isin(tx.part, P.opts.get("carbide_parts", []))
+        if bm.any():
+            cx = np.where(Pp[bm, 0] < 0.0, -SAW_CX, SAW_CX)
+            dx, dy = Pp[bm, 0] - cx, Pp[bm, 1] - SAW_Y
+            r = np.hypot(dx, dy)
+            ang = np.arctan2(dy, dx)
+            n_lo = K.fbm(np.stack([dx * 1.5, dy * 1.5, Pp[bm, 2] * 0.0], 1), 3, 2411)
+            n_sw = K.fbm(np.stack([np.cos(ang) * 3.0, np.sin(ang) * 3.0, r * 0.8], 1), 3, 2412)
+            # broad grinding-wheel passes (~4 cm rings, well above the 5 mm texel) + radial wipe streaks; no
+            # sub-texel detail so the plate never shimmers or moires
+            band = 0.5 + 0.5 * np.sin(r * 160.0 + n_lo * 3.0)
+            base = np.array([0.66, 0.67, 0.69], np.float32)
+            c = base[None, :] * (0.88 + 0.06 * band[:, None] + 0.10 * (n_sw[:, None] - 0.5) + 0.08 * (n_lo[:, None] - 0.5))
+            temper = ss(1.00, 1.08, r) * ss(1.20, 1.12, r)
+            c = K.mix(c, np.array([0.58, 0.50, 0.36], np.float32), temper[:, None] * 0.28)
+            gullet = ss(1.17, 1.13, r) * ss(1.08, 1.12, r)
+            resin = np.clip(gullet * (0.35 + 0.7 * n_lo), 0, 1)
+            c = K.mix(c, np.array([0.40, 0.30, 0.18], np.float32), resin[:, None] * 0.5)
+            alb[bm] = np.clip(c, 0, 1)
+            rough[bm] = np.clip(0.34 + 0.06 * band + 0.10 * (n_sw - 0.5) + resin * 0.30, 0.22, 0.8)
+            metal[bm] = np.clip(0.78 - resin * 0.4, 0, 1)
+            hgt[bm] = 0.0
+        if cm.any():
+            alb[cm] = np.array([0.20, 0.20, 0.21], np.float32) * (0.9 + 0.2 * tx.fbm(80.0, 2, 2413)[cm][:, None])
+            rough[cm] = 0.48
+            metal[cm] = 0.55
+        return alb, rough, metal, hgt
+    P.opts["post"] = post
+
+    def hook(tx, a):
+        Pp = tx.P
+        n1 = tx.fbm(1.2, 3, 2401)
+        tx.F["rust"] = (ss(0.35, 0.0, Pp[:, 1]) * 0.5 + (n1 - 0.5) * 0.4).astype(np.float32)
+        tx.F["dirt"] = (ss(0.40, 0.0, Pp[:, 1]) * 0.55 + ss(0.5, 0.9, n1) * 0.25).astype(np.float32)
+        # pale sawdust packed onto up-facing ledges of the arbor plates, shelves and beam flanges
+        tx.F["dust"] = (tx.up * ss(0.45, 0.8, n1) * 0.55).astype(np.float32)
+    P.hook = hook
+    return P
+
+
 BUILDERS = {
     "boiler": build_boiler,
     "morgue_drawers": build_morgue_drawers,
@@ -1666,6 +2252,10 @@ BUILDERS = {
     "stair_collapse": build_stair_collapse,
     "gurney": build_gurney,
     "morgue_table": build_morgue_table,
+    "trap_switch": build_trap_switch,
+    "trap_flame": build_trap_flame,
+    "trap_tesla": build_trap_tesla,
+    "trap_ripsaw": build_trap_ripsaw,
 }
 
 

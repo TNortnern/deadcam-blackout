@@ -645,6 +645,10 @@ var _burst_remaining: int = 0
 var _burst_timer: float = 0.0
 var _rockets: Array[Dictionary] = []
 var _flame_jets: Array[Dictionary] = []
+# WebGL2 / Compatibility flamethrower: recycled puff nodes on one shared quad (no per-puff node + mesh allocation)
+var _flame_puff_pool: Array[MeshInstance3D] = []
+static var _flame_puff_quad: QuadMesh = null
+var _flame_ray_tick: int = 0
 var _flame_embers: Array[Dictionary] = []
 var _flame_pool_cd: float = 0.0
 var _flame_firing_timer: float = 0.0
@@ -1356,6 +1360,7 @@ func _build_rig() -> void:
 		flashlight.light_projector = gobo_tex
 	flashlight.position = Vector3(0.09, -0.07, -0.44)
 	camera.add_child(flashlight)
+	_preload_flashlight_click() # first F press must not hit the disk mid-fight
 
 	# Compatibility stub kept disabled (outer spill is baked into the 1024px TIR optical cookie)
 	flashlight_spill = SpotLight3D.new()
@@ -1817,7 +1822,7 @@ func _tame_bright_metal_rig(root: Node, rough_floor: float, albedo_peak: float) 
 				continue
 			var textured := src.albedo_texture != null or src.roughness_texture != null or src.metallic_texture != null
 			var exotic := src.transparency != BaseMaterial3D.TRANSPARENCY_DISABLED or src.cull_mode == BaseMaterial3D.CULL_FRONT \
-				or src.uv1_triplanar or src.emission_enabled or src.shading_mode != BaseMaterial3D.SHADING_MODE_PER_PIXEL
+				or src.uv1_triplanar or WebMaterialCanon.emits(src) or src.shading_mode != BaseMaterial3D.SHADING_MODE_PER_PIXEL
 			if not textured or exotic:
 				var m := src.duplicate() as StandardMaterial3D
 				m.roughness = maxf(m.roughness, rough_floor) if m.roughness_texture == null else m.roughness
@@ -3123,7 +3128,7 @@ func _apply_deterministic_auto_iris() -> void:
 	else:
 		flashlight.light_energy = base_e * _close_surface_flash_scale(-1.0)
 	if not flashlight_on:
-		flashlight.light_energy = 0.0
+		flashlight.light_energy = _flashlight_off_energy()
 
 	if game_manager and game_manager.hud and game_manager.hud.post_mat:
 		if nearest < 2.4:
@@ -3228,8 +3233,9 @@ func _update_flashlight_and_iris(delta: float) -> void:
 	if not flashlight.light_color.is_equal_approx(fcol):
 		flashlight.light_color = fcol
 	var fe := (target_e * _iris_wall_dim * (1.0 + 0.28 * _flash_shadow_boost)) if flashlight_on else 0.0
-	if absf(flashlight.light_energy - fe) > 0.02 or (not flashlight_on and flashlight.light_energy != 0.0):
-		flashlight.light_energy = fe
+	var fe_set := fe if flashlight_on else _flashlight_off_energy()
+	if absf(flashlight.light_energy - fe_set) > 0.02 or (not flashlight_on and flashlight.light_energy != fe_set):
+		flashlight.light_energy = fe_set
 	_update_flashlight_bounce(beam_hit, fe, k)
 	var show_cone := _should_show_flashlight_cone()
 	if flashlight_cone.visible != show_cone:
@@ -3881,7 +3887,7 @@ func set_deterministic_view(pos: Vector3, look_yaw: float, look_pitch: float, we
 		flashlight.visible = true
 		flashlight.shadow_caster_mask = (1 | 8) if flashlight_on else 0
 		if not flashlight_on:
-			flashlight.light_energy = 0.0
+			flashlight.light_energy = _flashlight_off_energy()
 	else:
 		flashlight.visible = flashlight_on
 	flashlight_spill.visible = false
@@ -4112,6 +4118,55 @@ func _ensure_snow_fx_assets() -> void:
 	if _boot_print_shader == null:
 		_boot_print_shader = Shader.new()
 		_boot_print_shader.code = _BOOT_PRINT_SHADER_CODE
+
+
+func _preload_flashlight_click() -> void:
+	if _sfx_flashlight_click == null:
+		_sfx_flashlight_click = load("res://assets/audio/flashlight_click.wav")
+
+
+## Boot-time snow FX: builds the full puff / boot-print pools (hidden) so the first courtyard step allocates
+## nothing. warm_snow_fx() then shows one of each in front of the camera for the warmup frame (shader compile),
+## and end_snow_fx_warmup() hides them again.
+func prewarm_snow_fx(at: Vector3) -> void:
+	if not is_inside_tree():
+		return
+	_ensure_snow_fx_assets()
+	var web := OS.has_feature("web")
+	var puff_cap := 16 if web else 44
+	var print_cap := 10 if web else 24
+	var guard := 0
+	while _snow_puffs.size() < puff_cap and guard < 64:
+		_spawn_snow_kick(at, Vector3.ZERO, 1.0)
+		guard += 1
+	guard = 0
+	while _boot_prints.size() < print_cap and guard < 64:
+		_stamp_boot_print(at, 0.0, 1.0)
+		guard += 1
+	end_snow_fx_warmup()
+
+
+func warm_snow_fx(at: Vector3) -> void:
+	prewarm_snow_fx(at)
+	_spawn_snow_kick(at, Vector3.ZERO, 0.5)
+	_stamp_boot_print(at, 0.0, 1.0)
+	for e: Dictionary in _snow_puffs:
+		var mat := e.get("mat") as StandardMaterial3D
+		if mat:
+			mat.albedo_color.a = 0.4
+
+
+func end_snow_fx_warmup() -> void:
+	for e: Dictionary in _snow_puffs:
+		var node := e.get("node") as MeshInstance3D
+		if is_instance_valid(node):
+			node.visible = false
+		e["age"] = 99.0
+	for e: Dictionary in _boot_prints:
+		var node := e.get("node") as MeshInstance3D
+		if is_instance_valid(node):
+			node.visible = false
+		e["age"] = 999.0
 
 
 func _snow_step_fx(is_land: bool) -> void:
@@ -7422,6 +7477,32 @@ func _detonate_explosive_bolt(pos: Vector3) -> void:
 	_broadcast_blast(pos, R)
 
 
+## Energy of the "off" flashlight. Compatibility keeps the SpotLight3D visible (shadow casters masked off) so the
+## forward-light set and its shader specialization never change on F; a near-zero energy instead of exactly 0
+## keeps the light in the per-object light list (GLES3 drops zero-energy lights, which relinks the next draws).
+func _flashlight_off_energy() -> float:
+	return 0.001 if _is_compat_renderer else 0.0
+
+
+## Sets the flashlight state without the click (loading-screen warmup, scripted views).
+func set_flashlight_silent(on: bool) -> void:
+	if flashlight_on == on or flashlight == null:
+		return
+	flashlight_on = on
+	if _is_compat_renderer:
+		flashlight.visible = true
+		flashlight.shadow_caster_mask = (1 | 8) if on else 0
+		if not on:
+			flashlight.light_energy = _flashlight_off_energy()
+	else:
+		flashlight.visible = on
+	flashlight_spill.visible = false
+	flashlight_cone.visible = _should_show_flashlight_cone()
+	if flashlight_bounce and not on:
+		flashlight_bounce.visible = false
+		flashlight_bounce.light_energy = 0.0
+
+
 func toggle_flashlight() -> void:
 	flashlight_on = not flashlight_on
 	if _is_compat_renderer:
@@ -7430,7 +7511,7 @@ func toggle_flashlight() -> void:
 		flashlight.visible = true
 		flashlight.shadow_caster_mask = (1 | 8) if flashlight_on else 0
 		if not flashlight_on:
-			flashlight.light_energy = 0.0
+			flashlight.light_energy = _flashlight_off_energy()
 	else:
 		flashlight.visible = flashlight_on
 	flashlight_spill.visible = false
@@ -7439,8 +7520,7 @@ func toggle_flashlight() -> void:
 		flashlight_bounce.visible = false
 		flashlight_bounce.light_energy = 0.0
 	if sfx_misc:
-		if _sfx_flashlight_click == null:
-			_sfx_flashlight_click = load("res://assets/audio/flashlight_click.wav")
+		_preload_flashlight_click()
 		sfx_misc.stream = _sfx_flashlight_click
 		sfx_misc.play()
 
@@ -10276,16 +10356,19 @@ func _detonate_molotov(pos: Vector3, throw_vel: Vector3) -> void:
 
 
 ## Organic multi-lobe gasoline splatter: 3 smaller burning pockets thrown on along the bottle's travel,
-## each pulled back from any wall so the flames never poke through it.
+## each pulled back from any wall so the flames never poke through it. WebGL2 throws one wider merged pocket
+## down the line of travel instead: each fire pool is several stacked alpha layers, and 4 overlapping pools
+## spike fill-rate on the frame they ignite.
 func _spawn_molotov_satellites(center: Vector3, throw_vel: Vector3) -> void:
 	var space := get_world_3d().direct_space_state
 	var fwd := Vector3(throw_vel.x, 0.0, throw_vel.z)
 	var base_ang := atan2(fwd.z, fwd.x) if fwd.length_squared() > 0.25 else randf() * TAU
-	for k in range(3):
+	var web := OS.has_feature("web")
+	for k in ([1] if web else [0, 1, 2]):
 		var ang := base_ang + (float(k) - 1.0) * randf_range(0.7, 1.15) + randf_range(-0.25, 0.25)
 		var dir := Vector3(cos(ang), 0.0, sin(ang))
-		var dist := randf_range(1.6, 3.2)
-		var sr := randf_range(1.9, 2.4)
+		var dist := randf_range(2.0, 2.8) if web else randf_range(1.6, 3.2)
+		var sr := randf_range(2.6, 3.0) if web else randf_range(1.9, 2.4)
 		var from := center + Vector3(0.0, 0.3, 0.0)
 		if space:
 			var h := _wall_ray(space, from, from + dir * (dist + sr * 0.45))
@@ -12244,7 +12327,7 @@ func _update_hazards(delta: float) -> void:
 					for hh_c: Dictionary in _hazards:
 						if str(hh_c.get("kind", "")) == "fire":
 							cur_fire_cnt += 1
-					var max_total_fire := 10 if OS.has_feature("web") else 22
+					var max_total_fire := 5 if OS.has_feature("web") else 22
 					if cur_fire_cnt < max_total_fire:
 						var base_p: Vector3 = h["pos"]
 						var ang_s := randf_range(0.0, TAU)
@@ -12358,7 +12441,7 @@ func _tick_flame_emitter(delta: float) -> void:
 		_flame_emit_accum = 0.0
 		return
 	var mean_speed := (FLAME_JET_SPEED_MIN + FLAME_JET_SPEED_MAX) * 0.5
-	var interval := (0.40 if OS.has_feature("web") else 0.18) / mean_speed
+	var interval := (0.86 if OS.has_feature("web") else 0.18) / mean_speed
 	_flame_emit_accum += delta
 	if _flame_emit_accum < interval:
 		return
@@ -12390,12 +12473,26 @@ func _flame_stream_frame(w: Dictionary, axis_jitter: float) -> Dictionary:
 	return {"start": start_w, "axis": axis, "right": right, "up": up, "space": space}
 
 
+func _flame_lite() -> bool:
+	return OS.has_feature("web") or _is_compat_renderer
+
+
+func _release_flame_puff(node: MeshInstance3D) -> void:
+	if not is_instance_valid(node):
+		return
+	if _flame_lite() and _flame_puff_pool.size() < 40:
+		node.visible = false
+		_flame_puff_pool.append(node)
+	else:
+		node.queue_free()
+
+
 func _emit_flame_puff(fr: Dictionary, stagger: float, flip_idx: int) -> void:
-	var max_jets := 30 if OS.has_feature("web") else 80
+	var web := OS.has_feature("web")
+	var max_jets := 24 if web else 80
 	if _flame_jets.size() >= max_jets:
 		var old: Dictionary = _flame_jets.pop_front()
-		if is_instance_valid(old.get("node")):
-			(old["node"] as Node).queue_free()
+		_release_flame_puff(old.get("node") as MeshInstance3D)
 	var start_w: Vector3 = fr["start"]
 	var axis: Vector3 = fr["axis"]
 	var right: Vector3 = fr["right"]
@@ -12415,13 +12512,30 @@ func _emit_flame_puff(fr: Dictionary, stagger: float, flip_idx: int) -> void:
 	sm.set_shader_parameter("fade_alpha", 1.0)
 	sm.set_shader_parameter("billboard_y", 1.0)
 	sm.set_shader_parameter("jet_mode", 1.0)
-	var qm := QuadMesh.new()
-	qm.size = Vector2(1.0, 1.0)
-	qm.material = sm
-	var mi := MeshInstance3D.new()
-	mi.mesh = qm
-	mi.layers = 1
-	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	var mi: MeshInstance3D = null
+	if _flame_lite():
+		if _flame_puff_quad == null:
+			_flame_puff_quad = QuadMesh.new()
+			_flame_puff_quad.size = Vector2(1.0, 1.0)
+		while mi == null and not _flame_puff_pool.is_empty():
+			var cand: MeshInstance3D = _flame_puff_pool.pop_back()
+			if is_instance_valid(cand):
+				mi = cand
+		if mi == null:
+			mi = MeshInstance3D.new()
+			mi.mesh = _flame_puff_quad
+			mi.layers = 1
+			mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		mi.material_override = sm
+		mi.visible = true
+	else:
+		var qm := QuadMesh.new()
+		qm.size = Vector2(1.0, 1.0)
+		qm.material = sm
+		mi = MeshInstance3D.new()
+		mi.mesh = qm
+		mi.layers = 1
+		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	var spread_dir := (axis + right * randf_range(-0.015, 0.015) + up * randf_range(-0.012, 0.012)).normalized()
 	var spawn_pt := start_w + spread_dir * stagger
 	var hit_wall := false
@@ -12432,11 +12546,14 @@ func _emit_flame_puff(fr: Dictionary, stagger: float, flip_idx: int) -> void:
 		if not sh.is_empty():
 			spawn_pt = (sh["position"] as Vector3) + (sh["normal"] as Vector3) * 0.14
 			hit_wall = true
-	_fx_parent().add_child(mi)
+	if mi.get_parent() == null:
+		_fx_parent().add_child(mi)
 	mi.global_position = spawn_pt
-	var sc0 := 0.28
+	# Web emits about half as many puffs: each one is ~25% larger so the stream reads as one continuous rope
+	var sc0 := 0.35 if web else 0.28
 	mi.scale = Vector3(sc0, sc0, 1.0)
 	var dur := randf_range(0.78, 1.06)
+	_flame_ray_tick += 1
 	_flame_jets.append({
 		"node": mi,
 		"mat": sm,
@@ -12445,6 +12562,9 @@ func _emit_flame_puff(fr: Dictionary, stagger: float, flip_idx: int) -> void:
 		"dur": dur + (0.35 if hit_wall else 0.0),
 		"stopped": hit_wall,
 		"sc0": sc0,
+		"sc1": 2.05 if web else 1.72,
+		"ray_from": spawn_pt,
+		"ray_phase": _flame_ray_tick % 3,
 	})
 
 
@@ -12458,6 +12578,10 @@ func _advance_flame_jets(delta: float) -> void:
 	if _flame_jets.is_empty():
 		return
 	var space := get_world_3d().direct_space_state
+	# Web / Compatibility: each puff sweeps its wall-collision ray every 3rd tick (staggered across puffs) over the
+	# whole distance travelled since its last check, so nothing tunnels while the ray count drops by two thirds.
+	var lite := _flame_lite()
+	var tick_phase := Engine.get_physics_frames() % 3
 	var i := _flame_jets.size() - 1
 	while i >= 0:
 		var fj: Dictionary = _flame_jets[i]
@@ -12465,8 +12589,7 @@ func _advance_flame_jets(delta: float) -> void:
 		fj["age"] = float(fj["age"]) + delta
 		var dur: float = float(fj["dur"])
 		if not is_instance_valid(node) or float(fj["age"]) >= dur:
-			if is_instance_valid(node):
-				node.queue_free()
+			_release_flame_puff(node)
 			_flame_jets.remove_at(i)
 			i -= 1
 			continue
@@ -12482,7 +12605,11 @@ func _advance_flame_jets(delta: float) -> void:
 				vel.y += 2.0 * delta
 			var p0 := node.global_position
 			var p1 := p0 + vel * delta
-			if space and p0.distance_squared_to(p1) > 0.0001:
+			var ray_now := not lite or int(fj.get("ray_phase", 0)) == tick_phase or u > 0.9
+			if lite and ray_now:
+				p0 = fj.get("ray_from", p0)
+			if space and ray_now and p0.distance_squared_to(p1) > 0.0001:
+				fj["ray_from"] = p1
 				var q := PhysicsRayQueryParameters3D.create(p0, p1, 1)
 				q.exclude = [get_rid()]
 				var h := space.intersect_ray(q)
@@ -12505,7 +12632,7 @@ func _advance_flame_jets(delta: float) -> void:
 			node.global_position += vel * delta
 		fj["vel"] = vel
 		var sc0 := float(fj.get("sc0", 0.28))
-		var sc := lerpf(sc0, 1.72, pow(u, 0.56))
+		var sc := lerpf(sc0, float(fj.get("sc1", 1.72)), pow(u, 0.56))
 		if bool(fj["stopped"]):
 			sc = maxf(sc, 0.72)
 		node.scale = Vector3(sc, sc, 1.0)
@@ -13362,6 +13489,10 @@ func heal_full(reset_unlocks: bool = false) -> void:
 		if is_instance_valid(fj.get("node")):
 			(fj["node"] as Node).queue_free()
 	_flame_jets.clear()
+	for pn in _flame_puff_pool:
+		if is_instance_valid(pn):
+			pn.queue_free()
+	_flame_puff_pool.clear()
 	for fe: Dictionary in _flame_embers:
 		if is_instance_valid(fe.get("node")):
 			(fe["node"] as Node).queue_free()

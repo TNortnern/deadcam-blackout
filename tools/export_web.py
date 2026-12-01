@@ -102,6 +102,12 @@ WEB_FORWARD_PLUS_ONLY_TEXTURES = {
     "snow_mud_disp.jpg", "churned_snow.jpg", "churned_normal.jpg", "churned_height.jpg",
     "napalm_puff_sheet.png", "fire_plume_sheet.png",
 }
+# Textures only loaded on desktop Forward+ (player_bodycam.gd sets no light projector on web / Compatibility)
+WEB_DESKTOP_ONLY_TEXTURES = ("flashlight_cookie.png", "flashlight_gobo.png")
+# Lossless imports that must stay lossless on the web (boot splash is drawn before the 3D scene; the fire noise is a
+# 256 px data texture whose block-compression artefacts show in the flames)
+WEB_KEEP_LOSSLESS = {"boot_splash.png", "fire_noise_256.png"}
+UI_NAME = re.compile(r"(^ui_|^icon|_icon\.|^hud_|^cursor|^reticle|^crosshair|^font_|^title_)", re.I)
 PBR_SUFFIX = re.compile(r"_(albedo|normal|rough|roughness|ao|disp|orm|height|metal|metallic)\.(jpg|jpeg|png)$", re.I)
 NORMAL_NAME = re.compile(r"(normal|_nor_|_nor\.|_nrm|_norm)", re.I)
 DATA_NAME = re.compile(r"(rough|_ao\.|_ao_|occlusion|_orm\.|metal(lic|ness)?\.|_disp|height|_spec|gloss|_arm\.)", re.I)
@@ -243,9 +249,17 @@ def apply_texture_budget(proj: Path, tier: dict):
             if not re.search(r"\.(jpg|jpeg|png)\.import$", imp.name, re.I):
                 continue
             txt = imp.read_text(encoding="utf-8")
-            if "compress/mode=2" not in txt:
-                continue  # lossless light cookies, keep-importer files, ...
             src = imp.with_name(imp.name[: -len(".import")])
+            if "compress/mode=2" not in txt:
+                # A lossless / lossy-WebP import decodes to uncompressed RGB(A) in VRAM (5.6 MB per 1024 px map) and
+                # skipped the budget entirely. Every 3D-sampled map goes to S3TC like the rest; UI / boot images and
+                # small data textures stay as they are.
+                if not _is_web_3d_texture(folder, src, txt):
+                    continue
+                txt = _to_vram_compressed(txt)
+                imp.write_text(txt, encoding="utf-8")
+                stats["converted_to_s3tc"] = stats.get("converted_to_s3tc", 0) + 1
+                capped += 1
             if folder == "textures" and src.name.lower() in WEB_FORWARD_PLUS_ONLY_TEXTURES:
                 role, kind, limit = "fp_only_stub", "data", 64
             elif folder == "textures" and not PBR_SUFFIX.search(src.name):
@@ -263,6 +277,34 @@ def apply_texture_budget(proj: Path, tier: dict):
                 imp.write_text(new, encoding="utf-8")
                 capped += 1
     return capped, stats
+
+
+def _is_web_3d_texture(folder: str, src: Path, import_txt: str) -> bool:
+    if 'importer="texture"' not in import_txt or src.name.lower() in WEB_KEEP_LOSSLESS or UI_NAME.search(src.name):
+        return False
+    if "compress/mode=" not in import_txt:
+        return False
+    if folder == "textures" and not PBR_SUFFIX.search(src.name):
+        return False  # FX sheets / decals / UI: imported deliberately, leave them alone
+    try:
+        from PIL import Image
+        with Image.open(src) as im:
+            if max(im.size) < 256:
+                return False
+    except Exception:
+        return False
+    return True
+
+
+def _to_vram_compressed(txt: str) -> str:
+    txt = re.sub(r"compress/mode=\d+", "compress/mode=2", txt)
+    txt = re.sub(r"mipmaps/generate=\w+", "mipmaps/generate=true", txt)
+    txt = re.sub(r"detect_3d/compress_to=\d+", "detect_3d/compress_to=1", txt)
+    if 'path.s3tc=' not in txt:
+        # the remap section names the per-format outputs; Godot rewrites it on import
+        txt = re.sub(r'\npath="res://\.godot/imported/[^"]+"', "", txt)
+        txt = txt.replace('"vram_texture": false', '"vram_texture": true')
+    return txt
 
 
 def _sanitize_glb_icc_jpegs(glb_path: Path) -> bool:
@@ -328,11 +370,11 @@ def _sanitize_glb_icc_jpegs(glb_path: Path) -> bool:
 
 
 def strip_web_mesh_bloat(proj: Path) -> int:
-    """Disable unused Forward+ mesh LODs, shadow meshes, and lightmap UV2 in the throw-away Web copy ONLY.
+    """Drop lightmap UV2 unwrapping (no LightmapGI anywhere) in the throw-away Web copy, and sanitize GLB JPEGs.
 
-    Godot's WebGL2 Compatibility renderer never renders mesh LODs or separate shadow_meshes (Forward+/Mobile only).
-    Turning them off in the Web copy's .glb.import files removes ~30-45 MB of dead vertex/index buffers from the
-    exported .pck and cuts browser RAM usage with zero visual change.
+    Mesh LODs and shadow meshes are KEPT: Godot 4.7's Compatibility renderer uses both
+    (rasterizer_scene_gles3.cpp mesh_surface_get_lod / mesh_get_shadow_mesh). Stripping them put 1.9-3.0 M
+    triangles per frame on screen in the lobby and drew distant pines at their full 22k triangles.
     """
     changed = 0
     sanitized = 0
@@ -344,9 +386,7 @@ def strip_web_mesh_bloat(proj: Path) -> int:
             sanitized += 1
     for imp in sorted(models_dir.glob("*.glb.import")):
         txt = imp.read_text(encoding="utf-8")
-        new = txt.replace("meshes/generate_lods=true", "meshes/generate_lods=false")
-        new = new.replace("meshes/create_shadow_meshes=true", "meshes/create_shadow_meshes=false")
-        new = new.replace("meshes/light_baking=1", "meshes/light_baking=0")
+        new = txt.replace("meshes/light_baking=1", "meshes/light_baking=0")
         if new != txt:
             imp.write_text(new, encoding="utf-8")
             changed += 1
@@ -608,6 +648,7 @@ def main():
         removed.append(proj / res_path.replace("res://", ""))
     removed += unused_plain_textures(proj)
     removed += sorted((proj / "assets" / "baked").glob("gi_*.res"))  # VoxelGI: Forward+ only
+    removed += [proj / "assets" / "textures" / n for n in WEB_DESKTOP_ONLY_TEXTURES]  # light projector: desktop only
     # Drop raw zombie base GLBs when baked .scn exists (eliminates ~7MB duplicate rigged scenes in .pck!)
     for zbase in ("zombie_tactical", "zombie_runner"):
         if (proj / "assets" / "baked" / f"{zbase}.scn").exists():
@@ -627,7 +668,7 @@ def main():
     meshes_stripped = strip_web_mesh_bloat(proj)
     pg = proj / "project.godot"
     pg.write_text(pg.read_text(encoding="utf-8").replace("textures/vram_compression/import_etc2_astc=true", "textures/vram_compression/import_etc2_astc=false"), encoding="utf-8")
-    print(f"[3/7] tier '{tier_name}': budget changed {capped} imports, S3TC only; stripped dead LOD/shadow meshes on {meshes_stripped} GLBs")
+    print(f"[3/7] tier '{tier_name}': budget changed {capped} imports, S3TC only; lightmap UV2 off on {meshes_stripped} GLBs (LODs + shadow meshes kept)")
     for k in sorted(stats):
         print(f"      {k:28s} {stats[k]:4d}")
 

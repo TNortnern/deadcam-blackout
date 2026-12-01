@@ -167,8 +167,18 @@ void fragment() {
 	vec3 c_col = s_col;
 	vec3 c_nrm = s_nrm;
 	float c_disp = 0.5;
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+	// far_w varies per pixel, so this branch is non-uniform: take the mud UV derivatives out here and fetch with
+	// textureGrad so WebGL2 never samples with undefined derivatives at the branch edge
+	vec2 mud_dx = dFdx(mud_uv);
+	vec2 mud_dy = dFdy(mud_uv);
+#endif
 	if (far_w < 0.999) {
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+		m_rough = mix(textureGrad(mud_rough, mud_uv, mud_dx, mud_dy).r, 0.78, far_w);
+#else
 		m_rough = mix(texture(mud_rough, mud_uv).r, 0.78, far_w);
+#endif
 #if CURRENT_RENDERER != RENDERER_COMPATIBILITY
 		m_ao = mix(texture(mud_ao, mud_uv).r, 0.85, far_w);
 		// Skip 3 track-snow texture fetches outside the central trodden trail (100% pixel-identical!)
@@ -193,7 +203,13 @@ void fragment() {
 	float walked = boot_c.x * (0.68 + 0.32 * macro_drift);
 	float boot_rim = boot_c.y;
 	vec2 boot_grad = vec2(0.0);
-	if (cam_dist < 18.0 && (boot_c.x > 0.01 || boot_c.y > 0.05)) {
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+	// The finite-difference print normal is sub-pixel past 16 m: WebGL2 skips its 2 extra print evaluations there
+	const float BOOT_GRAD_DIST = 16.0;
+#else
+	const float BOOT_GRAD_DIST = 18.0;
+#endif
+	if (cam_dist < BOOT_GRAD_DIST && (boot_c.x > 0.01 || boot_c.y > 0.05)) {
 		float h0_b = -boot_c.x * 1.15 + boot_c.y * 0.65;
 		vec2 bx = eval_bootprint(w_pos.xz + vec2(0.018, 0.0));
 		vec2 bz = eval_bootprint(w_pos.xz + vec2(0.0, 0.018));
