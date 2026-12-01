@@ -1046,11 +1046,18 @@ var _cam_follow_lag: float = 3.3 # 1/s: how fast the torso camera catches up wit
 # centred low-chest hip framing, chest-cam "punch-out" point-shoot ADS (no eye-level teleport), boosted harness roll /
 # CQB cant, and a flashlight riding the weapon rail. CLASSIC TACTICAL (false) keeps every previous value exactly.
 var real_bodycam_mode: bool = false
-const RB_FREE_AIM_HIP := Vector2(0.215, 0.155)
-const RB_FREE_AIM_ADS := Vector2(0.068, 0.048)
-const RB_FREE_AIM_DIRECT := 0.22 # share of each mouse delta that turns the chest inside the cone (the wrists take ~78 %)
-const RB_ALIGN_MOVING := 0.95 # 1/s: the chest squares up with the gun while walking / sprinting
-const RB_ALIGN_RIM := 0.18 # 1/s: standing still, only a gun held at the very rim of the cone drifts back
+# Weapon-class free-aim cones in REAL BODYCAM mode (pistols swing wide on outstretched arms; shouldered rifles stay tighter)
+const RB_FREE_AIM_HIP_PISTOL := Vector2(0.384, 0.262)  # ±22.0° yaw x ±15.0° pitch
+const RB_FREE_AIM_ADS_PISTOL := Vector2(0.175, 0.122)  # ±10.0° yaw x ±7.0° pitch
+const RB_FREE_AIM_HIP_SMG := Vector2(0.297, 0.209)     # ±17.0° yaw x ±12.0° pitch
+const RB_FREE_AIM_ADS_SMG := Vector2(0.131, 0.096)     # ±7.5°  yaw x ±5.5° pitch
+const RB_FREE_AIM_HIP := Vector2(0.236, 0.166)         # ±13.5° yaw x ±9.5° pitch (rifles / shotguns)
+const RB_FREE_AIM_ADS := Vector2(0.096, 0.070)         # ±5.5°  yaw x ±4.0° pitch
+const RB_FREE_AIM_HIP_HEAVY := Vector2(0.175, 0.131)   # ±10.0° yaw x ±7.5° pitch (M249 / flamer / RPG)
+const RB_FREE_AIM_ADS_HEAVY := Vector2(0.070, 0.052)   # ±4.0°  yaw x ±3.0° pitch
+const RB_FREE_AIM_DIRECT := 0.18 # fallback chest share (real mode scales by weapon class + deadzone rim proximity)
+const RB_ALIGN_MOVING := 0.85 # 1/s: the chest lazily squares up with the gun while walking / sprinting
+const RB_ALIGN_RIM := 0.14 # 1/s: standing still, only a gun parked at the very outer rim drifts slowly back
 const RB_CAM_STAND := 1.38
 const RB_CAM_CROUCH := 0.94
 const RB_STERNUM_X := 0.032
@@ -4064,25 +4071,47 @@ func _rb_scoped() -> bool:
 	return current_weapon == 7 and sniper_scope_alpha > 0.5
 
 
-## Free-aim cone half-extents (radians) for the current mode and ADS blend
+## Free-aim cone half-extents (radians) for the current mode, weapon class and ADS blend
 func _free_aim_limits(ads: float) -> Vector2:
 	if _rb_active():
 		if _rb_scoped():
 			return Vector2.ZERO
+		match _weapon_weight_class(current_weapon):
+			0:
+				return RB_FREE_AIM_HIP_PISTOL.lerp(RB_FREE_AIM_ADS_PISTOL, ads)
+			1, 5:
+				return RB_FREE_AIM_HIP_SMG.lerp(RB_FREE_AIM_ADS_SMG, ads)
+			4:
+				return RB_FREE_AIM_HIP_HEAVY.lerp(RB_FREE_AIM_ADS_HEAVY, ads)
 		return RB_FREE_AIM_HIP.lerp(RB_FREE_AIM_ADS, ads)
 	return FREE_AIM_HIP.lerp(FREE_AIM_ADS, ads)
+
+
+func _rb_inner_direct() -> float:
+	match _weapon_weight_class(current_weapon):
+		0:
+			return 0.04 # handguns: ~96% pure wrist/arm sweep inside the inner deadzone
+		1, 5:
+			return 0.10
+		4:
+			return 0.28
+	return RB_FREE_AIM_DIRECT
 
 
 func _apply_free_aim_input(dx: float, dy: float) -> void:
 	# Part of every mouse delta turns the torso camera at once; the rest swings the wrists inside the free-aim cone, and
 	# whatever overflows the cone turns the torso too. Aim (yaw + free aim) always equals the summed mouse input.
 	var ads := clampf(_ads_blend, 0.0, 1.0)
-	var direct := RB_FREE_AIM_DIRECT if _rb_active() else lerpf(FREE_AIM_DIRECT, 1.0, ads)
+	var lim := _free_aim_limits(ads)
+	var direct := lerpf(FREE_AIM_DIRECT, 1.0, ads)
+	if _rb_active():
+		# Smoothly ramp chest turn from near-zero in the inner deadzone to 0.55 near the outer rim (no hard wall bump!)
+		var rim_f := maxf(absf(_free_aim.x) / maxf(lim.x, 1e-4), absf(_free_aim.y) / maxf(lim.y, 1e-4))
+		direct = lerpf(_rb_inner_direct(), 0.55, smoothstep(0.55, 1.0, rim_f))
 	if grabbed_by != null or _rb_scoped():
 		direct = 1.0
 	yaw += dx * direct
 	pitch = clampf(pitch + dy * direct, -1.35, 1.35)
-	var lim := _free_aim_limits(ads)
 	var fx := _free_aim.x + dx * (1.0 - direct)
 	var fy := _free_aim.y + dy * (1.0 - direct)
 	var cx := clampf(fx, -lim.x, lim.x)
@@ -5479,12 +5508,13 @@ func _process(delta: float) -> void:
 	var rb_frame := rb and current_weapon != 3 and current_weapon != 4 and not bool(w.get("is_melee", false))
 	if rb_frame:
 		# Centred low-chest framing: both silhouetted forearms meet bottom-centre of the chest lens
-		hip_p = Vector3(hip_p.x * 0.40, hip_p.y - 0.025, hip_p.z)
+		var is_hg := _weapon_weight_class(current_weapon) == 0
+		hip_p = Vector3(hip_p.x * 0.40, hip_p.y - (0.005 if is_hg else 0.025), hip_p.z)
 		hip_r = hip_r + Vector3(0.0, 0.012, 0.0)
 		if current_weapon != 7 and current_weapon != 16 and current_weapon != 17:
 			# Chest-cam punch-out ADS: arms drive forward into a centred point-shoot stance with the sights held
 			# ~9.5 cm under the lens instead of teleporting the rear sight onto it (scoped sniper / launchers excepted)
-			ads_p_eff = Vector3(ads_p_eff.x + 0.015, ads_p_eff.y - 0.095, hip_p.z - 0.045)
+			ads_p_eff = Vector3(ads_p_eff.x + 0.015, ads_p_eff.y - (0.078 if is_hg else 0.095), hip_p.z - 0.045)
 	var base_pos: Vector3 = hip_p.lerp(ads_p_eff, _ads_blend)
 	var base_rot: Vector3 = hip_r.lerp(w["ads_rot"] as Vector3, _ads_blend)
 	_vm_rest_rot = base_rot
@@ -5609,10 +5639,15 @@ func _process(delta: float) -> void:
 		lean_c = _lean_cur * lerpf(1.0, 0.6, ads_k)
 		cant_k = RB_LEAN_CANT
 	var hb_tremor := heart * 0.0016
+	var is_handgun := _weapon_weight_class(current_weapon) == 0
+	var fa_tx := (0.29 if is_handgun else 0.32) if rb else 0.32
+	var fa_ty := (0.27 if is_handgun else 0.25) if rb else 0.24
+	var fa_tz := (0.015 if is_handgun else 0.015) if rb else 0.0
+	var fa_roll := (0.42 if is_handgun else 0.35) if rb else 0.35
 	var fx_p := _rec_pos + _equip_p + tuck_p + _vm_spring_p * lerpf(1.0, 0.4, ads_k) \
-			+ Vector3(-fa_w.x * 0.32 - lean_c * 0.012, fa_w.y * 0.24 - 0.006 * absf(lean_c) + hb_tremor, 0.0)
+			+ Vector3(-fa_w.x * fa_tx - lean_c * 0.012, fa_w.y * fa_ty - 0.006 * absf(lean_c) + hb_tremor, absf(fa_w.x) * fa_tz)
 	var fx_r := _rec_rot + _equip_r + tuck_r + _vm_spring_r * lerpf(1.0, 0.35, ads_k) \
-			+ Vector3(fa_w.y + hb_tremor * 1.5, fa_w.x, -lean_c * cant_k + fa_w.x * 0.35)
+			+ Vector3(fa_w.y + hb_tremor * 1.5, fa_w.x, -lean_c * cant_k + fa_w.x * fa_roll)
 	_vm_fx_p = fx_p
 	_vm_fx_r = fx_r
 	weapon_pivot.position = base_vp + _vm_rl_p + fx_p
