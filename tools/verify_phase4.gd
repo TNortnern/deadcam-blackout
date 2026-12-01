@@ -55,7 +55,7 @@ func _run() -> void:
 
 	_assert(gates.has("boiler") and gates.has("morgue") and gates.has("sawmill"), "Missing breach gates: " + str(gates.keys()))
 	_assert(wall_buys.size() >= 5, "Expected >= 5 Wall-Buy weapons, found %d" % wall_buys.size())
-	_assert(traps.size() == 3, "Expected 3 activatable traps, found %d" % traps.size())
+	_assert(traps.size() == 4, "Expected 4 activatable traps, found %d" % traps.size())
 	_assert(boxes.size() >= 3, "Expected >= 3 Mystery Boxes, found %d" % boxes.size())
 	print("PHASE4_WORLD_INVENTORY_OK gates=", gates.size(), " wall_buys=", wall_buys.size(), " traps=", traps.size(), " boxes=", boxes.size())
 

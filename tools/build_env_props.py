@@ -4,7 +4,8 @@
     blender -b -P tools/build_env_props.py -- [prop ...] [--out DIR] [--nocache] [--samples N]
 
 Builds assets/models/prop_*.glb (boiler, morgue_table, morgue_drawers, breach_gate, perk_cabinet,
-stair_collapse, gurney, and the trap activators trap_switch / trap_flame / trap_tesla / trap_ripsaw). Texture sources are prepared by tools/gen_env_prop_sources.py into the
+stair_collapse, gurney, the trap activators trap_switch / trap_flame / trap_tesla / trap_ripsaw, and the West
+Bio-Containment wing props bio_pod / decon_arch / control_console). Texture sources are prepared by tools/gen_env_prop_sources.py into the
 scratch dir; geometry + bake + wear compositing live in tools/env_props_kit.py.
 
 Conventions: metres, +Y up, origin on the floor at the footprint centre (breach gate: hinge edge),
@@ -2244,7 +2245,439 @@ def build_trap_ripsaw():
     return P
 
 
+# =============================================================================================
+# 12-14. West Bio-Containment wing: cryo specimen vessel, decontamination gantry, monitoring console
+# =============================================================================================
+POD_GLASS_R, POD_FLUID_R = 0.40, 0.365
+POD_Y0, POD_Y1 = 0.63, 2.13
+
+# curled specimen suspended in the vessel: (centre, radii) ellipsoids, read as a dark mass through the fluid
+POD_SPECIMEN = [((0.02, 1.62, 0.04), (0.095, 0.115, 0.10)), ((0.0, 1.33, 0.0), (0.150, 0.235, 0.115)),
+                ((0.01, 1.08, 0.03), (0.140, 0.100, 0.110)), ((-0.075, 1.01, 0.13), (0.065, 0.070, 0.170)),
+                ((0.085, 0.99, 0.12), (0.065, 0.070, 0.165)), ((-0.075, 0.80, 0.21), (0.050, 0.170, 0.055)),
+                ((0.085, 0.78, 0.19), (0.050, 0.165, 0.055)), ((-0.19, 1.37, 0.04), (0.045, 0.140, 0.050)),
+                ((0.20, 1.30, 0.07), (0.045, 0.140, 0.050)), ((0.18, 1.14, 0.15), (0.040, 0.050, 0.120)),
+                ((0.0, 1.85, -0.03), (0.016, 0.150, 0.016)), ((0.05, 1.86, 0.03), (0.012, 0.140, 0.012))]
+
+
+def _ray_ellipsoid_dist(P, centre, radii):
+    """Normalised closest approach of the horizontal ray from each point P toward the vessel axis to an ellipsoid."""
+    c = np.asarray(centre, np.float64)
+    r = np.asarray(radii, np.float64)
+    rh = np.maximum(np.hypot(P[:, 0], P[:, 2]), 1e-6)
+    d = np.stack([P[:, 0] / rh, np.zeros_like(rh), P[:, 2] / rh], 1)      # outward unit; the ray runs along -d
+    q0 = (P - c) / r
+    dq = -d / r
+    t = np.clip(np.einsum('ij,ij->i', -q0, dq) / np.maximum(np.einsum('ij,ij->i', dq, dq), 1e-9), 0.0, 2.0 * rh)
+    q = q0 + dq * t[:, None]
+    return np.sqrt(np.einsum('ij,ij->i', q, q))
+
+
+def build_bio_pod():
+    """Heavy steel / glass cryo-containment specimen vessel: flanged cast base ring with a bolt circle, teal steel
+    housing with an access panel, recessed specimen tube between machined collars (Glass + Fluid nodes), four
+    vertical support struts tied to a mid gauge collar, ribbed domed top cap with a vent stack, coolant hoses."""
+    P = K.Prop("prop_bio_pod", ["pod"], edge_r=0.008, ao_dist=0.45, cav_dist=0.03, voxel=0.012, streak_len=0.30,
+               dust=0.35, seed=31, max_mb=1.4, min_q=50, uv_margin=0.003)
+    TEAL = [0.17, 0.25, 0.25]
+    rng = random.Random(31)
+    # --- flanged cast-iron base ring and its anchor bolt circle
+    bp = P.part(IRON, col=[0.85, 0.85, 0.85], rust=1.1, sharp=40)
+    bp.lathe([(0.0, 0.0), (0.66, 0.0), (0.66, 0.085), (0.645, 0.10), (0.60, 0.105), (0.56, 0.11), (0.555, 0.15),
+              (0.535, 0.17), (0.0, 0.17)], segs=44)
+    bl = P.part(STEEL, rust=1.5, sharp=50)
+    for k in range(16):
+        a = 2 * PI * k / 16 + PI / 16
+        bl.hexbolt((0.605 * math.cos(a), 0.104, 0.605 * math.sin(a)), (0, 1, 0), r=0.015, h=0.012, spin=rng.uniform(0, 1))
+    # --- teal steel lower housing with stiffening ribs (front kept clear for the access panel)
+    hs = P.part(PAINT, col=TEAL, wear=1.4, rust=1.3, gloss=0.38, sharp=38)
+    hs.lathe([(0.535, 0.165), (0.535, 0.50), (0.515, 0.535), (0.47, 0.555), (0.445, 0.56), (0.0, 0.56)], segs=44)
+    for k in range(10):
+        a = 2 * PI * k / 10 + PI / 10
+        if abs(math.degrees(a) - 90.0) < 30.0:
+            continue
+        hs.box(0.03, 0.30, 0.04, m=T(0.545 * math.cos(a), 0.34, 0.545 * math.sin(a)) @ R('Y', 90 - math.degrees(a)),
+               bevel=0.006)
+    ap = P.part(PAINT, col=[0.20, 0.29, 0.29], wear=1.6, rust=1.2, gloss=0.40, sharp=36)
+    ap.box(0.36, 0.25, 0.05, m=T(0, 0.34, 0.522), bevel=0.006, segs=2)
+    rv = P.part(STEEL, rust=1.2, sharp=60)
+    for sx in (-1, 1):
+        for sy in (-1, 1):
+            rv.rivet((sx * 0.162, 0.34 + sy * 0.108, 0.547), (0, 0, 1), r=0.007, segs=6)
+    plate_decal(P, "placard_bio", 0.22, 0.147, T(-0.02, 0.343, 0.547))
+    hd = P.part(STEEL, rust=1.0, sharp=45)
+    hd.tube([V(0.150, 0.300, 0.546), V(0.150, 0.300, 0.572), V(0.150, 0.385, 0.572), V(0.150, 0.385, 0.546)], 0.0065,
+            segs=6, caps=False)
+    # --- machined collars that seat the specimen tube (bottom, top, mid gauge collar) + underside of the top seat
+    st = P.part(STEEL, col=[1.05, 1.05, 1.05], rust=0.9, sharp=40)
+    st.lathe([(0.445, 0.555), (0.445, 0.62), (0.435, 0.638), (0.405, 0.643), (0.40, 0.643)], segs=44)
+    st.lathe([(0.40, 2.117), (0.405, 2.117), (0.435, 2.122), (0.445, 2.14), (0.445, 2.21), (0.0, 2.21)], segs=44)
+    st.lathe([(0.0, 2.119), (0.40, 2.119)], segs=44)
+    st.lathe([(0.40, 1.345), (0.418, 1.35), (0.418, 1.41), (0.40, 1.415)], segs=44)
+    for k in range(12):
+        a = 2 * PI * k / 12
+        for yb in (0.59, 2.175):
+            st.hexbolt((0.445 * math.cos(a), yb, 0.445 * math.sin(a)), (math.cos(a), 0, math.sin(a)), r=0.010, h=0.008,
+                       washer=False)
+    # spray head and specimen feed lines hanging under the top seat, visible through the glass
+    st.lathe([(0.0, 2.065), (0.045, 2.07), (0.06, 2.09), (0.06, 2.12)], segs=16)
+    rb = P.part(RUBBER, col=[0.30, 0.28, 0.26], sharp=30)
+    rb.tube(round_path([V(0.0, 2.08, 0.0), V(0.0, 1.98, -0.02), V(0.0, 1.80, -0.03)], 0.05, n=4), 0.010, segs=8)
+    rb.tube(round_path([V(0.03, 2.08, 0.02), V(0.05, 1.98, 0.03), V(0.05, 1.82, 0.03)], 0.05, n=4), 0.008, segs=8)
+    # --- the specimen tube: glass wall and the cryo fluid column inside it (separate nodes, tinted in game)
+    P.node("Glass", T(0, 0, 0))
+    gl = P.part(GLASS, node="Glass", sharp=60)
+    gl.lathe([(POD_GLASS_R, POD_Y0), (POD_GLASS_R, POD_Y1)], segs=48)
+    P.node("Fluid", T(0, 0, 0))
+    fl = P.part(LAMP, node="Fluid", col=[0.16, 0.62, 0.58], sharp=60)
+    fl.lathe([(0.0, 0.645), (POD_FLUID_R, 0.645), (POD_FLUID_R, 1.94), (0.35, 1.955), (0.20, 1.962), (0.0, 1.964)], segs=44)
+    P.opts["fluid_part"] = fl.index
+    P.opts["glass_part"] = gl.index
+    # --- four vertical support struts, clamped to the mid gauge collar by radial tie bars
+    sp = P.part(PAINT, col=TEAL, wear=1.5, rust=1.4, gloss=0.36, sharp=40)
+    for k in range(4):
+        a = PI / 4 + k * PI / 2
+        cx, cz = 0.48 * math.cos(a), 0.48 * math.sin(a)
+        sp.lathe([(0.0, 0.50), (0.028, 0.50), (0.028, 2.26), (0.0, 2.26)], segs=14, m=T(cx, 0, cz))
+        st.ring((cx, 1.38, cz), (0, 1, 0), 0.034, 0.008, segs=14, tsegs=5)
+        st.box(0.026, 0.030, 0.050, m=T(0.437 * math.cos(a), 1.38, 0.437 * math.sin(a)) @ R('Y', 90 - math.degrees(a)),
+               bevel=0.004)
+        for yb in (0.62, 2.16):
+            st.ring((cx, yb, cz), (0, 1, 0), 0.033, 0.007, segs=14, tsegs=5)
+    # --- pressure gauge on the front of the mid collar
+    st.box(0.040, 0.040, 0.050, m=T(0, 1.38, 0.437), bevel=0.004)
+    st.lathe([(0.0, -0.035), (0.072, -0.035), (0.075, -0.030), (0.075, 0.012), (0.070, 0.018), (0.062, 0.020),
+              (0.060, 0.012), (0.0, 0.012)], segs=28, m=orient((0, 1.38, 0.490), (0, 0, 1)))
+    dial = P.part(DECAL, img="dial_cryo", kind="dial", w=0.124, h=0.124, uvscale=2.2, sharp=60)
+    dial.lathe([(0.062, 0.0), (0.062, 0.0015), (0.0, 0.0015)], segs=28, m=R('X', 90))
+    dial.xf(T(0, 1.38, 0.502))
+    # --- ribbed domed top cap, hub, vent stack with its shut-off cock
+    cp = P.part(PAINT, col=TEAL, wear=1.6, rust=1.4, gloss=0.38, sharp=38)
+    cp.lathe([(0.0, 2.20), (0.50, 2.20), (0.51, 2.21), (0.51, 2.265), (0.49, 2.29), (0.42, 2.35), (0.32, 2.405),
+              (0.20, 2.44), (0.11, 2.455), (0.0, 2.46)], segs=44)
+    for k in range(12):
+        a = 2 * PI * k / 12 + PI / 12
+        pts = [V(r * math.cos(a), y + 0.006, r * math.sin(a)) for r, y in
+               ((0.506, 2.268), (0.49, 2.295), (0.42, 2.355), (0.32, 2.41), (0.20, 2.445), (0.13, 2.458))]
+        cp.strap(pts, 0.022, 0.020)
+    st.lathe([(0.125, 2.445), (0.125, 2.50), (0.105, 2.52), (0.0, 2.52)], segs=24)
+    for k in range(6):
+        a = 2 * PI * k / 6
+        st.hexbolt((0.09 * math.cos(a), 2.52, 0.09 * math.sin(a)), (0, 1, 0), r=0.009, h=0.007, washer=False)
+    gv = P.part(GALV, rust=1.1, sharp=40)
+    gv.lathe([(0.045, 2.515), (0.045, 2.70), (0.056, 2.705), (0.056, 2.745), (0.0, 2.75)], segs=16)
+    vv = P.part(BRASS, col=[0.95, 0.80, 0.62], sharp=40)
+    valve(vv, (0.044, 2.62, 0.0), (1, 0, 0), r=0.016, L=0.08, wheel=0.045, wheel_axis=(0, 0, 1))
+    # --- coolant hoses from the housing back up into the cap, with crimped fittings
+    for sx in (-1, 1):
+        x = sx * 0.20
+        st.lathe([(0.034, 0.0), (0.034, 0.04), (0.027, 0.05), (0.027, 0.10), (0.0, 0.10)], segs=12,
+                 m=orient((x, 0.42, -0.47), (0, 0, -1)))
+        rb.tube(round_path([V(x, 0.42, -0.555), V(x, 0.42, -0.64), V(x, 0.70, -0.68), V(x, 1.90, -0.66),
+                            V(x, 2.25, -0.60), V(x * 0.95, 2.302, -0.445)], 0.10, n=5), 0.022, segs=10)
+        st.ring((x, 0.42, -0.565), (0, 0, 1), 0.024, 0.005, segs=12, tsegs=5)
+
+    def post(tx, a, alb, rough, metal, hgt):
+        """Fluid: cyan cryo medium, darker sediment low down, a curled specimen silhouette and rising bubble trails
+        (the game drives emission from this albedo). Glass: clean, faintly teal, grime settling near the base."""
+        Pp = tx.P
+        fm = tx.part == P.opts["fluid_part"]
+        if fm.any():
+            Q = Pp[fm]
+            dmin = np.full(len(Q), 9.0)
+            for c, r in POD_SPECIMEN:
+                # slimmed to read as a curled figure (not a band) inside the 0.73 m column
+                cs = (c[0] * 0.8, c[1], c[2] * 0.8)
+                rs = (r[0] * 0.68, r[1] * 0.86, r[2] * 0.68)
+                dmin = np.minimum(dmin, _ray_ellipsoid_dist(Q, cs, rs))
+            body = ss(1.08, 0.72, dmin)
+            n1 = K.fbm(Q * 9.0, 3, 3101)
+            nb = K.fbm(np.stack([Q[:, 0] * 60.0, Q[:, 1] * 6.0, Q[:, 2] * 60.0], 1), 2, 3102)
+            base = np.array([0.20, 0.78, 0.72], np.float32)
+            grad = (0.55 + 0.45 * ss(0.70, 1.75, Q[:, 1]))[:, None]
+            c = base[None, :] * grad * (0.86 + 0.28 * n1[:, None])
+            c = K.mix(c, np.array([0.012, 0.035, 0.03], np.float32), body[:, None] * 0.95)
+            # faint backlit halo hugging the silhouette
+            halo = ss(1.6, 1.1, dmin) * (1.0 - body)
+            c = c * (1.0 + 0.25 * halo[:, None])
+            bub = ss(0.80, 0.88, nb) * ss(0.7, 1.9, Q[:, 1]) * (1.0 - body)
+            c = K.mix(c, np.array([0.75, 1.0, 0.95], np.float32), bub[:, None] * 0.7)
+            alb[fm] = np.clip(c, 0, 1)
+            rough[fm] = 0.08
+            metal[fm] = 0.0
+            hgt[fm] = 0.0
+        gm = tx.part == P.opts["glass_part"]
+        if gm.any():
+            Q = Pp[gm]
+            n2 = K.fbm(Q * 7.0, 3, 3103)
+            grime = np.clip(ss(1.0, 0.64, Q[:, 1]) * 0.8 + ss(0.62, 0.85, n2) * 0.35, 0, 1)
+            c = K.mix(np.array([0.62, 0.74, 0.72], np.float32)[None, :] * (0.9 + 0.2 * n2[:, None]),
+                      np.array([0.33, 0.30, 0.24], np.float32), grime[:, None] * 0.65)
+            alb[gm] = np.clip(c, 0, 1)
+            rough[gm] = np.clip(0.05 + grime * 0.55, 0.04, 0.8)
+            metal[gm] = 0.0
+            hgt[gm] = grime * 0.0002
+        return alb, rough, metal, hgt
+    P.opts["post"] = post
+
+    def hook(tx, a):
+        Pp = tx.P
+        n1 = tx.fbm(2.0, 3, 3111)
+        tx.F["rust"] = (ss(0.30, 0.0, Pp[:, 1]) * 0.45 + (n1 - 0.5) * 0.3).astype(np.float32)
+        tx.F["dirt"] = (ss(0.40, 0.05, Pp[:, 1]) * 0.55 + ss(0.5, 0.85, n1) * 0.2).astype(np.float32)
+    P.hook = hook
+    return P
+
+
+def build_decon_arch():
+    """Industrial decontamination airlock gantry: chamfered steel columns and header, hazard-striped fascias, a
+    U-shaped galvanised mist manifold with brass nozzle heads, supply riser with hand-wheel valve and gauge, push-button
+    station, floor drain grate and a caged amber status beacon (node Beacon). Passage runs along Z; clear width 2.93 m."""
+    P = K.Prop("prop_decon_arch", ["arch"], edge_r=0.008, ao_dist=0.6, cav_dist=0.03, voxel=0.015, streak_len=0.35,
+               dust=0.3, seed=32, max_mb=1.4, min_q=50, uv_margin=0.003)
+    CX, CW, CD, CH = 1.68, 0.36, 0.46, 2.86
+    HB0, HB1 = 2.80, 3.20
+    D2 = CD / 2 + 0.02
+    rng = random.Random(32)
+    fr = P.part(PAINT, col=[0.50, 0.53, 0.50], wear=1.5, rust=1.5, gloss=0.36, sharp=40, uvscale=0.9)
+    c = 0.05
+    poly = [(-CW / 2 + c, -CD / 2), (CW / 2 - c, -CD / 2), (CW / 2, -CD / 2 + c), (CW / 2, CD / 2 - c), (CW / 2 - c, CD / 2),
+            (-CW / 2 + c, CD / 2), (-CW / 2, CD / 2 - c), (-CW / 2, -CD / 2 + c)]
+    for sx in (-1, 1):
+        fr.extrude(poly, CH - 0.025, m=T(sx * CX, 0.025 + (CH - 0.025) / 2, 0) @ R('X', -90), bevel=0.004)
+    hc = 0.06
+    sec = [(-D2 + hc, HB0), (D2 - hc, HB0), (D2, HB0 + hc), (D2, HB1 - 0.03), (D2 - 0.03, HB1), (-D2 + 0.03, HB1),
+           (-D2, HB1 - 0.03), (-D2, HB0 + hc)]
+    fr.extrude(sec, 2 * CX + CW + 0.04, m=R('Y', 90), bevel=0.004)
+    # knee plates in the column / header corners and foot gussets
+    for sx in (-1, 1):
+        xi = sx * (CX - CW / 2)
+        for ez in (-1, 1):
+            fr.extrude([(xi, HB0 + 0.01), (xi, HB0 - 0.36), (xi - sx * 0.36, HB0 + 0.01)], 0.016, m=T(0, 0, ez * 0.15),
+                       bevel=0.002)
+    ir = P.part(IRON, col=[0.80, 0.80, 0.80], rust=1.3, sharp=45)
+    bolts = P.part(STEEL, rust=1.5, sharp=50)
+    for sx in (-1, 1):
+        ir.box(0.62, 0.025, 0.70, m=T(sx * CX, 0.0125, 0), bevel=0.004)
+        for ex in (-1, 1):
+            for ez in (-1, 1):
+                bolts.hexbolt((sx * CX + ex * 0.245, 0.025, ez * 0.285), (0, 1, 0), r=0.016, h=0.013, spin=rng.uniform(0, 1))
+        for ez in (-1, 1):
+            fr.extrude([(0.0, 0.0), (0.16, 0.0), (0.0, 0.22)], 0.012,
+                       m=T(sx * (CX + CW / 2), 0.025, ez * 0.12) @ R('Y', 0 if sx > 0 else 180), bevel=0.001)
+            fr.extrude([(0.0, 0.0), (0.10, 0.0), (0.0, 0.18)], 0.012,
+                       m=T(sx * CX + 0.10, 0.025, ez * CD / 2) @ R('Y', -90 * ez), bevel=0.001)
+            fr.extrude([(0.0, 0.0), (0.10, 0.0), (0.0, 0.18)], 0.012,
+                       m=T(sx * CX - 0.10, 0.025, ez * CD / 2) @ R('Y', -90 * ez), bevel=0.001)
+    # hazard banding: header fascia (both faces) and full-height column fronts / backs
+    for face in (1, -1):
+        rot = R('Y', 0 if face > 0 else 180)
+        for sx in (-1, 1):
+            plate_decal(P, "hazard_stripes", 1.70, 0.11, T(sx * 0.93, 2.925, face * D2) @ rot, rivets=None)
+        plate_decal(P, "plate_decon", 0.60, 0.17, T(0.0, 3.075, face * D2) @ rot)
+        for sx in (-1, 1):
+            plate_decal(P, "hazard_stripes", 1.60, 0.13, T(sx * CX, 1.10, face * CD / 2) @ rot @ R('Z', 90), rivets=None)
+    # push-button station on the left column
+    bx = P.part(PAINT, col=[0.62, 0.50, 0.10], wear=1.6, rust=1.3, gloss=0.4, sharp=40)
+    bx.box(0.18, 0.26, 0.09, m=T(-CX, 2.20, CD / 2 + 0.045), bevel=0.008, segs=2)
+    for by, colr in ((2.26, [0.10, 0.45, 0.14]), (2.14, [0.60, 0.07, 0.05])):
+        bt = P.part(RUBBER, col=colr, sharp=50)
+        bt.lathe([(0.026, 0.0), (0.026, 0.010), (0.022, 0.020), (0.012, 0.026), (0.0, 0.027)], segs=14,
+                 m=orient((-CX, by, CD / 2 + 0.09), (0, 0, 1)))
+        bolts.ring((-CX, by, CD / 2 + 0.092), (0, 0, 1), 0.030, 0.004, segs=14, tsegs=5)
+    # U-shaped galvanised mist manifold up both column faces and under the header, with nozzle heads
+    gv = P.part(GALV, rust=1.2, sharp=40)
+    xi = CX - CW / 2 - 0.035
+    gv.tube(round_path([V(-xi, 0.27, 0.0), V(-xi, 2.765, 0.0), V(xi, 2.765, 0.0), V(xi, 0.27, 0.0)], 0.09, n=6), 0.022,
+            segs=12)
+    for sx in (-1, 1):
+        gv.lathe([(0.0, 0.24), (0.027, 0.24), (0.027, 0.275), (0.022, 0.285)], segs=12, m=T(sx * xi, 0, 0))
+    hx = P.part(STEEL, rust=1.0, sharp=50)
+    nz = P.part(BRASS, col=[0.95, 0.82, 0.62], sharp=40)
+
+    def nozzle(p, d):
+        hx.lathe([(0.018, 0.0), (0.018, 0.034), (0.0155, 0.040), (0.0155, 0.054), (0.0, 0.054)], segs=6, m=orient(p, d))
+        tip = Vector(p) + Vector(d) * 0.054
+        nz.lathe([(0.0145, 0.0), (0.012, 0.012), (0.016, 0.022), (0.019, 0.030), (0.016, 0.034), (0.010, 0.034),
+                  (0.0, 0.030)], segs=12, m=orient(tuple(tip), d))
+    for sx in (-1, 1):
+        for y in (0.55, 1.05, 1.55, 2.05, 2.48):
+            nozzle((sx * xi, y, 0.0), (-sx, 0, 0))
+        for y in (0.62, 1.50, 2.36):
+            hx.ring((sx * xi, y, 0.0), (0, 1, 0), 0.027, 0.005, segs=12, tsegs=5)
+            hx.box(0.040, 0.030, 0.026, m=T(sx * (xi + 0.035), y, 0.0), bevel=0.004)
+    for x in (-1.0, -0.5, 0.0, 0.5, 1.0):
+        nozzle((x, 2.765, 0.0), (0, -1, 0))
+    for x in (-0.75, 0.75):
+        hx.ring((x, 2.765, 0.0), (1, 0, 0), 0.027, 0.005, segs=12, tsegs=5)
+        hx.lathe([(0.006, 2.79), (0.006, 2.805), (0.0, 2.805)], segs=6, m=T(x, 0, 0))
+    # supply riser up the back of the right column, valve, gauge and clamps
+    gv.tube(round_path([V(CX, -0.02, -0.29), V(CX, 2.95, -0.29), V(CX, 2.95, -0.235)], 0.06, n=5), 0.026, segs=12)
+    gv.lathe([(0.0, 0.0), (0.06, 0.0), (0.06, 0.012), (0.034, 0.02), (0.034, 0.05), (0.0, 0.05)], segs=14, m=T(CX, 0, -0.29))
+    br = P.part(BRASS, col=[0.62, 0.55, 0.45], sharp=40)
+    valve(br, (CX, 1.15, -0.29), (0, 1, 0), r=0.030, L=0.12, wheel=0.075, wheel_axis=(0, 0, -1))
+    hx.lathe([(0.012, 0.0), (0.012, 0.05), (0.0, 0.05)], segs=8, m=orient((CX, 1.75, -0.29), (0, 0, -1)))
+    hx.lathe([(0.0, -0.025), (0.055, -0.025), (0.058, -0.02), (0.058, 0.010), (0.053, 0.015), (0.046, 0.016),
+              (0.045, 0.009), (0.0, 0.009)], segs=24, m=orient((CX, 1.75, -0.365), (0, 0, -1)))
+    dl = P.part(DECAL, img="dial_cryo", kind="dial", w=0.092, h=0.092, uvscale=2.2, sharp=60)
+    dl.lathe([(0.046, 0.0), (0.046, 0.0015), (0.0, 0.0015)], segs=24, m=R('X', 90))
+    dl.xf(T(CX, 1.75, -0.374) @ R('Y', 180))
+    for y in (0.50, 1.60, 2.40):
+        hx.ring((CX, y, -0.29), (0, 1, 0), 0.030, 0.005, segs=12, tsegs=5)
+        hx.box(0.030, 0.030, 0.040, m=T(CX, y, -0.25), bevel=0.004)
+    # floor drain grate between the columns
+    for z in (-0.215, 0.215):
+        hx.box(2.96, 0.016, 0.03, m=T(0, 0.008, z), bevel=0.002)
+    for sx in (-1, 1):
+        hx.box(0.03, 0.016, 0.46, m=T(sx * 1.465, 0.008, 0), bevel=0.002)
+    for i in range(29):
+        hx.box(0.012, 0.014, 0.40, m=T(-1.40 + i * 0.10, 0.007, 0), bevel=0.0015)
+    # caged amber status beacon on the header
+    caged_lamp(P, "Beacon", (0.0, HB1, 0.0), [0.66, 0.38, 0.05], 2.4)
+
+    def hook(tx, a):
+        Pp = tx.P
+        n1 = tx.fbm(1.6, 3, 3201)
+        tx.F["rust"] = (ss(0.35, 0.0, Pp[:, 1]) * 0.55 + (n1 - 0.5) * 0.3).astype(np.float32)
+        tx.F["dirt"] = (ss(0.45, 0.0, Pp[:, 1]) * 0.6 + ss(0.5, 0.85, n1) * 0.2).astype(np.float32)
+        # chemical bleaching streaks below the nozzles on the inner column faces
+        inner = ss(1.55, 1.48, np.abs(Pp[:, 0])) * ss(1.30, 1.40, np.abs(Pp[:, 0]))
+        tx.F["lime"] = (inner * ss(0.35, 0.65, tx.fbm(1.0, 3, 3202, stretch=(30.0, 1.5, 30.0))) * 0.55).astype(np.float32)
+    P.hook = hook
+    return P
+
+
+def build_control_console():
+    """Bio-lab monitoring console desk: steel leg frame, drawer pedestal, angled control bank (meters, toggle rows,
+    pilot lamps, e-stop) and two recessed CRT monitor housings on a raised rear shelf. Nodes: Screen, Lamps."""
+    P = K.Prop("prop_control_console", ["console"], edge_r=0.005, ao_dist=0.35, cav_dist=0.02, voxel=0.01,
+               streak_len=0.2, dust=0.45, seed=33, max_mb=1.4, min_q=50, uv_margin=0.003)
+    GREEN = [0.30, 0.37, 0.33]
+    BEIGE = [0.58, 0.55, 0.47]
+    W = 1.70
+    YT = 0.86
+    th = math.degrees(math.atan2(0.18, 0.45))
+    # --- steel leg frame with rubber feet and stretchers
+    lg = P.part(PAINT, col=[0.16, 0.17, 0.17], wear=1.2, rust=1.3, gloss=0.30, sharp=40)
+    ft = P.part(RUBBER, col=[0.25, 0.24, 0.23], sharp=40)
+    for x in (-0.80, 0.80):
+        for z in (-0.34, 0.34):
+            lg.rrloft(0.05, 0.05, 0.006, [(0.0, 0.018), (0.0, 0.745)], n=2, caps=(True, True), m=T(x, 0, z))
+            ft.lathe([(0.0, 0.0), (0.034, 0.0), (0.034, 0.014), (0.026, 0.020), (0.0, 0.020)], segs=12, m=T(x, 0, z))
+        lg.box(0.03, 0.03, 0.66, m=T(x, 0.14, 0.0), bevel=0.003)
+    lg.box(1.56, 0.03, 0.03, m=T(0.0, 0.14, -0.34), bevel=0.003)
+    # --- desk body: top slab, sloped control bank, raised rear monitor shelf, end caps
+    bd = P.part(PAINT, col=GREEN, wear=1.4, rust=1.2, gloss=0.42, sharp=38)
+    bd.box(W, 0.12, 0.80, m=T(0, 0.80, 0), bevel=0.006, segs=2)
+    bd.extrude([(-0.40, YT - 0.005), (-0.40, YT + 0.035), (0.05, YT + 0.215), (0.05, YT - 0.005)], W - 0.004, m=R('Y', 90),
+               bevel=0.003)
+    bd.box(W - 0.004, 0.245, 0.35, m=T(0, 0.98, -0.225), bevel=0.004)
+    for sx in (-1, 1):
+        bd.extrude([(-0.405, 0.735), (-0.405, 0.902), (0.05, 1.082), (0.05, 1.107), (0.405, 1.107), (0.405, 0.735)], 0.014,
+                   m=T(sx * (W / 2 + 0.007), 0, 0) @ R('Y', 90), bevel=0.003)
+    # drawer pedestal + modesty panel
+    bd.box(0.46, 0.70, 0.70, m=T(-0.56, 0.39, -0.02), bevel=0.005)
+    dr = P.part(PAINT, col=[0.33, 0.40, 0.36], wear=1.6, rust=1.2, gloss=0.42, sharp=36)
+    hdl = P.part(STEEL, col=[1.1, 1.1, 1.1], rust=0.8, sharp=45)
+    for y in (0.18, 0.40, 0.62):
+        dr.box(0.42, 0.20, 0.022, m=T(-0.56, y, 0.341), bevel=0.004, segs=2)
+        hdl.tube([V(-0.62, y + 0.05, 0.352), V(-0.62, y + 0.05, 0.372), V(-0.50, y + 0.05, 0.372), V(-0.50, y + 0.05, 0.352)],
+                 0.006, segs=6, caps=False)
+    bd.box(1.00, 0.50, 0.015, m=T(0.27, 0.48, -0.355), bevel=0.003)
+    # --- control bank frame: local Y = panel normal, local Z runs down-slope toward the operator
+    F = T(0, (YT + 0.035 + YT + 0.215) / 2, 0.175) @ R('X', th)
+    n = tuple((F.to_3x3() @ V(0, 1, 0)).normalized())
+
+    def at(u, h, v):
+        return tuple(F @ V(u, h, v))
+    al = P.part(STEEL, col=[1.15, 1.15, 1.15], rust=0.5, sharp=50)
+    for (u0, v0, w0, d0) in ((-0.55, -0.075, 0.48, 0.24), (0.175, 0.09, 0.72, 0.20), (0.175, -0.13, 0.72, 0.12),
+                             (0.72, 0.0, 0.18, 0.34)):
+        al.box(w0, 0.008, d0, m=F @ T(u0, 0.004, v0), bevel=0.0025)
+    # meters
+    for u, img in ((-0.68, "dial_amps"), (-0.42, "dial_cryo")):
+        hx = P.part(STEEL, rust=0.8, sharp=50)
+        hx.lathe([(0.062, 0.0), (0.062, 0.010), (0.056, 0.016), (0.050, 0.017), (0.049, 0.010), (0.0, 0.010)], segs=28,
+                 m=orient(at(u, 0.008, -0.07), n))
+        dd = P.part(DECAL, img=img, kind="dial", w=0.098, h=0.098, uvscale=2.2, sharp=60)
+        dd.lathe([(0.049, 0.0), (0.049, 0.0015), (0.0, 0.0015)], segs=28, m=R('X', 90))
+        dd.xf(T(*at(u, 0.018, -0.07)) @ R('X', th - 90))
+    # rotary selector knobs
+    kn = P.part(RUBBER, col=[0.18, 0.17, 0.16], sharp=50)
+    for u in (-0.75, -0.55, -0.35):
+        kn.lathe([(0.024, 0.0), (0.024, 0.020), (0.019, 0.030), (0.0, 0.031)], segs=14, m=orient(at(u, 0.0, 0.12), n))
+        hdl.box(0.004, 0.010, 0.022, m=F @ T(u, 0.034, 0.12 - 0.008), bevel=0.001)
+    # two rows of bat-handle toggle switches
+    for row, v in enumerate((0.04, 0.14)):
+        for i in range(9):
+            u = -0.14 + i * 0.075
+            hdl.lathe([(0.011, 0.0), (0.011, 0.006), (0.008, 0.008), (0.008, 0.016), (0.0, 0.016)], segs=8,
+                      m=orient(at(u, 0.008, v), n))
+            tilt = 0.014 if (i + row) % 3 else -0.014
+            hdl.tube([V(*at(u, 0.020, v)), V(*at(u, 0.052, v + tilt))], 0.0035, segs=6)
+            hdl.lathe([(0.0, -0.005), (0.0055, -0.003), (0.0055, 0.003), (0.0, 0.005)], segs=8, m=orient(at(u, 0.053, v + tilt), n))
+    # pilot lamps (node Lamps) in chrome bezels
+    P.node("Lamps", F @ T(0.175, 0.0, -0.13))
+    lamp_cols = ([0.62, 0.06, 0.04], [0.70, 0.42, 0.05], [0.10, 0.55, 0.14])
+    for i in range(7):
+        u = -0.12 + i * 0.10
+        lp = P.part(LAMP, node="Lamps", col=lamp_cols[i % 3], sharp=60)
+        lp.lathe([(0.016, 0.0), (0.016, 0.006), (0.014, 0.014), (0.008, 0.020), (0.0, 0.022)], segs=12,
+                 m=orient(at(u, 0.008, -0.13), n))
+        hdl.ring(at(u, 0.010, -0.13), n, 0.018, 0.003, segs=12, tsegs=5)
+    # emergency stop with a yellow collar and a key switch
+    yc = P.part(PAINT, col=[0.70, 0.55, 0.06], wear=1.3, rust=0.8, gloss=0.45, sharp=40)
+    yc.lathe([(0.050, 0.0), (0.050, 0.012), (0.042, 0.016), (0.0, 0.016)], segs=20, m=orient(at(0.72, 0.008, -0.02), n))
+    es = P.part(RUBBER, col=[0.62, 0.07, 0.05], sharp=50)
+    es.lathe([(0.016, 0.016), (0.016, 0.030), (0.035, 0.034), (0.038, 0.045), (0.030, 0.055), (0.0, 0.058)], segs=18,
+             m=orient(at(0.72, 0.008, -0.02), n))
+    hdl.lathe([(0.013, 0.0), (0.013, 0.010), (0.010, 0.014), (0.0, 0.014)], segs=12, m=orient(at(0.72, 0.008, 0.12), n))
+    hdl.box(0.006, 0.010, 0.018, m=F @ T(0.72, 0.024, 0.12), bevel=0.001)
+    # --- two recessed CRT monitors on the rear shelf (node Screen holds both phosphor faces)
+    P.node("Screen", T(0, 1.335, -0.07))
+    hs = P.part(PAINT, col=BEIGE, wear=1.1, rust=0.6, gloss=0.40, sharp=38)
+    bz = P.part(PAINT, col=[0.46, 0.44, 0.38], wear=1.2, rust=0.6, gloss=0.40, sharp=38)
+    for mx, img in ((-0.42, "crt_vitals"), (0.42, "crt_decon")):
+        yc_ = 1.325
+        hs.rrloft(0.50, 0.42, 0.03, [(0.0, 0.0), (0.0, 0.10), (0.06, 0.20), (0.10, 0.33), (0.11, 0.34)], n=3,
+                  caps=(True, True), m=T(mx, yc_, -0.07) @ R('X', -90))
+        bz.box(0.50, 0.055, 0.05, m=T(mx, yc_ + 0.1875, -0.06), bevel=0.006)
+        bz.box(0.50, 0.060, 0.05, m=T(mx, yc_ - 0.170, -0.06), bevel=0.006)
+        for sx in (-1, 1):
+            bz.box(0.05, 0.30, 0.05, m=T(mx + sx * 0.225, yc_ + 0.01, -0.06), bevel=0.006)
+        sc = P.part(DECAL, node="Screen", img=img, kind="dial", w=0.40, h=0.30, uvscale=2.0, sharp=60)
+        sc.rrloft(0.40, 0.30, 0.012, [(0.0, 0.0), (0.0, 0.002), (0.0015, 0.003)], n=2, caps=(False, True), m=R('X', 90))
+        sc.xf(T(mx, yc_ + 0.01, -0.069))
+        for kx in (0.10, 0.17):
+            kn.lathe([(0.012, 0.0), (0.012, 0.012), (0.009, 0.016), (0.0, 0.017)], segs=10,
+                     m=orient((mx + kx, yc_ - 0.17, -0.035), (0, 0, 1)))
+        pl = P.part(LAMP, node="Lamps", col=[0.10, 0.55, 0.14], sharp=60)
+        pl.lathe([(0.008, 0.0), (0.008, 0.004), (0.005, 0.009), (0.0, 0.010)], segs=10,
+                 m=orient((mx - 0.17, yc_ - 0.17, -0.035), (0, 0, 1)))
+        for i in range(4):
+            lg.box(0.30, 0.004, 0.012, m=T(mx, yc_ + 0.2115, -0.095 - i * 0.02), bevel=0.001)
+        for sx in (-1, 1):
+            lg.box(0.06, 0.016, 0.20, m=T(mx + sx * 0.17, 1.108, -0.22), bevel=0.003)
+        # video / mains leads down behind the desk
+        ft.tube(round_path([V(mx, 1.26, -0.38), V(mx, 1.24, -0.455), V(mx + 0.05, 0.90, -0.46), V(mx + 0.08, 0.06, -0.44),
+                            V(mx + 0.20, 0.010, -0.30)], 0.06, n=4), 0.009, segs=8)
+
+    def hook(tx, a):
+        Pp = tx.P
+        n1 = tx.fbm(2.4, 3, 3301)
+        tx.F["rust"] = (ss(0.25, 0.0, Pp[:, 1]) * 0.45 + (n1 - 0.5) * 0.25).astype(np.float32)
+        tx.F["dirt"] = (ss(0.30, 0.0, Pp[:, 1]) * 0.5 + ss(0.5, 0.85, n1) * 0.2).astype(np.float32)
+        # hand wear along the operator lip of the bank
+        lip = ss(0.30, 0.40, Pp[:, 2]) * ss(0.84, 0.88, Pp[:, 1]) * ss(0.95, 0.90, Pp[:, 1])
+        tx.F["chip"] = (lip * 0.35).astype(np.float32)
+    P.hook = hook
+    return P
+
+
 BUILDERS = {
+    "bio_pod": build_bio_pod,
+    "decon_arch": build_decon_arch,
+    "control_console": build_control_console,
     "boiler": build_boiler,
     "morgue_drawers": build_morgue_drawers,
     "breach_gate": build_breach_gate,

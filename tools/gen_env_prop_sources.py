@@ -243,8 +243,107 @@ def decal_hazard(name, head, lines, size=(768, 512), head_bg=(176, 22, 18), bolt
     im.filter(ImageFilter.GaussianBlur(1.0)).resize((W // 2, H // 2), Image.LANCZOS).save(os.path.join(DECAL, name + ".png"))
 
 
+def _biohazard(d, cx, cy, r, col, bg):
+    """International biohazard trefoil: three interlocking rings around a hub ring, with the inner gaps cut."""
+    for k in range(3):
+        a = np.radians(90 + 120 * k)
+        ox, oy = cx + np.cos(a) * r * 0.50, cy - np.sin(a) * r * 0.50
+        d.ellipse([ox - r * 0.58, oy - r * 0.58, ox + r * 0.58, oy + r * 0.58], fill=col)
+    for k in range(3):
+        a = np.radians(90 + 120 * k)
+        ox, oy = cx + np.cos(a) * r * 0.66, cy - np.sin(a) * r * 0.66
+        d.ellipse([ox - r * 0.40, oy - r * 0.40, ox + r * 0.40, oy + r * 0.40], fill=bg)
+    d.ellipse([cx - r * 0.40, cy - r * 0.40, cx + r * 0.40, cy + r * 0.40], outline=col, width=max(2, int(r * 0.12)))
+    d.ellipse([cx - r * 0.16, cy - r * 0.16, cx + r * 0.16, cy + r * 0.16], fill=bg)
+    for k in range(3):
+        a = np.radians(90 + 120 * k)
+        x0, y0 = cx + np.cos(a) * r * 0.10, cy - np.sin(a) * r * 0.10
+        x1, y1 = cx + np.cos(a) * r * 0.30, cy - np.sin(a) * r * 0.30
+        d.line([x0, y0, x1, y1], fill=bg, width=max(2, int(r * 0.07)))
+
+
+def decal_biohazard(name, head, lines, size=(768, 512)):
+    """Orange BIOHAZARD placard: trefoil on the left, stencil lettering on a cream field."""
+    W, H = size
+    bg = (226, 220, 200)
+    im = Image.new("RGB", (W, H), bg)
+    d = ImageDraw.Draw(im)
+    d.rectangle([10, 10, W - 10, H - 10], outline=(22, 20, 18), width=10)
+    band = int(H * 0.30)
+    d.rectangle([24, 24, W - 24, band], fill=(214, 104, 14))
+    _ctext(d, (W / 2, (24 + band) / 2 + 4), head, _font(int(band * 0.62), True, serif=False), (20, 18, 16))
+    _biohazard(d, int(W * 0.19), int((band + H) / 2) - 4, int(H * 0.17), (20, 18, 16), bg)
+    n = len(lines)
+    top = band + 16
+    for i, (s_, px) in enumerate(lines):
+        y = top + (H - 30 - top) * (i + 0.5) / n
+        _ctext(d, (W * 0.63, y), s_, _font(px, True, serif=False), (20, 18, 16))
+    im.filter(ImageFilter.GaussianBlur(1.0)).resize((W // 2, H // 2), Image.LANCZOS).save(os.path.join(DECAL, name + ".png"))
+
+
+def decal_stripes(name, size=(1536, 128)):
+    """Black / safety-yellow 45 degree hazard banding for gantry fascias (12:1 strip)."""
+    W, H = size
+    im = Image.new("RGB", (W, H), (20, 18, 16))
+    d = ImageDraw.Draw(im)
+    pitch = H
+    k = 0
+    for x in range(-H, W + H, pitch):
+        d.polygon([(x, H), (x + pitch // 2, H), (x + pitch // 2 + H, 0), (x + H, 0)], fill=(226, 172, 28))
+        k += 1
+    d.rectangle([0, 0, W - 1, H - 1], outline=(20, 18, 16), width=6)
+    im.filter(ImageFilter.GaussianBlur(0.8)).save(os.path.join(DECAL, name + ".png"))
+
+
+def decal_crt(name, title, rows, size=(800, 600)):
+    """Green-phosphor CRT status screen: scanlines, ruled table, a vital-sign trace and a vignette."""
+    W, H = size
+    im = Image.new("RGB", (W, H), (6, 14, 9))
+    d = ImageDraw.Draw(im)
+    g, dim = (120, 255, 150), (44, 120, 64)
+    _ctext(d, (W / 2, 46), title, _font(40, True, serif=False), g)
+    d.line([30, 78, W - 30, 78], fill=dim, width=3)
+    for i, (lab, val) in enumerate(rows):
+        y = 112 + i * 44
+        d.text((44, y), lab, font=_font(28, False, serif=False), fill=g, anchor="lm")
+        d.text((W - 44, y), val, font=_font(28, True, serif=False), fill=(255, 196, 90) if "BREACH" in val else g, anchor="rm")
+    yb = 112 + len(rows) * 44 + 24
+    d.rectangle([40, yb, W - 40, H - 40], outline=dim, width=2)
+    pts = []
+    mid = (yb + H - 40) / 2
+    for x in range(44, W - 44, 4):
+        t = (x - 44) / 90.0
+        ph = t - np.floor(t)
+        y = mid - (np.exp(-((ph - 0.32) / 0.025) ** 2) * 70 - np.exp(-((ph - 0.40) / 0.03) ** 2) * 22 +
+                   np.sin(t * 6.0) * 4)
+        pts.append((x, y))
+    d.line(pts, fill=g, width=4)
+    a = np.asarray(im).astype(np.float32)
+    a[1::3] *= 0.55                                            # scanlines
+    yy, xx = np.mgrid[0:H, 0:W]
+    vig = 1.0 - 0.55 * (((xx - W / 2) / (W / 2)) ** 2 + ((yy - H / 2) / (H / 2)) ** 2) ** 1.4
+    a *= np.clip(vig, 0.25, 1.0)[..., None]
+    out = Image.fromarray(np.clip(a, 0, 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(1.3))
+    out.resize((W // 2, H // 2), Image.LANCZOS).save(os.path.join(DECAL, name + ".png"))
+
+
+def decals_biolab():
+    """West Bio-Containment wing props: prop_bio_pod, prop_decon_arch, prop_control_console."""
+    os.makedirs(DECAL, exist_ok=True)
+    decal_biohazard("placard_bio", "BIOHAZARD", [("SPECIMEN", 62), ("CONTAINMENT", 50), ("DO NOT BREACH", 36)])
+    decal_dial("dial_cryo", "PRESSURE", "CRYO-VESSEL  SERIES 4", 0, 300, 50, 10, 240, 205, "K PA")
+    decal_stripes("hazard_stripes")
+    decal_plate("plate_decon", [("DECONTAMINATION", 60, True), ("AIRLOCK  B-2", 46, True)], size=(896, 256),
+                fg=(232, 228, 212), bg=(30, 62, 58), oval=False)
+    decal_crt("crt_vitals", "CONTAINMENT STATUS", [("VESSEL 1   TEMP", "-41 C"), ("VESSEL 2   TEMP", "-39 C"),
+                                                   ("VESSEL 3   SEAL", "BREACH"), ("VESSEL 4   O2", "0.0 %")])
+    decal_crt("crt_decon", "DECON CYCLE  B-2", [("MIST PRESSURE", "180 KPA"), ("CYCLE", "ABORTED"),
+                                                ("SEAL  WEST", "BREACH"), ("CHEMICAL", "PERACETIC")])
+
+
 def decals():
     os.makedirs(DECAL, exist_ok=True)
+    decals_biolab()
     decal_dial("dial_steam", "STEAM", "HARTWELL & SONS  ENGINEERS", 0, 200, 40, 10, 160, 6, "LBS PER SQ. INCH")
     decal_dial("dial_thermo", "COLD ROOM", "THERMOMETER", -10, 70, 10, 5, 50, 46, "DEG. FAHR.")
     for n in range(1, 7):
@@ -278,6 +377,10 @@ def decals():
 
 
 def main():
+    if "--biolab-decals" in sys.argv:      # only the Bio-Containment wing decals; leaves every tile untouched
+        decals_biolab()
+        print("biolab decals ready in", DECAL)
+        return
     if "--no-generate" not in sys.argv:
         generate()
     for name in PROMPTS:

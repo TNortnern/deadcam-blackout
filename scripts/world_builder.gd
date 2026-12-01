@@ -138,6 +138,7 @@ func build_world() -> void:
 	_build_catacomb_tunnel()
 	_build_snow_courtyard()
 	_build_quarantine_morgue()
+	_build_biolab_wing()
 	_build_cabin()
 	_build_sawmill_perimeter()
 	_build_extended_logging_yard()
@@ -146,10 +147,12 @@ func build_world() -> void:
 	_web_cull_forest_clutter()
 	_build_occluders()
 	_build_interactables()
+	_build_biolab_interactables()
 	_build_polish_dressing()
 	_build_world_life()
 	_build_deadline_mall()
 	_batch_static_world()
+	_build_intel_dossiers()
 	_build_snow_particles()
 	_build_voxel_gi()
 	_optimize_lights_recursive(self)
@@ -181,6 +184,9 @@ func build_world_web_async(hud: BodycamHUD = null) -> void:
 	_build_snow_courtyard()
 	_build_quarantine_morgue()
 	await tree.process_frame
+	if hud: hud.set_loading_status("BUILDING BIO-CONTAINMENT WING...", 0.335, 1, "SECTOR 4/7  ·  DECON AIRLOCK, SPECIMEN VAULT & TRANSFER CORRIDOR")
+	_build_biolab_wing()
+	await tree.process_frame
 	if hud: hud.set_loading_status("BUILDING CABIN, SAWMILL & LOGGING YARD...", 0.35, 1, "SECTOR 5/7  ·  FROZEN SAWMILL")
 	_build_cabin()
 	_build_sawmill_perimeter()
@@ -195,12 +201,14 @@ func build_world_web_async(hud: BodycamHUD = null) -> void:
 	if hud: hud.set_loading_status("BUILDING DEADLINE MALL & STOREFRONTS...", 0.41, 1, "SECTOR 7/7  ·  ATRIUM, ARMORY & SAW TRAP")
 	_build_occluders()
 	_build_interactables()
+	_build_biolab_interactables()
 	_build_polish_dressing()
 	_build_world_life()
 	await tree.process_frame
 	_build_deadline_mall()
 	await tree.process_frame
 	await _batch_static_world_web_async(hud)
+	_build_intel_dossiers()
 	_build_snow_particles()
 	_build_voxel_gi()
 	_optimize_lights_recursive(self)
@@ -233,9 +241,9 @@ func _optimize_lights_recursive(n: Node) -> void:
 		if l is OmniLight3D and l.shadow_enabled:
 			# Animated zombies in omni range invalidate dual-paraboloid omni caches (+425 shadow draws/frame); keep SpotLights + flashlight shadowing!
 			l.shadow_enabled = false
-		if l is SpotLight3D and l.shadow_enabled and OS.has_feature("web") and not l.has_meta("hero_shadow"):
-			# WebGL2: each shadowed spot is one more full depth pass per frame. Only the bodycam flashlight (player
-			# scene, not built here) and one tagged hero spot per zone keep shadows; any other accent spot drops them.
+		if l is SpotLight3D and l.shadow_enabled and OS.has_feature("web"):
+			# WebGL2: keep ONLY the player's hero tactical flashlight shadow-casting (eliminates the 2nd 512x512
+			# shadow depth pass + 103k shadow tris/frame in Lobby & every zone while Desktop Forward+ keeps all 7!).
 			l.shadow_enabled = false
 		if l.shadow_enabled:
 			# Static hero SpotLights only shadow Layer 1 architecture
@@ -335,6 +343,8 @@ func set_quality_preset(p: int) -> void:
 	_last_forest = -1
 	_last_mall = -1
 	_last_side_trees = -1
+	_last_biolab = -1
+	_last_biolab_shell = -1
 	apply_graphics_toggles()
 
 
@@ -474,6 +484,20 @@ func update_zone_culling(cam_or_pos) -> void:
 	else:
 		show_outdoor = 0
 
+	# West Bio-Containment wing: whole-wing portal culling through the lobby doorway, the vault's corridor mouth and the
+	# morgue transfer door. Inside the wing the lobby, tunnel and outdoor zones only draw through those openings.
+	var bl_edge := -10.0 if _in_biolab_last else -10.45
+	var in_biolab := (cam_pos.x < bl_edge and cam_pos.x > -39.0 and z < 6.0 and z > -20.45) or (cam_pos.x > -32.95 and cam_pos.x < -27.05 and z <= -20.45 and z > -40.5)
+	_in_biolab_last = in_biolab
+	if in_biolab:
+		var in_corridor := z < -20.3
+		show_indoor = 0 if in_corridor else (1 if (cam == null or _is_portal_possibly_visible(cam, cam_pos, BIOLAB_DOOR)) else 0)
+		show_tunnel = 1 if (show_indoor == 1 and (cam == null or _is_portal_possibly_visible(cam, cam_pos, TUNNEL_DOOR))) else 0
+		if in_corridor:
+			show_outdoor = 1 if (cam == null or _is_portal_possibly_visible(cam, cam_pos, biolab_morgue_door)) else 0
+		else:
+			show_outdoor = 1 if (cam == null or _can_see_through_tunnel(cam, cam_pos, BIOLAB_VAULT_N, biolab_morgue_door)) else 0
+
 	var in_mall := z < -196.0 and absf(cam_pos.x) < 28.0
 	if not debug_lock_env and world_env and world_env.environment:
 		_update_plaza_ambient(cam_pos)
@@ -488,6 +512,17 @@ func update_zone_culling(cam_or_pos) -> void:
 	var show_cabin := 1 if (show_outdoor == 1 and z < (-15.0 if _last_cabin == 1 else -18.0) and z > (-151.0 if _last_cabin == 1 else -148.0)) else 0
 	var show_sawmill := 1 if (show_outdoor == 1 and z < (-23.0 if _last_sawmill == 1 else -26.0) and z > (-171.0 if _last_sawmill == 1 else -168.0)) else 0
 	var show_morgue := 1 if (show_outdoor == 1 and z < (-21.0 if _last_morgue == 1 else -24.0) and z > (-133.0 if _last_morgue == 1 else -130.0) and cam_pos.x < (27.0 if _last_morgue == 1 else 24.0)) else 0
+	if in_biolab and show_outdoor == 1:
+		show_morgue = 1
+	var show_biolab := 0
+	if in_biolab:
+		show_biolab = 1
+	elif show_indoor == 1 and z > -8.6 and cam_pos.x > -10.45 and cam_pos.x < 10.4:
+		show_biolab = 1 if (cam == null or _is_portal_possibly_visible(cam, cam_pos, BIOLAB_DOOR)) else 0
+	elif cam_pos.x < -18.2 and z < -40.2 and z > -56.8:
+		show_biolab = 1 if (cam == null or _is_portal_possibly_visible(cam, cam_pos, biolab_morgue_door)) else 0
+	# The wing's outer shell (walls / roofs) also stands in the courtyard skyline
+	var show_biolab_shell := 1 if (show_biolab == 1 or show_courtyard == 1) else 0
 	var show_forest := 1 if (show_outdoor == 1 and z < (-31.0 if _last_forest == 1 else -34.0)) else 0
 	var show_side_trees := 1 if (show_outdoor == 1 and z < (-19.0 if _last_side_trees == 1 else -22.0) and not (in_mall and z < -208.0)) else 0
 	if world_env and world_env.environment and not debug_lock_env and not is_compat:
@@ -547,6 +582,12 @@ func update_zone_culling(cam_or_pos) -> void:
 	if show_morgue != _last_morgue:
 		_last_morgue = show_morgue
 		if morgue_group: morgue_group.visible = (show_morgue == 1)
+	if show_biolab != _last_biolab:
+		_last_biolab = show_biolab
+		if biolab_group: biolab_group.visible = (show_biolab == 1)
+	if show_biolab_shell != _last_biolab_shell:
+		_last_biolab_shell = show_biolab_shell
+		if biolab_shell_group: biolab_shell_group.visible = (show_biolab_shell == 1)
 	if show_cabin != _last_cabin:
 		_last_cabin = show_cabin
 		if cabin_group: cabin_group.visible = (show_cabin == 1)
@@ -567,7 +608,7 @@ func update_zone_culling(cam_or_pos) -> void:
 		if snow_particles:
 			var in_morgue := cam_pos.x < -18.3 and cam_pos.x > -40.7 and z > -56.6 and z < -40.4
 			var in_shed := cam_pos.x > 11.9 and cam_pos.x < 23.1 and z > -88.1 and z < -75.9
-			snow_particles.visible = not in_morgue and not in_shed and not is_inside_building(cam_pos)
+			snow_particles.visible = not in_morgue and not in_shed and not in_biolab and not is_inside_building(cam_pos)
 			snow_particles.position.x = clampf(cam_pos.x, -70.0, 70.0)
 			snow_particles.position.z = clampf(cam_pos.z - 4.0, -186.0, -44.0)
 	if show_side_trees != _last_side_trees:
@@ -587,6 +628,8 @@ func set_all_zones_visible_for_bake(all_vis: bool) -> void:
 	if tunnel_group: tunnel_group.visible = all_vis
 	if courtyard_group: courtyard_group.visible = all_vis
 	if morgue_group: morgue_group.visible = all_vis
+	if biolab_group: biolab_group.visible = all_vis
+	if biolab_shell_group: biolab_shell_group.visible = all_vis
 	if cabin_group: cabin_group.visible = all_vis
 	if sawmill_group: sawmill_group.visible = all_vis
 	if bg_horde_group: bg_horde_group.visible = all_vis
@@ -611,6 +654,8 @@ func set_all_zones_visible_for_bake(all_vis: bool) -> void:
 		_last_forest = -1
 		_last_mall = -1
 		_last_side_trees = -1
+		_last_biolab = -1
+		_last_biolab_shell = -1
 
 
 func refresh_reflection_probes() -> void:
@@ -636,7 +681,8 @@ const WORLD_GLB_LIST := [
 	"watchtower_aaa", "sawmill_log_stack", "diesel_generator_aaa", "sawmill_shed_aaa",
 	"evidence_chest_aaa", "upgrade_bench_aaa", "modular_pipes",
 	"prop_boiler", "prop_morgue_table", "prop_morgue_drawers", "prop_breach_gate", "prop_perk_cabinet", "prop_stair_collapse", "prop_gurney",
-	"prop_trap_switch", "prop_trap_flame", "prop_trap_tesla", "prop_trap_ripsaw"
+	"prop_trap_switch", "prop_trap_flame", "prop_trap_tesla", "prop_trap_ripsaw",
+	"prop_bio_pod", "prop_decon_arch", "prop_control_console"
 ]
 
 
@@ -1400,7 +1446,10 @@ func _build_asylum_lobby() -> void:
 
 	_add_box(g, Vector3(0, 3.5, 8.15), Vector3(20.4, 7.2, 0.35), mats["plaster"])
 	# West stairwell wall uses PALE peeling plaster so bold layered graffiti & water leaks stand out crisply (Ref #3!)
-	_add_box(g, Vector3(-10.15, 3.5, 0), Vector3(0.35, 7.2, 16.4), mats["plaster"])
+	# Bio-Containment doorway under the gallery landing: z in [-6.0, -3.2], y in [0, 3.0] (BioLabBreachGate, 1250 PTS)
+	_add_box(g, Vector3(-10.15, 3.5, 2.5), Vector3(0.35, 7.2, 11.4), mats["plaster"])
+	_add_box(g, Vector3(-10.15, 3.5, -7.1), Vector3(0.35, 7.2, 2.2), mats["plaster"])
+	_add_box(g, Vector3(-10.15, 5.05, -4.6), Vector3(0.35, 4.1, 2.8), mats["plaster"])
 
 	_add_box(g, Vector3(10.15, 3.5, -6.2), Vector3(0.4, 7.2, 3.8), mats["plaster_brick"])
 	_add_box(g, Vector3(10.15, 3.5, -1.6), Vector3(0.4, 7.2, 1.3), mats["plaster_brick"])
@@ -2500,7 +2549,9 @@ func _build_snow_courtyard() -> void:
 	_add_box(g, Vector3(-42.5, 3, -46.5), Vector3(1, 6, 41), mats["timber"]).visible = false
 	_add_box(g, Vector3(28, 3, -46.5), Vector3(1, 6, 41), mats["timber"]).visible = false
 	# Close the southern snow terrain edge outside the tunnel facade (|X| > 11.4, Z = -27.5) so nobody can walk off the snow void!
-	_add_box(g, Vector3(-27.0, 3.0, -27.8), Vector3(31.5, 6.0, 1.0), mats["timber"]).visible = false
+	# (split around the Bio-Lab transfer corridor, x in [-32.8, -27.2], whose own walls close that gap)
+	_add_box(g, Vector3(-37.8, 3.0, -27.8), Vector3(9.9, 6.0, 1.0), mats["timber"]).visible = false
+	_add_box(g, Vector3(-19.2, 3.0, -27.8), Vector3(15.9, 6.0, 1.0), mats["timber"]).visible = false
 	_add_box(g, Vector3( 19.8, 3.0, -27.8), Vector3(17.0, 6.0, 1.0), mats["timber"]).visible = false
 
 	# Collidable courtyard cover island (crates + timber barrier) creating a readable figure-8 kiting circuit!
@@ -3068,7 +3119,10 @@ func _build_quarantine_morgue() -> void:
 	_add_box(g, Vector3(-29.5, h_m + 4.35, -48.5), Vector3(22.4, 0.34, 16.4), mats["plaster_brick"])
 	# Perimeter walls + dead-end west alley blocker behind x = -40.6
 	_add_box(g, Vector3(-29.5, h_m + 2.15, -56.6), Vector3(22.4, 4.4, 0.4), mats["concrete"])
-	_add_box(g, Vector3(-29.5, h_m + 2.15, -40.4), Vector3(22.4, 4.4, 0.4), mats["concrete"])
+	# South wall carries the Bio-Lab transfer doorway x in [-31.5, -28.5], y in [floor, floor + 3.0] (BioMorgueBreachGate)
+	_add_box(g, Vector3(-36.1, h_m + 2.15, -40.4), Vector3(9.2, 4.4, 0.4), mats["concrete"])
+	_add_box(g, Vector3(-23.4, h_m + 2.15, -40.4), Vector3(10.2, 4.4, 0.4), mats["concrete"])
+	_add_box(g, Vector3(-30.0, h_m + 3.69, -40.4), Vector3(3.0, 1.32, 0.4), mats["concrete"])
 	_add_box(g, Vector3(-40.6, h_m + 2.15, -48.5), Vector3(0.4, 4.4, 16.4), mats["concrete"])
 	_add_box(g, Vector3(-41.6, h_m + 2.5, -48.5), Vector3(1.8, 6.0, 16.6), mats["concrete"]).visible = false
 	_add_box(g, Vector3(-18.4, h_m + 2.15, -53.45), Vector3(0.4, 4.4, 6.5), mats["concrete"])
@@ -3139,8 +3193,8 @@ func _build_quarantine_morgue() -> void:
 	_spawn_trap(g, "MorgueElectricTrap", "electric", "QUARANTINE ELECTRIC FENCE", 750,
 		Vector3(-20.4, h_m + 1.25, -45.4), Vector3(-21.6, h_m + 1.0, -48.5), Vector3(2.2, 2.2, 2.6), 18.0, 34.0)
 
-	# Wall-Buy KAR98K MAUSER (1200 PTS) on South Morgue Wall!
-	_spawn_wall_buy(g, "WallBuy_Kar98k", 14, 1200, 250, Vector3(-29.5, h_m + 1.45, -40.75), PI)
+	# Wall-Buy KAR98K MAUSER (1200 PTS) on South Morgue Wall, east of the Bio-Lab transfer doorway
+	_spawn_wall_buy(g, "WallBuy_Kar98k", 14, 1200, 250, Vector3(-26.9, h_m + 1.45, -40.75), PI)
 
 	morgue_spawn_points = [
 		Vector3(-38.5, h_m + 0.1, -54.0),
@@ -3148,6 +3202,738 @@ func _build_quarantine_morgue() -> void:
 		Vector3(-26.0, h_m + 0.1, -54.2),
 		Vector3(-23.0, h_m + 0.1, -42.2),
 	]
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Wing 4: West Bio-Containment & Surgical Research Wing (x in [-38.8, -10.32], z in [-40.6, +5.8])
+#   Zone A  decontamination airlock off the Lobby west wall (x -17.5..-10.32, z -6.15..0.75, ceiling 3.8)
+#   Zone B  7.4 m containment vault: four cryo vessels round a drainage island, an observation catwalk at y = 3.0 along
+#           the west and north walls, reached by a ramp from the south lane and left by a ramp to the east lane
+#   Zone C  sloped transfer corridor (x -32.5..-27.5) from the vault's north wall up to the Morgue's south doorway
+# The interior (biolab_group) only draws through the three portals; the outer shell also draws with the courtyard.
+# ---------------------------------------------------------------------------------------------------------------------
+
+const BIOLAB_DOOR := AABB(Vector3(-10.50, -0.10, -6.05), Vector3(0.70, 3.15, 2.90))
+const BIOLAB_VAULT_N := AABB(Vector3(-32.55, -0.10, -20.45), Vector3(5.10, 3.00, 0.30))
+const BIOLAB_DECK_Y := 3.0
+const BIOLAB_CORRIDOR_Y := 1.40
+var biolab_group: Node3D
+var biolab_shell_group: Node3D
+var biolab_gate_open: bool = false
+var biolab_morgue_gate_open: bool = false
+var biolab_spawn_points: Array[Vector3] = []
+var biolab_morgue_door: AABB = AABB(Vector3(-31.55, 1.0, -40.75), Vector3(3.10, 3.15, 0.70))
+var _last_biolab: int = -1
+var _last_biolab_shell: int = -1
+var _in_biolab_last: bool = false
+var _biolab_glass_mat: StandardMaterial3D = null
+var _biolab_fluid_mat: StandardMaterial3D = null
+var _biolab_screen_mat: StandardMaterial3D = null
+var _biolab_lamp_mat: StandardMaterial3D = null
+
+
+func in_biolab_wing(p: Vector3) -> bool:
+	# Airlock + vault rectangle, then the transfer corridor running north to the morgue
+	if p.x < -10.32 and p.x > -38.9 and p.z < 5.9 and p.z > -20.4:
+		return true
+	return p.x > -32.8 and p.x < -27.2 and p.z <= -20.4 and p.z > -40.45
+
+
+func _build_biolab_wing() -> void:
+	var g := Node3D.new()
+	g.name = "BioContainmentWing"
+	biolab_group = g
+	add_child(g)
+	var shell := Node3D.new()
+	shell.name = "BioContainmentShell"
+	biolab_shell_group = shell
+	add_child(shell)
+	var hm_top := _morgue_floor_h() + 0.03
+	biolab_morgue_door = AABB(Vector3(-31.55, hm_top - 0.10, -40.75), Vector3(3.10, 3.15, 0.70))
+	if not mats.has("biolab_wall"):
+		# Smooth painted plaster (clinical walls) and a darker trowelled slab (floors / soffits / ramp infill)
+		var bw := _make_pbr("plaster_smooth", 0.82, 0.0, Color(0.78, 0.82, 0.80), Vector3.ONE * 0.42, 0.6, true)
+		bw.set_meta(&"surface", "plaster")
+		mats["biolab_wall"] = bw
+		var bs := _make_pbr("plaster_smooth", 0.92, 0.0, Color(0.46, 0.47, 0.46), Vector3.ONE * 0.55, 0.9, true)
+		bs.set_meta(&"surface", "stone")
+		mats["biolab_slab"] = bs
+	var wall: Material = mats["biolab_wall"]
+	var slab: Material = mats["biolab_slab"]
+	var brickw: Material = mats["plaster_brick"]
+	var tile: Material = mats["tile"]
+	var metal: Material = mats["metal"]
+	var steel := _trim_mat("steel")
+	var galv := _trim_mat("galvanized")
+	var iron := _trim_mat("iron_dark")
+	var tile_green := _trim_mat("tile_green")
+	var rail_mat := (mats["metal"] as StandardMaterial3D).duplicate() as StandardMaterial3D
+	rail_mat.albedo_color = Color(0.80, 0.62, 0.14)
+	rail_mat.metallic = 0.35
+	rail_mat.roughness = 0.52
+	rail_mat.set_meta(&"surface", "metal")
+	var accent := _light_spill_ok()
+	var puff: Texture2D = (load("res://assets/textures/smoke_puff.png") as Texture2D) if ResourceLoader.exists("res://assets/textures/smoke_puff.png") else null
+	var hz_mat := StandardMaterial3D.new()
+	hz_mat.albedo_texture = _tex_hazard()
+	hz_mat.roughness = 0.82
+	hz_mat.uv1_scale = Vector3(3.0, 1.0, 1.0)
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 4410
+
+	# ================= Zone A: decontamination airlock =================
+	_add_box(g, Vector3(-13.85, -0.15, -2.7), Vector3(7.3, 0.3, 7.5), tile)
+	_add_box(shell, Vector3(-14.06, 2.0, -6.3), Vector3(7.48, 4.2, 0.3), wall)
+	_add_box(shell, Vector3(-14.06, 2.0, 0.9), Vector3(7.48, 4.2, 0.3), wall)
+	_add_box(shell, Vector3(-14.06, 3.95, -2.7), Vector3(7.48, 0.3, 7.5), wall)
+	for wz: float in [-6.135, 0.735]:
+		_trim(g, Vector3(-13.91, 0.65, wz), Vector3(7.18, 1.3, 0.03), tile_green)
+		_trim(g, Vector3(-13.91, 1.33, wz + (0.012 if wz < 0.0 else -0.012)), Vector3(7.18, 0.06, 0.035), steel)
+	# Steel casings on both faces of the Lobby doorway (the lobby face draws with the lobby), threshold plate, hazard band
+	for face_x: float in [-9.94, -10.36]:
+		var fg: Node3D = lobby_group if (face_x > -10.15 and lobby_group != null) else g
+		for jz: float in [-6.05, -3.15]:
+			_trim(fg, Vector3(face_x, 1.5, jz), Vector3(0.07, 3.0, 0.12), iron)
+		_trim(fg, Vector3(face_x, 3.05, -4.6), Vector3(0.07, 0.12, 3.02), iron)
+	_add_box(g, Vector3(-10.15, 0.012, -4.6), Vector3(0.42, 0.024, 2.8), steel, Vector3.ZERO, false)
+	_floor_quad(g, Vector3(-10.62, 0.006, -4.6), Vector2(2.8, 0.22), PI * 0.5, hz_mat)
+	# Decontamination gantry set in a bulkhead: the arch is the only way through (passage along X, clear 2.93 m)
+	var arch := _add_glb(g, "prop_decon_arch", Vector3(-13.6, 0.0, -4.3), Vector3(0.0, PI * 0.5, 0.0))
+	var beacon_mat: StandardMaterial3D = null
+	if arch:
+		beacon_mat = _biolab_glow_node(arch, "Beacon", Color(1.0, 0.55, 0.12), 3.4)
+	for cz: float in [-5.98, -2.62]:
+		_add_blocker(g, Vector3(-13.6, 1.43, cz), Vector3(0.46, 2.86, 0.36), Vector3.ZERO, "metal")
+	_add_box(g, Vector3(-13.6, 1.9, -0.845), Vector3(0.3, 3.8, 3.19), wall)
+	_trim(g, Vector3(-13.6, 0.65, -0.845), Vector3(0.33, 1.3, 3.19), tile_green)
+	_floor_quad(g, Vector3(-12.95, 0.006, -4.3), Vector2(2.9, 0.22), PI * 0.5, hz_mat)
+	_floor_quad(g, Vector3(-14.25, 0.006, -4.3), Vector2(2.9, 0.22), PI * 0.5, hz_mat)
+	# Amber hazard key light (never shadowed) + a cool decon-side fluorescent tube (breakable)
+	var a_key := OmniLight3D.new()
+	a_key.name = "AirlockHazardLight"
+	a_key.light_color = Color(1.0, 0.58, 0.20)
+	a_key.light_energy = 2.4
+	a_key.omni_range = 7.5
+	a_key.omni_attenuation = 1.4
+	a_key.shadow_enabled = false
+	a_key.position = Vector3(-11.9, 3.35, -3.6)
+	g.add_child(a_key)
+	surge_lights.append(a_key)
+	_biolab_bulkhead(g, Vector3(-11.9, 3.8, -3.6), Color(1.0, 0.55, 0.12))
+	var a_cool := OmniLight3D.new()
+	a_cool.light_color = Color(0.68, 0.90, 1.0)
+	a_cool.light_energy = 1.9
+	a_cool.omni_range = 7.0
+	a_cool.shadow_enabled = false
+	a_cool.position = Vector3(-15.6, 3.45, -2.7)
+	g.add_child(a_cool)
+	surge_lights.append(a_cool)
+	_spawn_fluoro_fixture(g, Vector3(-15.6, 3.66, -2.7), a_cool, 3.8)
+	if accent:
+		var bl := OmniLight3D.new()
+		bl.light_color = Color(1.0, 0.52, 0.10)
+		bl.light_energy = 1.1
+		bl.omni_range = 4.0
+		bl.shadow_enabled = false
+		bl.position = Vector3(-13.6, 3.55, -4.3)
+		_tag_dynamic(bl)
+		g.add_child(bl)
+		var fl := DestructibleProp.Flicker.new()
+		fl.amount = 0.55
+		fl.speed = 3.2
+		fl.lights.append(bl)
+		if beacon_mat:
+			fl.mats.append(beacon_mat)
+		g.add_child(fl)
+	# Security checkpoint: monitoring console, operator chair, supply crates
+	var cons := _add_glb(g, "prop_control_console", Vector3(-11.95, 0.0, -1.2), Vector3.ZERO)
+	_biolab_console_dress(cons)
+	_add_blocker(g, Vector3(-11.95, 0.56, -1.2), Vector3(1.72, 1.12, 0.82), Vector3.ZERO, "metal")
+	_add_glb(g, "wooden_chair", Vector3(-11.75, 0.0, -0.15), Vector3(0.0, PI + 0.25, 0.0))
+	_spawn_crate(g, Vector3(-10.92, 0.0, 0.32), 0.25, 1.0)
+	_add_glb(g, "medical_box", Vector3(-12.6, 0.0, 0.42), Vector3(0.0, 0.4, 0.0), Vector3(1.2, 1.2, 1.2))
+	_add_glb(g, "cardboard_box", Vector3(-17.0, 0.0, -5.7), Vector3(0.0, 0.3, 0.0), Vector3(1.1, 1.1, 1.1))
+	_biolab_lightbox(lobby_group, Vector3(-9.915, 2.15, -7.0), PI * 0.5, "BIO-CONTAINMENT", "WEST WING  -  AIRLOCK B-2")
+
+	# ================= Zone B: central bio-containment vault =================
+	# Floor and roof in 3 x 3 slabs: with cell batching no single mesh spans every vault light (WebGL2 caps 8 per object)
+	for ix in range(3):
+		for iz in range(3):
+			var tc := Vector3(-38.8 + 7.1 * (float(ix) + 0.5), 0.0, -20.3 + 8.7 * (float(iz) + 0.5))
+			_add_box(g, tc + Vector3(0.0, -0.15, 0.0), Vector3(7.1, 0.3, 8.7), tile)
+			_add_box(shell, tc + Vector3(0.0, 7.55, 0.0), Vector3(7.1, 0.3, 8.7), slab)
+	_add_box(shell, Vector3(-38.65, 3.725, -7.25), Vector3(0.3, 7.65, 26.1), brickw)
+	_add_box(shell, Vector3(-28.15, 3.725, 5.65), Vector3(21.3, 7.65, 0.3), brickw)
+	_add_box(shell, Vector3(-35.65, 3.725, -20.15), Vector3(6.3, 7.65, 0.3), brickw)
+	_add_box(shell, Vector3(-22.5, 3.725, -20.15), Vector3(10.0, 7.65, 0.3), brickw)
+	_add_box(shell, Vector3(-30.0, 5.2, -20.15), Vector3(5.0, 4.7, 0.3), brickw)
+	_add_box(shell, Vector3(-17.65, 3.725, -13.1), Vector3(0.3, 7.65, 14.4), brickw)
+	_add_box(shell, Vector3(-17.65, 3.725, 3.15), Vector3(0.3, 7.65, 5.3), brickw)
+	_add_box(shell, Vector3(-17.65, 5.375, -2.7), Vector3(0.3, 4.35, 6.4), brickw)
+	_add_reflection_probe(g, Vector3(-28.15, 3.6, -7.25), Vector3(20.6, 7.3, 25.4), true, 1.0)
+	# Clinical tiled wainscot with a stainless rail on every inner face (openings left clear)
+	var wains: Array[Array] = [
+		[Vector3(-38.485, 0.0, -7.25), Vector3(0.03, 0.0, 25.5)],
+		[Vector3(-28.15, 0.0, 5.485), Vector3(20.7, 0.0, 0.03)],
+		[Vector3(-35.5, 0.0, -19.985), Vector3(6.0, 0.0, 0.03)],
+		[Vector3(-22.65, 0.0, -19.985), Vector3(9.7, 0.0, 0.03)],
+		[Vector3(-17.815, 0.0, -12.95), Vector3(0.03, 0.0, 14.1)],
+		[Vector3(-17.815, 0.0, 3.0), Vector3(0.03, 0.0, 5.0)],
+	]
+	for wr: Array in wains:
+		var wc: Vector3 = wr[0]
+		var ws: Vector3 = wr[1]
+		_trim(g, Vector3(wc.x, 0.65, wc.z), Vector3(ws.x, 1.3, ws.z), tile_green)
+		var off := Vector3(0.012 * signf(-28.15 - wc.x), 0.0, 0.0) if ws.x < 0.1 else Vector3(0.0, 0.0, 0.012 * signf(-7.25 - wc.z))
+		_trim(g, Vector3(wc.x, 1.33, wc.z) + off, Vector3(maxf(ws.x, 0.035), 0.06, maxf(ws.z, 0.035)), steel)
+	# Steel pilasters and ceiling girders
+	for pz: float in [-15.0, -9.0, -3.0, 3.0]:
+		_add_box(g, Vector3(-38.35, 3.7, pz), Vector3(0.30, 7.4, 0.30), metal)
+		_add_box(g, Vector3(-28.15, 7.2, pz), Vector3(20.7, 0.40, 0.25), metal, Vector3.ZERO, false)
+	for pz2: float in [-7.5, 3.0]:
+		_add_box(g, Vector3(-17.95, 3.7, pz2), Vector3(0.30, 7.4, 0.30), metal)
+	for px: float in [-35.0, -26.0, -19.0]:
+		_add_box(g, Vector3(px, 3.7, -19.85), Vector3(0.30, 7.4, 0.30), metal)
+	for px2: float in [-24.0, -19.0]:
+		_add_box(g, Vector3(px2, 3.7, 5.35), Vector3(0.30, 7.4, 0.30), metal)
+	# --- Observation catwalk (deck top y = 3.0): west deck x -38.5..-35.7, north deck z -20.0..-17.2
+	var dy := BIOLAB_DECK_Y
+	_add_box(g, Vector3(-37.1, dy - 0.075, -7.25), Vector3(2.8, 0.15, 25.5), galv)
+	_add_box(g, Vector3(-26.75, dy - 0.075, -18.6), Vector3(17.9, 0.15, 2.8), galv)
+	_add_box(g, Vector3(-35.78, dy - 0.17, -5.85), Vector3(0.16, 0.30, 22.7), iron, Vector3.ZERO, false)
+	_add_box(g, Vector3(-26.75, dy - 0.17, -17.28), Vector3(17.9, 0.30, 0.16), iron, Vector3.ZERO, false)
+	for k in range(1, 17):
+		_trim(g, Vector3(-37.1, dy + 0.004, -20.0 + float(k) * 1.5), Vector3(2.78, 0.008, 0.03), iron)
+	for k2 in range(1, 12):
+		_trim(g, Vector3(-35.7 + float(k2) * 1.5, dy + 0.004, -18.6), Vector3(0.03, 0.008, 2.78), iron)
+	for cp: Vector2 in [Vector2(-35.81, -17.31), Vector2(-35.81, -11.6), Vector2(-35.81, -5.9), Vector2(-35.81, -0.2),
+			Vector2(-35.81, 2.75), Vector2(-25.6, -17.31), Vector2(-20.6, -17.31)]:
+		_add_box(g, Vector3(cp.x, (dy - 0.15) * 0.5, cp.y), Vector3(0.22, dy - 0.15, 0.22), iron)
+	for bz: float in [-15.0, -9.0, -3.0, 3.0]:
+		_add_box(g, Vector3(-37.85, 2.475, bz), Vector3(1.03, 0.10, 0.10), iron, Vector3(0.0, 0.0, 0.82), false)
+	# Safety railings (yellow top / mid rails, toe board, colliders) with a drop-down overlook gap on the west deck
+	_biolab_rail(g, Vector3(-35.72, dy, -17.2), Vector3(-35.72, dy, -7.0), rail_mat, iron)
+	_biolab_rail(g, Vector3(-35.72, dy, -5.8), Vector3(-35.72, dy, 2.9), rail_mat, iron)
+	_biolab_rail(g, Vector3(-35.7, dy, -17.22), Vector3(-20.3, dy, -17.22), rail_mat, iron)
+	# --- Ramps (20.6 deg, walkable by players and the navmesh): south lane -> west deck, north deck -> east lane
+	var th := atan2(dy, 8.0)
+	var slope_len := sqrt(64.0 + dy * dy)
+	var n_sw := Vector3(sin(th), cos(th), 0.0)
+	_add_box(g, Vector3(-31.7, dy * 0.5, 4.2) - n_sw * 0.075, Vector3(slope_len, 0.15, 2.6), galv, Vector3(0.0, 0.0, -th))
+	_add_box(g, Vector3(-31.7, dy * 0.5, 2.94) - n_sw * 0.12, Vector3(slope_len, 0.30, 0.10), iron, Vector3(0.0, 0.0, -th), false)
+	var n_ne := Vector3(0.0, cos(th), sin(th))
+	_add_box(g, Vector3(-19.05, dy * 0.5, -13.2) - n_ne * 0.075, Vector3(2.5, 0.15, slope_len), galv, Vector3(th, 0.0, 0.0))
+	_add_box(g, Vector3(-20.26, dy * 0.5, -13.2) - n_ne * 0.12, Vector3(0.10, 0.30, slope_len), iron, Vector3(th, 0.0, 0.0), false)
+	for k3 in range(1, 18):
+		var t := float(k3) / 18.0
+		_trim(g, Vector3(-27.7 - 8.0 * t, dy * t + 0.010, 4.2), Vector3(0.04, 0.022, 2.5), steel, Vector3(0.0, 0.0, -th))
+		_trim(g, Vector3(-19.05, dy * t + 0.010, -9.2 - 8.0 * t), Vector3(2.4, 0.022, 0.04), steel, Vector3(th, 0.0, 0.0))
+	# Stepped concrete infill under both ramps (nothing can wedge itself beneath them)
+	for seg: Vector3 in [Vector3(-35.7, -34.1, 2.2), Vector3(-34.1, -32.5, 1.6), Vector3(-32.5, -30.9, 1.0), Vector3(-30.9, -29.3, 0.4)]:
+		_add_box(g, Vector3((seg.x + seg.y) * 0.5, seg.z * 0.5, 3.0), Vector3(absf(seg.y - seg.x), seg.z, 0.2), slab)
+	for seg2: Vector3 in [Vector3(-17.2, -15.6, 2.2), Vector3(-15.6, -14.0, 1.6), Vector3(-14.0, -12.4, 1.0), Vector3(-12.4, -10.8, 0.4)]:
+		_add_box(g, Vector3(-20.2, seg2.z * 0.5, (seg2.x + seg2.y) * 0.5), Vector3(0.2, seg2.z, absf(seg2.y - seg2.x)), slab)
+	_add_box(g, Vector3(-35.6, 1.42, 4.2), Vector3(0.2, 2.84, 2.6), slab)
+	_add_box(g, Vector3(-19.05, 1.42, -17.1), Vector3(2.5, 2.84, 0.2), slab)
+	_biolab_rail(g, Vector3(-27.7, 0.0, 2.95), Vector3(-35.7, dy, 2.95), rail_mat, iron)
+	_biolab_rail(g, Vector3(-20.25, 0.0, -9.2), Vector3(-20.25, dy, -17.2), rail_mat, iron)
+	# --- Observation deck monitoring banks
+	for cx: float in [-23.9, -22.15]:
+		var oc := _add_glb(g, "prop_control_console", Vector3(cx, dy, -19.57), Vector3.ZERO)
+		_biolab_console_dress(oc)
+		_add_blocker(g, Vector3(cx, dy + 0.56, -19.57), Vector3(1.72, 1.12, 0.82), Vector3.ZERO, "metal")
+	var wc2 := _add_glb(g, "prop_control_console", Vector3(-37.93, dy, -12.2), Vector3(0.0, PI * 0.5, 0.0))
+	_biolab_console_dress(wc2)
+	_add_blocker(g, Vector3(-37.93, dy + 0.56, -12.2), Vector3(0.82, 1.12, 1.72), Vector3.ZERO, "metal")
+	_add_glb(g, "wooden_chair", Vector3(-23.0, dy, -18.45), Vector3(0.0, 2.7, 0.0))
+	_add_glb(g, "binder_notebook", Vector3(-36.9, dy, -9.6), Vector3(0.0, 0.7, 0.0), Vector3(1.1, 1.1, 1.1))
+	# --- Four cryo vessels round a raised drainage island; guard rails close the cluster into a kiting obstacle
+	var pod_c := Vector3(-27.0, 0.0, -6.0)
+	var pods: Array[Vector3] = []
+	var offs: Array[Vector2] = [Vector2(-2.4, -2.4), Vector2(2.4, -2.4), Vector2(-2.4, 2.4), Vector2(2.4, 2.4)]
+	for i in range(offs.size()):
+		var off: Vector2 = offs[i]
+		var pp := pod_c + Vector3(off.x, 0.0, off.y)
+		pods.append(pp)
+		var pod := _add_glb(g, "prop_bio_pod", pp, Vector3(0.0, atan2(off.x, off.y), 0.0))
+		_biolab_pod_dress(pod, i == 2)
+		_add_cyl_blocker(g, pp + Vector3(0.0, 1.375, 0.0), 0.66, 2.75)
+		if accent and i != 2:
+			var pl := OmniLight3D.new()
+			pl.light_color = Color(0.30, 1.0, 0.92)
+			pl.light_energy = 0.9
+			pl.omni_range = 3.4
+			pl.shadow_enabled = false
+			pl.position = pp + Vector3(off.x, 0.0, off.y).normalized() * 0.75 + Vector3(0.0, 1.35, 0.0)
+			_tag_dynamic(pl)
+			g.add_child(pl)
+	for pair: Vector2i in [Vector2i(0, 1), Vector2i(2, 3), Vector2i(0, 2), Vector2i(1, 3)]:
+		var pa: Vector3 = pods[pair.x]
+		var pb: Vector3 = pods[pair.y]
+		var dir := (pb - pa).normalized()
+		var a0 := pa + dir * 0.53
+		var b0 := pb - dir * 0.53
+		var along_x := absf(dir.x) > 0.5
+		var rb := Basis(Vector3.FORWARD, PI * 0.5) if along_x else Basis(Vector3.RIGHT, PI * 0.5)
+		for ry: float in [0.55, 1.0]:
+			_cyl(g, (a0 + b0) * 0.5 + Vector3(0.0, ry, 0.0), 0.024, a0.distance_to(b0), rail_mat, rb, 10)
+		_cyl(g, (a0 + b0) * 0.5 + Vector3(0.0, 0.5, 0.0), 0.022, 1.0, galv, Basis.IDENTITY, 10)
+		var span := pa.distance_to(pb) - 1.32
+		var bsz := Vector3(span, 1.1, 0.12) if along_x else Vector3(0.12, 1.1, span)
+		_add_blocker(g, (pa + pb) * 0.5 + Vector3(0.0, 0.55, 0.0), bsz, Vector3.ZERO, "metal")
+	_add_box(g, pod_c + Vector3(0.0, 0.10, 0.0), Vector3(3.0, 0.20, 3.0), tile_green)
+	_add_box(g, pod_c + Vector3(0.0, 0.205, 0.0), Vector3(2.4, 0.02, 2.4), iron, Vector3.ZERO, false)
+	for k4 in range(15):
+		_trim(g, pod_c + Vector3(-1.05 + float(k4) * 0.15, 0.222, 0.0), Vector3(0.035, 0.018, 2.36), galv)
+	_cyl(g, pod_c + Vector3(0.0, 0.62, 0.0), 0.10, 0.82, galv, Basis.IDENTITY, 16)
+	_cyl(g, pod_c + Vector3(0.0, 1.05, 0.0), 0.16, 0.05, rail_mat, Basis.IDENTITY, 18)
+	for jp: Vector3 in [Vector3(0.85, 0.231, 0.75), Vector3(-0.8, 0.231, 0.9), Vector3(0.7, 0.231, -0.85)]:
+		_spawn_glass_bottle(g, "jar", pod_c + jp)
+	for side: Vector4 in [Vector4(0.0, -3.35, 7.2, 0.0), Vector4(0.0, 3.35, 7.2, 0.0), Vector4(-3.35, 0.0, 7.2, 1.0), Vector4(3.35, 0.0, 7.2, 1.0)]:
+		_floor_quad(g, pod_c + Vector3(side.x, 0.006, side.y), Vector2(side.z, 0.16), PI * 0.5 * side.w, hz_mat)
+	if puff:
+		_spawn_steam(g, pod_c + Vector3(0.35, 0.26, -0.3), puff)
+		_spawn_steam(g, pod_c + Vector3(-0.45, 0.26, 0.4), puff)
+	_add_fog_volume(g, pod_c + Vector3(0.0, 0.9, 0.0), Vector3(6.5, 1.8, 6.5), Color(0.46, 0.86, 0.82), 0.035)
+	# Vessel 3's seal failed: shattered glass round its base and a drag trail toward the transfer corridor
+	_scatter_glass(g, pods[2] + Vector3(-0.2, 0.0, 0.6), 1.5, 26, rng)
+	_blood_trail(g, [pods[2] + Vector3(-0.9, 0.004, 0.4), Vector3(-31.6, 0.004, -6.5), Vector3(-31.2, 0.004, -12.5),
+		Vector3(-30.4, 0.004, -17.0), Vector3(-30.0, 0.004, -19.6)], rng)
+	# Gurneys, crates and a wheelchair along the lanes under the catwalk
+	_add_glb(g, "prop_gurney", Vector3(-37.2, 0.0, -15.5), Vector3(0.0, 0.08, 0.0))
+	_add_blocker(g, Vector3(-37.2, 0.45, -15.5), Vector3(1.96, 0.9, 0.75), Vector3(0.0, 0.08, 0.0), "metal")
+	_add_glb(g, "prop_gurney", Vector3(-19.0, 0.0, 2.2), Vector3(0.0, PI * 0.5 + 0.12, 0.0))
+	_add_blocker(g, Vector3(-19.0, 0.45, 2.2), Vector3(1.96, 0.9, 0.75), Vector3(0.0, PI * 0.5 + 0.12, 0.0), "metal")
+	_add_glb(g, "military_crate", Vector3(-37.4, 0.0, -1.5), Vector3(0.0, 0.3, 0.0), Vector3(1.2, 1.2, 1.2), Vector3(1.3, 0.95, 0.9))
+	_spawn_crate(g, Vector3(-37.5, 0.0, 1.0), 1.4, 1.05)
+	_add_glb(g, "medical_box", Vector3(-36.9, 0.0, -8.4), Vector3(0.0, -0.5, 0.0), Vector3(1.25, 1.25, 1.25))
+	_add_glb(g, "wheelchair", Vector3(-21.2, 0.0, -2.6), Vector3(0.0, 2.2, 0.0), Vector3(1.05, 1.05, 1.05))
+	_add_glb(g, "trash_can", Vector3(-18.4, 0.0, -8.2), Vector3.ZERO, Vector3(1.1, 1.1, 1.1))
+	# Conduit along the north wall feeding the deck consoles
+	_conduit(g, Vector3(-38.3, 6.2, -19.97), Vector3(-18.0, 6.2, -19.97))
+	_conduit(g, Vector3(-23.0, 6.2, -19.97), Vector3(-23.0, 4.25, -19.97))
+	_jbox(g, Vector3(-23.0, 4.15, -19.95), 0.0)
+	_sag_cable(g, Vector3(-23.0, 4.05, -19.9), Vector3(-22.4, 4.08, -19.7), 0.12)
+	# Corridor mouth casing + signage
+	for xj: float in [-32.56, -27.44]:
+		_trim(g, Vector3(xj, 1.425, -19.97), Vector3(0.12, 2.85, 0.07), iron)
+	_floor_quad(g, Vector3(-30.0, 0.006, -19.85), Vector2(5.0, 0.22), 0.0, hz_mat)
+	_biolab_lightbox(g, Vector3(-33.9, 2.15, -19.95), 0.0, "TRANSFER CORRIDOR", "QUARANTINE MORGUE  -  LEVEL 1")
+	# Lighting: cool clinical fluorescent fill, cyan containment glow, amber emergency beacons, one desktop hero spot
+	for lx: float in [-22.5, -32.5]:
+		var vf := OmniLight3D.new()
+		vf.light_color = Color(0.64, 0.88, 1.0)
+		vf.light_energy = 4.6
+		vf.omni_range = 16.0
+		vf.omni_attenuation = 1.0
+		vf.shadow_enabled = false
+		vf.position = Vector3(lx, 6.4, -7.0)
+		g.add_child(vf)
+		surge_lights.append(vf)
+		_spawn_fluoro_fixture(g, Vector3(lx, 6.55, -7.0), vf, 7.4)
+	if accent:
+		# Desktop: soft teal bounce under the roof and a cool fill along each catwalk
+		for fs: Array in [[Vector3(-28.0, 5.6, -7.0), Color(0.42, 0.78, 0.82), 0.9, 18.0], [Vector3(-37.0, 5.4, -4.0), Color(0.66, 0.86, 1.0), 1.4, 9.0],
+				[Vector3(-27.0, 5.4, -18.6), Color(0.66, 0.86, 1.0), 1.4, 9.0]]:
+			var df := OmniLight3D.new()
+			df.light_color = fs[1]
+			df.light_energy = float(fs[2])
+			df.omni_range = float(fs[3])
+			df.shadow_enabled = false
+			df.position = fs[0]
+			_tag_dynamic(df)
+			g.add_child(df)
+	var cyan := OmniLight3D.new()
+	cyan.name = "ContainmentGlow"
+	cyan.light_color = Color(0.28, 0.95, 0.90)
+	cyan.light_energy = 2.2
+	cyan.omni_range = 8.0
+	cyan.shadow_enabled = false
+	cyan.position = pod_c + Vector3(0.0, 2.5, 0.0)
+	g.add_child(cyan)
+	for am: Array in [[Vector3(-38.4, 4.6, -16.0), PI * 0.5], [Vector3(-19.0, 4.6, -19.9), 0.0]]:
+		var ap: Vector3 = am[0]
+		_add_glb(g, "caged_sconce", ap, Vector3(0.0, float(am[1]), 0.0), Vector3(1.25, 1.25, 1.25))
+		var al := OmniLight3D.new()
+		al.light_color = Color(1.0, 0.56, 0.18)
+		al.light_energy = 1.8
+		al.omni_range = 7.0
+		al.shadow_enabled = false
+		al.position = ap + (Vector3(0.45, 0.0, 0.0) if float(am[1]) > 0.1 else Vector3(0.0, 0.0, 0.45))
+		g.add_child(al)
+		surge_lights.append(al)
+	_add_glb(g, "caged_sconce", Vector3(-31.7, 4.55, 5.4), Vector3(0.0, PI, 0.0), Vector3(1.25, 1.25, 1.25))
+	if accent:
+		var sw_l := OmniLight3D.new()
+		sw_l.light_color = Color(1.0, 0.58, 0.20)
+		sw_l.light_energy = 1.8
+		sw_l.omni_range = 7.5
+		sw_l.shadow_enabled = false
+		sw_l.position = Vector3(-31.7, 4.55, 4.95)
+		_tag_dynamic(sw_l)
+		g.add_child(sw_l)
+	if not OS.has_feature("web"):
+		var hero := SpotLight3D.new()
+		hero.name = "VaultHeroSpot"
+		hero.light_color = Color(0.80, 0.92, 1.0)
+		hero.light_energy = 7.5
+		hero.spot_range = 24.0
+		hero.spot_angle = 38.0
+		hero.shadow_enabled = not _is_compat_renderer()
+		hero.light_bake_mode = Light3D.BAKE_STATIC
+		g.add_child(hero)
+		hero.look_at_from_position(Vector3(-19.2, 6.6, -18.8), pod_c + Vector3(0.0, 0.4, 0.0))
+
+	# ================= Zone C: north transfer corridor (vault floor y 0 -> y 1.40 -> morgue floor) =================
+	_add_box(shell, Vector3(-32.65, 2.35, -30.25), Vector3(0.3, 5.7, 19.9), wall)
+	_add_box(shell, Vector3(-27.35, 2.35, -30.25), Vector3(0.3, 5.7, 19.9), wall)
+	_add_box(shell, Vector3(-30.0, 5.05, -30.25), Vector3(5.6, 0.3, 19.9), slab)
+	# Exterior copings along the corridor and vault roof edges (courtyard skyline)
+	for cop: Array in [[Vector3(-32.65, 5.26, -30.25), Vector3(0.46, 0.12, 19.9)], [Vector3(-27.35, 5.26, -30.25), Vector3(0.46, 0.12, 19.9)],
+			[Vector3(-28.15, 7.76, -20.15), Vector3(21.3, 0.12, 0.46)], [Vector3(-38.65, 7.76, -7.25), Vector3(0.46, 0.12, 26.1)]]:
+		_add_box(shell, cop[0], cop[1], iron, Vector3.ZERO, false)
+	var cy := BIOLAB_CORRIDOR_Y
+	var t1 := atan2(cy, 7.0)
+	var n1 := Vector3(0.0, cos(t1), sin(t1))
+	_add_box(g, Vector3(-30.0, cy * 0.5, -23.8) - n1 * 0.15, Vector3(5.0, 0.3, sqrt(49.0 + cy * cy)), slab, Vector3(t1, 0.0, 0.0))
+	_add_box(g, Vector3(-30.0, cy - 0.15, -33.05), Vector3(5.0, 0.3, 11.5), slab)
+	var drop := cy - hm_top
+	var t2 := atan2(drop, 1.8)
+	var n2 := Vector3(0.0, cos(t2), -sin(t2))
+	_add_box(g, Vector3(-30.0, (cy + hm_top) * 0.5, -39.7) - n2 * 0.15, Vector3(5.0, 0.3, sqrt(3.24 + drop * drop)), slab, Vector3(-t2, 0.0, 0.0))
+	_trim(g, Vector3(-30.0, cy + 0.006, -33.05), Vector3(0.32, 0.012, 11.3), iron)
+	for wx: float in [-32.485, -27.515]:
+		_trim(g, Vector3(wx, cy + 0.12, -33.05), Vector3(0.03, 0.24, 11.5), tile_green)
+	# Overhead service pipes, hangers, caged sconces, a steam leak and the puddle it feeds
+	for pr: Vector3 in [Vector3(-32.18, 4.45, 0.12), Vector3(-31.92, 4.62, 0.075), Vector3(-27.78, 4.5, 0.09)]:
+		_cyl(g, Vector3(pr.x, pr.y, -30.25), pr.z, 19.8, galv, Basis(Vector3.RIGHT, PI * 0.5), 14)
+		for hz: float in [-22.5, -27.5, -32.5, -37.5]:
+			_cyl(g, Vector3(pr.x, (pr.y + 4.9) * 0.5, hz), 0.008, 4.9 - pr.y, iron, Basis.IDENTITY, 6)
+			_cyl(g, Vector3(pr.x, pr.y, hz), pr.z + 0.018, 0.06, iron, Basis(Vector3.RIGHT, PI * 0.5), 14)
+	# Modular pipe sections laid end to end under the ceiling (instanced into one batch per corridor)
+	for k5 in range(20):
+		_add_glb(g, "modular_pipes", Vector3(-28.35, 4.74, -40.2 + float(k5) * 0.995), Vector3(PI * 0.5, 0.0, 0.0))
+		_add_glb(g, "modular_pipes", Vector3(-31.45, 4.30, -40.2 + float(k5) * 0.995), Vector3(PI * 0.5, 0.0, 0.0))
+	for sc: Array in [[Vector3(-32.4, 3.45, -25.5), PI * 0.5], [Vector3(-27.6, 3.85, -34.5), -PI * 0.5]]:
+		var sp: Vector3 = sc[0]
+		_add_glb(g, "caged_sconce", sp, Vector3(0.0, float(sc[1]), 0.0), Vector3(1.25, 1.25, 1.25))
+		var cl := OmniLight3D.new()
+		cl.light_color = Color(1.0, 0.62, 0.26)
+		cl.light_energy = 2.4
+		cl.omni_range = 7.5
+		cl.shadow_enabled = false
+		cl.position = sp + Vector3(0.45 if float(sc[1]) > 0.0 else -0.45, 0.0, 0.0)
+		g.add_child(cl)
+		surge_lights.append(cl)
+	var c_cool := OmniLight3D.new()
+	c_cool.light_color = Color(0.64, 0.88, 1.0)
+	c_cool.light_energy = 2.6
+	c_cool.omni_range = 8.5
+	c_cool.shadow_enabled = false
+	c_cool.position = Vector3(-30.0, 4.45, -30.5)
+	g.add_child(c_cool)
+	surge_lights.append(c_cool)
+	_spawn_fluoro_fixture(g, Vector3(-30.0, 4.66, -30.5), c_cool, 4.9)
+	if puff:
+		_spawn_steam(g, Vector3(-32.0, 4.2, -36.6), puff)
+	var bmats := _get_blood_mats()
+	if not bmats.is_empty():
+		var pud := bmats[0].duplicate() as StandardMaterial3D
+		pud.albedo_color = Color(0.07, 0.08, 0.08, 0.78)
+		pud.roughness = 0.04
+		pud.metallic_specular = 0.9
+		_floor_quad(g, Vector3(-31.2, cy + 0.008, -36.4), Vector2(1.5, 1.1), 0.4, pud)
+	# Steel casings on both faces of the morgue transfer doorway + hazard band
+	for face_z: float in [-40.17, -40.63]:
+		var mg: Node3D = g if face_z > -40.4 else (morgue_group if morgue_group != null else g)
+		for jx: float in [-31.55, -28.45]:
+			_trim(mg, Vector3(jx, hm_top + 1.5, face_z), Vector3(0.12, 3.0, 0.07), iron)
+		_trim(mg, Vector3(-30.0, hm_top + 3.05, face_z), Vector3(3.22, 0.12, 0.07), iron)
+	if morgue_group:
+		_floor_quad(morgue_group, Vector3(-30.0, hm_top + 0.006, -40.78), Vector2(3.0, 0.22), 0.0, hz_mat)
+		_biolab_lightbox(morgue_group, Vector3(-36.9, hm_top + 2.6, -40.65), PI, "BIO-LAB TRANSFER", "CONTAINMENT WING  -  WEST")
+
+	biolab_spawn_points = [
+		Vector3(-16.3, 0.1, -3.0),
+		Vector3(-36.8, 0.1, -12.0),
+		Vector3(-19.4, 0.1, 4.2),
+		Vector3(-33.4, 0.1, 0.8),
+		Vector3(-22.4, 0.1, -15.2),
+		Vector3(-37.1, dy + 0.1, -16.0),
+		Vector3(-30.0, dy + 0.1, -18.6),
+		Vector3(-30.0, cy + 0.1, -33.5),
+	]
+
+
+func _build_biolab_interactables() -> void:
+	if biolab_group == null:
+		return
+	var hm_top := _morgue_floor_h() + 0.03
+	_spawn_biolab_gate(lobby_group, "BioLabBreachGate", "biolab", "BIO-CONTAINMENT GATE", 1250,
+		Vector3(-10.25, 0.0, -4.6), PI * 0.5, 2.8, 2.95, true, -1.57)
+	_spawn_biolab_gate(morgue_group, "BioMorgueBreachGate", "biolab_morgue", "MORGUE TRANSFER GATE", 1000,
+		Vector3(-30.0, hm_top, -40.4), 0.0, 3.0, 2.95, false, 1.57)
+	# Bio-Vault shock grid across the south lane (pylons on Z, so anything crossing the lane along X is caught)
+	_spawn_trap(biolab_group, "BioVaultShockTrap", "electric", "BIO-VAULT SHOCK GRID", 1000,
+		Vector3(-23.4, 1.25, 1.7), Vector3(-27.0, 1.0, 0.1), Vector3(2.2, 2.2, 2.6), 18.0, 34.0)
+	# Wall-Buy FAMAS F1 5.56 (1600 PTS) on the vault's south wall
+	_spawn_wall_buy(biolab_group, "WallBuy_FAMAS", 12, 1600, 300, Vector3(-21.6, 1.45, 5.36), PI)
+	# Decon-side field supply crate (250 PTS)
+	_spawn_ammo_crate(biolab_group, "BioLabSupplyCrate", Vector3(-16.75, 0.0, 0.12), 0.35)
+
+
+func _spawn_biolab_gate(parent: Node3D, node_name: String, gid: String, label: String, price: int, pos: Vector3, yaw: float,
+		width: float, height: float, hinge_on_plus_x: bool, open_yaw: float) -> InteractableObject:
+	# Same breach-gate contract as the boiler / morgue gates; the leaf hangs on the jamb it folds back against
+	var gate := InteractableObject.new()
+	gate.name = node_name
+	gate.kind = InteractableObject.Kind.BREACH_GATE
+	gate.gate_id = gid
+	gate.gate_label = label
+	gate.gate_open_yaw = open_yaw
+	gate.cost = price
+	gate.collision_layer = 1 | 16
+	gate.position = pos
+	gate.rotation.y = yaw
+	(parent if parent != null else self).add_child(gate)
+	var gcol := CollisionShape3D.new()
+	var gsh := BoxShape3D.new()
+	gsh.size = Vector3(width + 0.05, height + 0.05, 0.45)
+	gcol.shape = gsh
+	gcol.position = Vector3(0.0, (height + 0.05) * 0.5, 0.0)
+	gate.add_child(gcol)
+	var gvis := Node3D.new()
+	gvis.position = Vector3(width * 0.5 if hinge_on_plus_x else -width * 0.5, 0.0, 0.0)
+	gate.add_child(gvis)
+	gate.gate_visual = gvis
+	var leaf := Node3D.new()
+	if hinge_on_plus_x:
+		leaf.rotation.y = PI
+	gvis.add_child(leaf)
+	_add_box(leaf, Vector3(width * 0.5, height * 0.5, 0.0), Vector3(width - 0.05, height, 0.10), mats["metal"], Vector3.ZERO, false)
+	_dress_gate(leaf, width, height)
+	interactables.append(gate)
+	return gate
+
+
+func _spawn_ammo_crate(parent_grp: Node3D, node_name: String, pos: Vector3, yaw: float) -> InteractableObject:
+	var ac := InteractableObject.new()
+	ac.name = node_name
+	ac.kind = InteractableObject.Kind.AMMO_CRATE
+	ac.cost = 250
+	ac.collision_layer = 16 | 1
+	ac.position = pos
+	ac.rotation.y = yaw
+	(parent_grp if parent_grp != null else self).add_child(ac)
+	var acol := CollisionShape3D.new()
+	var ash := BoxShape3D.new()
+	ash.size = Vector3(0.95, 0.72, 0.58)
+	acol.shape = ash
+	acol.position = Vector3(0.0, 0.36, 0.0)
+	ac.add_child(acol)
+	if _has_prop("military_crate") and _has_prop("ammo_box"):
+		_add_glb(ac, "military_crate", Vector3.ZERO, Vector3.ZERO, Vector3(0.95, 0.95, 0.95))
+		_add_glb(ac, "ammo_box", Vector3(-0.16, 0.74, 0.02), Vector3(0.0, 0.5, 0.0), Vector3(1.15, 1.15, 1.15))
+		_add_glb(ac, "ammo_box", Vector3(0.24, 0.74, -0.04), Vector3(0.0, -0.3, 0.0), Vector3(1.15, 1.15, 1.15))
+	var ac_light := OmniLight3D.new()
+	ac_light.light_color = Color(0.88, 0.94, 0.52)
+	ac_light.light_energy = 0.65
+	ac_light.omni_range = 2.8
+	ac_light.shadow_enabled = false
+	ac_light.light_cull_mask = 0xFFFFD
+	ac_light.light_volumetric_fog_energy = 0.0
+	ac_light.position = Vector3(0.0, 0.82, 0.0)
+	ac.add_child(ac_light)
+	interactables.append(ac)
+	return ac
+
+
+func _add_cyl_blocker(parent: Node3D, pos: Vector3, r: float, h: float) -> StaticBody3D:
+	var sb := StaticBody3D.new()
+	sb.collision_layer = 1
+	sb.set_meta(&"surface", "metal")
+	sb.set_meta(&"surface_type", "metal")
+	sb.position = pos
+	var cs := CollisionShape3D.new()
+	var cyl := CylinderShape3D.new()
+	cyl.radius = r
+	cyl.height = h
+	cs.shape = cyl
+	sb.add_child(cs)
+	parent.add_child(sb)
+	return sb
+
+
+func _biolab_rail(parent: Node3D, a: Vector3, b: Vector3, rail_mat: Material, post_mat: Material) -> void:
+	# Safety railing from a to b (deck or ramp surface points): yellow top and mid rails, toe board, posts <= 1.5 m
+	# apart and a 1.1 m invisible collider wall so nobody walks or is shoved off the edge
+	var d := b - a
+	var L := d.length()
+	if L < 0.2:
+		return
+	var bas := Basis.looking_at(d / L, Vector3.UP)
+	var mid := (a + b) * 0.5
+	for spec: Vector2 in [Vector2(1.05, 0.05), Vector2(0.55, 0.04)]:
+		var r := _trim(parent, mid + Vector3(0.0, spec.x, 0.0), Vector3(spec.y, spec.y, L), rail_mat)
+		r.basis = bas
+	var toe := _trim(parent, mid + Vector3(0.0, 0.07, 0.0), Vector3(0.015, 0.12, L), post_mat)
+	toe.basis = bas
+	var n := maxi(1, int(ceil(L / 1.5)))
+	for i in range(n + 1):
+		var p := a.lerp(b, float(i) / float(n))
+		_trim(parent, p + Vector3(0.0, 0.54, 0.0), Vector3(0.05, 1.08, 0.05), post_mat)
+	_add_blocker(parent, mid + Vector3(0.0, 0.55, 0.0), Vector3(0.10, 1.10, L), bas.get_euler(), "metal")
+
+
+func _biolab_glow_node(root_n: Node3D, node_name: String, col: Color, energy: float) -> StandardMaterial3D:
+	# Emissive copy of a GLB part's PBR material, emission = tint x its own albedo atlas texels (lamp domes, CRT faces)
+	var n := _find_named(root_n, node_name)
+	if not (n is MeshInstance3D) or (n as MeshInstance3D).mesh == null:
+		return null
+	var mi := n as MeshInstance3D
+	var src := mi.get_active_material(0) as StandardMaterial3D
+	if src == null:
+		return null
+	var m := src.duplicate() as StandardMaterial3D
+	m.emission_enabled = true
+	m.emission = col
+	m.emission_texture = src.albedo_texture
+	m.emission_energy_multiplier = energy
+	# Multiply, not Add: Add sums colour + texture and would blow every texel out to white
+	m.emission_operator = BaseMaterial3D.EMISSION_OP_MULTIPLY
+	mi.material_override = m
+	return m
+
+
+func _biolab_pod_dress(pod: Node3D, breached: bool) -> void:
+	# Cryo vessel: the glass wall goes clear and the fluid column glows cyan through it (shared materials for batching)
+	if pod == null:
+		return
+	var glass := _find_named(pod, "Glass")
+	var fluid := _find_named(pod, "Fluid")
+	if breached:
+		if glass:
+			glass.visible = false
+		if fluid:
+			fluid.visible = false
+		return
+	if glass is MeshInstance3D and (glass as MeshInstance3D).mesh != null:
+		var gmi := glass as MeshInstance3D
+		if _biolab_glass_mat == null:
+			var src := gmi.get_active_material(0) as StandardMaterial3D
+			_biolab_glass_mat = (src.duplicate() as StandardMaterial3D) if src != null else StandardMaterial3D.new()
+			_biolab_glass_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+			_biolab_glass_mat.albedo_color = Color(0.86, 1.0, 0.98, 0.24)
+			_biolab_glass_mat.metallic = 0.0
+			_biolab_glass_mat.metallic_specular = 0.9
+			_biolab_glass_mat.roughness = 0.06
+			_biolab_glass_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+			_biolab_glass_mat.render_priority = 1
+			_biolab_glass_mat.set_meta(&"surface", "glass")
+		gmi.material_override = _biolab_glass_mat
+		gmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	if fluid is MeshInstance3D and (fluid as MeshInstance3D).mesh != null:
+		var fmi := fluid as MeshInstance3D
+		if _biolab_fluid_mat == null:
+			var fsrc := fmi.get_active_material(0) as StandardMaterial3D
+			_biolab_fluid_mat = (fsrc.duplicate() as StandardMaterial3D) if fsrc != null else StandardMaterial3D.new()
+			_biolab_fluid_mat.emission_enabled = true
+			_biolab_fluid_mat.emission = Color(0.55, 1.0, 0.95)
+			_biolab_fluid_mat.emission_texture = _biolab_fluid_mat.albedo_texture
+			_biolab_fluid_mat.emission_energy_multiplier = 1.9
+			_biolab_fluid_mat.emission_operator = BaseMaterial3D.EMISSION_OP_MULTIPLY
+			_biolab_fluid_mat.roughness = 0.08
+		fmi.material_override = _biolab_fluid_mat
+		fmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+
+
+func _biolab_console_dress(cons: Node3D) -> void:
+	# Phosphor CRT faces and pilot lamps glow from their own atlas texels (shared materials across all consoles)
+	if cons == null:
+		return
+	var scr := _find_named(cons, "Screen")
+	if scr is MeshInstance3D and (scr as MeshInstance3D).mesh != null:
+		if _biolab_screen_mat == null:
+			_biolab_screen_mat = _biolab_glow_node(cons, "Screen", Color(0.75, 1.0, 0.80), 2.2)
+		else:
+			(scr as MeshInstance3D).material_override = _biolab_screen_mat
+	var lamps := _find_named(cons, "Lamps")
+	if lamps is MeshInstance3D and (lamps as MeshInstance3D).mesh != null:
+		if _biolab_lamp_mat == null:
+			_biolab_lamp_mat = _biolab_glow_node(cons, "Lamps", Color(1.0, 1.0, 1.0), 2.6)
+		else:
+			(lamps as MeshInstance3D).material_override = _biolab_lamp_mat
+
+
+func _biolab_bulkhead(parent: Node3D, pos: Vector3, col: Color) -> void:
+	# Ceiling bulkhead lamp: cast base, glowing hemispherical dome, wire guard
+	var root := Node3D.new()
+	root.position = pos
+	parent.add_child(root)
+	_cyl(root, Vector3(0.0, -0.02, 0.0), 0.15, 0.04, _trim_mat("iron_dark"), Basis.IDENTITY, 18)
+	var dome := MeshInstance3D.new()
+	var dm := SphereMesh.new()
+	dm.radius = 0.11
+	dm.height = 0.11
+	dm.is_hemisphere = true
+	dm.radial_segments = 18
+	dm.rings = 6
+	dome.mesh = dm
+	var m := StandardMaterial3D.new()
+	m.albedo_color = Color(col.r, col.g, col.b, 0.9)
+	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	m.emission_enabled = true
+	m.emission = col
+	m.emission_energy_multiplier = 3.0
+	m.roughness = 0.25
+	dome.material_override = m
+	dome.transform = Transform3D(Basis(Vector3.RIGHT, PI), Vector3(0.0, -0.04, 0.0))
+	dome.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	root.add_child(dome)
+	_trim(root, Vector3(0.0, -0.155, 0.0), Vector3(0.24, 0.012, 0.012), _trim_mat("iron_dark"))
+	_trim(root, Vector3(0.0, -0.155, 0.0), Vector3(0.012, 0.012, 0.24), _trim_mat("iron_dark"))
+
+
+func _biolab_lightbox(parent: Node3D, pos: Vector3, yaw: float, title: String, sub: String) -> void:
+	# Cold biohazard lightbox in the Quarantine Morgue's style
+	if parent == null:
+		return
+	var bx := Node3D.new()
+	bx.name = "BioLightbox_%s" % title.replace(" ", "_")
+	bx.position = pos
+	bx.rotation.y = yaw
+	parent.add_child(bx)
+	_trim(bx, Vector3.ZERO, Vector3(1.36, 0.46, 0.10), _trim_mat("powder_black"))
+	var face := MeshInstance3D.new()
+	var fq := QuadMesh.new()
+	fq.size = Vector2(1.28, 0.40)
+	face.mesh = fq
+	var tex := _tex_biohazard()
+	var fm := StandardMaterial3D.new()
+	fm.albedo_texture = tex
+	fm.emission_enabled = true
+	fm.emission_texture = tex
+	fm.emission_operator = BaseMaterial3D.EMISSION_OP_MULTIPLY
+	fm.emission = Color(1.0, 1.0, 1.0)
+	fm.emission_energy_multiplier = 1.1
+	fm.roughness = 0.35
+	face.material_override = fm
+	face.position = Vector3(0.0, 0.0, 0.0505)
+	face.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	bx.add_child(face)
+	var ink := Color(0.02, 0.05, 0.04)
+	_sign_label(bx, title, Vector3(0.16, 0.05, 0.052), 0.74, 0.0026, ink, 64)
+	_sign_label(bx, sub, Vector3(0.16, -0.10, 0.052), 0.70, 0.0012, ink, 32)
+	if _light_spill_ok():
+		var cl := OmniLight3D.new()
+		cl.light_color = Color(0.36, 1.0, 0.80)
+		cl.light_energy = 0.8
+		cl.omni_range = 3.0
+		cl.shadow_enabled = false
+		cl.position = Vector3(0.0, -0.1, 0.4)
+		_tag_dynamic(cl)
+		bx.add_child(cl)
+		surge_lights.append(cl)
 
 
 func _build_extended_logging_yard() -> void:
@@ -3679,6 +4465,48 @@ func _build_snow_particles() -> void:
 	add_child(snow_particles)
 
 
+## GRID BLACKOUT SURGE: k = 0 (normal) .. 1 (grid down). Facility lights brown out and stutter, the ambient fill
+## sinks toward an emergency red / amber pulse. No new lights; works identically on Forward+ and WebGL2.
+var _blackout_base: Dictionary = {}
+var _blackout_amb: Array = []
+var blackout_k: float = 0.0
+
+
+func set_blackout(k: float, t: float) -> void:
+	k = clampf(k, 0.0, 1.0)
+	if k > 0.0 and blackout_k <= 0.0:
+		_blackout_base.clear()
+		for l in surge_lights:
+			# generator-switched lights keep following set_asylum_power (power can come back mid-surge)
+			if is_instance_valid(l) and not (l in asylum_power_lights):
+				_blackout_base[l.get_instance_id()] = [l, l.light_energy]
+		_blackout_amb = []
+		if world_env and world_env.environment:
+			var env := world_env.environment
+			_blackout_amb = [env.ambient_light_color, env.ambient_light_energy]
+	blackout_k = k
+	for id in _blackout_base.keys():
+		var pair: Array = _blackout_base[id]
+		var l := pair[0] as Light3D
+		if not is_instance_valid(l):
+			continue
+		# Each fixture stutters on its own rhythm: mostly dark, with brief brown-out flares
+		var ph := float(id % 97) * 0.37
+		var stutter := 0.5 + 0.5 * sin(t * (7.0 + float(id % 5)) + ph)
+		var flare := 1.0 if fmod(t * 1.3 + ph, 3.1) < 0.08 else 0.0
+		var dim := lerpf(1.0, 0.06 + 0.10 * stutter + 0.55 * flare, k)
+		l.light_energy = float(pair[1]) * dim
+	if not _blackout_amb.is_empty() and world_env and world_env.environment:
+		var env2 := world_env.environment
+		var pulse := 0.5 + 0.5 * sin(t * 2.6)
+		var alarm := Color(0.55, 0.10, 0.05).lerp(Color(0.60, 0.32, 0.06), 0.5 + 0.5 * sin(t * 0.9))
+		env2.ambient_light_color = (_blackout_amb[0] as Color).lerp(alarm, k * (0.45 + 0.35 * pulse))
+		env2.ambient_light_energy = float(_blackout_amb[1]) * lerpf(1.0, 0.55 + 0.35 * pulse, k)
+	if k <= 0.0:
+		_blackout_base.clear()
+		_blackout_amb = []
+
+
 func set_asylum_power(on: bool) -> void:
 	for l in asylum_power_lights:
 		l.light_energy = 5.5 if on else 0.0
@@ -3704,7 +4532,9 @@ func _build_occluders() -> void:
 	add_child(occ_root)
 	# Strictly inset opaque wall/shell occluders so camera-angle visibility needs ZERO room-popping!
 	# Lobby west & south walls + ceiling + records return wall
-	_add_box_occluder(occ_root, Vector3(-10.15, 3.5, 0.0), Vector3(0.16, 6.8, 16.0))
+	_add_box_occluder(occ_root, Vector3(-10.15, 3.5, 2.45), Vector3(0.16, 6.8, 11.1))
+	_add_box_occluder(occ_root, Vector3(-10.15, 3.5, -7.05), Vector3(0.16, 6.8, 1.9))
+	_add_box_occluder(occ_root, Vector3(-10.15, 5.0, -4.6), Vector3(0.16, 3.8, 2.8))
 	_add_box_occluder(occ_root, Vector3(0.0, 3.5, 8.15), Vector3(20.0, 6.8, 0.16))
 	_add_box_occluder(occ_root, Vector3(4.95, 3.5, 1.76), Vector3(4.1, 6.7, 0.10))
 	_add_box_occluder(occ_root, Vector3(3.2, 7.15, 0.0), Vector3(13.6, 0.14, 16.0))
@@ -3742,7 +4572,9 @@ func _build_occluders() -> void:
 	# West Quarantine Morgue solid outer walls & roof (occludes interior/back forest from courtyard!)
 	var h_m_occ := _snow_height_at(-29.5, -48.5) + 0.34
 	_add_box_occluder(occ_root, Vector3(-29.5, h_m_occ + 2.15, -56.6), Vector3(21.8, 4.1, 0.18))
-	_add_box_occluder(occ_root, Vector3(-29.5, h_m_occ + 2.15, -40.4), Vector3(21.8, 4.1, 0.18))
+	_add_box_occluder(occ_root, Vector3(-36.0, h_m_occ + 2.15, -40.4), Vector3(8.8, 4.1, 0.18))
+	_add_box_occluder(occ_root, Vector3(-23.5, h_m_occ + 2.15, -40.4), Vector3(9.8, 4.1, 0.18))
+	_add_box_occluder(occ_root, Vector3(-30.0, h_m_occ + 3.75, -40.4), Vector3(2.8, 0.9, 0.18))
 	_add_box_occluder(occ_root, Vector3(-40.6, h_m_occ + 2.15, -48.5), Vector3(0.18, 4.1, 15.8))
 	_add_box_occluder(occ_root, Vector3(-18.4, h_m_occ + 2.15, -53.45), Vector3(0.18, 4.1, 6.1))
 	_add_box_occluder(occ_root, Vector3(-18.4, h_m_occ + 2.15, -43.55), Vector3(0.18, 4.1, 6.1))
@@ -3986,6 +4818,104 @@ func _build_polish_dressing() -> void:
 	# ---- Stair landing: a reason to climb, with one way up and one way down ----
 	if lobby_group:
 		_spawn_perk(lobby_group, "PerkAdrenal", "adrenal", "ADRENAL SHOT", 1500, Vector3(-9.72, 3.58, -2.25), PI * 0.5)
+
+
+## Classified Intel Dossiers: six collectible field logs resting on real surfaces across the map. Each is an
+## InteractableObject on the interaction layer ONLY (16): no layer-1 collider, so the navmesh fingerprint is untouched.
+const INTEL_DOSSIERS := [
+	# [id, title, sector, prop, world position (surface top), yaw]
+	[1, "LOG 01 — BLACKOUT PROTOCOL", "LOBBY RECEPTION DESK", "clipboard", Vector3(2.40, 1.11, -1.52), 0.35],
+	[2, "LOG 02 — FURNACE CONTAINMENT BREACH", "EAST BOILER WING", "binder_notebook", Vector3(17.85, 0.0, 7.65), 0.6],
+	[3, "LOG 03 — SUBJECT ZERO: THE SURGEON", "BIO-CONTAINMENT OBSERVATION DECK", "clipboard", Vector3(-36.6, 3.0, -5.2), 1.9],
+	[4, "LOG 04 — COLD STORAGE ANOMALY", "QUARANTINE MORGUE", "clipboard", Vector3(-26.3, 2.03, -51.35), -0.4],
+	[5, "LOG 05 — PERIMETER COLLAPSE", "WINTER COURTYARD · TIMBER CABIN", "binder_notebook", Vector3(2.0, 1.12, -55.8), 2.6],
+	[6, "LOG 06 — EXTRACTION ORDER 9-DELTA", "DEADLINE MALL ARMORY COUNTER", "clipboard", Vector3(22.4, 2.895, -206.2), -1.2],
+]
+var intel_dossiers: Array[InteractableObject] = []
+
+
+func _build_intel_dossiers() -> void:
+	intel_dossiers.clear()
+	var web := OS.has_feature("web")
+	for spec in INTEL_DOSSIERS:
+		var pos: Vector3 = spec[4]
+		var key := str(spec[3])
+		var it := InteractableObject.new()
+		it.name = "IntelDossier%02d" % int(spec[0])
+		it.kind = InteractableObject.Kind.INTEL_DOSSIER
+		it.intel_id = int(spec[0])
+		it.intel_title = str(spec[1])
+		it.intel_sector = str(spec[2])
+		it.collision_layer = 16
+		it.collision_mask = 0
+		it.position = pos
+		it.rotation.y = float(spec[5])
+		add_child(it)
+		var vis: Node3D = null
+		if glbs.has(key) and glbs[key] != null:
+			vis = glbs[key].instantiate() as Node3D
+			vis.scale = Vector3.ONE * 1.1
+			it.add_child(vis)
+			for cobj in vis.find_children("*", "CollisionObject3D", true, false):
+				cobj.queue_free() # visual only: never a world collider
+			for mn in vis.find_children("*", "MeshInstance3D", true, false):
+				(mn as MeshInstance3D).cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		it.intel_visual = vis
+		var ab := AABB(Vector3(-0.12, 0.0, -0.16), Vector3(0.24, 0.02, 0.32))
+		if vis:
+			var first := true
+			for mn in vis.find_children("*", "MeshInstance3D", true, false):
+				var mi := mn as MeshInstance3D
+				if mi.mesh == null:
+					continue
+				var xf := Transform3D.IDENTITY
+				var cur: Node = mi
+				while cur != null and cur != it:
+					if cur is Node3D:
+						xf = (cur as Node3D).transform * xf
+					cur = cur.get_parent()
+				var mab := xf * mi.mesh.get_aabb()
+				ab = mab if first else ab.merge(mab)
+				first = false
+		# Amber tracking LED clipped on the top corner of the file
+		it.intel_led_mat = StandardMaterial3D.new()
+		it.intel_led_mat.albedo_color = Color(1.0, 0.55, 0.10)
+		it.intel_led_mat.emission_enabled = true
+		it.intel_led_mat.emission = Color(1.0, 0.55, 0.10)
+		it.intel_led_mat.emission_energy_multiplier = 3.0
+		it.intel_led_mat.roughness = 0.2
+		var led := MeshInstance3D.new()
+		var lm := CylinderMesh.new()
+		lm.top_radius = 0.0075
+		lm.bottom_radius = 0.0085
+		lm.height = 0.006
+		lm.radial_segments = 12
+		lm.rings = 1
+		lm.material = it.intel_led_mat
+		led.mesh = lm
+		led.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		led.position = Vector3(ab.end.x - 0.03, ab.end.y + 0.003, ab.position.z + 0.035)
+		it.add_child(led)
+		if not web:
+			var gl := OmniLight3D.new()
+			gl.light_color = Color(1.0, 0.58, 0.16)
+			gl.light_energy = 0.3
+			gl.omni_range = 1.3
+			gl.shadow_enabled = false
+			gl.light_specular = 0.2
+			gl.light_volumetric_fog_energy = 0.0
+			gl.light_bake_mode = Light3D.BAKE_DISABLED
+			gl.position = led.position + Vector3(0.0, 0.05, 0.0)
+			it.add_child(gl)
+			it.intel_led_light = gl
+		var col := CollisionShape3D.new()
+		var sh := BoxShape3D.new()
+		sh.size = Vector3(maxf(ab.size.x, 0.30), maxf(ab.size.y, 0.10) + 0.10, maxf(ab.size.z, 0.34))
+		col.shape = sh
+		col.position = ab.get_center() + Vector3(0.0, 0.05, 0.0)
+		it.add_child(col)
+		interactables.append(it)
+		intel_dossiers.append(it)
 
 
 func _nav_signature() -> int:
@@ -4614,7 +5544,8 @@ func _build_seam_trim() -> void:
 	if lobby_group:
 		var g := lobby_group
 		# Baseboards (0.16 m) where no oak dado already meets the floor
-		_trim(g, Vector3(-9.962, 0.08, 0.0), Vector3(0.026, 0.16, 15.9), wood)
+		_trim(g, Vector3(-9.962, 0.08, 2.375), Vector3(0.026, 0.16, 11.15), wood)
+		_trim(g, Vector3(-9.962, 0.08, -6.975), Vector3(0.026, 0.16, 1.95), wood)
 		_trim(g, Vector3(-6.13, 0.08, -7.937), Vector3(7.68, 0.16, 0.026), wood)
 		_trim(g, Vector3(-0.05, 0.08, 7.797), Vector3(19.8, 0.16, 0.026), wood)
 		_trim(g, Vector3(9.797, 0.08, -3.04), Vector3(0.026, 0.16, 9.72), wood)
@@ -4646,7 +5577,8 @@ func _build_seam_trim() -> void:
 		var fy := h_m + 0.03
 		# Tiled wainscot to dado height with a brushed stainless rail on top
 		var runs := [
-			[Vector3(-29.5, 0.0, -40.61), Vector3(21.8, 0.0, 0.02)],
+			[Vector3(-35.95, 0.0, -40.61), Vector3(8.9, 0.0, 0.02)],
+			[Vector3(-23.55, 0.0, -40.61), Vector3(9.9, 0.0, 0.02)],
 			[Vector3(-29.5, 0.0, -56.39), Vector3(21.8, 0.0, 0.02)],
 			[Vector3(-40.39, 0.0, -48.5), Vector3(0.02, 0.0, 15.8)],
 			[Vector3(-18.61, 0.0, -53.3), Vector3(0.02, 0.0, 6.2)],
@@ -5583,6 +6515,14 @@ func zone_name_at(p: Vector3) -> String:
 		var b: AABB = bz["box"]
 		if b.grow(0.4).has_point(Vector3(p.x, b.position.y + 0.5, p.z)):
 			return str(bz["name"])
+	if in_biolab_wing(p):
+		if p.x > -17.6:
+			return "Bio-Containment Airlock"
+		if p.z < -20.2:
+			return "Bio-Lab Transfer Corridor"
+		if p.y > 2.4:
+			return "Surgical Observation Deck"
+		return "Bio-Containment Wing"
 	if p.z > -8.6:
 		if p.x > 10.05:
 			return "Boiler Wing"
@@ -6682,6 +7622,8 @@ func _batch_static_world() -> void:
 		[alcove_group, 0.0],
 		[tunnel_group, 0.0],
 		[morgue_group, 0.0],
+		[biolab_group, 9.0],
+		[biolab_shell_group, 9.0],
 		[cabin_group, 0.0],
 		[sawmill_group, 18.0],
 		[courtyard_group, 22.0],
@@ -6694,8 +7636,10 @@ func _batch_static_world() -> void:
 		[lobby_group, 0.0],
 		[boiler_group, 0.0],
 		[staircase_group, 0.0],
+		[alcove_group, 0.0],
 		[tunnel_group, 0.0],
 		[morgue_group, 0.0],
+		[biolab_group, 9.0],
 		[cabin_group, 0.0],
 		[sawmill_group, 20.0],
 		[courtyard_group, 22.0],
@@ -6716,9 +7660,11 @@ func _batch_static_world_web_async(hud: BodycamHUD = null) -> void:
 		[lobby_group, 0.0, 0.0, "LOBBY"],
 		[boiler_group, 0.0, 0.0, "BOILER WING"],
 		[staircase_group, 0.0, 0.0, "STAIRCASE"],
-		[alcove_group, 0.0, -1.0, "STORAGE"],
+		[alcove_group, 0.0, 0.0, "STORAGE"],
 		[tunnel_group, 0.0, 0.0, "TUNNEL"],
 		[morgue_group, 0.0, 0.0, "MORGUE"],
+		[biolab_group, 9.0, 9.0, "BIO-CONTAINMENT WING"],
+		[biolab_shell_group, 9.0, -1.0, "BIO-LAB SHELL"],
 		[cabin_group, 0.0, 0.0, "CABIN"],
 		[sawmill_group, 18.0, 20.0, "SAWMILL"],
 		[courtyard_group, 22.0, 22.0, "COURTYARD"],
@@ -6760,8 +7706,9 @@ func _is_node_dynamic_or_special(mi: MeshInstance3D, root: Node3D) -> bool:
 
 
 func _merge_static_boxes(root: Node3D, cell: float) -> void:
-	# Bakes every visible, opaque, static BoxMesh under root into one ArrayMesh per material (and per cell when
-	# cell > 0). Anything that can move, break or be bought (breakables, pendulums, interactables) is left alone.
+	# Bakes every visible, opaque, static single-surface primitive / trim mesh (BoxMesh, CylinderMesh, PrismMesh,
+	# PlaneMesh, QuadMesh, and small static ArrayMesh moldings) under root into one ArrayMesh per material (and per
+	# cell when cell > 0). Anything dynamic, destructible, skinned or interactive is left untouched.
 	if root == null:
 		return
 	var inv := root.global_transform.affine_inverse()
@@ -6769,19 +7716,29 @@ func _merge_static_boxes(root: Node3D, cell: float) -> void:
 	var merged: Array[MeshInstance3D] = []
 	for n in root.find_children("*", "MeshInstance3D", true, false):
 		var mi := n as MeshInstance3D
-		if not (mi.mesh is BoxMesh) or mi.material_override == null or not mi.visible:
+		if mi.mesh == null or not mi.visible:
 			continue
-		var bm := mi.material_override as BaseMaterial3D
+		var is_prim := (mi.mesh is BoxMesh) or (mi.mesh is CylinderMesh) or (mi.mesh is PrismMesh) or (mi.mesh is PlaneMesh) or (mi.mesh is QuadMesh)
+		if not is_prim:
+			continue
+		var mat: Material = mi.material_override
+		if mat == null and mi.mesh.get_surface_count() == 1:
+			mat = mi.get_surface_override_material(0)
+			if mat == null:
+				mat = mi.mesh.surface_get_material(0)
+		if mat == null:
+			continue
+		var bm := mat as BaseMaterial3D
 		if bm != null and bm.transparency != BaseMaterial3D.TRANSPARENCY_DISABLED:
 			continue
 		if _is_node_dynamic_or_special(mi, root):
 			continue
 		var xf := inv * mi.global_transform
-		var key := "%d_%d_%d" % [mi.material_override.get_instance_id(), int(mi.cast_shadow != GeometryInstance3D.SHADOW_CASTING_SETTING_OFF), int(round(mi.visibility_range_end))]
+		var key := "%d_%d_%d" % [mat.get_instance_id(), int(mi.cast_shadow != GeometryInstance3D.SHADOW_CASTING_SETTING_OFF), int(round(mi.visibility_range_end))]
 		if cell > 0.0:
 			key += "_%d_%d" % [floori(xf.origin.x / cell), floori(xf.origin.z / cell)]
 		if not buckets.has(key):
-			buckets[key] = {"st": SurfaceTool.new(), "mat": mi.material_override, "shadow": mi.cast_shadow != GeometryInstance3D.SHADOW_CASTING_SETTING_OFF, "vis_end": mi.visibility_range_end, "vis_margin": mi.visibility_range_end_margin, "vis_mode": mi.visibility_range_fade_mode, "count": 0}
+			buckets[key] = {"st": SurfaceTool.new(), "mat": mat, "shadow": mi.cast_shadow != GeometryInstance3D.SHADOW_CASTING_SETTING_OFF, "vis_end": mi.visibility_range_end, "vis_margin": mi.visibility_range_end_margin, "vis_mode": mi.visibility_range_fade_mode, "count": 0}
 		var b: Dictionary = buckets[key]
 		(b["st"] as SurfaceTool).append_from(mi.mesh, 0, xf)
 		b["count"] = int(b["count"]) + 1

@@ -812,6 +812,9 @@ var last_damage_time: float = -99.0
 var last_hit_by: String = "" # label of whatever last hurt the player (shown on the debrief screen)
 var base_fov: float = 94.0
 var perks: Dictionary = {} # perk id -> true, bought from dispensary cabinets, lost when the run ends
+## Weapon Mastery (GameManager): weapon index -> reload-speed / headshot-damage multipliers earned this run
+var weapon_mastery_reload: Dictionary = {}
+var weapon_mastery_hs: Dictionary = {}
 # Perk ids (exact lowercase): vitality, quickhands, adrenal, deadshot, staminup, blastshield
 const PERK_DESCRIPTIONS := {
 	"vitality": "+50 MAXIMUM HEALTH FOR THIS RUN",
@@ -1025,6 +1028,102 @@ var mouse_sens: float = 0.0022
 var input_enabled: bool = true
 var deterministic_camera: bool = false
 var skip_initial_weapon_prebuild: bool = false
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Bodycam animation layers (all inert while deterministic_camera is true; _process returns before any of them run)
+# ---------------------------------------------------------------------------------------------------------------------
+# Free-aim deadzone: the wrists / muzzle lead inside a small cone, the chest-mounted camera catches up (aim is conserved:
+# yaw + _free_aim.x is always exactly the sum of mouse input, so recentering never drifts the point of aim)
+const FREE_AIM_HIP := Vector2(0.082, 0.058)
+const FREE_AIM_ADS := Vector2(0.012, 0.012)
+const FREE_AIM_DIRECT := 0.55 # share of each hip mouse delta that turns the torso camera at once
+var _free_aim: Vector2 = Vector2.ZERO
+var _free_aim_vis: Vector2 = Vector2.ZERO
+var _free_aim_vis_v: Vector2 = Vector2.ZERO
+var _cam_follow_lag: float = 3.3 # 1/s: how fast the torso camera catches up with the wrists at the hip
+var free_aim_offset: Vector2:
+	get:
+		return _free_aim
+	set(_v):
+		pass
+# Tactical lean (Z / X): hold to peek, quick-tap (< 0.24 s) to latch, tap again / opposite / sprint to clear
+const LEAN_DIST := 0.34
+const LEAN_MARGIN := 0.16
+const LEAN_ROLL := 0.175
+const LEAN_TAP_MS := 240
+var _lean_target: float = 0.0
+var _lean_cur: float = 0.0
+var _lean_vel: float = 0.0
+var _lean_clear: float = 1.0
+var _lean_hold_dir: int = 0
+var _lean_toggled: int = 0
+var _lean_press_ms: int = 0
+var _lean_query: PhysicsRayQueryParameters3D = null
+var lean_amount: float:
+	get:
+		return _lean_cur
+	set(_v):
+		pass
+# Second-order chest-harness springs (head offsets) and viewmodel inertia springs
+var _head_base_y: float = 1.56
+var _cam_spring_pos: Vector3 = Vector3.ZERO
+var _cam_spring_vel: Vector3 = Vector3.ZERO
+var _cam_spring_rot: Vector3 = Vector3.ZERO
+var _cam_spring_rot_vel: Vector3 = Vector3.ZERO
+var _vm_spring_p: Vector3 = Vector3.ZERO
+var _vm_spring_v: Vector3 = Vector3.ZERO
+var _vm_spring_r: Vector3 = Vector3.ZERO
+var _vm_spring_rv: Vector3 = Vector3.ZERO
+var _vm_fx_p: Vector3 = Vector3.ZERO # additive post-filter viewmodel layer applied last frame (removed before filtering)
+var _vm_fx_r: Vector3 = Vector3.ZERO
+var _last_local_vel: Vector3 = Vector3.ZERO
+var _last_want_sprint: bool = false
+var _breath_phase: float = 0.0
+var _heart_phase: float = 0.0
+# Multi-axis 2nd-order recoil (x lateral / y up / z back; rot = pitch, yaw, roll)
+var _rec_pos: Vector3 = Vector3.ZERO
+var _rec_pos_v: Vector3 = Vector3.ZERO
+var _rec_rot: Vector3 = Vector3.ZERO
+var _rec_rot_v: Vector3 = Vector3.ZERO
+var _rec_k: Vector3 = Vector3(440.0, 420.0, 0.48) # pos stiffness, rot stiffness, damping ratio of the weapon fired last
+# Per weapon index: recoil spring (pos stiffness, rot stiffness, damping ratio). Higher = snappier recovery.
+const RECOIL_SPRING := [
+	Vector3(560.0, 520.0, 0.50), # 0 G17: crisp snap
+	Vector3(440.0, 420.0, 0.48), # 1 M16A2
+	Vector3(300.0, 270.0, 0.42), # 2 M870: authoritative shove
+	Vector3(400.0, 400.0, 0.60), # 3 knife (unused)
+	Vector3(380.0, 360.0, 0.60), # 4 bow (unused)
+	Vector3(600.0, 560.0, 0.58), # 5 MP5
+	Vector3(320.0, 250.0, 0.40), # 6 .44 Magnum: big flip, slow settle
+	Vector3(320.0, 300.0, 0.45), # 7 Springfield
+	Vector3(420.0, 400.0, 0.46), # 8 AK-74M: punchy
+	Vector3(300.0, 280.0, 0.44), # 9 Benelli
+	Vector3(260.0, 240.0, 0.62), # 10 M249: heavy, well damped
+	Vector3(280.0, 250.0, 0.40), # 11 sawed-off
+	Vector3(520.0, 500.0, 0.55), # 12 FAMAS
+	Vector3(380.0, 360.0, 0.45), # 13 Garand
+	Vector3(320.0, 300.0, 0.45), # 14 Kar98k
+	Vector3(300.0, 280.0, 0.50), # 15 crossbow
+	Vector3(220.0, 220.0, 0.70), # 16 flamethrower
+	Vector3(160.0, 150.0, 0.55), # 17 RPG-7: heavy tube heave
+]
+# Weapon-weight equip / draw spring
+var _equip_p: Vector3 = Vector3.ZERO
+var _equip_v: Vector3 = Vector3.ZERO
+var _equip_r: Vector3 = Vector3.ZERO
+var _equip_rv: Vector3 = Vector3.ZERO
+var _equip_k: float = 150.0
+var _equip_c: float = 16.0
+# Barrel wall-obstruction tuck
+var _wall_tuck: float = 0.0
+var _wall_tuck_v: float = 0.0
+var _tuck_fire_relief: float = 0.0 # seconds of partial muzzle clearance left after a shot
+var _wall_query: PhysicsRayQueryParameters3D = null
+# Weapon inspect / mag check (H)
+const INSPECT_DUR := 1.8
+var _inspect_t: float = -1.0
+var _insp_p: Vector3 = Vector3.ZERO
+var _insp_r: Vector3 = Vector3.ZERO
 
 var game_manager: Node = null
 var _glb_cache: Dictionary = {}
@@ -2993,8 +3092,12 @@ func _equip_weapon(idx: int, force_preview: bool = false) -> void:
 		_cancel_grenade_throw()
 	_melee_parry_hold = 0.0
 	_melee_parry_whip = 0.0
+	var draw_anim := idx != current_weapon and not force_preview and not deterministic_camera
 	current_weapon = idx
 	is_reloading = false
+	_inspect_t = -1.0
+	if draw_anim:
+		_start_equip_spring(idx)
 	_burst_remaining = 0
 	_burst_timer = 0.0
 	_quick_melee_active = false
@@ -3059,6 +3162,12 @@ func _equip_weapon(idx: int, force_preview: bool = false) -> void:
 	if is_instance_valid(weapon_pivot) and get_tree() and get_tree().paused:
 		weapon_pivot.position = w["hip_pos"]
 		weapon_pivot.rotation = w["hip_rot"]
+		_vm_fx_p = Vector3.ZERO
+		_vm_fx_r = Vector3.ZERO
+		_equip_p = Vector3.ZERO
+		_equip_r = Vector3.ZERO
+		_equip_v = Vector3.ZERO
+		_equip_rv = Vector3.ZERO
 		is_ads = false
 		_ads_blend = 0.0
 		if camera:
@@ -3448,6 +3557,7 @@ func get_reload_speed_mult(idx: int) -> float:
 		k *= 1.0 + float(RELOAD_SPEED_BONUS.get(idx, 0.30))
 	if has_attachment(idx, "quick_draw"):
 		k *= 1.35
+	k *= float(weapon_mastery_reload.get(idx, 1.0))
 	return k
 
 
@@ -3795,11 +3905,17 @@ func _unhandled_input(event: InputEvent) -> void:
 			sens *= 0.55
 		var dx: float = -event.relative.x * sens
 		var dy: float = -event.relative.y * sens * (-1.0 if invert_y else 1.0)
-		yaw += dx
-		pitch = clamp(pitch + dy, -1.35, 1.35)
-		sway_offset.x = clamp(sway_offset.x + dx * 2.5, -0.065, 0.065)
-		sway_offset.y = clamp(sway_offset.y + dy * 2.5, -0.055, 0.055)
-	elif event is InputEventKey and event.pressed and not event.echo:
+		_apply_free_aim_input(dx, dy)
+		sway_offset.x = clamp(sway_offset.x + dx * 1.6, -0.065, 0.065)
+		sway_offset.y = clamp(sway_offset.y + dy * 1.6, -0.055, 0.055)
+	elif event is InputEventKey:
+		var lean_d := _lean_dir_of(event)
+		if lean_d != 0:
+			if not event.echo:
+				_on_lean_key(lean_d, event.pressed)
+			return
+		if not event.pressed or event.echo:
+			return
 		match event.physical_keycode:
 			KEY_1: equip_firearm_slot(0)
 			KEY_2: equip_firearm_slot(1)
@@ -3808,11 +3924,442 @@ func _unhandled_input(event: InputEvent) -> void:
 			KEY_5: equip_melee_slot()
 			KEY_G: start_grenade_throw()
 			KEY_Q: cycle_grenade()
+			KEY_H: start_weapon_inspect()
 	elif event is InputEventMouseButton and event.pressed:
 		if event.button_index == MOUSE_BUTTON_WHEEL_UP:
 			_cycle_owned_weapon(1)
 		elif event.button_index == MOUSE_BUTTON_WHEEL_DOWN:
 			_cycle_owned_weapon(-1)
+
+
+# =====================================================================================================================
+# Bodycam animation layers: free-aim deadzone, tactical lean, chest-harness springs, wall tuck, recoil springs, equip
+# weight and weapon inspect. Every one of these runs from _process after the deterministic_camera early-out, so the
+# verification captures and their exact hit rays are untouched.
+# =====================================================================================================================
+
+## Weight class of a weapon for draw / footstep feel: 0 handgun, 1 SMG, 2 rifle, 3 shotgun, 4 heavy, 5 melee
+func _weapon_weight_class(idx: int) -> int:
+	match idx:
+		0, 6:
+			return 0
+		5:
+			return 1
+		2, 9, 11:
+			return 3
+		10, 16, 17:
+			return 4
+		3:
+			return 5
+	return 2
+
+
+func _weapon_weight_k(idx: int) -> float:
+	match _weapon_weight_class(idx):
+		0:
+			return 0.80
+		1:
+			return 0.90
+		3:
+			return 1.12
+		4:
+			return 1.38
+		5:
+			return 0.85
+	return 1.0
+
+
+func _apply_free_aim_input(dx: float, dy: float) -> void:
+	# Part of every mouse delta turns the torso camera at once; the rest swings the wrists inside the free-aim cone, and
+	# whatever overflows the cone turns the torso too. Aim (yaw + free aim) always equals the summed mouse input.
+	var ads := clampf(_ads_blend, 0.0, 1.0)
+	var direct := lerpf(FREE_AIM_DIRECT, 1.0, ads)
+	if grabbed_by != null or (current_weapon == 7 and sniper_scope_alpha > 0.5):
+		direct = 1.0
+	yaw += dx * direct
+	pitch = clampf(pitch + dy * direct, -1.35, 1.35)
+	var lim := FREE_AIM_HIP.lerp(FREE_AIM_ADS, ads)
+	var fx := _free_aim.x + dx * (1.0 - direct)
+	var fy := _free_aim.y + dy * (1.0 - direct)
+	var cx := clampf(fx, -lim.x, lim.x)
+	var cy := clampf(fy, -lim.y, lim.y)
+	yaw += fx - cx
+	pitch = clampf(pitch + (fy - cy), -1.35, 1.35)
+	_free_aim = Vector2(cx, cy)
+
+
+func _update_free_aim(delta: float) -> void:
+	var ads := clampf(_ads_blend, 0.0, 1.0)
+	var lim := FREE_AIM_HIP.lerp(FREE_AIM_ADS, ads)
+	# Shouldering the weapon squeezes the cone: the overflow is handed to the torso camera as the cone tightens
+	var cx := clampf(_free_aim.x, -lim.x, lim.x)
+	var cy := clampf(_free_aim.y, -lim.y, lim.y)
+	var kf := 1.0 - exp(-delta * lerpf(_cam_follow_lag, 9.0, ads) * (1.35 if is_sprinting else 1.0))
+	var tx := (_free_aim.x - cx) + cx * kf
+	var ty := (_free_aim.y - cy) + cy * kf
+	if absf(tx) > 1e-7 or absf(ty) > 1e-7:
+		_free_aim.x -= tx
+		_free_aim.y -= ty
+		yaw += tx
+		pitch = clampf(pitch + ty, -1.35, 1.35)
+
+
+## Camera basis rotated onto the aimed barrel: the free-aim offset at the hip, blending to the exact camera centre as the
+## sights come up. Exactly the camera basis while deterministic_camera is on.
+func _aim_basis() -> Basis:
+	var b := camera.global_transform.basis
+	if deterministic_camera:
+		return b
+	var off := _free_aim * (1.0 - clampf(_ads_blend, 0.0, 1.0))
+	if off.length_squared() < 1e-10:
+		return b
+	b = Basis(Vector3.UP, off.x) * b
+	b = Basis(b.x.normalized(), off.y) * b
+	return b.orthonormalized()
+
+
+func _lean_dir_of(ev: InputEvent) -> int:
+	var k := ev as InputEventKey
+	if k:
+		if k.physical_keycode == KEY_Z:
+			return -1
+		if k.physical_keycode == KEY_X:
+			return 1
+	if InputMap.has_action(&"lean_left") and ev.is_action(&"lean_left"):
+		return -1
+	if InputMap.has_action(&"lean_right") and ev.is_action(&"lean_right"):
+		return 1
+	return 0
+
+
+func _lean_key_down(dir: int) -> bool:
+	if dir < 0:
+		return Input.is_physical_key_pressed(KEY_Z) or (InputMap.has_action(&"lean_left") and Input.is_action_pressed(&"lean_left"))
+	return Input.is_physical_key_pressed(KEY_X) or (InputMap.has_action(&"lean_right") and Input.is_action_pressed(&"lean_right"))
+
+
+func _on_lean_key(dir: int, pressed: bool) -> void:
+	if pressed:
+		if _lean_toggled == dir:
+			# Tapping the latched side again stands back up; this press's release does nothing
+			_lean_toggled = 0
+			_lean_hold_dir = 0
+			return
+		_lean_toggled = 0 # pressing the opposite side cleanly hands over
+		_lean_hold_dir = dir
+		_lean_press_ms = Time.get_ticks_msec()
+	elif _lean_hold_dir == dir:
+		if Time.get_ticks_msec() - _lean_press_ms < LEAN_TAP_MS:
+			_lean_toggled = dir
+		_lean_hold_dir = 0
+
+
+func clear_lean() -> void:
+	_lean_hold_dir = 0
+	_lean_toggled = 0
+
+
+func _update_lean(delta: float) -> void:
+	# A release swallowed by a menu / pause must never leave the peek stuck on
+	if _lean_hold_dir != 0 and not _lean_key_down(_lean_hold_dir):
+		_on_lean_key(_lean_hold_dir, false)
+	if is_sprinting or grabbed_by != null or dead:
+		clear_lean()
+	var want := _lean_hold_dir if _lean_hold_dir != 0 else _lean_toggled
+	_lean_target = float(want)
+	# Critically-damped-ish spring (k 140, c 22): the shoulders roll out with weight and settle without a wobble
+	var steps := clampi(int(ceil(delta / 0.006)), 1, 8)
+	var h := delta / float(steps)
+	for _i in range(steps):
+		_lean_vel += (140.0 * (_lean_target - _lean_cur) - 22.0 * _lean_vel) * h
+		_lean_cur += _lean_vel * h
+	_lean_cur = clampf(_lean_cur, -1.08, 1.08)
+	if absf(_lean_cur) < 0.0005 and _lean_target == 0.0 and absf(_lean_vel) < 0.001:
+		_lean_cur = 0.0
+		_lean_vel = 0.0
+		_lean_clear = lerpf(_lean_clear, 1.0, 1.0 - exp(-delta * 6.0))
+		return
+	# One short wall probe from the head centre toward the lean side, only while leaning
+	var side := signf(_lean_target) if _lean_target != 0.0 else signf(_lean_cur)
+	var clear_tgt := 1.0
+	var space := get_world_3d().direct_space_state
+	if space:
+		if _lean_query == null:
+			_lean_query = PhysicsRayQueryParameters3D.new()
+			_lean_query.collision_mask = 1
+			_lean_query.exclude = [get_rid()]
+		var from := global_transform * Vector3(0.0, _head_base_y, 0.0)
+		_lean_query.from = from
+		_lean_query.to = from + global_transform.basis.x.normalized() * side * (LEAN_DIST + LEAN_MARGIN)
+		var hit := space.intersect_ray(_lean_query)
+		if not hit.is_empty():
+			clear_tgt = clampf((from.distance_to(hit["position"]) - LEAN_MARGIN) / LEAN_DIST, 0.0, 1.0)
+	# Pull in instantly when a wall closes in, ease back out slowly
+	_lean_clear = lerpf(_lean_clear, clear_tgt, 1.0 - exp(-delta * (30.0 if clear_tgt < _lean_clear else 6.0)))
+
+
+func _update_wall_tuck(delta: float, w: Dictionary) -> void:
+	_tuck_fire_relief = maxf(0.0, _tuck_fire_relief - delta)
+	var want := 0.0
+	if not bool(w.get("is_melee", false)) and not _quick_melee_active and grabbed_by == null:
+		var reach := 0.46 if (current_weapon == 0 or current_weapon == 5 or current_weapon == 6) else 0.68
+		var space := get_world_3d().direct_space_state
+		if space:
+			if _wall_query == null:
+				_wall_query = PhysicsRayQueryParameters3D.new()
+				_wall_query.collision_mask = 1
+				_wall_query.exclude = [get_rid()]
+			var from := camera.global_position
+			_wall_query.from = from
+			_wall_query.to = from - camera.global_transform.basis.z * reach
+			var hit := space.intersect_ray(_wall_query)
+			if not hit.is_empty():
+				var d := from.distance_to(hit["position"])
+				want = 1.0 - smoothstep(reach * 0.38, reach, d)
+		# Shouldering or firing pushes the muzzle back out past the corner (partial clearance keeps CQB responsive)
+		want *= lerpf(1.0, 0.55, clampf(_ads_blend, 0.0, 1.0))
+		want *= 1.0 - 0.30 * clampf(_tuck_fire_relief / 0.30, 0.0, 1.0)
+		if is_reloading:
+			want *= 0.5
+	var steps := clampi(int(ceil(delta / 0.006)), 1, 8)
+	var h := delta / float(steps)
+	for _i in range(steps):
+		_wall_tuck_v += (95.0 * (want - _wall_tuck) - 17.5 * _wall_tuck_v) * h
+		_wall_tuck += _wall_tuck_v * h
+	_wall_tuck = clampf(_wall_tuck, -0.05, 1.1)
+
+
+func _start_equip_spring(idx: int) -> void:
+	# Draw from the holster / sling: the rig starts low and canted and a weight-tuned spring brings it up
+	var cls := _weapon_weight_class(idx)
+	var w_omega := 15.0
+	var zeta := 0.70
+	match cls:
+		0:
+			_equip_p = Vector3(0.020, -0.150, 0.040)
+			_equip_r = Vector3(-0.72, 0.12, 0.28)
+			w_omega = 17.0
+			zeta = 0.72
+		1:
+			_equip_p = Vector3(0.040, -0.190, 0.050)
+			_equip_r = Vector3(-0.85, 0.28, 0.40)
+			w_omega = 14.0
+			zeta = 0.70
+		3:
+			_equip_p = Vector3(0.055, -0.230, 0.070)
+			_equip_r = Vector3(-0.98, 0.36, 0.48)
+			w_omega = 11.5
+			zeta = 0.66
+		4:
+			_equip_p = Vector3(0.080, -0.300, 0.085)
+			_equip_r = Vector3(-1.05, 0.46, 0.56)
+			w_omega = 8.6
+			zeta = 0.60
+		5:
+			_equip_p = Vector3(0.060, -0.180, 0.020)
+			_equip_r = Vector3(-0.60, -0.32, 0.42)
+			w_omega = 15.5
+			zeta = 0.68
+		_:
+			_equip_p = Vector3(0.050, -0.210, 0.060)
+			_equip_r = Vector3(-0.92, 0.32, 0.44)
+			w_omega = 12.5
+			zeta = 0.68
+	_equip_v = Vector3.ZERO
+	_equip_rv = Vector3.ZERO
+	_equip_k = w_omega * w_omega
+	_equip_c = 2.0 * zeta * w_omega
+	if cls == 4:
+		# Heavy kit heaves the shoulder down as it comes up
+		_cam_spring_rot_vel.x -= 0.32
+		_cam_spring_vel.y -= 0.18
+
+
+func _fire_recoil_spring(w: Dictionary, rec_mult: float) -> void:
+	var prof: Vector3 = RECOIL_SPRING[current_weapon] if current_weapon < RECOIL_SPRING.size() else Vector3(440.0, 420.0, 0.48)
+	_rec_k = prof
+	var wp := sqrt(prof.x)
+	var wr := sqrt(prof.y)
+	var ads := clampf(_ads_blend, 0.0, 1.0)
+	var kick := float(w["recoil_kick"]) * rec_mult
+	var climb := float(w["recoil_pitch"]) * rec_mult * lerpf(1.0, 0.58, ads)
+	# Impulse velocities sized so the first peak lands near the target displacement for each spring's natural frequency
+	var back := kick * 0.72 * lerpf(1.0, 0.85, ads)
+	_rec_pos_v += Vector3(randf_range(-0.0045, 0.0045) * rec_mult, back * 0.26, back) * wp * 1.7
+	var pk := climb * 1.45
+	_rec_rot_v += Vector3(pk, randf_range(-0.36, 0.36) * pk, randf_range(-0.65, 0.65) * pk) * wr * 1.7
+	if _weapon_weight_class(current_weapon) == 4:
+		# Heavy weapons drive back into the shoulder: a slower torso shove on the chest-cam
+		_cam_spring_rot_vel.x += climb * 2.2
+		_cam_spring_vel.z += kick * 1.6
+
+
+func start_weapon_inspect() -> bool:
+	if dead or not input_enabled or deterministic_camera or _inspect_t >= 0.0:
+		return false
+	if is_reloading or is_ads or is_sprinting or _melee_timer > 0.0 or _quick_melee_active or is_grenade_throwing():
+		return false
+	if current_weapon == 4 or _bow_drawing or _melee_blocking or _melee_charging or _burst_remaining > 0:
+		return false
+	_inspect_t = 0.0
+	_rl_snd("cloth", null, 1.0)
+	return true
+
+
+func cancel_weapon_inspect() -> void:
+	_inspect_t = -1.0
+
+
+func _update_inspect(delta: float) -> void:
+	if _inspect_t >= 0.0:
+		var stop := is_reloading or is_ads or is_sprinting or _melee_timer > 0.0 or _quick_melee_active or is_grenade_throwing() or _melee_blocking or _melee_charging or grabbed_by != null
+		stop = stop or (input_enabled and Input.is_action_pressed("fire"))
+		if stop:
+			_inspect_t = -1.0
+		else:
+			_inspect_t += delta
+			if _inspect_t >= INSPECT_DUR:
+				_inspect_t = -1.0
+	if _inspect_t < 0.0:
+		_insp_p = Vector3.ZERO
+		_insp_r = Vector3.ZERO
+		return
+	var t := _inspect_t
+	var cls := _weapon_weight_class(current_weapon)
+	# Pose A: receiver rolled over so the ejection port / chamber faces the chest-cam lens
+	var pa := Vector3(-0.072, 0.038, 0.072)
+	var ra := Vector3(0.12, 0.40, 0.92)
+	# Pose B: roll eased back and the muzzle tipped up to look into the magwell / at the magazine. The roll stays
+	# positive on purpose: a negative roll swings the support forearm's open sleeve up into the lens.
+	var pb := Vector3(-0.060, 0.050, 0.062)
+	var rb := Vector3(0.36, 0.30, 0.36)
+	if cls == 0:
+		pa = Vector3(-0.060, 0.050, 0.090)
+		ra = Vector3(0.18, 0.30, 0.98)
+		pb = Vector3(-0.050, 0.046, 0.074)
+		rb = Vector3(0.34, 0.22, 0.34)
+	elif cls == 4:
+		pa *= 0.70
+		ra *= 0.62
+		pb *= 0.70
+		rb *= 0.62
+	elif cls == 5:
+		# Blade / head turned flat toward the lens, then tipped up edge-on
+		# (rolls kept moderate: the bare forearm runs back toward the lens, so a hard roll sweeps the sleeve across frame)
+		pa = Vector3(-0.030, 0.022, 0.030)
+		ra = Vector3(0.30, 0.42, 0.55)
+		pb = Vector3(-0.024, 0.034, 0.024)
+		rb = Vector3(0.46, 0.16, 0.22)
+	var a := smoothstep(0.0, 0.40, t)
+	var b := smoothstep(0.78, 1.12, t)
+	var drift := sin(t * 3.1) * 0.006 + sin(t * 5.3 + 0.7) * 0.003
+	var p := Vector3.ZERO.lerp(pa, a).lerp(pb, b) + Vector3(drift, drift * 0.6, 0.0) * a
+	var r := Vector3.ZERO.lerp(ra, a).lerp(rb, b) + Vector3(drift * 1.8, drift * 1.2, drift * 2.4) * a
+	if t > 1.40:
+		# Back up into the ready position with a weighted overshoot
+		var back := _cod_spring_over((t - 1.40) / (INSPECT_DUR - 1.40))
+		p = p * (1.0 - back)
+		r = r * (1.0 - back)
+	_insp_p = p
+	_insp_r = r
+
+
+func _bodycam_footstep_impulse() -> void:
+	# Heel strike: asymmetric drop (dominant foot lands harder), alternating shoulder torque, forward nod
+	var wk := _weapon_weight_k(current_weapon)
+	var foot := 1.0 if step_side > 0.0 else 0.82
+	var gait := 1.0 if is_sprinting else (0.42 if is_crouching else 0.60)
+	var base := gait * wk * foot * randf_range(0.88, 1.12) * lerpf(1.0, 0.55, clampf(_ads_blend, 0.0, 1.0))
+	_cam_spring_vel += Vector3(step_side * 0.070, -0.40, 0.0) * base
+	_cam_spring_rot_vel += Vector3(-0.20, 0.0, step_side * 0.34) * base
+	_vm_spring_v += Vector3(step_side * 0.05, -0.30, 0.04) * base
+	_vm_spring_rv += Vector3(-0.55, step_side * 0.18, step_side * 0.45) * base
+
+
+func _bodycam_land_impulse(imp: float) -> void:
+	# Spring compression on landing, proportional to impact speed (imp 0.08..0.42), then a rebound
+	var wk := _weapon_weight_k(current_weapon)
+	_cam_spring_vel.y -= imp * 2.3
+	_cam_spring_rot_vel.x -= imp * 1.5
+	_vm_spring_v.y -= imp * 1.9 * wk
+	_vm_spring_rv.x -= imp * 3.2 * wk
+
+
+func _step_bodycam_springs(delta: float) -> void:
+	var steps := clampi(int(ceil(delta / 0.005)), 1, 10)
+	var h := delta / float(steps)
+	var kp := _rec_k.x
+	var kr := _rec_k.y
+	var cp := 2.0 * _rec_k.z * sqrt(kp)
+	var cr := 2.0 * _rec_k.z * sqrt(kr)
+	for _i in range(steps):
+		# Chest harness: slightly underdamped so a heel strike rings once and settles
+		_cam_spring_vel += (-170.0 * _cam_spring_pos - 15.5 * _cam_spring_vel) * h
+		_cam_spring_pos += _cam_spring_vel * h
+		_cam_spring_rot_vel += (-150.0 * _cam_spring_rot - 14.0 * _cam_spring_rot_vel) * h
+		_cam_spring_rot += _cam_spring_rot_vel * h
+		# Viewmodel inertia (wrists / sling)
+		_vm_spring_v += (-120.0 * _vm_spring_p - 12.5 * _vm_spring_v) * h
+		_vm_spring_p += _vm_spring_v * h
+		_vm_spring_rv += (-110.0 * _vm_spring_r - 11.5 * _vm_spring_rv) * h
+		_vm_spring_r += _vm_spring_rv * h
+		# Recoil
+		_rec_pos_v += (-kp * _rec_pos - cp * _rec_pos_v) * h
+		_rec_pos += _rec_pos_v * h
+		_rec_rot_v += (-kr * _rec_rot - cr * _rec_rot_v) * h
+		_rec_rot += _rec_rot_v * h
+		# Equip / draw
+		_equip_v += (-_equip_k * _equip_p - _equip_c * _equip_v) * h
+		_equip_p += _equip_v * h
+		_equip_rv += (-_equip_k * _equip_r - _equip_c * _equip_rv) * h
+		_equip_r += _equip_rv * h
+		# Wrist free-aim follow (fast, a touch of overshoot)
+		_free_aim_vis_v += ((_free_aim - _free_aim_vis) * 620.0 - _free_aim_vis_v * 38.0) * h
+		_free_aim_vis += _free_aim_vis_v * h
+	_cam_spring_pos = _cam_spring_pos.limit_length(0.09)
+	_cam_spring_rot = _cam_spring_rot.limit_length(0.07)
+	_vm_spring_p = _vm_spring_p.limit_length(0.06)
+	_vm_spring_r = _vm_spring_r.limit_length(0.20)
+	_rec_pos = _rec_pos.limit_length(0.14)
+	_rec_rot = _rec_rot.limit_length(0.42)
+
+
+func _reset_bodycam_layers() -> void:
+	_free_aim = Vector2.ZERO
+	_free_aim_vis = Vector2.ZERO
+	_free_aim_vis_v = Vector2.ZERO
+	clear_lean()
+	_lean_cur = 0.0
+	_lean_vel = 0.0
+	_lean_target = 0.0
+	_lean_clear = 1.0
+	_cam_spring_pos = Vector3.ZERO
+	_cam_spring_vel = Vector3.ZERO
+	_cam_spring_rot = Vector3.ZERO
+	_cam_spring_rot_vel = Vector3.ZERO
+	_vm_spring_p = Vector3.ZERO
+	_vm_spring_v = Vector3.ZERO
+	_vm_spring_r = Vector3.ZERO
+	_vm_spring_rv = Vector3.ZERO
+	_rec_pos = Vector3.ZERO
+	_rec_pos_v = Vector3.ZERO
+	_rec_rot = Vector3.ZERO
+	_rec_rot_v = Vector3.ZERO
+	_equip_p = Vector3.ZERO
+	_equip_v = Vector3.ZERO
+	_equip_r = Vector3.ZERO
+	_equip_rv = Vector3.ZERO
+	_wall_tuck = 0.0
+	_wall_tuck_v = 0.0
+	_inspect_t = -1.0
+	_insp_p = Vector3.ZERO
+	_insp_r = Vector3.ZERO
+	_vm_fx_p = Vector3.ZERO
+	_vm_fx_r = Vector3.ZERO
+	_last_local_vel = Vector3.ZERO
+	if head:
+		head.position.x = 0.0
+		head.position.z = 0.0
 
 
 func _should_show_flashlight_cone() -> bool:
@@ -3869,6 +4416,7 @@ func _update_flashlight_bounce(hit: Dictionary, flash_e: float, k: float) -> voi
 func set_deterministic_view(pos: Vector3, look_yaw: float, look_pitch: float, weapon_idx: int,
 		ads_state: bool, light_state: bool, flash_energy := 0.0) -> void:
 	deterministic_camera = true
+	_reset_bodycam_layers()
 	global_position = pos
 	yaw = look_yaw
 	pitch = look_pitch
@@ -4434,8 +4982,9 @@ func _physics_process(delta: float) -> void:
 	else:
 		if not _was_on_floor and _pre_land_vy < -2.2:
 			var imp := clampf(-_pre_land_vy / 9.5, 0.08, 0.42)
-			trauma = minf(1.0, trauma + imp * 0.45)
-			_land_dip = minf(0.11, imp * 0.16)
+			trauma = minf(1.0, trauma + imp * 0.38)
+			_land_dip = minf(0.08, imp * 0.11)
+			_bodycam_land_impulse(imp)
 			_play_surface_footstep(true)
 			if perks.has("blastshield") and _pre_land_vy < -7.2:
 				# Blast Shield: a high fall slams down as a concussive shockwave
@@ -4649,7 +5198,9 @@ func _process(delta: float) -> void:
 
 	if dead:
 		head.position.y = lerp(head.position.y, 0.28, delta * 4.0)
+		head.position.x = lerpf(head.position.x, 0.0, 1.0 - exp(-delta * 6.0))
 		head.rotation.z = lerp(head.rotation.z, 0.65, delta * 3.0)
+		_head_base_y = head.position.y
 		return
 
 	# Compute yaw angular speed for subtle CMOS rolling shutter
@@ -4661,6 +5212,11 @@ func _process(delta: float) -> void:
 		_update_flashlight_and_iris(delta)
 		return
 
+	# Torso camera catches up with the free-aim wrists before the body yaw is applied
+	_update_free_aim(delta)
+	_update_lean(delta)
+	_update_inspect(delta)
+	_step_bodycam_springs(delta)
 	rotation.y = yaw
 
 	# Trauma noise shake
@@ -4681,12 +5237,45 @@ func _process(delta: float) -> void:
 		if step_dist >= stride:
 			step_dist -= stride
 			step_side *= -1.0
-			step_roll_impulse = step_side * (0.015 if is_sprinting else 0.007)
-			_land_dip = maxf(_land_dip, 0.026 if is_sprinting else 0.012)
-			trauma = minf(1.0, trauma + (0.055 if is_sprinting else 0.02))
+			# The heel-strike springs carry most of the step now; the legacy dip / roll / trauma stay as a light seasoning
+			step_roll_impulse = step_side * (0.007 if is_sprinting else 0.003)
+			_land_dip = maxf(_land_dip, 0.010 if is_sprinting else 0.004)
+			trauma = minf(1.0, trauma + (0.030 if is_sprinting else 0.008))
+			_bodycam_footstep_impulse()
 			_play_surface_footstep(false)
 	else:
 		bob_phase += delta * 1.3
+
+	# Torso inertia: accelerating / braking pitches the chest-cam and surges the weapon against its sling (local space)
+	var local_vel := global_transform.basis.inverse() * Vector3(velocity.x, 0.0, velocity.z)
+	var lin_acc := ((local_vel - _last_local_vel) / maxf(delta, 0.001)).limit_length(70.0)
+	_last_local_vel = local_vel
+	_vm_spring_v += Vector3(-lin_acc.x * 0.028, 0.0, -lin_acc.z * 0.022) * delta
+	_cam_spring_rot_vel.x += -lin_acc.z * 0.040 * delta
+	_cam_spring_rot_vel.z += lin_acc.x * 0.020 * delta
+	# Lens settle on quick flicks: turning rolls the chest rig a touch and it rings down when the turn stops
+	_cam_spring_rot_vel.z -= clampf(yaw_vel, -9.0, 9.0) * 0.85 * delta
+
+	# Layered breathing (rate and depth climb with exertion) + low-HP / low-stamina heartbeat pulse (smooth, never jitter)
+	var exert := clampf(maxf(1.0 - stamina / maxf(max_stamina, 1.0), _sprint_blend * 0.6), 0.0, 1.0)
+	var hurt := 1.0 - smoothstep(0.18, 0.42, health / maxf(max_health, 1.0))
+	_breath_phase = fmod(_breath_phase + delta * TAU * lerpf(0.24, 0.62, exert), TAU * 64.0)
+	var breath_w := sin(_breath_phase) + 0.34 * sin(_breath_phase * 2.0 + 0.6) + 0.12 * sin(_breath_phase * 3.0 + 1.7)
+	var breath_amp := lerpf(1.0, 2.6, exert) * lerpf(1.0, 0.45, clampf(_ads_blend, 0.0, 1.0))
+	var heart_amt := maxf(hurt, smoothstep(0.30, 0.05, stamina / maxf(max_stamina, 1.0)) * 0.7)
+	var heart := 0.0
+	if heart_amt > 0.001:
+		_heart_phase = fmod(_heart_phase + delta * lerpf(1.35, 2.25, heart_amt), 1.0)
+		var hp0 := _heart_phase
+		var hp1 := _heart_phase - 0.17
+		heart = (exp(-hp0 * hp0 / 0.0016) + 0.62 * exp(-hp1 * hp1 / 0.0016)) * heart_amt
+	var breath_pos_y := breath_w * 0.0034 * breath_amp
+	var breath_pitch := breath_w * 0.0026 * breath_amp + heart * 0.0022
+	var lean_dist := _lean_cur * LEAN_DIST * _lean_clear
+	var lean_roll := -_lean_cur * LEAN_ROLL * lerpf(0.55, 1.0, _lean_clear)
+	var inspect_look := 0.0
+	if _inspect_t >= 0.0:
+		inspect_look = 0.045 * smoothstep(0.0, 0.4, _inspect_t) * (1.0 - smoothstep(1.4, INSPECT_DUR, _inspect_t))
 
 	step_roll_impulse = lerpf(step_roll_impulse, 0.0, 1.0 - exp(-delta * 12.0))
 	hit_roll_kick = lerpf(hit_roll_kick, 0.0, 1.0 - exp(-delta * 10.0))
@@ -4696,8 +5285,8 @@ func _process(delta: float) -> void:
 	recoil_fov = lerpf(recoil_fov, 0.0, 1.0 - exp(-delta * 18.0))
 	exposure_kick = lerpf(exposure_kick, 0.0, 1.0 - exp(-delta * 11.5))
 	# Chest-mount bodycam harness micro-inertia: subtle asymmetric shoulder strap settle during footsteps & quick turns
-	var want_hp := clampf(-velocity.y * 0.004 - absf(sin(bob_phase)) * (0.011 if is_sprinting else 0.004), -0.035, 0.035)
-	var want_hr := clampf(-yaw_vel * 0.0085 + cos(bob_phase) * (0.014 if is_sprinting else 0.005), -0.045, 0.045)
+	var want_hp := clampf(-velocity.y * 0.004 - absf(sin(bob_phase)) * (0.0045 if is_sprinting else 0.0016), -0.035, 0.035)
+	var want_hr := clampf(-yaw_vel * 0.0085 + cos(bob_phase) * (0.006 if is_sprinting else 0.002), -0.045, 0.045)
 	_harness_pitch = lerpf(_harness_pitch, want_hp, 1.0 - exp(-delta * 10.0))
 	_harness_roll = lerpf(_harness_roll, want_hr, 1.0 - exp(-delta * 9.0))
 
@@ -4709,15 +5298,17 @@ func _process(delta: float) -> void:
 	var bob_amp := (0.042 if is_sprinting else 0.022) if horiz_spd > 0.35 else 0.005
 	# Stomp: the view drops and pitches down onto the boot; kicks lean the camera into the blow
 	var stomp_k := sin(clampf(_stomp_drop, 0.0, 1.0) * PI * 0.5)
-	var target_h := (1.05 if is_crouching else 1.56) - _land_dip - 0.13 * stomp_k
-	head.position.y = lerpf(head.position.y, target_h + sin(bob_phase * 2.0) * bob_amp, 1.0 - exp(-delta * 15.0))
+	var target_h := (1.05 if is_crouching else 1.56) - _land_dip - 0.13 * stomp_k - 0.055 * absf(_lean_cur)
+	# A low pelvis sine stays underneath (the body really does rise and fall), the heel-strike springs give it the punch
+	_head_base_y = lerpf(_head_base_y, target_h + sin(bob_phase * 2.0) * bob_amp * 0.42, 1.0 - exp(-delta * 15.0))
+	head.position = Vector3(lean_dist + _cam_spring_pos.x, _head_base_y + _cam_spring_pos.y + breath_pos_y, _cam_spring_pos.z)
 	_grenade_camera_offsets(_grenade_vis_time())
 	_update_reload_cam_spring(delta)
-	head.rotation.x = clampf(pitch + recoil_vel.y + hit_pitch_kick + shake_p + breath_y + _harness_pitch - 0.30 * stomp_k - 0.045 * _kick_tilt + _grenade_cam_p + _rl_cam_rot.x, -1.42, 1.42)
-	head.rotation.y = shake_y + breath_x + _rl_cam_rot.y
+	head.rotation.x = clampf(pitch + recoil_vel.y + hit_pitch_kick + shake_p + breath_y + _harness_pitch - 0.30 * stomp_k - 0.045 * _kick_tilt + _grenade_cam_p + _rl_cam_rot.x + _cam_spring_rot.x + breath_pitch + _rec_rot.x * 0.10 - inspect_look, -1.42, 1.42)
+	head.rotation.y = shake_y + breath_x + _rl_cam_rot.y + _cam_spring_rot.y
 	# Smooth base roll separately so hit_roll_kick NEVER accumulates across render frames!
-	_base_head_roll = lerpf(_base_head_roll, -iv.x * 0.048 + sin(bob_phase) * bob_amp * 0.72 + step_roll_impulse + _harness_roll, 1.0 - exp(-delta * 12.0))
-	head.rotation.z = _base_head_roll + hit_roll_kick + shake_r + 0.055 * _kick_tilt + _grenade_cam_r + _rl_cam_rot.z
+	_base_head_roll = lerpf(_base_head_roll, -iv.x * 0.048 + sin(bob_phase) * bob_amp * 0.34 + step_roll_impulse + _harness_roll, 1.0 - exp(-delta * 12.0))
+	head.rotation.z = _base_head_roll + hit_roll_kick + shake_r + 0.055 * _kick_tilt + _grenade_cam_r + _rl_cam_rot.z + _cam_spring_rot.z + lean_roll + _rec_rot.z * 0.22
 	# Guard brace: a slight protective roll of the view toward the raised weapon
 	camera.rotation.z = lerpf(-0.061, -0.042, _ads_blend) + recoil_roll + 0.022 * (_melee_guard_brace if current_weapon == 3 else 0.0)
 
@@ -4730,6 +5321,13 @@ func _process(delta: float) -> void:
 
 	var want_sprint := is_sprinting and not is_reloading and _burst_remaining <= 0 and _sprint_out_timer <= 0.0 and not _melee_blocking and _melee_parry_whip <= 0.0 and not is_grenade_throwing()
 	_sprint_blend = lerpf(_sprint_blend, 1.0 if want_sprint else 0.0, 1.0 - exp(-delta * 11.0))
+	if _last_want_sprint and not want_sprint and _sprint_blend > 0.35:
+		# Sprint-to-ready: the weapon snaps up out of low-ready and overshoots the sight line a hair before settling
+		var wk_s := _weapon_weight_k(current_weapon)
+		_vm_spring_rv += Vector3(1.45, -0.35, -0.30) / wk_s
+		_vm_spring_v += Vector3(0.0, 0.10, -0.06) / wk_s
+		_cam_spring_rot_vel.x += 0.10
+	_last_want_sprint = want_sprint
 
 	sway_offset = sway_offset.lerp(Vector2.ZERO, 1.0 - exp(-delta * 9.0))
 	recoil_vel = recoil_vel.lerp(Vector2.ZERO, 1.0 - exp(-delta * 12.0))
@@ -4753,6 +5351,16 @@ func _process(delta: float) -> void:
 	var sway_scale := lerpf(1.0, 0.18, _ads_blend) * (0.6 if perks.has("deadshot") else 1.0)
 	var low_ready_pos := Vector3(-0.048, -0.062, 0.038) * _sprint_blend
 	var low_ready_rot := Vector3(-0.36, 0.34, 0.24) * _sprint_blend
+	if _sprint_blend > 0.01:
+		# Running arm swing: an asymmetric figure-8 locked to the stride (lateral at the step rate, vertical / pitch at
+		# twice it), so the weapon rides the pumping arms instead of bobbing on a single sine
+		var sp := _sprint_blend
+		var s1 := sin(bob_phase)
+		var c2 := cos(bob_phase * 2.0)
+		low_ready_pos += Vector3(s1 * 0.019 + 0.004 * c2, -absf(cos(bob_phase)) * 0.015 + sin(bob_phase * 2.0 + 0.5) * 0.006, c2 * 0.007) * sp
+		low_ready_rot += Vector3(sin(bob_phase * 2.0 + 0.4) * 0.050, s1 * 0.075, cos(bob_phase) * 0.070 + s1 * 0.018) * sp
+	low_ready_pos += _insp_p
+	low_ready_rot += _insp_r
 
 	var pump_off_p := Vector3.ZERO
 	var pump_off_r := Vector3.ZERO
@@ -4768,7 +5376,7 @@ func _process(delta: float) -> void:
 		recoil_z
 	)
 	var target_rot := base_rot + reload_rot_off + low_ready_rot + pump_off_r + Vector3(
-		recoil_vel.y * 1.65 - sway_offset.y * 1.6 * sway_scale,
+		recoil_vel.y * 0.55 - sway_offset.y * 1.6 * sway_scale,
 		-sway_offset.x * 3.4 * sway_scale,
 		sway_offset.x * 2.6 * sway_scale + (-iv.x * 0.068)
 	)
@@ -4833,12 +5441,29 @@ func _process(delta: float) -> void:
 	var rl_tp := Vector3.ZERO if (_quick_melee_active and _melee_timer > 0.0) else reload_pos_off
 	var rl_tr := Vector3.ZERO if (_quick_melee_active and _melee_timer > 0.0) else reload_rot_off
 	var rl_crisp := is_reloading and current_weapon != 0 and current_weapon != 2
-	var base_vp := (weapon_pivot.position - _vm_rl_p).lerp(target_pos + melee_p - rl_tp, 1.0 - exp(-delta * vm_rate_p))
-	var base_vr := (weapon_pivot.rotation - _vm_rl_r).lerp(target_rot + melee_r - rl_tr, 1.0 - exp(-delta * vm_rate_r))
+	var base_vp := (weapon_pivot.position - _vm_rl_p - _vm_fx_p).lerp(target_pos + melee_p - rl_tp, 1.0 - exp(-delta * vm_rate_p))
+	var base_vr := (weapon_pivot.rotation - _vm_rl_r - _vm_fx_r).lerp(target_rot + melee_r - rl_tr, 1.0 - exp(-delta * vm_rate_r))
 	_vm_rl_p = _vm_rl_p.lerp(rl_tp, 1.0 - exp(-delta * (52.0 if rl_crisp else vm_rate_p)))
 	_vm_rl_r = _vm_rl_r.lerp(rl_tr, 1.0 - exp(-delta * (50.0 if rl_crisp else vm_rate_r)))
-	weapon_pivot.position = base_vp + _vm_rl_p
-	weapon_pivot.rotation = base_vr + _vm_rl_r
+	# Post-filter spring layer: recoil, draw weight, wall tuck, free-aim wrists, lean cant, harness inertia, heartbeat.
+	# These are already 2nd-order springs, so they are added after the exponential filter (which would blunt their snap)
+	# and removed again before next frame's filtering.
+	_update_wall_tuck(delta, w)
+	var ads_k := clampf(_ads_blend, 0.0, 1.0)
+	var pistolish := _weapon_weight_class(current_weapon) <= 1
+	var tuck_p := (Vector3(-0.028, -0.020, 0.120) if pistolish else Vector3(-0.020, -0.034, 0.150)) * _wall_tuck
+	var tuck_r := (Vector3(0.30, 0.20, 0.36) if pistolish else Vector3(0.42, 0.28, 0.22)) * _wall_tuck
+	var fa_w := _free_aim_vis * (1.0 - ads_k * 0.82)
+	var lean_c := _lean_cur * lerpf(1.0, 0.25, ads_k)
+	var hb_tremor := heart * 0.0016
+	var fx_p := _rec_pos + _equip_p + tuck_p + _vm_spring_p * lerpf(1.0, 0.4, ads_k) \
+			+ Vector3(-fa_w.x * 0.32 - lean_c * 0.012, fa_w.y * 0.24 - 0.006 * absf(lean_c) + hb_tremor, 0.0)
+	var fx_r := _rec_rot + _equip_r + tuck_r + _vm_spring_r * lerpf(1.0, 0.35, ads_k) \
+			+ Vector3(fa_w.y + hb_tremor * 1.5, fa_w.x, -lean_c * 0.22 + fa_w.x * 0.35)
+	_vm_fx_p = fx_p
+	_vm_fx_r = fx_r
+	weapon_pivot.position = base_vp + _vm_rl_p + fx_p
+	weapon_pivot.rotation = base_vr + _vm_rl_r + fx_r
 	_sync_melee_left_grip()
 
 	var ads_fov_val := float(w.get("ads_fov", 60.5))
@@ -4852,8 +5477,8 @@ func _process(delta: float) -> void:
 		camera.fov = lerpf(base_fov, ads_fov_val, fov_s) + _sprint_blend * 5.5 + recoil_fov + _rl_fov_kick
 		if not (_quick_melee_active and _melee_timer > 0.0):
 			# Snap weapon_pivot cleanly along exact eye-relief path into ocular center
-			weapon_pivot.position = (w["hip_pos"] as Vector3).lerp(w["ads_pos"] as Vector3, s) + reload_pos_off + melee_p + Vector3(0.0, 0.0, recoil_z)
-			weapon_pivot.rotation = (w["hip_rot"] as Vector3).lerp(w["ads_rot"] as Vector3, s) + reload_rot_off + melee_r + Vector3(recoil_vel.y * 1.4, 0.0, 0.0)
+			weapon_pivot.position = (w["hip_pos"] as Vector3).lerp(w["ads_pos"] as Vector3, s) + reload_pos_off + melee_p + Vector3(0.0, 0.0, recoil_z) + fx_p
+			weapon_pivot.rotation = (w["hip_rot"] as Vector3).lerp(w["ads_rot"] as Vector3, s) + reload_rot_off + melee_r + Vector3(recoil_vel.y * 0.6, 0.0, 0.0) + fx_r
 		sniper_scope_alpha = 0.0 if _quick_melee_active else smoothstep(0.74, 0.88, s)
 		sniper_iris_scale = lerpf(0.76, 1.0, smoothstep(0.72, 0.94, s))
 		if weapon_rig_holder:
@@ -5303,6 +5928,15 @@ func _update_reload(delta: float) -> void:
 		_rl_layer_r = Vector3(-0.055, 0.0, 0.045) * antic + Vector3(sin(tt * 3.9 + 0.3) * 0.015, sin(tt * 2.7 + 1.1) * 0.011, sin(tt * 3.1 + 2.0) * 0.018) * cant_mag
 		reload_pos_off += _rl_layer_p
 		reload_rot_off += _rl_layer_r
+		if not deterministic_camera:
+			# Camera-coupled weight through the reload camera spring: the shoulder drops into the reload, and the
+			# chest-cam is pulled as the weapon re-shoulders (looped shell / round feeds are excluded: no fixed end)
+			if _reload_prev_t <= 0.0 and reload_elapsed > 0.0:
+				_rl_cam(-0.9, 0.35, 0.9)
+			if current_weapon != 7 and current_weapon != 9:
+				var settle_t := reload_dur - 0.24
+				if _reload_prev_t < settle_t and reload_elapsed >= settle_t:
+					_rl_cam(0.75, -0.25, -0.6)
 
 
 func _dispatch_reload(delta: float) -> void:
@@ -12557,7 +13191,7 @@ func _emit_flame_puff(fr: Dictionary, stagger: float, flip_idx: int) -> void:
 	_flame_jets.append({
 		"node": mi,
 		"mat": sm,
-		"vel": Vector3(0.0, 0.85, 0.0) if hit_wall else (spread_dir * randf_range(FLAME_JET_SPEED_MIN, FLAME_JET_SPEED_MAX) + velocity * 0.35),
+		"vel": Vector3(0.0, 0.85, 0.0) if hit_wall else (spread_dir * randf_range(FLAME_JET_SPEED_MIN, FLAME_JET_SPEED_MAX) + velocity * (0.35 * float(fr.get("inherit", 1.0)))),
 		"age": 0.0,
 		"dur": dur + (0.35 if hit_wall else 0.0),
 		"stopped": hit_wall,
@@ -12566,6 +13200,18 @@ func _emit_flame_puff(fr: Dictionary, stagger: float, flip_idx: int) -> void:
 		"ray_from": spawn_pt,
 		"ray_phase": _flame_ray_tick % 3,
 	})
+
+
+## Enemy napalm (INCINERATOR X-09): the same pooled flame billboards as the flamethrower, fired from any nozzle / axis.
+func emit_enemy_flame_puff(origin: Vector3, axis: Vector3, stagger: float, idx: int = 0) -> void:
+	_ensure_fire_fx_assets()
+	if _fire_shader == null or not is_inside_tree():
+		return
+	var ax := axis.normalized()
+	var right := ax.cross(Vector3.UP)
+	right = right.normalized() if right.length_squared() > 1e-4 else Vector3.RIGHT
+	var up := right.cross(ax).normalized()
+	_emit_flame_puff({"start": origin, "axis": ax, "right": right, "up": up, "space": get_world_3d().direct_space_state, "inherit": 0.0}, stagger, idx)
 
 
 func _update_flame_jets(delta: float) -> void:
@@ -13147,7 +13793,14 @@ func fire_weapon(is_burst_shot: bool = false) -> bool:
 
 	var rec_mult := 0.65 if is_sup else 1.0
 	recoil_vel.y += w["recoil_pitch"] * rec_mult * (0.65 if is_ads else 1.0)
-	recoil_z += w["recoil_kick"] * rec_mult
+	_inspect_t = -1.0
+	_tuck_fire_relief = 0.30
+	if deterministic_camera:
+		recoil_z += w["recoil_kick"] * rec_mult
+	else:
+		# Viewmodel kick is a multi-axis 2nd-order spring (climb, wrist snap, roll, shoulder compression, micro-overshoot)
+		recoil_z += w["recoil_kick"] * rec_mult * 0.18
+		_fire_recoil_spring(w, rec_mult)
 	recoil_roll += randf_range(-0.018, 0.018) * rec_mult * (0.5 if is_ads else 1.0)
 	recoil_fov = 1.15 * rec_mult
 	trauma = minf(1.0, trauma + (0.28 if (current_weapon == 2 or current_weapon == 9 or current_weapon == 11 or current_weapon == 17) else (0.14 if current_weapon == 1 else 0.11)))
@@ -13183,9 +13836,11 @@ func fire_weapon(is_burst_shot: bool = false) -> bool:
 		return true
 
 	var origin := camera.global_position
-	var fwd := -camera.global_transform.basis.z
-	var right := camera.global_transform.basis.x
-	var up := camera.global_transform.basis.y
+	# Rounds leave along the aimed barrel: free-aim offset at the hip, exact camera centre in ADS / deterministic runs
+	var aim_b := _aim_basis()
+	var fwd := -aim_b.z
+	var right := aim_b.x
+	var up := aim_b.y
 	# Consistent shotgun buckshot spread for M870 (2), Benelli M4 (9), and Sawed-Off DB (11)!
 	var is_shotgun := (current_weapon == 2 or current_weapon == 9 or current_weapon == 11)
 	var spread: float = get_spread_now()
@@ -13451,6 +14106,7 @@ func heal_full(reset_unlocks: bool = false) -> void:
 	hit_ca_boost = 0.0
 	_base_head_roll = 0.0
 	head.rotation.z = 0.0
+	_reset_bodycam_layers()
 	cancel_bow_draw(false)
 	# Clear all live/stuck world arrows cleanly on restart!
 	for a: Dictionary in _arrows:

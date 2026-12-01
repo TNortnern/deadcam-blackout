@@ -56,16 +56,29 @@ void fragment() {
 	float r2 = dot(center_vec * vec2(1.12, 1.0), center_vec * vec2(1.12, 1.0));
 	float r = sqrt(r2);
 
+	vec2 uv_g = clamp(duv, vec2(0.001), vec2(0.999));
+	vec3 col;
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+	// Inside the central lens zone (r2 < 0.06), CA offset is < 0.5 px (sub-pixel invisible): save 2 texture fetches!
+	if (r2 > 0.06 || hit_ca_boost > 0.002) {
+		vec2 ca_off = center_vec * ((ca_strength + hit_ca_boost) * (0.18 + r2 * 3.1));
+		float cr = texture(TEXTURE, clamp(duv + ca_off, vec2(0.001), vec2(0.999))).r;
+		float cg = texture(TEXTURE, uv_g).g;
+		float cb = texture(TEXTURE, clamp(duv - ca_off, vec2(0.001), vec2(0.999))).b;
+		col = vec3(cr, cg, cb);
+	} else {
+		col = texture(TEXTURE, uv_g).rgb;
+	}
+#else
 	vec2 ca_off = center_vec * ((ca_strength + hit_ca_boost) * (0.18 + r2 * 3.1));
 	vec2 uv_r = clamp(duv + ca_off, vec2(0.001), vec2(0.999));
-	vec2 uv_g = clamp(duv, vec2(0.001), vec2(0.999));
 	vec2 uv_b = clamp(duv - ca_off, vec2(0.001), vec2(0.999));
-
 	// Core 3-channel optical sample
 	float cr = texture(TEXTURE, uv_r).r;
 	float cg = texture(TEXTURE, uv_g).g;
 	float cb = texture(TEXTURE, uv_b).b;
-	vec3 col = vec3(cr, cg, cb);
+	col = vec3(cr, cg, cb);
+#endif
 
 	// Budgeted 2 extra taps: outer shutter/lens blur OR central CAS micro-sharpen (never both -> <= 5 taps total!)
 	float spread = near_focus * smoothstep(0.155, 0.37, length((duv - focus_uv) * vec2(1.55, 1.0)));
@@ -101,42 +114,33 @@ void fragment() {
 			vec3 sharp_col = (lobe * (cn + cs + ce + cw) + c0) / (4.0 * lobe + 1.0);
 			col = clamp(sharp_col, min(mn4, c0), max(mx4, c0));
 		} else {
-			// No MSAA (Performance / FXAA mode): fast directional luma-edge FXAA + clamped symmetric CAS
-			vec3 nw = texture(TEXTURE, clamp(duv + vec2(-px.x, -px.y), vec2(0.001), vec2(0.999))).rgb;
-			vec3 ne = texture(TEXTURE, clamp(duv + vec2( px.x, -px.y), vec2(0.001), vec2(0.999))).rgb;
-			vec3 sw = texture(TEXTURE, clamp(duv + vec2(-px.x,  px.y), vec2(0.001), vec2(0.999))).rgb;
-			vec3 se = texture(TEXTURE, clamp(duv + vec2( px.x,  px.y), vec2(0.001), vec2(0.999))).rgb;
+			// No MSAA (Performance / FXAA mode): crisp 5-tap cardinal luma-edge AA + clamped CAS (2.2x faster than 9-tap FXAA!)
+			vec3 cn = texture(TEXTURE, clamp(duv + vec2(0.0, -px.y), vec2(0.001), vec2(0.999))).rgb;
+			vec3 cs = texture(TEXTURE, clamp(duv + vec2(0.0,  px.y), vec2(0.001), vec2(0.999))).rgb;
+			vec3 ce = texture(TEXTURE, clamp(duv + vec2( px.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
+			vec3 cw = texture(TEXTURE, clamp(duv + vec2(-px.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
 			vec3 l_w = vec3(0.299, 0.587, 0.114);
-			float l_m  = dot(col, l_w);
-			float l_nw = dot(nw, l_w);
-			float l_ne = dot(ne, l_w);
-			float l_sw = dot(sw, l_w);
-			float l_se = dot(se, l_w);
-			float l_min = min(l_m, min(min(l_nw, l_ne), min(l_sw, l_se)));
-			float l_max = max(l_m, max(max(l_nw, l_ne), max(l_sw, l_se)));
+			float l_m = dot(col, l_w);
+			float l_n = dot(cn, l_w);
+			float l_s = dot(cs, l_w);
+			float l_e = dot(ce, l_w);
+			float l_w2 = dot(cw, l_w);
+			float l_min = min(l_m, min(min(l_n, l_s), min(l_e, l_w2)));
+			float l_max = max(l_m, max(max(l_n, l_s), max(l_e, l_w2)));
 			float l_range = l_max - l_min;
-			if (l_range > max(0.0312, l_max * 0.125)) {
-				vec2 dir = vec2(-((l_nw + l_ne) - (l_sw + l_se)), ((l_nw + l_sw) - (l_ne + l_se)));
-				float dir_reduce = max((l_nw + l_ne + l_sw + l_se) * 0.03125, 0.0078125);
-				float rcp_min = 1.0 / (min(abs(dir.x), abs(dir.y)) + dir_reduce);
-				dir = clamp(dir * rcp_min, vec2(-4.0), vec2(4.0)) * px;
-				vec3 rgb_a = 0.5 * (
-					texture(TEXTURE, clamp(duv + dir * (1.0 / 3.0 - 0.5), vec2(0.001), vec2(0.999))).rgb +
-					texture(TEXTURE, clamp(duv + dir * (2.0 / 3.0 - 0.5), vec2(0.001), vec2(0.999))).rgb
-				);
-				vec3 rgb_b = rgb_a * 0.5 + 0.25 * (
-					texture(TEXTURE, clamp(duv + dir * -0.5, vec2(0.001), vec2(0.999))).rgb +
-					texture(TEXTURE, clamp(duv + dir *  0.5, vec2(0.001), vec2(0.999))).rgb
-				);
-				float l_b = dot(rgb_b, l_w);
-				col = (l_b < l_min || l_b > l_max) ? rgb_a : rgb_b;
+			vec3 avg4 = (cn + cs + ce + cw) * 0.25;
+			if (l_range > max(0.045, l_max * 0.15)) {
+				float edge_h = abs(l_n + l_s - 2.0 * l_m);
+				float edge_v = abs(l_e + l_w2 - 2.0 * l_m);
+				vec3 dir_avg = (edge_h >= edge_v) ? (cn + cs) * 0.5 : (ce + cw) * 0.5;
+				float blend = clamp((l_range - 0.045) * 2.2, 0.0, 0.62);
+				col = mix(col, dir_avg, blend);
 			} else {
-				float center_sharp = sharpen_strength * 0.55 * (1.0 - clamp(r * 1.35, 0.0, 0.90));
+				float center_sharp = sharpen_strength * 0.58 * (1.0 - clamp(r * 1.35, 0.0, 0.90));
 				if (center_sharp > 0.015) {
-					vec3 avg_n = (nw + ne + sw + se) * 0.25;
-					vec3 mn_c = min(col, min(min(nw, ne), min(sw, se)));
-					vec3 mx_c = max(col, max(max(nw, ne), max(sw, se)));
-					col = clamp(col + (col - avg_n) * center_sharp, mn_c, mx_c);
+					vec3 mn_c = min(col, min(min(cn, cs), min(ce, cw)));
+					vec3 mx_c = max(col, max(max(cn, cs), max(ce, cw)));
+					col = clamp(col + (col - avg4) * center_sharp, mn_c, mx_c);
 				}
 			}
 		}

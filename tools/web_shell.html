@@ -616,6 +616,55 @@ h1 span { color: var(--amber); text-shadow: 0 0 18px var(--amber-glow); }
 #boot.working .bar::after { opacity: 1; animation: sweep 1.25s ease-in-out infinite; }
 @keyframes sweep { to { transform: translateX(560%); } }
 
+/* Firmware self-test checklist: two columns of NAME ........ STATUS rows under the bar (driven by the observer script) */
+.selftest {
+	list-style: none;
+	margin: clamp(16px, 2.6vh, 26px) 0 0;
+	padding: 14px 0 0;
+	border-top: 1px solid var(--faint);
+	display: grid;
+	grid-template-columns: 1fr 1fr;
+	column-gap: 34px;
+	row-gap: 8px;
+	font-family: var(--mono);
+	font-size: clamp(10px, 1.05vw, 12px);
+	font-weight: 600;
+	letter-spacing: 0.12em;
+	color: var(--dim);
+	font-variant-numeric: tabular-nums;
+}
+.selftest li { display: flex; align-items: baseline; gap: 8px; min-width: 0; white-space: nowrap; }
+.selftest li span { flex: 0 0 auto; }
+.selftest li i {
+	flex: 1 1 auto;
+	min-width: 12px;
+	height: 0;
+	border-bottom: 1px dotted rgba(138, 142, 148, 0.45);
+	transform: translateY(-3px);
+}
+.selftest li b { flex: 0 0 auto; min-width: 4.5ch; text-align: right; font-weight: 700; color: rgba(138, 142, 148, 0.6); }
+.selftest li[data-s="run"] span { color: var(--ink); }
+.selftest li[data-s="run"] b { color: var(--amber); animation: blink 0.9s steps(1) infinite; }
+.selftest li[data-s="ok"] span { color: var(--ink); }
+.selftest li[data-s="ok"] b { color: #8FE69E; }
+.selftest li[data-s="fail"] span { color: var(--ink); }
+.selftest li[data-s="fail"] b { color: var(--red); }
+.fw {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.7em;
+}
+.fw em {
+	font-style: normal;
+	font-family: var(--mono);
+	font-size: 0.62em;
+	font-weight: 700;
+	letter-spacing: 0.14em;
+	padding: 3px 6px 2px;
+	color: var(--bg);
+	background: var(--amber);
+}
+
 /* Error card */
 #err {
 	position: absolute;
@@ -676,13 +725,16 @@ h1 span { color: var(--amber); text-shadow: 0 0 18px var(--amber-glow); }
 	.hud small { display: none; }
 	.hud.bl, .hud.br { display: none; }
 	.tag { letter-spacing: 0.14em; }
+	.selftest { grid-template-columns: 1fr; row-gap: 6px; }
+	.fw em { display: none; }
 }
 @media (max-height: 460px) {
 	.hud.bl, .hud.br { display: none; }
 	.load { margin-top: 18px; }
+	.selftest { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
-	#boot .scan, #boot .band, #boot .grain, .rec i, #phase::after, #boot.working .bar::after { animation: none; }
+	#boot .scan, #boot .band, #boot .grain, .rec i, #phase::after, #boot.working .bar::after, .selftest li[data-s="run"] b { animation: none; }
 }
 </style>
 $GODOT_HEAD_INCLUDE
@@ -705,8 +757,8 @@ $GODOT_HEAD_INCLUDE
 		<small id="tc">T+00:00:00:00</small>
 	</div>
 	<div class="hud tr">
-		<span>BODYCAM-04 // CH-01</span>
-		<small>1080P30 &nbsp;EIS ON &nbsp;IR AUTO</small>
+		<span class="fw">UNIT-04 &middot; CAM 1 &nbsp;//&nbsp; FIRMWARE 4.7.2<em>SELF-TEST</em></span>
+		<small>1080P30 &nbsp;EIS ON &nbsp;IR AUTO &nbsp;&middot;&nbsp; WEBGL2 OPTICS</small>
 	</div>
 	<div class="hud bl"><small>ISO 6400 &nbsp;&nbsp;F/2.0 &nbsp;&nbsp;1/30</small></div>
 	<div class="hud br"><small class="batt"><span id="sig">SIGNAL &nbsp;WEAK</span><b></b></small></div>
@@ -714,11 +766,17 @@ $GODOT_HEAD_INCLUDE
 	<div class="center">
 		<h1>DEADCAM <span>:</span> BLACKOUT</h1>
 		<div class="rule"></div>
-		<p class="tag">RECOVERED BODYCAM FOOTAGE &nbsp;//&nbsp; SECTOR ARCHIVE</p>
+		<p class="tag">FIRMWARE SELF-TEST &nbsp;//&nbsp; RECOVERED BODYCAM FOOTAGE</p>
 		<div class="load" aria-hidden="false">
 			<div class="row top"><span id="phase">CONNECTING TO SECTOR ARCHIVE...</span><span id="pct">0%</span></div>
 			<div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="bar"><div id="fill"></div></div>
 			<div class="row bottom"><span id="mb">-- / -- MB</span><span id="rate">-- MB/s</span></div>
+			<ul class="selftest" id="selftest" aria-hidden="true">
+				<li data-k="optics" data-s="run"><span>OPTICS SENSOR</span><i></i><b>...</b></li>
+				<li data-k="cache" data-s="wait"><span>STORAGE CACHE</span><i></i><b>--</b></li>
+				<li data-k="geo" data-s="wait"><span>SECTOR GEOMETRY</span><i></i><b>--</b></li>
+				<li data-k="gpu" data-s="wait"><span>GPU PIPELINES</span><i></i><b>--</b></li>
+			</ul>
 		</div>
 	</div>
 
@@ -1208,6 +1266,66 @@ const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 		fail('FEED LOST', 'The game failed to start. Reload to try again; if it keeps failing, update the browser or graphics driver.', errorText(err));
 		console.error(err);
 	});
+}());
+</script>
+<script>
+// ---- Firmware self-test checklist (presentation only) -----------------------------------------------------------
+// Reads the loader's own #phase / #pct / #boot state through MutationObservers and mirrors it into the checklist rows.
+// It never calls into the engine, the shader shims or the pack cache, and it touches no element the boot script owns.
+(function () {
+	'use strict';
+	var boot = document.getElementById('boot');
+	var list = document.getElementById('selftest');
+	var phase = document.getElementById('phase');
+	var pct = document.getElementById('pct');
+	if (!boot || !list || !phase || !pct || typeof MutationObserver === 'undefined') {
+		return;
+	}
+	var rows = {};
+	Array.prototype.forEach.call(list.querySelectorAll('li'), function (li) { rows[li.getAttribute('data-k')] = li; });
+	function set(k, state, text) {
+		var li = rows[k];
+		if (!li) { return; }
+		var b = li.lastElementChild;
+		if (li.getAttribute('data-s') !== state) { li.setAttribute('data-s', state); }
+		if (b && b.textContent !== text) { b.textContent = text; }
+	}
+	function update() {
+		var p = phase.textContent || '';
+		var n = parseInt(pct.textContent, 10) || 0;
+		if (boot.classList.contains('failed')) {
+			Object.keys(rows).forEach(function (k) {
+				if (rows[k].getAttribute('data-s') !== 'ok') { set(k, 'fail', 'FAIL'); }
+			});
+			return;
+		}
+		// The boot script stops before any of this if WebGL2 is missing, so a live page means the sensor passed
+		set('optics', 'ok', 'OK');
+		if (/ENTERING/.test(p)) {
+			set('cache', 'ok', rows.cache.lastElementChild.textContent === 'LOCAL' ? 'LOCAL' : 'OK');
+			set('geo', 'ok', 'OK');
+			set('gpu', 'ok', 'OK');
+		} else if (/BOOTING/.test(p)) {
+			if (rows.cache.getAttribute('data-s') !== 'ok') { set('cache', 'ok', 'OK'); }
+			set('geo', 'ok', 'OK');
+			set('gpu', 'run', '...');
+		} else if (/LOCAL ARCHIVE/.test(p)) {
+			set('cache', 'ok', 'LOCAL');
+			set('geo', 'run', n + '%');
+			set('gpu', 'wait', '--');
+		} else if (/DOWNLOADING/.test(p)) {
+			set('cache', 'ok', 'OK');
+			set('geo', 'run', n + '%');
+			set('gpu', 'wait', '--');
+		} else {
+			set('cache', 'run', '...');
+		}
+	}
+	var mo = new MutationObserver(update);
+	mo.observe(phase, { childList: true, characterData: true, subtree: true });
+	mo.observe(pct, { childList: true, characterData: true, subtree: true });
+	mo.observe(boot, { attributes: true, attributeFilter: ['class'] });
+	update();
 }());
 </script>
 </body>

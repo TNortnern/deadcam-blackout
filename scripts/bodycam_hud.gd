@@ -55,23 +55,32 @@ class TacticalHitmarker extends Control:
 		if progress <= 0.0:
 			return
 		var alpha := clampf(progress * 1.4, 0.0, 1.0)
-		var pop := 1.0 + (0.55 if killed else 0.38) * pow(progress, 2.0)
-		var gap := 5.5 * pop
-		var tick_len := (13.0 if (is_headshot or killed) else 10.5) * pop
-		var main_col := Color(1.0, 0.18, 0.14, alpha) if (is_headshot or killed) else Color(0.96, 0.96, 0.94, alpha * 0.92)
-		var shadow_col := Color(0.0, 0.0, 0.0, alpha * 0.72)
-		var w := 2.0 if (is_headshot or killed) else 1.7
+		var crit := is_headshot or killed
+		# Snap: ticks punch out past their rest length in the first ~40 ms, then settle while fading
+		var u := 1.0 - progress
+		var snap := 1.0 + (0.62 if killed else 0.40) * exp(-u * 9.0)
+		var gap := (6.0 if killed else 5.0) * snap
+		var tick_len := (12.5 if crit else 9.5) * (0.82 + 0.18 * snap)
+		var main_col := Color(1.0, 0.20, 0.15, alpha) if crit else Color(0.97, 0.97, 0.95, alpha * 0.94)
+		var shadow_col := Color(0.0, 0.0, 0.0, alpha * 0.70)
+		var w := 2.1 if crit else 1.6
 		for dir in [Vector2(-1, -1), Vector2(1, -1), Vector2(-1, 1), Vector2(1, 1)]:
 			var dn := (dir as Vector2).normalized()
 			var p0 := dn * gap
 			var p1 := dn * (gap + tick_len)
 			draw_line(p0, p1, shadow_col, w + 1.8, true)
 			draw_line(p0, p1, main_col, w, true)
-			if is_headshot and killed:
-				var o0 := dn * (gap + tick_len + 3.5)
-				var o1 := dn * (gap + tick_len + 7.5)
+			if killed:
+				# Kill confirm: a second, outer crimson tick that pops a beat later
+				var o_gap := gap + tick_len + 3.0 + 4.0 * exp(-u * 6.0)
+				var o0 := dn * o_gap
+				var o1 := dn * (o_gap + (5.5 if is_headshot else 4.0))
 				draw_line(o0, o1, shadow_col, w + 1.4, true)
-				draw_line(o0, o1, main_col, w * 0.9, true)
+				draw_line(o0, o1, Color(1.0, 0.16, 0.12, alpha), w * 0.9, true)
+		if killed and is_headshot:
+			# Headshot kill: a tiny hot diamond in the middle for one beat
+			var d := 2.6 * snap
+			draw_colored_polygon(PackedVector2Array([Vector2(0, -d), Vector2(d, 0), Vector2(0, d), Vector2(-d, 0)]), Color(1.0, 0.86, 0.80, alpha * 0.9))
 
 
 class SniperScopeOverlay extends Control:
@@ -144,6 +153,8 @@ class DrawLayer extends Control:
 			1: hud._draw_reticle(self)
 			2: hud._draw_banners(self)
 			3: hud._draw_loading_screen(self)
+			4: hud._draw_title_stamp(self)
+			5: hud._draw_cam_stamp(self)
 
 
 var post_rect: TextureRect
@@ -309,7 +320,7 @@ var _evac_t: float = -1.0
 var _evac_msg: String = ""
 # Bodycam boot cold-open and generator surge flash
 const BOOT_DUR := 2.2
-const BOOT_LINE := "DEADCAM MK-IV // UNIT-04 // SIGNAL LOCKED // BLACKWOOD ASYLUM"
+const BOOT_LINE := "DEADCAM MK-IV // UNIT-04 · CAM 1 // SIGNAL LOCKED // BLACKWOOD ASYLUM"
 var _boot_t: float = -1.0
 var _surge_t: float = -1.0
 
@@ -346,6 +357,58 @@ var _fb_flash_tw: Tween
 var _surge_dur: float = 1.2
 var _fx_was_active: bool = false
 
+# --- Wave 4 bodycam telemetry: title, camera stamp, boss phases, contracts, mastery, intel ---
+## Mirrors GameManager.MASTERY_T1 / MASTERY_T2 (kills with one weapon for tier I / II) for the loadout readout.
+const MASTERY_T1 := 15
+const MASTERY_T2 := 35
+const MASTERY_NAMES := ["", "VET I", "ELITE II"]
+## Raw WorldBuilder.zone_name_at() names -> camera-stamp sector names
+const SECTOR_NAMES := {
+	"Lobby": "ASYLUM LOBBY", "Grand Staircase": "GRAND STAIRCASE", "Boiler Wing": "EAST BOILER WING",
+	"Catacomb": "CATACOMB TUNNEL", "Quarantine Morgue": "QUARANTINE MORGUE", "Courtyard": "WINTER COURTYARD",
+	"Timber Cabin": "TIMBER CABIN", "Bio-Containment Airlock": "BIO-CONTAINMENT AIRLOCK",
+	"Bio-Containment Wing": "BIO-CONTAINMENT WING", "Surgical Observation Deck": "SURGICAL OBSERVATION",
+	"Bio-Lab Transfer Corridor": "BIO-LAB TRANSFER", "Sawmill Shed": "SAWMILL YARD", "Sawmill Yard": "SAWMILL YARD",
+	"Watchtower": "RANGER WATCHTOWER", "Deep Forest": "DEEP FOREST", "Deadline Mall": "DEADLINE MALL",
+	"Caretaker Farmhouse": "CARETAKER FARMHOUSE", "Ranger Outpost": "RANGER OUTPOST", "Logging Barn": "LOGGING BARN",
+}
+const SELF_TESTS := [["OPTICS SENSOR", -1], ["STORAGE CACHE", 0], ["SECTOR GEOMETRY", 1], ["BIO-SIGNATURES", 2], ["ARMORY LINK", 3], ["GPU PIPELINES", 4]]
+const INCIDENT_CLOCK_S := 23 * 3600 + 41 * 60 + 8 # the asylum lost power at 23:41:08
+var _font_title: FontVariation
+var _font_wide: FontVariation
+var _stamp: DrawLayer
+var _title_stamp: DrawLayer
+var _title_start_btn: Button
+var _title_tick_t: float = 0.0
+var _title_t0_ms: int = 0
+var _sb_pill: StyleBoxFlat
+var _sb_pill_locked: StyleBoxFlat
+var _sb_glass: StyleBoxFlat
+var _stamp_sig: int = -1
+var _sector: String = ""
+var _blackout_t: float = 0.0
+var _contract: Dictionary = {}
+var _mastery: Dictionary = {}
+var _intel_found: int = 0
+var _intel_total: int = 6
+var _intel_logs: Array = []
+var _boss_subtitle: String = ""
+var _boss_phase: int = 1
+var _boss_extra: int = 0
+var _boss_wp_frac: float = -1.0
+var _boss_wp_label: String = ""
+var _boss_ghost_hold: float = 0.0
+var _wp_rupture_t: float = 0.0
+var _hp_ghost_hold: float = 0.0
+var _lean: float = 0.0
+var _flash_on: bool = true
+var _armor_frac: float = -1.0
+var _last_cw: int = -1
+var _strip_t: float = 0.0
+var _inv_tabs: Dictionary = {}
+var _inv_tab_btns: Dictionary = {}
+var _intel_body: VBoxContainer
+
 
 func _ready() -> void:
 	process_mode = Node.PROCESS_MODE_ALWAYS
@@ -359,6 +422,19 @@ func _ready() -> void:
 	_font_c.base_font = _font
 	_font_c.variation_embolden = 0.4
 	_font_c.variation_transform = Transform2D(Vector2(0.86, 0.0), Vector2(0.0, 1.0), Vector2.ZERO)
+	# Wide-tracked display cut for the title lockup, and a lightly tracked telemetry cut for stamps / labels
+	_font_title = FontVariation.new()
+	_font_title.base_font = _font
+	_font_title.variation_embolden = 0.95
+	_font_title.spacing_glyph = 9
+	_font_wide = FontVariation.new()
+	_font_wide.base_font = _font
+	_font_wide.variation_embolden = 0.5
+	_font_wide.spacing_glyph = 2
+	# Cached dark-glass boxes for the drawn HUD (one draw_style_box call each, nothing allocated per frame)
+	_sb_glass = _box(Color(0.012, 0.016, 0.020, 0.56), Color(1.0, 1.0, 1.0, 0.07), 1, 0.0, 3)
+	_sb_pill = _box(Color(0.014, 0.018, 0.022, 0.70), Color(1.0, 1.0, 1.0, 0.13), 1, 0.0, 15)
+	_sb_pill_locked = _box(Color(0.045, 0.012, 0.012, 0.70), Color(0.85, 0.24, 0.20, 0.55), 1, 0.0, 15)
 
 	for k in ["ui_click", "ui_hover", "ui_buy", "ui_deny", "points_tick", "wave_start", "wave_clear"]:
 		var ap := "res://assets/audio/%s.wav" % k
@@ -392,8 +468,10 @@ func _ready() -> void:
 	_panels = _make_layer(0)
 	_reticle = _make_layer(1)
 	_banners = _make_layer(2)
+	# Top-right camera stamp: its own layer so it stays on in Immersive HUD mode (it is part of the footage)
+	_stamp = _make_layer(5)
 
-	# Understated top-right recorder stamp
+	# Plain-text mirror of the drawn camera stamp (kept for tools; transparent, the stamp layer draws the real one)
 	rec_label = Label.new()
 	rec_label.set_anchors_preset(Control.PRESET_TOP_RIGHT)
 	rec_label.offset_left = -330
@@ -406,7 +484,8 @@ func _ready() -> void:
 	rec_label.add_theme_color_override("font_shadow_color", Color(0, 0, 0, 0.85))
 	rec_label.add_theme_constant_override("shadow_offset_x", 1)
 	rec_label.add_theme_constant_override("shadow_offset_y", 1)
-	rec_label.text = "REC ●  2026-11-24 23:41:08\nBODYCAM-04 // UNIT-K9"
+	rec_label.text = "REC  2026-11-24 23:41:08\nUNIT-04 · CAM 1"
+	rec_label.modulate = Color(1.0, 1.0, 1.0, 0.0)
 	rec_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	add_child(rec_label)
 
@@ -465,6 +544,7 @@ func _set_gameplay_layers_visible(v: bool) -> void:
 	if _panels: _panels.visible = v
 	if _reticle: _reticle.visible = v
 	if _banners: _banners.visible = v
+	if _stamp: _stamp.visible = v
 
 
 func play_ui(kind: String, pitch := 1.0) -> void:
@@ -491,15 +571,21 @@ func _box(bg: Color, border: Color, bw := 1, margin := 10.0, radius := 2) -> Sty
 
 
 func _style_button(b: Button, primary := false, font_size := 14) -> void:
-	var base := Color(0.10, 0.115, 0.13, 0.92)
-	var edge := Color(0.30, 0.34, 0.36, 0.9)
+	# Tactical dark glass: hairline border at rest; hover lights an amber edge with a 3 px leading bar.
+	# Content margins are explicit, so the thicker bar never shifts the label.
+	var base := Color(0.055, 0.063, 0.074, 0.90)
+	var edge := Color(1.0, 1.0, 1.0, 0.11)
 	if primary:
-		base = Color(0.20, 0.155, 0.07, 0.95)
-		edge = Color(0.86, 0.66, 0.28, 0.95)
+		base = Color(0.20, 0.15, 0.065, 0.92)
+		edge = Color(0.96, 0.76, 0.34, 0.80)
 	var n := _box(base, edge, 1, 9.0)
-	var h := _box(base.lightened(0.10), COL_AMBER, 1, 9.0)
-	var pr := _box(base.darkened(0.25), COL_AMBER, 2, 9.0)
-	var d := _box(Color(0.07, 0.075, 0.08, 0.7), Color(0.18, 0.20, 0.21, 0.7), 1, 9.0)
+	if primary:
+		n.border_width_left = 3
+	var h := _box(base.lightened(0.07), Color(COL_AMBER, 0.95), 1, 9.0)
+	h.border_width_left = 3
+	var pr := _box(base.darkened(0.30), COL_AMBER, 1, 9.0)
+	pr.border_width_left = 3
+	var d := _box(Color(0.045, 0.05, 0.056, 0.62), Color(1.0, 1.0, 1.0, 0.05), 1, 9.0)
 	b.add_theme_stylebox_override("normal", n)
 	b.add_theme_stylebox_override("hover", h)
 	b.add_theme_stylebox_override("pressed", pr)
@@ -529,16 +615,67 @@ func _label(text: String, size: int, col: Color, bold := false) -> Label:
 
 
 func _make_card_style(border_col := Color(0.28, 0.34, 0.36, 0.92)) -> StyleBoxFlat:
-	var sb := _box(COL_PANEL, border_col, 1, 20.0, 3)
+	# Every overlay card: near-black glass, an accent-tinted 1 px hairline (2 px on top) and a soft drop shadow.
+	# The strong accent cap lives in _card_header().
+	var sb := _box(Color(0.020, 0.025, 0.031, 0.95), Color(border_col, 0.34), 1, 20.0, 3)
 	sb.border_width_top = 2
+	sb.shadow_color = Color(0.0, 0.0, 0.0, 0.55)
+	sb.shadow_size = 16
 	return sb
+
+
+## Card header used by every overlay: small telemetry tag over a bold title, with a thin accent cap above.
+func _card_header(title: String, tag: String, accent: Color) -> VBoxContainer:
+	var v := VBoxContainer.new()
+	v.add_theme_constant_override("separation", 2)
+	var cap := ColorRect.new()
+	cap.color = Color(accent, 0.95)
+	cap.custom_minimum_size = Vector2(44, 2)
+	cap.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+	v.add_child(cap)
+	var tg := _label(tag, 10, Color(accent, 0.85))
+	tg.add_theme_font_override("font", _font_wide)
+	v.add_child(tg)
+	var tl := _label(title, 22, Color(0.96, 0.94, 0.88), true)
+	v.add_child(tl)
+	return v
 
 
 func _rule() -> ColorRect:
 	var r := ColorRect.new()
-	r.color = Color(0.30, 0.35, 0.37, 0.55)
+	r.color = Color(1.0, 1.0, 1.0, 0.08)
 	r.custom_minimum_size = Vector2(0, 1)
 	return r
+
+
+func _h_gradient_tex(cols: Array, offs: Array, vertical := false) -> GradientTexture2D:
+	var g := Gradient.new()
+	g.offsets = PackedFloat32Array(offs)
+	g.colors = PackedColorArray(cols)
+	var gt := GradientTexture2D.new()
+	gt.gradient = g
+	gt.width = 4 if vertical else 256
+	gt.height = 256 if vertical else 4
+	gt.fill_from = Vector2(0, 0)
+	gt.fill_to = Vector2(0, 1) if vertical else Vector2(1, 0)
+	return gt
+
+
+## Small anti-aliased play triangle for the title CTA (the default font has no reliable U+25B6 on Web)
+func _tri_icon(col: Color, s := 12) -> ImageTexture:
+	var img := Image.create(s, s, false, Image.FORMAT_RGBA8)
+	for y in range(s):
+		for x in range(s):
+			var cov := 0.0
+			for sy in range(3):
+				for sx in range(3):
+					var px := (float(x) + (float(sx) + 0.5) / 3.0) / float(s)
+					var py := (float(y) + (float(sy) + 0.5) / 3.0) / float(s)
+					# Triangle (0.12,0.05) (0.12,0.95) (0.92,0.5)
+					if px >= 0.12 and absf(py - 0.5) <= 0.45 * (0.92 - px) / 0.80:
+						cov += 1.0
+			img.set_pixel(x, y, Color(col, col.a * cov / 9.0))
+	return ImageTexture.create_from_image(img)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -546,145 +683,298 @@ func _rule() -> ColorRect:
 # ---------------------------------------------------------------------------------------------------------------------
 
 func _build_title_overlay() -> void:
+	## Live lobby stays the hero: a whisper-light grade over everything, a left-edge scrim (0..42 % width) behind the
+	## lockup and command rail, and raw camera telemetry in the corners. Nothing opaque covers the centre/right.
 	title_panel = Control.new()
 	title_panel.set_anchors_preset(Control.PRESET_FULL_RECT)
 	var shade := ColorRect.new()
 	shade.set_anchors_preset(Control.PRESET_FULL_RECT)
-	shade.color = Color(0.012, 0.014, 0.018, 0.62)
+	shade.color = Color(0.010, 0.012, 0.016, 0.12)
 	shade.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	title_panel.add_child(shade)
-	# Darker column behind the menu so text never fights the scene
-	var col := ColorRect.new()
-	col.anchor_bottom = 1.0
-	col.offset_right = 520
-	col.color = Color(0.008, 0.010, 0.013, 0.66)
-	col.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	title_panel.add_child(col)
+	var ink := Color(0.006, 0.008, 0.011)
+	var scrim := TextureRect.new()
+	scrim.anchor_right = 0.42
+	scrim.anchor_bottom = 1.0
+	scrim.texture = _h_gradient_tex([Color(ink, 0.90), Color(ink, 0.74), Color(ink, 0.30), Color(ink, 0.0)], [0.0, 0.48, 0.80, 1.0])
+	scrim.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	scrim.stretch_mode = TextureRect.STRETCH_SCALE
+	scrim.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	title_panel.add_child(scrim)
+	var floor_fade := TextureRect.new()
+	floor_fade.anchor_top = 1.0
+	floor_fade.anchor_right = 1.0
+	floor_fade.anchor_bottom = 1.0
+	floor_fade.offset_top = -120
+	floor_fade.texture = _h_gradient_tex([Color(ink, 0.0), Color(ink, 0.55)], [0.0, 1.0], true)
+	floor_fade.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	floor_fade.stretch_mode = TextureRect.STRETCH_SCALE
+	floor_fade.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	title_panel.add_child(floor_fade)
+
+	# Corner telemetry (STANDBY stamp, live incident clock, viewfinder ticks, key hints): drawn, redrawn twice a second
+	_title_stamp = DrawLayer.new()
+	_title_stamp.hud = self
+	_title_stamp.kind = 4
+	_title_stamp.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_title_stamp.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	title_panel.add_child(_title_stamp)
 
 	var vb := VBoxContainer.new()
 	vb.anchor_top = 0.5
 	vb.anchor_bottom = 0.5
-	vb.offset_left = 72
-	vb.offset_right = 460
-	vb.offset_top = -250
-	vb.offset_bottom = 250
+	vb.offset_left = 84
+	vb.offset_right = 520
+	vb.offset_top = -268
+	vb.offset_bottom = 268
 	vb.alignment = BoxContainer.ALIGNMENT_CENTER
-	vb.add_theme_constant_override("separation", 10)
+	vb.add_theme_constant_override("separation", 0)
 
-	vb.add_child(_label("BODYCAM-04  //  UNIT-K9  //  CASE 1124", 11, Color(0.92, 0.36, 0.30, 0.9)))
-	var t := _label("DEADCAM", 64, Color(0.95, 0.94, 0.90), true)
+	var case_l := _label("UNIT-04  ·  CAM 1  ·  CASE FILE 1124", 11, Color(0.95, 0.40, 0.32, 0.92))
+	case_l.add_theme_font_override("font", _font_wide)
+	vb.add_child(case_l)
+	var t := _label("DEADCAM", 74, Color(0.96, 0.95, 0.91))
+	t.add_theme_font_override("font", _font_title)
+	t.add_theme_color_override("font_shadow_color", Color(0, 0, 0, 0.55))
+	t.add_theme_constant_override("shadow_offset_y", 2)
 	vb.add_child(t)
-	var t2 := Label.new()
-	t2.text = "B L A C K O U T"
-	t2.add_theme_font_size_override("font_size", 24)
-	t2.add_theme_color_override("font_color", COL_AMBER)
+	var t2 := _label("//  BLACKOUT", 25, COL_AMBER)
+	t2.add_theme_font_override("font", _font_title)
 	vb.add_child(t2)
-	var tag := _label("The asylum lost power at 23:41. Nobody came back out.", 13, COL_DIM)
-	tag.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	vb.add_child(tag)
+	var gap1 := Control.new()
+	gap1.custom_minimum_size = Vector2(0, 16)
+	vb.add_child(gap1)
+	# Hairline amber divider: a short bright lead-in, then a long faint run
+	var div := HBoxContainer.new()
+	div.add_theme_constant_override("separation", 0)
+	var d_hot := ColorRect.new()
+	d_hot.color = COL_AMBER
+	d_hot.custom_minimum_size = Vector2(46, 2)
+	div.add_child(d_hot)
+	var d_run := ColorRect.new()
+	d_run.color = Color(COL_AMBER, 0.32)
+	d_run.custom_minimum_size = Vector2(330, 1)
+	d_run.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	div.add_child(d_run)
+	vb.add_child(div)
+	var gap2 := Control.new()
+	gap2.custom_minimum_size = Vector2(0, 12)
+	vb.add_child(gap2)
+	var op := _label("SECTOR 04  ·  ASYLUM QUARANTINE  ·  NIGHT", 12, Color(0.80, 0.82, 0.80, 0.92))
+	op.add_theme_font_override("font", _font_wide)
+	vb.add_child(op)
+	var gap_l := Control.new()
+	gap_l.custom_minimum_size = Vector2(0, 6)
+	vb.add_child(gap_l)
+	var lore := _label("Blackwood Asylum lost power at 23:41. Nobody came back out.", 12, Color(COL_DIM, 0.85))
+	lore.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	lore.custom_minimum_size = Vector2(400, 0)
+	vb.add_child(lore)
+	var gap3 := Control.new()
+	gap3.custom_minimum_size = Vector2(0, 30)
+	vb.add_child(gap3)
+
+	# Command rail: transparent rows; hover / keyboard focus slides the label right behind an amber leading bar
+	var rail := VBoxContainer.new()
+	rail.add_theme_constant_override("separation", 3)
+	_title_start_btn = _rail_button("START RECORDING", true)
+	_title_start_btn.icon = _tri_icon(Color(1.0, 1.0, 1.0, 1.0))
+	_title_start_btn.add_theme_constant_override("h_separation", 12)
+	_title_start_btn.pressed.connect(func():
+		if not _title_input_blocked():
+			emit_signal("start_requested"))
+	rail.add_child(_title_start_btn)
+	var day_btn := _rail_button("ALT DEPLOY  ·  WINTER DAYLIGHT", false, 11)
+	day_btn.custom_minimum_size = Vector2(400, 30)
+	day_btn.pressed.connect(func():
+		if not _title_input_blocked():
+			emit_signal("start_daylight_requested"))
+	rail.add_child(day_btn)
 	var sp := Control.new()
-	sp.custom_minimum_size = Vector2(0, 14)
-	vb.add_child(sp)
-
-	var btn := Button.new()
-	btn.text = "DEPLOY  —  BLACKOUT NIGHT"
-	btn.custom_minimum_size = Vector2(380, 50)
-	btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
-	_style_button(btn, true, 16)
-	btn.pressed.connect(func(): emit_signal("start_requested"))
-	vb.add_child(btn)
-
-	var day_btn := Button.new()
-	day_btn.text = "DEPLOY  —  WINTER DAYLIGHT"
-	day_btn.custom_minimum_size = Vector2(380, 42)
-	day_btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
-	_style_button(day_btn)
-	day_btn.pressed.connect(func(): emit_signal("start_daylight_requested"))
-	vb.add_child(day_btn)
-
-	var cfg_btn := Button.new()
-	cfg_btn.text = "SETTINGS"
-	cfg_btn.custom_minimum_size = Vector2(380, 42)
-	cfg_btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
-	_style_button(cfg_btn)
-	cfg_btn.pressed.connect(func(): emit_signal("open_settings_requested"))
-	vb.add_child(cfg_btn)
-
+	sp.custom_minimum_size = Vector2(0, 8)
+	rail.add_child(sp)
+	var cfg_btn := _rail_button("SETTINGS & OPTICS")
+	cfg_btn.pressed.connect(func():
+		if not _title_input_blocked():
+			emit_signal("open_settings_requested")
+			_show_settings_tab("GAME"))
+	rail.add_child(cfg_btn)
+	var ctl_btn := _rail_button("CONTROLS")
+	ctl_btn.pressed.connect(func():
+		if not _title_input_blocked():
+			emit_signal("open_settings_requested")
+			_show_settings_tab("CONTROLS"))
+	rail.add_child(ctl_btn)
+	var fb_btn := _rail_button("REPORT FEEDBACK")
+	fb_btn.pressed.connect(func():
+		if not _title_input_blocked():
+			emit_signal("open_feedback_requested"))
+	rail.add_child(fb_btn)
 	if not OS.has_feature("web"):
-		var quit_btn := Button.new()
-		quit_btn.text = "QUIT TO DESKTOP"
-		quit_btn.custom_minimum_size = Vector2(380, 38)
-		quit_btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
-		_style_button(quit_btn)
-		quit_btn.pressed.connect(func(): get_tree().quit())
-		vb.add_child(quit_btn)
-
-	_title_best_lbl = _label("", 12, COL_DIM)
-	vb.add_child(_title_best_lbl)
+		var quit_btn := _rail_button("QUIT TO DESKTOP", false, 12)
+		quit_btn.custom_minimum_size = Vector2(400, 34)
+		quit_btn.pressed.connect(func():
+			if not _title_input_blocked():
+				get_tree().quit())
+		rail.add_child(quit_btn)
+	vb.add_child(rail)
 	title_panel.add_child(vb)
 
-	# Field manual: the whole control scheme and the loop, readable at a glance
-	var manual := PanelContainer.new()
-	manual.anchor_left = 1.0
-	manual.anchor_right = 1.0
-	manual.anchor_top = 0.5
-	manual.anchor_bottom = 0.5
-	manual.offset_left = -470
-	manual.offset_right = -48
-	manual.offset_top = -214
-	manual.offset_bottom = 214
-	manual.add_theme_stylebox_override("panel", _box(Color(0.03, 0.036, 0.044, 0.82), COL_LINE, 1, 18.0, 3))
-	var mv := VBoxContainer.new()
-	mv.add_theme_constant_override("separation", 7)
-	mv.add_child(_label("FIELD MANUAL", 15, COL_AMBER, true))
-	mv.add_child(_rule())
-	mv.add_child(_controls_grid())
-	mv.add_child(_rule())
-	mv.add_child(_label("HOW TO SURVIVE", 12, COL_AMBER, true))
-	for line in [
-		"Kills pay points. Spend them on wall weapons, gates, traps and ammo.",
-		"Start the generator to power the armory bench, then upgrade to MK-II.",
-		"Headshots stagger, leg shots cripple, blunt melee breaks knees and arms.",
-		"Health comes back after five seconds without taking a hit.",
-	]:
-		var hl := _label("›  " + line, 12, COL_TEXT)
-		hl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-		mv.add_child(hl)
-	manual.add_child(mv)
-	title_panel.add_child(manual)
+	# Personal best stamp, bottom-left
+	_title_best_lbl = _label("", 11, Color(0.78, 0.80, 0.78, 0.80))
+	_title_best_lbl.add_theme_font_override("font", _font_wide)
+	_title_best_lbl.anchor_top = 1.0
+	_title_best_lbl.anchor_bottom = 1.0
+	_title_best_lbl.offset_left = 84
+	_title_best_lbl.offset_right = 700
+	_title_best_lbl.offset_top = -62
+	_title_best_lbl.offset_bottom = -44
+	_title_best_lbl.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_title_best_lbl.text = "BEST RECORD  ·  NO FOOTAGE ON FILE"
+	title_panel.add_child(_title_best_lbl)
+
+	# Keyboard friendly: START takes focus whenever the title comes up, arrows walk the rail
+	title_panel.visibility_changed.connect(func():
+		if title_panel.visible:
+			_title_t0_ms = Time.get_ticks_msec()
+			if _title_start_btn and _title_start_btn.is_inside_tree():
+				_title_start_btn.call_deferred("grab_focus"))
+	_title_t0_ms = Time.get_ticks_msec()
 	add_child(title_panel)
+	if _title_start_btn:
+		_title_start_btn.call_deferred("grab_focus")
+
+
+## A title button only acts while the title is the top-most screen (a focused rail row must not fire under Settings)
+func _title_input_blocked() -> bool:
+	if not title_panel.visible:
+		return true
+	if (settings_panel and settings_panel.visible) or (feedback_panel and feedback_panel.visible):
+		return true
+	return loading_overlay != null and loading_overlay.visible
+
+
+func _rail_button(text: String, primary := false, font_size := 15) -> Button:
+	var b := Button.new()
+	b.text = text
+	b.alignment = HORIZONTAL_ALIGNMENT_LEFT
+	b.custom_minimum_size = Vector2(400, 50 if primary else 40)
+	var rest_bg := Color(COL_AMBER, 0.08) if primary else Color(0, 0, 0, 0)
+	var n := _box(rest_bg, Color(COL_AMBER, 0.9 if primary else 0.0), 0, 0.0, 1)
+	n.border_width_left = 3 if primary else 0
+	n.content_margin_left = 18
+	n.content_margin_right = 14
+	n.content_margin_top = 8
+	n.content_margin_bottom = 8
+	var h := n.duplicate() as StyleBoxFlat
+	h.bg_color = Color(COL_AMBER, 0.92) if primary else Color(COL_AMBER, 0.10)
+	h.border_color = COL_AMBER
+	h.border_width_left = 3
+	h.content_margin_left = 28
+	var pr := h.duplicate() as StyleBoxFlat
+	pr.bg_color = Color(COL_AMBER, 0.75) if primary else Color(COL_AMBER, 0.18)
+	b.add_theme_stylebox_override("normal", n)
+	b.add_theme_stylebox_override("hover", h)
+	b.add_theme_stylebox_override("focus", h)
+	b.add_theme_stylebox_override("pressed", pr)
+	b.add_theme_stylebox_override("hover_pressed", pr)
+	b.add_theme_font_override("font", _font_wide)
+	b.add_theme_font_size_override("font_size", 17 if primary else font_size)
+	var dark := Color(0.05, 0.04, 0.025)
+	b.add_theme_color_override("font_color", Color(1.0, 0.98, 0.94) if primary else Color(0.86, 0.88, 0.86, 0.92 if font_size >= 14 else 0.62))
+	b.add_theme_color_override("font_hover_color", dark if primary else Color(1.0, 0.93, 0.76))
+	b.add_theme_color_override("font_focus_color", dark if primary else Color(1.0, 0.93, 0.76))
+	b.add_theme_color_override("font_pressed_color", dark if primary else COL_AMBER)
+	b.add_theme_color_override("font_hover_pressed_color", dark if primary else COL_AMBER)
+	b.add_theme_color_override("icon_normal_color", Color(1.0, 0.98, 0.94))
+	b.add_theme_color_override("icon_hover_color", dark)
+	b.add_theme_color_override("icon_focus_color", dark)
+	b.add_theme_color_override("icon_pressed_color", dark)
+	b.focus_mode = Control.FOCUS_ALL
+	b.pressed.connect(func(): play_ui("ui_click"))
+	b.mouse_entered.connect(func():
+		# Mouse and keyboard share one highlight: hovering moves focus
+		if not _title_input_blocked():
+			b.grab_focus()
+		play_ui("ui_hover"))
+	return b
+
+
+func _incident_clock(elapsed_s: int) -> String:
+	var t := INCIDENT_CLOCK_S + maxi(0, elapsed_s)
+	var day := 24 + int(t / 86400.0)
+	t = t % 86400
+	return "2026-11-%02d  %02d:%02d:%02d" % [day, int(t / 3600.0), int(t / 60.0) % 60, t % 60]
+
+
+func _draw_title_stamp(ci: Control) -> void:
+	var w := ci.size.x
+	var h := ci.size.y
+	if w < 100.0:
+		return
+	var now_ms := Time.get_ticks_msec()
+	var el := int((now_ms - _title_t0_ms) / 1000.0)
+	# Viewfinder ticks: thin, quiet, framing the live feed
+	var m := 30.0
+	var L := 26.0
+	var bc := Color(0.92, 0.92, 0.88, 0.34)
+	for corner: Vector2 in [Vector2(m, m), Vector2(w - m, m), Vector2(m, h - m), Vector2(w - m, h - m)]:
+		var sx := 1.0 if corner.x < w * 0.5 else -1.0
+		var sy := 1.0 if corner.y < h * 0.5 else -1.0
+		ci.draw_line(corner, corner + Vector2(L * sx, 0.0), bc, 1.5)
+		ci.draw_line(corner, corner + Vector2(0.0, L * sy), bc, 1.5)
+	# Top-right: STANDBY  o  /  UNIT-04 · CAM 1  /  incident clock
+	var rx := w - 64.0
+	var y := 64.0
+	var blink := (now_ms % 1400) < 900
+	var sb := "STANDBY"
+	var sbw := _tw(_font_wide, sb, 13)
+	_txt(ci, _font_wide, Vector2(rx - sbw, y), sb, 13, Color(0.96, 0.95, 0.90, 0.92))
+	var dot := Vector2(rx - sbw - 14.0, y - 5.0)
+	ci.draw_arc(dot, 5.0, 0.0, TAU, 20, Color(0.95, 0.30, 0.24, 0.95 if blink else 0.35), 1.6, true)
+	if blink:
+		ci.draw_circle(dot, 1.8, Color(0.95, 0.30, 0.24, 0.7))
+	var u := "UNIT-04  ·  CAM 1"
+	_txt(ci, _font_wide, Vector2(rx - _tw(_font_wide, u, 11), y + 19.0), u, 11, Color(COL_DIM, 0.95))
+	var clk := _incident_clock(el)
+	_txt(ci, _font_wide, Vector2(rx - _tw(_font_wide, clk, 11), y + 36.0), clk, 11, Color(COL_DIM, 0.80))
+	# Bottom-right: key hints
+	var hint := "ENTER  SELECT     UP / DOWN  NAVIGATE     ESC  SETTINGS"
+	_txt(ci, _font_wide, Vector2(rx - _tw(_font_wide, hint, 10), h - 48.0), hint, 10, Color(COL_DIM, 0.62))
 
 
 func _controls_grid() -> GridContainer:
 	var g := GridContainer.new()
 	g.columns = 4
 	g.add_theme_constant_override("h_separation", 10)
-	g.add_theme_constant_override("v_separation", 4)
+	g.add_theme_constant_override("v_separation", 5)
 	var rows := [
 		["WASD", "Move", "SHIFT", "Sprint"],
 		["LMB", "Fire / combo (hold: heavy)", "RMB", "Aim / block · parry"],
 		["R", "Reload / throw melee", "E", "Interact / retrieve"],
+		["Z / X", "Tactical lean (tap or hold)", "H", "Inspect weapon / mag check"],
 		["V", "Quick melee / kick · stomp", "G", "Throw grenade"],
 		["Q", "Cycle grenade", "F", "Flashlight"],
 		["1-3", "Firearms", "4 · 5", "Special · melee"],
 		["C / CTRL", "Crouch", "SPACE", "Jump"],
-		["I", "Loadout", "ESC", "Pause"],
+		["I", "Loadout & intel archive", "ESC", "Pause / settings"],
 	]
 	for r in rows:
 		for i in range(4):
 			var is_key := (i % 2 == 0)
 			var l := _label(str(r[i]), 12, COL_AMBER if is_key else COL_TEXT, is_key)
 			if is_key:
-				l.custom_minimum_size = Vector2(66, 0)
+				l.custom_minimum_size = Vector2(70, 0)
+				l.add_theme_font_override("font", _font_wide)
 			else:
-				l.custom_minimum_size = Vector2(118, 0)
+				l.custom_minimum_size = Vector2(196, 0)
 			g.add_child(l)
 	return g
 
 
 func set_best_record(best_wave: int, best_kills: int) -> void:
 	if _title_best_lbl:
-		_title_best_lbl.text = ("BEST RUN   WAVE %02d   ·   %d KILLS" % [best_wave, best_kills]) if best_wave > 0 else ""
+		_title_best_lbl.text = ("BEST RECORD  ·  WAVE %02d  ·  %d KILLS" % [best_wave, best_kills]) if best_wave > 0 else "BEST RECORD  ·  NO FOOTAGE ON FILE"
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -806,6 +1096,12 @@ func finish_loading_overlay() -> void:
 
 
 func _process(delta: float) -> void:
+	# Title corner telemetry: the clock and STANDBY blink repaint twice a second, nothing else on the title redraws
+	if title_panel and title_panel.visible and _title_stamp:
+		_title_tick_t -= delta
+		if _title_tick_t <= 0.0:
+			_title_tick_t = 0.5
+			_title_stamp.queue_redraw()
 	if loading_overlay == null or not loading_overlay.visible:
 		return
 	if not _loading_finishing:
@@ -890,9 +1186,9 @@ func _draw_loading_screen(ci: Control) -> void:
 	_txt(ci, _font, Vector2(rec_x, rec_y + 20.0), "T+00:%02d:%02d:%02d" % [mins, secs, frames], 12, dim)
 
 	var tr_x := w - edge - hud_pad
-	var tr_title := "BODYCAM-04 // CH-01"
-	var tr_sub := "WEBGL2 OPTICS   ·   SHADER PIPELINE" if OS.has_feature("web") else "FORWARD+ OPTICS   ·   GI & SHADERS"
-	_txt(ci, _font_b, Vector2(tr_x - _tw(_font_b, tr_title, 17), rec_y), tr_title, 17, ink)
+	var tr_title := "UNIT-04 · CAM 1  //  FIRMWARE 4.7.2"
+	var tr_sub := "SELF-TEST  ·  WEBGL2 OPTICS" if OS.has_feature("web") else "SELF-TEST  ·  FORWARD+ OPTICS"
+	_txt(ci, _font_wide, Vector2(tr_x - _tw(_font_wide, tr_title, 15), rec_y), tr_title, 15, ink)
 	_txt(ci, _font, Vector2(tr_x - _tw(_font, tr_sub, 12), rec_y + 20.0), tr_sub, 12, dim)
 
 	var bot_y := h - edge - hud_pad
@@ -932,7 +1228,7 @@ func _draw_loading_screen(ci: Control) -> void:
 	ci.draw_rect(Rect2(cx - div_w * 0.5, div_y, div_w, 2.0), amber, true)
 
 	# Subtitle
-	var sub_txt := "SECTOR INITIALIZATION   //   PREPARING LIVE FEED"
+	var sub_txt := "FIRMWARE SELF-TEST   //   PREPARING LIVE FEED"
 	_txt(ci, _font, Vector2(cx - _tw(_font, sub_txt, 13) * 0.5, div_y + 28.0), sub_txt, 13, dim)
 
 	# ---- Progress Bar Block ----
@@ -967,27 +1263,35 @@ func _draw_loading_screen(ci: Control) -> void:
 		ci.draw_rect(Rect2(bar_x, bar_y, fw, bar_h), fill_col, true)
 		ci.draw_rect(Rect2(bar_x + maxf(0.0, fw - 10.0), bar_y, minf(10.0, fw), bar_h), Color(1.0, 0.96, 0.85, 0.85), true)
 
-	# ---- 5 Phase Progress Pills ----
-	var pill_y := bar_y + 18.0
-	var pill_gap := 8.0
-	var n_st := LOADING_STAGES.size()
-	var pill_w := (bar_w - pill_gap * float(n_st - 1)) / float(n_st)
-	for si in range(n_st):
-		var px := bar_x + float(si) * (pill_w + pill_gap)
-		var done := (si < _loading_stage) or _loading_finishing
-		var active := (si == _loading_stage) and not _loading_finishing
-		var bg_c := Color(good, 0.14) if done else (Color(amber, 0.18) if active else Color(0.09, 0.11, 0.13, 0.72))
-		var bd_c := Color(good, 0.55) if done else (Color(amber, 0.85) if active else Color(0.91, 0.89, 0.85, 0.12))
-		var tx_c := good if done else (amber if active else Color(dim, 0.72))
-		ci.draw_rect(Rect2(px, pill_y, pill_w, 22.0), bg_c, true)
-		ci.draw_rect(Rect2(px, pill_y, pill_w, 22.0), bd_c, false, 1.0)
-		var st_name := str(LOADING_STAGES[si])
-		var lbl := ("✓ " + st_name.substr(3)) if done else st_name
-		var lw := _tw(_font_b, lbl, 10)
-		_txt(ci, _font_b, Vector2(px + (pill_w - lw) * 0.5, pill_y + 15.0), lbl, 10, tx_c)
+	# ---- Firmware self-test checklist: two columns of "NAME ........ STATUS" rows driven by the boot stage ----
+	var col_gap := 36.0
+	var col_w := (bar_w - col_gap) * 0.5
+	var row_h := 19.0
+	var rows_y := bar_y + 34.0
+	var dots := ".".repeat(1 + int(fmod(now_s * 3.0, 3.0)))
+	for ti in range(SELF_TESTS.size()):
+		var spec: Array = SELF_TESTS[ti]
+		var need := int(spec[1])
+		var col_i := ti % 2
+		var rx0 := bar_x + float(col_i) * (col_w + col_gap)
+		var ry := rows_y + float(ti >> 1) * row_h
+		var done := _loading_finishing or (need < 0 and now_s > 0.25) or (need >= 0 and _loading_stage > need)
+		var active := not done and (need < 0 or _loading_stage == need)
+		var st := "OK" if done else (dots if active else "--")
+		var name_c := Color(ink, 0.92) if (done or active) else Color(dim, 0.62)
+		var st_c := good if done else (amber if active else Color(dim, 0.55))
+		var nm := str(spec[0])
+		var nw := _tw(_font_wide, nm, 11)
+		_txt(ci, _font_wide, Vector2(rx0, ry), nm, 11, name_c)
+		var sw := _tw(_font_wide, "OK", 11) + 12.0
+		var lead_x0 := rx0 + nw + 8.0
+		var lead_x1 := rx0 + col_w - sw - 6.0
+		if lead_x1 > lead_x0 + 6.0:
+			ci.draw_dashed_line(Vector2(lead_x0, ry - 3.0), Vector2(lead_x1, ry - 3.0), Color(dim, 0.38), 1.0, 2.0)
+		_txt(ci, _font_wide, Vector2(rx0 + col_w - sw, ry), st, 11, st_c, HORIZONTAL_ALIGNMENT_RIGHT, sw)
 
 	# Sub-detail & elapsed time row
-	var det_y := pill_y + 42.0
+	var det_y := rows_y + row_h * 3.0 + 12.0
 	if _loading_detail != "":
 		_txt(ci, _font, Vector2(bar_x, det_y), _loading_detail, 12, dim)
 	var elap_txt := "ELAPSED  %.1fs" % now_s
@@ -1013,16 +1317,17 @@ func _build_settings_overlay() -> void:
 	var card := PanelContainer.new()
 	card.set_anchors_preset(Control.PRESET_CENTER)
 	card.offset_left = -330
-	card.offset_top = -292
+	card.offset_top = -310
 	card.offset_right = 330
-	card.offset_bottom = 292
+	card.offset_bottom = 310
 	card.add_theme_stylebox_override("panel", _make_card_style(Color(0.86, 0.66, 0.28, 0.9)))
 
 	var vb := VBoxContainer.new()
 	vb.add_theme_constant_override("separation", 9)
 
-	_settings_hdr = _label("PAUSED", 22, Color(0.95, 0.90, 0.72), true)
-	vb.add_child(_settings_hdr)
+	var hdr := _card_header("PAUSED", "UNIT-04 · CAM 1  //  SYSTEM MENU", COL_AMBER)
+	_settings_hdr = hdr.get_child(2) as Label
+	vb.add_child(hdr)
 
 	var tab_row := HBoxContainer.new()
 	tab_row.add_theme_constant_override("separation", 6)
@@ -1032,6 +1337,7 @@ func _build_settings_overlay() -> void:
 		tb.toggle_mode = true
 		tb.custom_minimum_size = Vector2(130, 32)
 		_style_button(tb, false, 13)
+		_style_chip(tb)
 		var cap_t: String = tname
 		tb.pressed.connect(func(): _show_settings_tab(cap_t))
 		tab_row.add_child(tb)
@@ -1088,19 +1394,27 @@ func _build_settings_overlay() -> void:
 	# CONTROLS tab
 	var ctl_tab := VBoxContainer.new()
 	ctl_tab.set_anchors_preset(Control.PRESET_FULL_RECT)
-	ctl_tab.add_theme_constant_override("separation", 8)
+	ctl_tab.add_theme_constant_override("separation", 7)
 	ctl_tab.add_child(_controls_grid())
 	ctl_tab.add_child(_rule())
-	for line in [
-		"MELEE   LMB: Combo (Hold: Heavy) · RMB: Block / Perfect Parry · V: Kick / Dropkick / Stomp · R: Throw",
-		"PARRY   Raise the guard as the blow lands, then LMB to COUNTER. Swings cost stamina; parries, counters and stomps refill it.",
-		"QUICK MELEE   V with a firearm out whips the melee weapon across without switching.",
-		"GRABBED   Mash V or LMB to break free.",
-		"F3 telemetry   ·   F8 quality preset   ·   F9 day / night",
+	for spec in [
+		["MELEE", "LMB combo (hold: heavy)  ·  RMB block / perfect parry  ·  V kick / dropkick / stomp  ·  R throw"],
+		["PARRY", "Raise the guard as the blow lands, then LMB to COUNTER. Parries, counters and stomps refill stamina."],
+		["LEAN", "Tap Z / X to latch a lean, tap again to stand. Hold to peek and release to return."],
+		["GRABBED", "Mash V or LMB to break free."],
+		["SYSTEM", "F3 telemetry  ·  F8 quality preset  ·  F9 day / night"],
 	]:
-		var cl := _label(line, 12, COL_TEXT)
+		var row := HBoxContainer.new()
+		row.add_theme_constant_override("separation", 10)
+		var k := _label(str(spec[0]), 11, COL_AMBER)
+		k.add_theme_font_override("font", _font_wide)
+		k.custom_minimum_size = Vector2(70, 0)
+		row.add_child(k)
+		var cl := _label(str(spec[1]), 12, Color(COL_TEXT, 0.9))
 		cl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-		ctl_tab.add_child(cl)
+		cl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		row.add_child(cl)
+		ctl_tab.add_child(row)
 	body.add_child(ctl_tab)
 	_settings_tabs["CONTROLS"] = ctl_tab
 	vb.add_child(body)
@@ -1226,22 +1540,58 @@ func _build_inventory_overlay() -> void:
 
 	var card := PanelContainer.new()
 	card.set_anchors_preset(Control.PRESET_CENTER)
-	card.offset_left = -390
-	card.offset_top = -300
-	card.offset_right = 390
-	card.offset_bottom = 300
+	card.offset_left = -450
+	card.offset_top = -316
+	card.offset_right = 450
+	card.offset_bottom = 316
 	card.add_theme_stylebox_override("panel", _make_card_style(Color(0.46, 0.72, 0.56, 0.9)))
 
 	var outer := VBoxContainer.new()
 	outer.add_theme_constant_override("separation", 8)
-	outer.add_child(_label("LOADOUT", 22, Color(0.95, 0.90, 0.72), true))
-	outer.add_child(_label("Three firearm slots, one special, one melee weapon, three throwables. The run is paused.", 12, COL_DIM))
+	var head := HBoxContainer.new()
+	head.add_theme_constant_override("separation", 6)
+	var hdr := _card_header("LOADOUT & INTEL", "UNIT-04 · CAM 1  //  FIELD INVENTORY  ·  RUN PAUSED", Color(0.46, 0.80, 0.60))
+	hdr.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	head.add_child(hdr)
+	for tname in ["LOADOUT", "INTEL"]:
+		var tb := Button.new()
+		tb.text = "LOADOUT" if tname == "LOADOUT" else "CLASSIFIED INTEL  0 / 6"
+		tb.toggle_mode = true
+		tb.custom_minimum_size = Vector2(130 if tname == "LOADOUT" else 210, 32)
+		tb.size_flags_vertical = Control.SIZE_SHRINK_END
+		_style_button(tb, false, 12)
+		_style_chip(tb)
+		var cap_t: String = tname
+		tb.pressed.connect(func(): _show_inventory_tab(cap_t))
+		head.add_child(tb)
+		_inv_tab_btns[tname] = tb
+	outer.add_child(head)
 	outer.add_child(_rule())
 
+	var body := Control.new()
+	body.custom_minimum_size = Vector2(860, 456)
+	body.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	var inv_scroll := ScrollContainer.new()
+	inv_scroll.set_anchors_preset(Control.PRESET_FULL_RECT)
+	inv_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	_inv_body = VBoxContainer.new()
 	_inv_body.add_theme_constant_override("separation", 6)
+	_inv_body.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_inv_body.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	outer.add_child(_inv_body)
+	inv_scroll.add_child(_inv_body)
+	body.add_child(inv_scroll)
+	_inv_tabs["LOADOUT"] = inv_scroll
+	var intel_scroll := ScrollContainer.new()
+	intel_scroll.set_anchors_preset(Control.PRESET_FULL_RECT)
+	intel_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	_intel_body = VBoxContainer.new()
+	_intel_body.add_theme_constant_override("separation", 7)
+	_intel_body.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	intel_scroll.add_child(_intel_body)
+	body.add_child(intel_scroll)
+	_inv_tabs["INTEL"] = intel_scroll
+	outer.add_child(body)
+	outer.add_child(_rule())
 
 	var close_b := Button.new()
 	close_b.text = "RESUME  [I / ESC]"
@@ -1254,6 +1604,102 @@ func _build_inventory_overlay() -> void:
 	card.add_child(outer)
 	inventory_panel.add_child(card)
 	add_child(inventory_panel)
+	_show_inventory_tab("LOADOUT")
+
+
+func _show_inventory_tab(tname: String) -> void:
+	for k in _inv_tabs.keys():
+		(_inv_tabs[k] as Control).visible = (str(k) == tname)
+	for k in _inv_tab_btns.keys():
+		(_inv_tab_btns[k] as Button).button_pressed = (str(k) == tname)
+
+
+## Kills with weapon index wi this run (GameManager.weapon_kills; the HUD is its child). -1 when unavailable.
+func _weapon_kills(wi: int) -> int:
+	var gm := get_parent()
+	if gm == null or not ("weapon_kills" in gm):
+		return -1
+	var d = gm.get("weapon_kills")
+	return int((d as Dictionary).get(wi, 0)) if d is Dictionary else -1
+
+
+func _mastery_line(wi: int) -> String:
+	var k := _weapon_kills(wi)
+	if k < 0:
+		return ""
+	var tier := 2 if k >= MASTERY_T2 else (1 if k >= MASTERY_T1 else 0)
+	if tier == 2:
+		return "MASTERY  ELITE II  ·  %d KILLS  ·  +10%% RELOAD  ·  +12%% HEADSHOT DMG" % k
+	if tier == 1:
+		return "MASTERY  VET I  ·  %d / %d TO ELITE II  ·  +10%% RELOAD" % [k, MASTERY_T2]
+	return "MASTERY  %d / %d KILLS TO VET I" % [k, MASTERY_T1]
+
+
+func _refresh_intel_archive() -> void:
+	if _intel_body == null:
+		return
+	for ch in _intel_body.get_children():
+		_intel_body.remove_child(ch)
+		ch.queue_free()
+	var total := WorldBuilder.INTEL_DOSSIERS.size()
+	var found := 0
+	var by_id := {}
+	for e in _intel_logs:
+		if e is Dictionary:
+			by_id[int((e as Dictionary).get("id", -1))] = e
+	found = by_id.size()
+	if _inv_tab_btns.has("INTEL"):
+		(_inv_tab_btns["INTEL"] as Button).text = "CLASSIFIED INTEL  %d / %d" % [found, total]
+	var top := HBoxContainer.new()
+	top.add_theme_constant_override("separation", 10)
+	var tl := _label("CLASSIFIED INTEL ARCHIVE", 13, COL_AMBER, true)
+	tl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	top.add_child(tl)
+	top.add_child(_label("%d / %d RECOVERED  ·  +300 PTS EACH  ·  +1500 FOR THE FULL ARCHIVE" % [found, total], 11, COL_DIM))
+	_intel_body.add_child(top)
+	var prog := ProgressBar.new()
+	prog.show_percentage = false
+	prog.custom_minimum_size = Vector2(0, 3)
+	prog.max_value = float(maxi(total, 1))
+	prog.value = float(found)
+	prog.add_theme_stylebox_override("background", _box(Color(1, 1, 1, 0.06), Color(0, 0, 0, 0), 0, 0.0, 0))
+	prog.add_theme_stylebox_override("fill", _box(Color(COL_AMBER, 0.9), Color(0, 0, 0, 0), 0, 0.0, 0))
+	_intel_body.add_child(prog)
+	for spec in WorldBuilder.INTEL_DOSSIERS:
+		var id := int(spec[0])
+		var got: bool = by_id.has(id)
+		var cardp := PanelContainer.new()
+		var sb := _box(Color(0.04, 0.045, 0.05, 0.88) if got else Color(0.03, 0.033, 0.037, 0.70),
+			Color(COL_AMBER, 0.45) if got else Color(1, 1, 1, 0.07), 1, 10.0, 2)
+		sb.border_width_left = 3
+		cardp.add_theme_stylebox_override("panel", sb)
+		var v := VBoxContainer.new()
+		v.add_theme_constant_override("separation", 3)
+		var row := HBoxContainer.new()
+		var title := str(spec[1]) if got else ("LOG %02d  —  [REDACTED]" % id)
+		var t_l := _label(title, 13, Color(0.97, 0.93, 0.82) if got else Color(COL_DIM, 0.8), true)
+		t_l.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		t_l.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+		row.add_child(t_l)
+		var st := ("RECOVERED  ·  WAVE %02d" % int((by_id[id] as Dictionary).get("wave", 0))) if got else "LOCKED"
+		var st_l := _label(st, 10, COL_GREEN if got else Color(COL_DIM, 0.6))
+		st_l.add_theme_font_override("font", _font_wide)
+		row.add_child(st_l)
+		v.add_child(row)
+		if got:
+			var e: Dictionary = by_id[id]
+			var sec := _label("SECTOR  ·  " + str(e.get("sector", spec[2])), 10, Color(COL_AMBER, 0.75))
+			sec.add_theme_font_override("font", _font_wide)
+			v.add_child(sec)
+			var body_l := _label("\"" + str(e.get("body", "")) + "\"", 12, Color(COL_TEXT, 0.92))
+			body_l.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+			v.add_child(body_l)
+		else:
+			var enc := _label("[ENCRYPTED  —  SEARCH FACILITY]", 11, Color(0.95, 0.36, 0.30, 0.70))
+			enc.add_theme_font_override("font", _font_wide)
+			v.add_child(enc)
+		cardp.add_child(v)
+		_intel_body.add_child(cardp)
 
 
 func _inv_small_btn(text: String, disabled := false) -> Button:
@@ -1293,6 +1739,9 @@ func refresh_inventory(player: PlayerBodycam) -> void:
 			var up_line := _upgrade_path_line(player, wi)
 			if up_line != "":
 				col.add_child(_label("      " + up_line, 11, COL_AMBER))
+			var ms_line := _mastery_line(wi)
+			if ms_line != "":
+				col.add_child(_label("      " + ms_line, 11, Color(0.62, 0.86, 0.96, 0.9)))
 			row.add_child(col)
 			var ci := i
 			var b_up := _inv_small_btn("▲", i == 0)
@@ -1329,6 +1778,9 @@ func refresh_inventory(player: PlayerBodycam) -> void:
 		var sp_up := _upgrade_path_line(player, sw)
 		if sp_up != "":
 			sp_col.add_child(_label("      " + sp_up, 11, COL_AMBER))
+		var sp_ms := _mastery_line(sw)
+		if sp_ms != "":
+			sp_col.add_child(_label("      " + sp_ms, 11, Color(0.62, 0.86, 0.96, 0.9)))
 		sp_row.add_child(sp_col)
 		var b_sp := _inv_small_btn("EQUIP")
 		b_sp.pressed.connect(func(): emit_signal("inventory_action", "equip_special", 0))
@@ -1369,6 +1821,7 @@ func refresh_inventory(player: PlayerBodycam) -> void:
 		gb.pressed.connect(func(): emit_signal("inventory_action", "select_grenade", cap_gt))
 		g_row.add_child(gb)
 	_inv_body.add_child(g_row)
+	_refresh_intel_archive()
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1495,17 +1948,28 @@ func _build_defeat_overlay() -> void:
 	(defeat_panel as ColorRect).color = Color(0.03, 0.006, 0.006, 0.84)
 	defeat_panel.visible = false
 
+	var card := PanelContainer.new()
+	card.set_anchors_preset(Control.PRESET_CENTER)
+	card.offset_left = -340
+	card.offset_top = -205
+	card.offset_right = 340
+	card.offset_bottom = 205
+	card.add_theme_stylebox_override("panel", _make_card_style(COL_RED))
 	var vb := VBoxContainer.new()
-	vb.set_anchors_preset(Control.PRESET_CENTER)
-	vb.offset_left = -300
-	vb.offset_top = -230
-	vb.offset_right = 300
-	vb.offset_bottom = 230
 	vb.alignment = BoxContainer.ALIGNMENT_CENTER
 	vb.add_theme_constant_override("separation", 10)
 
-	vb.add_child(_label("BODYCAM-04  //  FEED TERMINATED", 12, Color(0.92, 0.36, 0.30, 0.9)))
-	vb.add_child(_label("SIGNAL LOST", 48, Color(0.94, 0.26, 0.21), true))
+	var d_cap := ColorRect.new()
+	d_cap.color = COL_RED
+	d_cap.custom_minimum_size = Vector2(44, 2)
+	d_cap.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+	vb.add_child(d_cap)
+	var d_tag := _label("UNIT-04 · CAM 1  //  FEED TERMINATED  //  EVIDENCE SEALED", 10, Color(0.95, 0.40, 0.32, 0.9))
+	d_tag.add_theme_font_override("font", _font_wide)
+	vb.add_child(d_tag)
+	var d_title := _label("SIGNAL LOST", 50, Color(0.96, 0.28, 0.22))
+	d_title.add_theme_font_override("font", _font_title)
+	vb.add_child(d_title)
 	_defeat_tag = _label("", 14, COL_AMBER, true)
 	vb.add_child(_defeat_tag)
 	defeat_info = _label("", 13, COL_DIM)
@@ -1534,7 +1998,8 @@ func _build_defeat_overlay() -> void:
 	row.add_child(tb)
 	vb.add_child(row)
 
-	defeat_panel.add_child(vb)
+	card.add_child(vb)
+	defeat_panel.add_child(card)
 	add_child(defeat_panel)
 
 
@@ -1552,7 +2017,8 @@ func show_defeat(stats: Dictionary) -> void:
 		["KILLED BY", str(stats.get("killer", "THE INFECTED"))],
 	]
 	for r in rows:
-		var k := _label(str(r[0]), 11, COL_DIM, true)
+		var k := _label(str(r[0]), 10, COL_DIM)
+		k.add_theme_font_override("font", _font_wide)
 		k.custom_minimum_size = Vector2(120, 0)
 		_defeat_grid.add_child(k)
 		var v := _label(str(r[1]), 17, COL_TEXT, true)
@@ -1570,17 +2036,28 @@ func _build_victory_overlay() -> void:
 	(victory_panel as ColorRect).color = Color(0.008, 0.024, 0.018, 0.84)
 	victory_panel.visible = false
 
+	var card := PanelContainer.new()
+	card.set_anchors_preset(Control.PRESET_CENTER)
+	card.offset_left = -350
+	card.offset_top = -215
+	card.offset_right = 350
+	card.offset_bottom = 215
+	card.add_theme_stylebox_override("panel", _make_card_style(COL_GREEN))
 	var vb := VBoxContainer.new()
-	vb.set_anchors_preset(Control.PRESET_CENTER)
-	vb.offset_left = -310
-	vb.offset_top = -240
-	vb.offset_right = 310
-	vb.offset_bottom = 240
 	vb.alignment = BoxContainer.ALIGNMENT_CENTER
 	vb.add_theme_constant_override("separation", 10)
 
-	vb.add_child(_label("BODYCAM-04  //  EXFIL CONFIRMED  //  FEED ARCHIVED", 12, Color(0.56, 0.90, 0.62, 0.9)))
-	vb.add_child(_label("EXTRACTION COMPLETE", 44, COL_GREEN, true))
+	var v_cap := ColorRect.new()
+	v_cap.color = COL_GREEN
+	v_cap.custom_minimum_size = Vector2(44, 2)
+	v_cap.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+	vb.add_child(v_cap)
+	var v_tag := _label("UNIT-04 · CAM 1  //  EXFIL CONFIRMED  //  FEED ARCHIVED", 10, Color(0.56, 0.90, 0.62, 0.9))
+	v_tag.add_theme_font_override("font", _font_wide)
+	vb.add_child(v_tag)
+	var v_title := _label("EXTRACTION COMPLETE", 40, COL_GREEN)
+	v_title.add_theme_font_override("font", _font_title)
+	vb.add_child(v_title)
 	vb.add_child(_label("SURVIVED BLACKWOOD", 18, COL_TEXT, true))
 	_victory_tag = _label("", 14, COL_AMBER, true)
 	vb.add_child(_victory_tag)
@@ -1608,7 +2085,8 @@ func _build_victory_overlay() -> void:
 	row.add_child(nr)
 	vb.add_child(row)
 
-	victory_panel.add_child(vb)
+	card.add_child(vb)
+	victory_panel.add_child(card)
 	add_child(victory_panel)
 
 
@@ -1626,7 +2104,8 @@ func show_victory(stats: Dictionary) -> void:
 		["WARDEN", "ELIMINATED"],
 	]
 	for r in rows:
-		var k := _label(str(r[0]), 11, COL_DIM, true)
+		var k := _label(str(r[0]), 10, COL_DIM)
+		k.add_theme_font_override("font", _font_wide)
 		k.custom_minimum_size = Vector2(120, 0)
 		_victory_grid.add_child(k)
 		var v := _label(str(r[1]), 17, COL_TEXT, true)
@@ -1783,6 +2262,12 @@ func update_hud(delta: float, player: PlayerBodycam, wave: int, points: int, zom
 		scope_overlay.update_scope(sa, ir, Vector2.ZERO)
 		post_mat.set_shader_parameter("fisheye_strength", lerpf(float(ctx.get("fisheye", 0.212)), 0.035, sa))
 
+	# Intel archive state is read by the loadout overlay too, so it is captured before the in-run gate
+	if ctx.has("intel_logs"):
+		_intel_logs = ctx["intel_logs"]
+		_intel_found = int(ctx.get("intel_found", _intel_logs.size()))
+		_intel_total = int(ctx.get("intel_total", _intel_total))
+
 	var in_run := not _clean_capture and not title_panel.visible and not defeat_panel.visible and not (loading_overlay and loading_overlay.visible) and not (victory_panel and victory_panel.visible)
 	var want_panels := in_run and not immersive_hud
 	if _panels.visible != want_panels:
@@ -1791,6 +2276,8 @@ func update_hud(delta: float, player: PlayerBodycam, wave: int, points: int, zom
 		_reticle.visible = in_run
 	if _banners.visible != in_run:
 		_banners.visible = in_run
+	if _stamp.visible != in_run:
+		_stamp.visible = in_run
 	if not in_run:
 		return
 
@@ -1801,21 +2288,55 @@ func update_hud(delta: float, player: PlayerBodycam, wave: int, points: int, zom
 			_boot_t = -1.0
 	_evac_t = float(ctx.get("evac_t", -1.0))
 	_evac_msg = str(ctx.get("evac_msg", ""))
+	_boss_extra = int(ctx.get("boss_extra_count", 0))
 	_boss_name = str(ctx.get("boss_name", ""))
+	var plus_at := _boss_name.rfind("  +")
+	if plus_at > 0:
+		_boss_name = _boss_name.substr(0, plus_at) # the +N extra-boss count gets its own badge
+	_boss_subtitle = str(ctx.get("boss_subtitle", ""))
+	_boss_phase = int(ctx.get("boss_phase", 1))
+	_boss_wp_label = str(ctx.get("boss_weakpoint_label", ""))
+	var wpf := float(ctx.get("boss_weakpoint_frac", -1.0))
+	if _boss_wp_frac > 0.0 and wpf == 0.0:
+		_wp_rupture_t = 1.8
+	_boss_wp_frac = wpf
+	_wp_rupture_t = maxf(0.0, _wp_rupture_t - delta)
 	var bf := float(ctx.get("boss_frac", -1.0))
 	if bf >= 0.0 and _boss_frac < 0.0:
 		_boss_ghost = bf
+	elif bf >= 0.0 and bf < _boss_frac - 0.0001:
+		_boss_ghost_hold = 0.45 # the chip bar hangs for a beat, then eases down
 	_boss_frac = bf
 	if _boss_frac >= 0.0:
-		_boss_ghost = maxf(_boss_frac, _boss_ghost - delta * 0.35) if _boss_ghost > _boss_frac else _boss_frac
+		if _boss_ghost > _boss_frac:
+			if _boss_ghost_hold > 0.0:
+				_boss_ghost_hold -= delta
+			else:
+				_boss_ghost = maxf(_boss_frac, _boss_ghost - delta * (0.06 + (_boss_ghost - _boss_frac) * 2.4))
+		else:
+			_boss_ghost = _boss_frac
+	var raw_sector := str(ctx.get("sector", ""))
+	_sector = str(SECTOR_NAMES.get(raw_sector, raw_sector.to_upper()))
+	_blackout_t = float(ctx.get("blackout_t", 0.0))
+	var cv = ctx.get("contract", {})
+	_contract = cv if cv is Dictionary else {}
+	var mv = ctx.get("weapon_mastery", {})
+	_mastery = mv if mv is Dictionary else {}
+	_lean = player.lean_amount
+	_flash_on = player.flashlight_on
+	# Armor readout only if the player script ever grows an armor stat (no allocation, property lookup only)
+	var arm = player.get("armor")
+	if arm != null and float(arm) > 0.0:
+		var arm_max = player.get("max_armor")
+		_armor_frac = clampf(float(arm) / maxf(float(arm_max) if arm_max != null else 100.0, 1.0), 0.0, 1.0)
+	else:
+		_armor_frac = -1.0
 
-	# --- recorder stamp, once a second ---
+	# --- recorder stamp mirror, once a second (the stamp layer draws the visible one) ---
 	_rec_accum += delta
 	if _rec_accum >= 1.0 and rec_label.visible:
 		_rec_accum = 0.0
-		var sec: int = int(Time.get_ticks_msec() / 1000.0)
-		var blink := "●" if (sec % 2 == 0) else "  "
-		rec_label.text = "REC %s  2026-11-24 23:%02d:%02d\nBODYCAM-04 // UNIT-K9%s" % [blink, (41 + int(sec / 60.0)) % 60, sec % 60, "  [GOD]" if player.god_mode else ""]
+		rec_label.text = "REC  %s\nUNIT-04 · CAM 1%s" % [_incident_clock(int(Time.get_ticks_msec() / 1000.0)), "  [GOD]" if player.god_mode else ""]
 
 	# --- snapshot ---
 	var cw := player.current_weapon
@@ -1826,10 +2347,14 @@ func update_hud(delta: float, player: PlayerBodycam, wave: int, points: int, zom
 	_mag_size = maxi(1, player.get_weapon_mag_size(cw))
 	_reloading = player.is_reloading
 	_reload_frac = clampf(player.reload_elapsed / maxf(player.reload_dur, 0.05), 0.0, 1.0) if _reloading else 0.0
+	if player.health < _hp - 0.01:
+		_hp_ghost_hold = 0.32 # hit-drain ghost hangs briefly before it bleeds down
 	_hp = player.health
 	_hp_max = player.max_health
 	if _hp_ghost < _hp:
 		_hp_ghost = _hp
+	elif _hp_ghost_hold > 0.0:
+		_hp_ghost_hold -= delta
 	else:
 		_hp_ghost = maxf(_hp, _hp_ghost - delta * 42.0)
 	_regen = player.regen_delay <= 0.0 and _hp < _hp_max and not player.dead
@@ -1935,12 +2460,26 @@ func update_hud(delta: float, player: PlayerBodycam, wave: int, points: int, zom
 		_slots.append(["4", player._weapon_short_label(player.special_slot), player.special_slot == cw, false])
 	if player.equipped_melee_id != "":
 		_slots.append(["5", _melee_label.split(" ")[-1], cw == 3, false])
+	# Weapon slot strip: shows for 2.2 s after every weapon change, then fades away
+	if cw != _last_cw:
+		_last_cw = cw
+		_strip_t = 2.2
+	_strip_t = maxf(0.0, _strip_t - delta)
 
 	# Redraw the static panels only when something they show has changed (or while a bar is animating)
 	var sig := cw * 7919 + _mag * 131 + _reserve * 17 + int(_hp) * 3 + int(_hp_ghost) + wave * 1009 + int(_points_shown) * 5 + zombies_left * 53 + _wave_total * 11
 	sig += (1 if _reloading else 0) * 97 + (1 if _regen else 0) * 89 + (1 if _slowed else 0) * 83 + _gren_count * 71 + hash(_objective) % 9973 + hash(_w_name + _w_tags + _gren_label + _melee_label) % 7907
 	sig += _perk_tags.size() * 1999 + int(_hp_max)
 	sig += int(_heading * 0.5) * 3 + int(_obj_dist) + (int(_intermission * 4.0) if _intermission >= 0.0 else -1) * 13 + _slots.size() * 5 + (1 if _god else 0)
+	# Wave 4 readouts. Pulses (low HP / low mag) tick the signature at 12 Hz only while they are active.
+	var pulse_q := int(Time.get_ticks_msec() / 83.0)
+	if _hp <= _hp_max * 0.25 or (not _is_melee and float(_mag) <= float(_mag_size) * 0.25):
+		sig += pulse_q * 7
+	sig += int(_strip_alpha() * 20.0) * 263 + int(_stamina_frac * 50.0) * 37 + (1 if _stamina_winded else 0) * 41
+	if not _contract.is_empty():
+		sig += hash(str(_contract.get("title", ""))) % 4099 + int(float(_contract.get("progress", 0)) * 10.0) * 19 + int(float(_contract.get("time_left", 0.0))) * 29
+	sig += int(_mastery.get("tier", 0)) * 3001 + int(_mastery.get("kills", 0)) * 47
+	sig += _intel_found * 523 + (1 if _flash_on else 0) * 61 + int(_armor_frac * 20.0) * 67
 	# Health regen ticks the HP bar every frame; repaint the panels at most 20 times a second while it runs
 	_panel_redraw_cd = maxf(0.0, _panel_redraw_cd - delta)
 	if sig != _sig and (not _regen or _panel_redraw_cd <= 0.0):
@@ -1949,6 +2488,16 @@ func update_hud(delta: float, player: PlayerBodycam, wave: int, points: int, zom
 		if _regen:
 			_panel_redraw_cd = 0.05
 	_queue_reticle_redraw_if_dirty(delta)
+
+	# Camera stamp: repaints on the second / blink edge, on wave / sector changes, and at 20 Hz during a blackout pulse
+	var now_ms := Time.get_ticks_msec()
+	var ss := int(now_ms / 500.0) * 31 + wave * 1009 + zombies_left * 53 + hash(_sector) % 7919 + (1 if _god else 0)
+	ss += (int(_intermission * 10.0) if _intermission >= 0.0 else -1) * 13 + _wave_total * 11
+	if _blackout_t > 0.0:
+		ss += int(now_ms / 50.0) * 17 + int(_blackout_t) * 3
+	if ss != _stamp_sig:
+		_stamp_sig = ss
+		_stamp.queue_redraw()
 
 	var banner_active := _banner_age < _banner_dur
 	if banner_active:
@@ -1992,34 +2541,84 @@ func _keycap(ci: CanvasItem, pos: Vector2, key: String, size := 12, col := COL_A
 	return w
 
 
+func _strip_alpha() -> float:
+	return clampf(_strip_t / 0.45, 0.0, 1.0)
+
+
+## Points readout baseline (bottom-right block); the reticle layer floats score popups from here
+func _points_baseline(h: float) -> float:
+	return h - MARGIN - (100.0 if _is_melee else 124.0)
+
+
+func _contract_progress_text() -> String:
+	var prog := float(_contract.get("progress", 0))
+	var tgt := float(_contract.get("target", 1))
+	match str(_contract.get("id", "")):
+		"headhunter":
+			return "%d / %d HEADSHOTS" % [int(prog), int(tgt)]
+		"untouched":
+			return "%d / %d CLEAN KILLS" % [int(prog), int(tgt)]
+		"hvt":
+			return "MARKED ALPHA  %d / %d" % [int(prog), int(tgt)]
+		"lockdown":
+			var desc := str(_contract.get("desc", "HOLD"))
+			var cut := desc.find(" FOR ")
+			if cut > 0:
+				desc = desc.substr(0, cut)
+			return "%s  %d / %ds" % [desc, int(prog), int(tgt)]
+	return "%d / %d" % [int(prog), int(tgt)]
+
+
+func _draw_contract_card(ci: CanvasItem, p: Vector2) -> void:
+	var cw := 330.0
+	var ch := 46.0
+	var r := Rect2(p.x, p.y, cw, ch)
+	ci.draw_style_box(_sb_glass, r)
+	ci.draw_rect(Rect2(p.x, p.y, 3.0, ch), Color(COL_AMBER, 0.95), true)
+	var title := "CONTRACT  //  " + str(_contract.get("title", ""))
+	_txt(ci, _font_wide, Vector2(p.x + 13.0, p.y + 17.0), title, 11, Color(COL_AMBER, 0.98))
+	var tl := float(_contract.get("time_left", -1.0))
+	if tl > 0.0:
+		var ts := "%ds" % int(ceil(tl))
+		var urgent := tl <= 15.0
+		_txt(ci, _font_wide, Vector2(r.end.x - 70.0, p.y + 17.0), ts, 11, Color(COL_RED if urgent else COL_DIM, 0.95), HORIZONTAL_ALIGNMENT_RIGHT, 58.0)
+	var ps := _contract_progress_text()
+	_txt(ci, _font_b, Vector2(p.x + 13.0, p.y + 36.0), ps, 12, Color(COL_TEXT, 0.95))
+	var bx0 := p.x + 13.0 + _tw(_font_b, ps, 12) + 12.0
+	var bx1 := r.end.x - 12.0
+	if bx1 - bx0 > 30.0:
+		var fr := clampf(float(_contract.get("frac", 0.0)), 0.0, 1.0)
+		ci.draw_rect(Rect2(bx0, p.y + 31.0, bx1 - bx0, 3.0), Color(1.0, 1.0, 1.0, 0.10), true)
+		ci.draw_rect(Rect2(bx0, p.y + 31.0, (bx1 - bx0) * fr, 3.0), Color(COL_AMBER, 0.95), true)
+
+
+## Small rounded pill with an optional left accent; returns its width
+func _pill(ci: CanvasItem, pos: Vector2, text: String, col: Color, size := 10, filled := false) -> float:
+	var tw := _tw(_font_wide, text, size) + 16.0
+	var r := Rect2(pos.x, pos.y, tw, 17.0)
+	ci.draw_rect(r, Color(col.r, col.g, col.b, 0.85 if filled else 0.12), true)
+	ci.draw_rect(r, Color(col, 0.75), false, 1.0)
+	_txt(ci, _font_wide, Vector2(pos.x, pos.y + 12.5), text, size, Color(0.05, 0.04, 0.03) if filled else col, HORIZONTAL_ALIGNMENT_CENTER, tw)
+	return tw
+
+
 func _draw_panels(ci: CanvasItem) -> void:
 	var sz := _panels.size
 	var w := sz.x
 	var h := sz.y
-	var a := 0.92
-
-	# ---- Top-left: wave, hostiles, points, objective ----
+	var a := 0.94
+	var t_now := Time.get_ticks_msec() * 0.001
 	var x0 := MARGIN
-	_txt(ci, _font_b, Vector2(x0, 42.0), "WAVE", 12, Color(COL_DIM, a))
-	_txt(ci, _font_c, Vector2(x0 + 46.0, 46.0), "%02d" % _wave, 30, Color(COL_TEXT, a))
-	var hx := x0 + 104.0
-	if _intermission >= 0.0:
-		_txt(ci, _font_b, Vector2(hx, 30.0), "NEXT WAVE IN", 11, Color(COL_GREEN, a))
-		_txt(ci, _font_c, Vector2(hx, 47.0), "%0.1fs" % _intermission, 16, Color(COL_GREEN, a))
-	else:
-		_txt(ci, _font_b, Vector2(hx, 30.0), "HOSTILES", 11, Color(COL_DIM, a))
-		_txt(ci, _font_c, Vector2(hx + 66.0, 31.0), str(_hostiles), 14, Color(COL_RED if _hostiles > 0 else COL_GREEN, a))
-		var bar_w := 118.0
-		ci.draw_rect(Rect2(hx, 38.0, bar_w, 3.0), Color(0.0, 0.0, 0.0, 0.55), true)
-		if _wave_total > 0:
-			var done := clampf(1.0 - float(_hostiles) / float(_wave_total), 0.0, 1.0)
-			ci.draw_rect(Rect2(hx, 38.0, bar_w * done, 3.0), Color(COL_RED, 0.85), true)
-	var pts_s := str(int(round(_points_shown)))
-	_txt(ci, _font_c, Vector2(x0, 76.0), pts_s, 22, Color(COL_AMBER, a))
-	_txt(ci, _font_b, Vector2(x0 + _tw(_font_c, pts_s, 22) + 6.0, 75.0), "PTS", 11, Color(COL_AMBER, 0.75))
+	var by := h - MARGIN
+
+	# ---- Top-left: subtle objective line, then the field contract card ----
+	var ty := 36.0
 	if _objective != "":
-		ci.draw_rect(Rect2(x0, 87.0, 2.0, 15.0), Color(COL_AMBER, 0.9), true)
-		_txt(ci, _font, Vector2(x0 + 9.0, 99.0), _objective, 12, Color(COL_TEXT, 0.86))
+		ci.draw_rect(Rect2(x0, ty - 11.0, 2.0, 14.0), Color(COL_AMBER, 0.9), true)
+		_txt(ci, _font_b, Vector2(x0 + 10.0, ty), _objective, 12, Color(COL_TEXT, 0.86))
+		ty += 16.0
+	if not _contract.is_empty():
+		_draw_contract_card(ci, Vector2(x0, ty))
 
 	# ---- Top-centre: compass strip with objective marker ----
 	var cx := w * 0.5
@@ -2049,96 +2648,282 @@ func _draw_panels(ci: CanvasItem) -> void:
 		ci.draw_colored_polygon(PackedVector2Array([mp + Vector2(0, -6), mp + Vector2(5, 0), mp + Vector2(0, 6), mp + Vector2(-5, 0)]), Color(COL_AMBER, 0.95))
 		_txt(ci, _font_b, Vector2(mp.x - 30.0, cy + 30.0), "%dm" % int(_obj_dist), 10, Color(COL_AMBER, 0.85), HORIZONTAL_ALIGNMENT_CENTER, 60.0)
 
-	# ---- Bottom-left: vitals and carried equipment ----
-	var by := h - MARGIN
+	# ---- Bottom-left: operator vitals ----
 	var hp_frac := clampf(_hp / maxf(_hp_max, 1.0), 0.0, 1.0)
 	var ghost_frac := clampf(_hp_ghost / maxf(_hp_max, 1.0), 0.0, 1.0)
+	var low_hp := hp_frac <= 0.25
+	var hp_pulse := (0.55 + 0.45 * absf(sin(t_now * 5.5))) if low_hp else 1.0
 	var hp_col := COL_TEXT if hp_frac > 0.5 else (COL_AMBER if hp_frac > 0.25 else COL_RED)
-	_txt(ci, _font_c, Vector2(x0, by - 4.0), "%d" % int(ceil(_hp)), 34, Color(hp_col, a))
-	var bx := x0 + 74.0
-	var bw := 190.0
-	var bar_y := by - 22.0
-	ci.draw_rect(Rect2(bx, bar_y, bw, 7.0), Color(0.0, 0.0, 0.0, 0.58), true)
-	ci.draw_rect(Rect2(bx, bar_y, bw * ghost_frac, 7.0), Color(0.80, 0.14, 0.10, 0.75), true)
-	ci.draw_rect(Rect2(bx, bar_y, bw * hp_frac, 7.0), Color(hp_col, 0.92), true)
-	for k in range(1, 4):
-		ci.draw_rect(Rect2(bx + bw * 0.25 * float(k) - 0.5, bar_y, 1.0, 7.0), Color(0.0, 0.0, 0.0, 0.7), true)
+	_txt(ci, _font_c, Vector2(x0, by - 4.0), "%d" % int(ceil(_hp)), 32, Color(hp_col, a * hp_pulse))
+	var bx := x0 + 66.0
+	var bw := 214.0
+	var bar_y := by - 24.0
+	if low_hp:
+		ci.draw_rect(Rect2(bx - 3.0, bar_y - 3.0, bw + 6.0, 13.0), Color(COL_RED, 0.22 * hp_pulse), true)
+	ci.draw_rect(Rect2(bx - 1.0, bar_y - 1.0, bw + 2.0, 9.0), Color(0.0, 0.0, 0.0, 0.55), true)
+	ci.draw_rect(Rect2(bx, bar_y, bw * ghost_frac, 7.0), Color(1.0, 0.86, 0.72, 0.62), true)
+	ci.draw_rect(Rect2(bx, bar_y, bw * hp_frac, 7.0), Color(hp_col, 0.94), true)
+	ci.draw_rect(Rect2(bx, bar_y, bw * hp_frac, 1.0), Color(1.0, 1.0, 1.0, 0.30), true)
+	for k in range(1, 10):
+		ci.draw_rect(Rect2(bx + bw * 0.1 * float(k) - 0.5, bar_y, 1.0, 7.0), Color(0.0, 0.0, 0.0, 0.55 if k % 5 != 0 else 0.8), true)
+	# Stamina sliver: quiet when full, brightens while it drains, red when winded
+	var st_active := _stamina_frac < 0.98
+	var st_col := COL_RED if _stamina_winded else (COL_AMBER if _stamina_frac < 0.35 else Color(0.86, 0.90, 0.84))
+	var st_a := 0.92 if st_active else 0.22
+	ci.draw_rect(Rect2(bx, bar_y + 11.0, bw, 2.0), Color(0.0, 0.0, 0.0, 0.45 * st_a), true)
+	ci.draw_rect(Rect2(bx, bar_y + 11.0, bw * _stamina_frac, 2.0), Color(st_col, st_a), true)
 	var status := "VITALS"
-	var st_col := Color(COL_DIM, a)
+	var st_c := Color(COL_DIM, 0.85)
 	if _slowed:
-		status = "ACID BURN — SLOWED"
-		st_col = Color(0.66, 0.86, 0.22, a)
+		status = "ACID BURN  ·  SLOWED"
+		st_c = Color(0.66, 0.86, 0.22, a)
 	elif _regen:
 		status = "RECOVERING"
-		st_col = Color(COL_GREEN, a)
-	elif hp_frac <= 0.25:
-		status = "CRITICAL — BREAK CONTACT"
-		st_col = Color(COL_RED, a)
-	_txt(ci, _font_b, Vector2(bx, bar_y - 6.0), status, 10, st_col)
-	if _god:
-		_txt(ci, _font_b, Vector2(bx + bw - 90.0, bar_y - 6.0), "GOD MODE", 10, Color(COL_AMBER, a), HORIZONTAL_ALIGNMENT_RIGHT, 90.0)
-	# equipment row
-	var ex := x0
-	var ey := by - 58.0
-	ex += _keycap(ci, Vector2(ex, ey), "G", 11) + 6.0
-	var gtxt := "%s  ×%d" % [_gren_label, _gren_count]
-	_txt(ci, _font_b, Vector2(ex, ey + 4.0), gtxt, 12, Color(COL_TEXT if _gren_count > 0 else COL_DIM, a))
-	ex += _tw(_font_b, gtxt, 12) + 16.0
-	ex += _keycap(ci, Vector2(ex, ey), "V", 11) + 6.0
-	_txt(ci, _font_b, Vector2(ex, ey + 4.0), "KICK" if _is_melee else _melee_label, 12, Color(COL_TEXT, a))
-	# active perks
+		st_c = Color(COL_GREEN, a)
+	elif low_hp:
+		status = "CRITICAL  ·  BREAK CONTACT"
+		st_c = Color(COL_RED, a * hp_pulse)
+	elif _stamina_winded:
+		status = "WINDED"
+		st_c = Color(COL_RED, a)
+	_txt(ci, _font_wide, Vector2(bx, bar_y - 7.0), status, 10, st_c)
+	if _armor_frac >= 0.0:
+		var pips := 5
+		var filled := int(ceil(_armor_frac * float(pips)))
+		for pi in range(pips):
+			var pr := Rect2(bx + bw - float(pips - pi) * 13.0, bar_y - 16.0, 10.0, 5.0)
+			ci.draw_rect(pr, Color(0.55, 0.80, 1.0, 0.9) if pi < filled else Color(0.0, 0.0, 0.0, 0.5), true)
+			ci.draw_rect(pr, Color(0.55, 0.80, 1.0, 0.6), false, 1.0)
+	# Badges row: INTEL counter, perks, god mode
 	var pkx := x0
+	var pky := by - 64.0
+	var ic := COL_AMBER if _intel_found > 0 else COL_DIM
+	pkx += _pill(ci, Vector2(pkx, pky), "INTEL %d/%d" % [_intel_found, _intel_total], ic, 10, _intel_found >= _intel_total and _intel_total > 0) + 6.0
 	for tag in _perk_tags:
 		var pc := _perk_color(tag)
-		var tw_p := _tw(_font_b, tag, 10) + 18.0
-		var pr := Rect2(pkx, ey - 34.0, tw_p, 16.0)
-		ci.draw_rect(pr, Color(pc.r * 0.16, pc.g * 0.16, pc.b * 0.16, 0.78), true)
-		ci.draw_rect(Rect2(pkx, ey - 34.0, 3.0, 16.0), Color(pc, 0.95 * a), true)
-		ci.draw_rect(pr, Color(pc, 0.85), false, 1.0)
-		_txt(ci, _font_b, Vector2(pkx + 3.0, ey - 22.0), tag, 10, Color(pc, a), HORIZONTAL_ALIGNMENT_CENTER, tw_p - 3.0)
-		pkx += tw_p + 5.0
+		var tw_p := _tw(_font_wide, tag, 9) + 14.0
+		var prr := Rect2(pkx, pky, tw_p, 17.0)
+		ci.draw_rect(prr, Color(pc.r * 0.14, pc.g * 0.14, pc.b * 0.14, 0.72), true)
+		ci.draw_rect(Rect2(pkx, pky, 2.0, 17.0), Color(pc, 0.95), true)
+		_txt(ci, _font_wide, Vector2(pkx + 2.0, pky + 12.5), tag, 9, Color(pc, a), HORIZONTAL_ALIGNMENT_CENTER, tw_p - 2.0)
+		pkx += tw_p + 4.0
+	if _god:
+		_pill(ci, Vector2(pkx + 2.0, pky), "GOD MODE", COL_AMBER, 9)
 
-	# ---- Bottom-right: weapon, ammunition, slots ----
+	# ---- Bottom-right: equipment line, ammunition, weapon + mastery, points, slot strip ----
 	var rx := w - MARGIN
-	if _is_melee:
-		_txt(ci, _font_c, Vector2(rx - 420.0, by - 4.0), _w_name, 28, Color(COL_TEXT, a), HORIZONTAL_ALIGNMENT_RIGHT, 420.0)
-		_txt(ci, _font_b, Vector2(rx - 420.0, by - 36.0), _melee_trait, 11, Color(COL_AMBER, a), HORIZONTAL_ALIGNMENT_RIGHT, 420.0)
+	var ey := by - 8.0
+	var ex := rx
+	# Flashlight status: [F] + a lit / hollow dot
+	var fdot := Vector2(ex - 5.0, ey)
+	if _flash_on:
+		ci.draw_circle(fdot, 6.0, Color(COL_AMBER, 0.22))
+		ci.draw_circle(fdot, 3.6, Color(1.0, 0.86, 0.55, 0.95))
 	else:
-		var res_s := "/ %03d" % _reserve
-		var res_w := _tw(_font_c, res_s, 18)
-		var low := float(_mag) <= float(_mag_size) * 0.25
-		var mag_col := COL_RED if _mag <= 0 else (COL_AMBER if low else COL_TEXT)
-		_txt(ci, _font_c, Vector2(rx - res_w, by - 6.0), res_s, 18, Color(COL_DIM if _reserve > 0 else COL_RED, a))
-		_txt(ci, _font_c, Vector2(rx - res_w - 8.0 - 160.0, by - 4.0), "%02d" % _mag, 44, Color(mag_col, a), HORIZONTAL_ALIGNMENT_RIGHT, 160.0)
-		var nm := _w_name + (("  " + _w_tags) if _w_tags != "" else "")
-		_txt(ci, _font_b, Vector2(rx - 420.0, by - 48.0), nm, 12, Color(COL_TEXT, a), HORIZONTAL_ALIGNMENT_RIGHT, 420.0)
-		var mode_w := _tw(_font_b, _w_mode, 10) + 10.0
-		var nm_w := _tw(_font_b, nm, 12)
-		var mr := Rect2(rx - nm_w - mode_w - 8.0, by - 60.0, mode_w, 15.0)
-		ci.draw_rect(mr, Color(0.0, 0.0, 0.0, 0.5), true)
-		ci.draw_rect(mr, Color(COL_DIM, 0.7), false, 1.0)
-		_txt(ci, _font_b, Vector2(mr.position.x, by - 49.0), _w_mode, 10, Color(COL_DIM, a), HORIZONTAL_ALIGNMENT_CENTER, mode_w)
-		# magazine pips: one cell per round up to 30, then proportional
+		ci.draw_arc(fdot, 3.8, 0.0, TAU, 16, Color(COL_DIM, 0.7), 1.2, true)
+	ex -= 16.0
+	ex -= _keycap_w("F", 10)
+	_keycap(ci, Vector2(ex, ey), "F", 10, Color(COL_DIM, 0.9))
+	ex -= 16.0
+	# Grenade selector pill: [Q] TYPE xN
+	var gtxt := "%s  x%d" % [_gren_label, _gren_count]
+	var gw := _tw(_font_wide, gtxt, 11)
+	var qw := _keycap_w("Q", 10)
+	var gpill := Rect2(ex - gw - qw - 18.0, ey - 11.0, gw + qw + 18.0, 22.0)
+	ci.draw_style_box(_sb_glass, gpill)
+	_keycap(ci, Vector2(gpill.position.x + 4.0, ey), "Q", 10, COL_AMBER if _gren_count > 0 else COL_DIM)
+	_txt(ci, _font_wide, Vector2(gpill.position.x + qw + 11.0, ey + 4.0), gtxt, 11, Color(COL_TEXT if _gren_count > 0 else COL_DIM, a))
+	ex = gpill.position.x - 12.0
+	# Quick melee / kick
+	var vtxt := "KICK" if _is_melee else _melee_label
+	var vw := _tw(_font_wide, vtxt, 11)
+	_txt(ci, _font_wide, Vector2(ex - vw, ey + 4.0), vtxt, 11, Color(COL_TEXT, 0.82))
+	ex -= vw + 6.0
+	_keycap(ci, Vector2(ex - _keycap_w("V", 10), ey), "V", 10, Color(COL_DIM, 0.9))
+
+	var low_mag := not _is_melee and float(_mag) <= float(_mag_size) * 0.25
+	var mag_pulse := (0.6 + 0.4 * absf(sin(t_now * 6.0))) if low_mag else 1.0
+	var name_y := 0.0
+	if _is_melee:
+		_txt(ci, _font_c, Vector2(rx - 420.0, by - 32.0), _w_name, 28, Color(COL_TEXT, a), HORIZONTAL_ALIGNMENT_RIGHT, 420.0)
+		name_y = by - 66.0
+		_txt(ci, _font_wide, Vector2(rx - 420.0, name_y), _melee_trait, 10, Color(COL_AMBER, a), HORIZONTAL_ALIGNMENT_RIGHT, 420.0)
+	else:
+		var res_s := "%03d" % _reserve
+		var res_w := _tw(_font_c, res_s, 19)
+		var mag_col := COL_RED if _mag <= 0 else (COL_AMBER if low_mag else COL_TEXT)
+		var base_y := by - 30.0
+		_txt(ci, _font_c, Vector2(rx - res_w, base_y), res_s, 19, Color(COL_DIM if _reserve > 0 else COL_RED, 0.85))
+		_txt(ci, _font_wide, Vector2(rx - res_w, base_y - 20.0), "RSV", 8, Color(COL_DIM, 0.6))
+		var sl_x := rx - res_w - 12.0
+		ci.draw_line(Vector2(sl_x + 4.0, base_y - 30.0), Vector2(sl_x - 4.0, base_y + 2.0), Color(COL_DIM, 0.55), 1.4, true)
+		var mag_s := "%02d" % _mag
+		var mag_w := _tw(_font_c, mag_s, 46)
+		var mag_x := sl_x - 8.0 - mag_w
+		_txt(ci, _font_c, Vector2(mag_x, base_y + 2.0), mag_s, 46, Color(mag_col, a * mag_pulse))
+		if _mag <= 0 and not _reloading:
+			var cue := "RELOAD" if _reserve > 0 else "NO AMMO"
+			var cw2 := _tw(_font_wide, cue, 10)
+			var cue_x := mag_x - 12.0 - cw2
+			_txt(ci, _font_wide, Vector2(cue_x, base_y - 10.0), cue, 10, Color(COL_RED, 0.95 * mag_pulse))
+			if _reserve > 0:
+				_keycap(ci, Vector2(cue_x - _keycap_w("R", 10) - 6.0, base_y - 14.0), "R", 10, COL_RED)
+		elif _reloading:
+			var rl := "RELOADING"
+			_txt(ci, _font_wide, Vector2(mag_x - 12.0 - _tw(_font_wide, rl, 10), base_y - 10.0), rl, 10, Color(COL_TEXT, 0.75))
+		# Magazine pips: one cell per round up to 30, then proportional
 		var cells := mini(_mag_size, 30)
 		var cell_w := 4.0 if cells > 15 else 6.0
 		var px0 := rx - float(cells) * (cell_w + 1.0)
-		var filled := int(ceil(float(_mag) / float(_mag_size) * float(cells)))
+		var filled_c := int(ceil(float(_mag) / float(_mag_size) * float(cells)))
 		for c in range(cells):
-			ci.draw_rect(Rect2(px0 + float(c) * (cell_w + 1.0), by - 74.0, cell_w, 5.0), Color(mag_col, 0.9) if c < filled else Color(0.0, 0.0, 0.0, 0.55), true)
-	# slot chips
-	var sx := rx
-	var sy := by - (64.0 if _is_melee else 100.0)
-	for i in range(_slots.size() - 1, -1, -1):
-		var s: Array = _slots[i]
-		var label := str(s[1]) if not bool(s[3]) else "—"
-		var cw := _tw(_font_b, label, 11) + 30.0
-		var r := Rect2(sx - cw, sy - 10.0, cw, 20.0)
-		var active := bool(s[2])
-		ci.draw_rect(r, Color(0.86, 0.66, 0.28, 0.24) if active else Color(0.0, 0.0, 0.0, 0.46), true)
-		ci.draw_rect(r, Color(COL_AMBER, 0.95) if active else Color(1, 1, 1, 0.16), false, 1.0)
-		_txt(ci, _font_b, Vector2(r.position.x + 6.0, sy + 4.0), str(s[0]), 11, Color(COL_AMBER, 0.95) if active else Color(COL_DIM, 0.8))
-		_txt(ci, _font_b, Vector2(r.position.x + 20.0, sy + 4.0), label, 11, Color(COL_TEXT, a) if not bool(s[3]) else Color(COL_DIM, 0.5))
-		sx -= cw + 4.0
+			ci.draw_rect(Rect2(px0 + float(c) * (cell_w + 1.0), by - 80.0, cell_w, 4.0), Color(mag_col, 0.9) if c < filled_c else Color(0.0, 0.0, 0.0, 0.5), true)
+		name_y = by - 92.0
+		# Weapon name, then (right to left) tags chip, fire mode chip, mastery pill
+		var nm_w := _tw(_font_b, _w_name, 13)
+		_txt(ci, _font_b, Vector2(rx - nm_w, name_y), _w_name, 13, Color(COL_TEXT, a))
+		var chip_x := rx - nm_w - 8.0
+		if _w_tags != "":
+			var tg_w := _tw(_font_wide, _w_tags, 9) + 12.0
+			chip_x -= tg_w
+			var tr := Rect2(chip_x, name_y - 12.0, tg_w, 15.0)
+			ci.draw_rect(tr, Color(COL_AMBER, 0.16), true)
+			ci.draw_rect(tr, Color(COL_AMBER, 0.8), false, 1.0)
+			_txt(ci, _font_wide, Vector2(chip_x, name_y - 1.0), _w_tags, 9, COL_AMBER, HORIZONTAL_ALIGNMENT_CENTER, tg_w)
+			chip_x -= 5.0
+		if _w_mode != "":
+			var md_w := _tw(_font_wide, _w_mode, 9) + 12.0
+			chip_x -= md_w
+			var mr := Rect2(chip_x, name_y - 12.0, md_w, 15.0)
+			ci.draw_rect(mr, Color(0.0, 0.0, 0.0, 0.45), true)
+			ci.draw_rect(mr, Color(COL_DIM, 0.6), false, 1.0)
+			_txt(ci, _font_wide, Vector2(chip_x, name_y - 1.0), _w_mode, 9, Color(COL_DIM, a), HORIZONTAL_ALIGNMENT_CENTER, md_w)
+			chip_x -= 5.0
+		_draw_mastery(ci, chip_x, name_y)
+	if _is_melee:
+		_draw_mastery(ci, rx - _tw(_font_wide, _melee_trait, 10) - 10.0, name_y)
+
+	# Points: amber, unboxed
+	var pts_y := _points_baseline(h)
+	var pts_s := str(int(round(_points_shown)))
+	var pts_w := _tw(_font_c, pts_s, 22)
+	_txt(ci, _font_c, Vector2(rx - pts_w, pts_y), pts_s, 22, Color(COL_AMBER, a))
+	_txt(ci, _font_wide, Vector2(rx - pts_w - 8.0 - _tw(_font_wide, "PTS", 9), pts_y - 2.0), "PTS", 9, Color(COL_AMBER, 0.7))
+
+	# Weapon slot strip: only for 2.2 s after a switch, then it fades so the frame stays raw footage
+	var sa := _strip_alpha()
+	if sa > 0.01:
+		var sx := rx
+		var sy := pts_y - 36.0
+		for i in range(_slots.size() - 1, -1, -1):
+			var s: Array = _slots[i]
+			var label := str(s[1]) if not bool(s[3]) else "--"
+			var cw := _tw(_font_wide, label, 10) + 28.0
+			var r := Rect2(sx - cw, sy - 10.0, cw, 20.0)
+			var active := bool(s[2])
+			ci.draw_rect(r, Color(0.86, 0.66, 0.28, 0.26 * sa) if active else Color(0.0, 0.0, 0.0, 0.42 * sa), true)
+			ci.draw_rect(r, Color(COL_AMBER, 0.95 * sa) if active else Color(1, 1, 1, 0.14 * sa), false, 1.0)
+			if active:
+				ci.draw_rect(Rect2(r.position.x, r.end.y - 2.0, r.size.x, 2.0), Color(COL_AMBER, sa), true)
+			_txt(ci, _font_b, Vector2(r.position.x + 6.0, sy + 4.0), str(s[0]), 10, Color(COL_AMBER, 0.95 * sa) if active else Color(COL_DIM, 0.8 * sa))
+			_txt(ci, _font_wide, Vector2(r.position.x + 18.0, sy + 4.0), label, 10, Color(COL_TEXT, a * sa) if not bool(s[3]) else Color(COL_DIM, 0.5 * sa))
+			sx -= cw + 4.0
+
+
+## Mastery tier pill (VET I / ELITE II) with a hairline toward the next tier, drawn right-aligned ending at right_x
+func _draw_mastery(ci: CanvasItem, right_x: float, base_y: float) -> void:
+	if _mastery.is_empty():
+		return
+	var tier := int(_mastery.get("tier", 0))
+	var kills := int(_mastery.get("kills", 0))
+	var nxt := int(_mastery.get("next", -1))
+	var bar_w := 34.0
+	var x := right_x
+	if nxt > 0:
+		var prev := 0 if tier == 0 else MASTERY_T1
+		var fr := clampf(float(kills - prev) / float(maxi(nxt - prev, 1)), 0.0, 1.0)
+		x -= bar_w
+		ci.draw_rect(Rect2(x, base_y - 5.0, bar_w, 2.0), Color(1.0, 1.0, 1.0, 0.14), true)
+		ci.draw_rect(Rect2(x, base_y - 5.0, bar_w * fr, 2.0), Color(0.62, 0.86, 0.96, 0.9), true)
+		x -= 5.0
+	if tier <= 0:
+		var rk := "MASTERY %d/%d" % [kills, nxt]
+		var rw := _tw(_font_wide, rk, 8)
+		_txt(ci, _font_wide, Vector2(x - rw, base_y - 1.0), rk, 8, Color(COL_DIM, 0.75))
+		return
+	var txt := str(MASTERY_NAMES[mini(tier, 2)])
+	var col := Color(0.62, 0.86, 0.96) if tier == 1 else Color(1.0, 0.82, 0.40)
+	var tw := _tw(_font_wide, txt, 9) + 12.0
+	var r := Rect2(x - tw, base_y - 12.0, tw, 15.0)
+	ci.draw_rect(r, Color(col, 0.85 if tier >= 2 else 0.16), true)
+	ci.draw_rect(r, Color(col, 0.9), false, 1.0)
+	_txt(ci, _font_wide, Vector2(r.position.x, base_y - 1.0), txt, 9, Color(0.05, 0.04, 0.03) if tier >= 2 else col, HORIZONTAL_ALIGNMENT_CENTER, tw)
+
+
+func _keycap_w(key: String, size := 12) -> float:
+	return maxf(_tw(_font_b, key, size) + 10.0, 20.0)
+
+
+## Top-right camera stamp: raw telemetry, no card. REC dot, unit, incident clock, sector, wave / hostiles, blackout tag.
+func _draw_cam_stamp(ci: CanvasItem) -> void:
+	var w := _stamp.size.x
+	var rx := w - MARGIN
+	var now_ms := Time.get_ticks_msec()
+	var y := 34.0
+	# Line 1: (o) REC   UNIT-04 · CAM 1
+	var unit := "UNIT-04  ·  CAM 1"
+	var uw := _tw(_font_wide, unit, 12)
+	_txt(ci, _font_wide, Vector2(rx - uw, y), unit, 12, Color(0.94, 0.95, 0.92, 0.80))
+	var rec_w := _tw(_font_wide, "REC", 12)
+	var rec_x := rx - uw - 14.0 - rec_w
+	_txt(ci, _font_wide, Vector2(rec_x, y), "REC", 12, Color(1.0, 0.88, 0.86, 0.92))
+	var dot := Vector2(rec_x - 10.0, y - 4.5)
+	if (now_ms % 1000) < 600:
+		ci.draw_circle(dot, 6.5, Color(1.0, 0.16, 0.12, 0.22))
+		ci.draw_circle(dot, 4.2, Color(1.0, 0.20, 0.14, 0.98))
+	else:
+		ci.draw_circle(dot, 4.2, Color(1.0, 0.20, 0.14, 0.22))
+	# Line 2: incident clock
+	y += 17.0
+	var clk := _incident_clock(int(now_ms / 1000.0)) + ("   [GOD]" if _god else "")
+	_txt(ci, _font_wide, Vector2(rx - _tw(_font_wide, clk, 11), y), clk, 11, Color(COL_DIM, 0.92))
+	# Line 3: sector
+	if _sector != "":
+		y += 17.0
+		var sw := _tw(_font_wide, _sector, 11)
+		_txt(ci, _font_wide, Vector2(rx - sw, y), _sector, 11, Color(0.98, 0.84, 0.56, 0.90))
+	# Line 4: WAVE NN  ·  XX HOSTILES (or the intermission countdown)
+	y += 21.0
+	var parts: Array = []
+	if _intermission >= 0.0:
+		parts = [["NEXT WAVE IN  ", Color(COL_GREEN, 0.75), _font_wide], ["%0.1fs" % _intermission, COL_GREEN, _font_b]]
+	else:
+		parts = [["WAVE ", Color(COL_DIM, 0.95), _font_wide], ["%02d" % _wave, Color(0.97, 0.96, 0.92), _font_b], ["   ·   ", Color(COL_DIM, 0.6), _font_wide],
+			[str(_hostiles), COL_RED if _hostiles > 0 else COL_GREEN, _font_b], [" HOSTILES", Color(COL_DIM, 0.95), _font_wide]]
+	var px := rx
+	for i in range(parts.size() - 1, -1, -1):
+		var pt: Array = parts[i]
+		var pw := _tw(pt[2], str(pt[0]), 13)
+		px -= pw
+		_txt(ci, pt[2], Vector2(px, y), str(pt[0]), 13, pt[1])
+	if _intermission < 0.0 and _wave_total > 0:
+		var pw2 := 150.0
+		var done := clampf(1.0 - float(_hostiles) / float(_wave_total), 0.0, 1.0)
+		ci.draw_rect(Rect2(rx - pw2, y + 6.0, pw2, 1.0), Color(1, 1, 1, 0.16), true)
+		ci.draw_rect(Rect2(rx - pw2, y + 6.0, pw2 * done, 1.0), Color(COL_RED, 0.85), true)
+	# Line 5: grid blackout surge alert
+	if _blackout_t > 0.0:
+		y += 16.0
+		var pulse := 0.55 + 0.45 * absf(sin(float(now_ms) * 0.001 * 5.0))
+		var bt := "GRID BLACKOUT   +50%% PTS   %ds" % int(ceil(_blackout_t))
+		var btw := _tw(_font_wide, bt, 11)
+		var r := Rect2(rx - btw - 34.0, y, btw + 34.0, 22.0)
+		ci.draw_rect(r, Color(0.55, 0.04, 0.03, 0.30 + 0.22 * pulse), true)
+		ci.draw_rect(r, Color(1.0, 0.24, 0.18, 0.55 + 0.4 * pulse), false, 1.0)
+		var bo := Vector2(r.position.x + 13.0, r.position.y + 11.0)
+		var bolt := PackedVector2Array([bo + Vector2(1.5, -8.0), bo + Vector2(-4.0, 1.0), bo + Vector2(-0.5, 1.0), bo + Vector2(-2.0, 8.0), bo + Vector2(4.0, -1.5), bo + Vector2(0.5, -1.5)])
+		ci.draw_colored_polygon(bolt, Color(1.0, 0.80, 0.40, 0.75 + 0.25 * pulse))
+		_txt(ci, _font_wide, Vector2(r.position.x + 26.0, r.position.y + 15.5), bt, 11, Color(1.0, 0.86, 0.82, 0.8 + 0.2 * pulse))
 
 
 func _draw_melee_cues(ci: CanvasItem, c: Vector2, t_now: float) -> void:
@@ -2177,8 +2962,8 @@ func _draw_melee_cues(ci: CanvasItem, c: Vector2, t_now: float) -> void:
 				ci.draw_circle(pt + off + Vector2(0.0, slide * 0.5), r * rng.randf_range(0.08, 0.22), Color(base, 0.5 * a_s))
 			var run := r * rng.randf_range(0.8, 3.0) * (0.4 + (1.0 - a_s))
 			ci.draw_line(pt + Vector2(0.0, r * 0.4), pt + Vector2(rng.randf_range(-2.0, 2.0), r * 0.4 + run), Color(base, 0.42 * a_s), maxf(1.5, r * 0.22), true)
-	# Stamina micro-bar under the charge cue: shown with melee out, or whenever stamina is not full
-	if _is_melee or _stamina_frac < 0.98:
+	# Stamina micro-bar under the charge cue with melee out (firearms read it from the vitals sliver instead)
+	if _is_melee:
 		var bw := 58.0
 		var by := c.y + 31.0
 		var low := _stamina_winded
@@ -2232,11 +3017,12 @@ func _draw_melee_cues(ci: CanvasItem, c: Vector2, t_now: float) -> void:
 func _queue_reticle_redraw_if_dirty(delta: float) -> void:
 	if not _reticle.visible:
 		return
-	var animated := not _dmg_arcs.is_empty() or not _popups.is_empty() or _blood_splash > 0.01 or _grab >= 0.0 		or _parry_flash > 0.01 or _can_counter or _can_stomp or _melee_charge > 0.01 or _stamina_frac < 0.98 		or (not _is_melee and not _reloading and _mag <= 0)
+	var animated := not _dmg_arcs.is_empty() or not _popups.is_empty() or _blood_splash > 0.01 or _grab >= 0.0 		or _parry_flash > 0.01 or _can_counter or _can_stomp or _melee_charge > 0.01 or (_is_melee and _stamina_frac < 0.98) 		or (not _is_melee and not _reloading and _mag <= 0)
 	_reticle_safety -= delta
 	var rs := hash([_reticle.size, snappedf(_ads, 0.01), snappedf(_sprint, 0.02), snappedf(_scope, 0.01), _reloading,
 		snappedf(_reload_frac, 0.005), snappedf(_spread_px, 0.25), _is_melee, _melee_focus, _melee_zone, _shotgun,
-		_blocking, _mag, _reserve, _mag_size, _prompt, _prompt_detail, show_crosshair, immersive_hud, show_ads_reticle])
+		_blocking, _mag, _reserve, _mag_size, _prompt, _prompt_detail, show_crosshair, immersive_hud, show_ads_reticle,
+		snappedf(_lean, 0.05), _points])
 	if animated or rs != _reticle_sig or _reticle_safety <= 0.0:
 		_reticle_sig = rs
 		_reticle_safety = 0.25
@@ -2315,15 +3101,39 @@ func _draw_reticle(ci: CanvasItem) -> void:
 		ci.draw_arc(c, rad, ang - 0.30, ang + 0.30, 16, Color(0.0, 0.0, 0.0, 0.5 * fade), 9.0, true)
 		ci.draw_arc(c, rad, ang - 0.28, ang + 0.28, 16, Color(0.98, 0.20, 0.14, 0.92 * fade), 5.0, true)
 
-	# ---- Score popups ----
-	var py := c.y + 24.0
+	# ---- Score popups: rise from the bottom-right PTS readout (immersive mode keeps them by the crosshair) ----
+	var pop_right := sz.x - MARGIN - 110.0
+	var py := _points_baseline(sz.y) - 4.0
+	if immersive_hud:
+		pop_right = c.x + 260.0
+		py = c.y + 40.0
 	for i in range(_popups.size()):
 		var pp: Dictionary = _popups[i]
 		var age := float(pp["age"])
 		var al := clampf(1.0 - (age - 0.9) / 0.6, 0.0, 1.0) * clampf(age / 0.06, 0.0, 1.0)
-		var rise := (1.0 - exp(-age * 7.0)) * 12.0
+		var rise := (1.0 - exp(-age * 7.0)) * 16.0
+		var pop := 1.0 + 0.25 * exp(-age * 14.0)
 		var pc: Color = pp["col"]
-		_txt(ci, _font_b, Vector2(c.x + 44.0, py + float(i) * 17.0 - rise), str(pp["text"]), 13, Color(pc, al))
+		var fs := int(round(13.0 * pop))
+		var ptxt := str(pp["text"])
+		_txt(ci, _font_b, Vector2(pop_right - _tw(_font_b, ptxt, fs), py - float(i) * 18.0 - rise), ptxt, fs, Color(pc, al))
+
+	# ---- Lean edge chevrons ----
+	if absf(_lean) > 0.15 and not immersive_hud:
+		var lk := clampf((absf(_lean) - 0.15) / 0.65, 0.0, 1.0)
+		var side := signf(_lean)
+		var ex := (sz.x - 30.0) if side > 0.0 else 30.0
+		var la := 0.22 + 0.5 * lk
+		for k in range(2):
+			var ox := ex - side * float(k) * 9.0
+			var tip := Vector2(ox, c.y)
+			var pts := PackedVector2Array([tip + Vector2(-side * 8.0, -13.0), tip, tip + Vector2(-side * 8.0, 13.0)])
+			var ca := la * (1.0 if k == 0 else 0.55)
+			ci.draw_polyline(pts, Color(0.0, 0.0, 0.0, ca * 0.6), 4.0, true)
+			ci.draw_polyline(pts, Color(1.0, 0.90, 0.70, ca), 2.0, true)
+		var lt := "LEAN"
+		var ltw := _tw(_font_wide, lt, 9)
+		_txt(ci, _font_wide, Vector2(ex - ltw * 0.5 - side * 4.0, c.y + 30.0), lt, 9, Color(1.0, 0.90, 0.70, la * 0.8))
 
 	# ---- Contextual hints under the crosshair ----
 	var hint := ""
@@ -2353,7 +3163,7 @@ func _draw_reticle(ci: CanvasItem) -> void:
 		else:
 			_txt(ci, _font_b, Vector2(c.x - hw * 0.5, hy), hint, 13, Color(hint_col, blink * (0.7 if hint == "LOW AMMO" else 1.0)))
 
-	# ---- Interaction prompt ----
+	# ---- Interaction prompt: centre-bottom dark-glass pill, [E] keycap, affordability colour ----
 	if _prompt != "" and _grab < 0.0:
 		var txt := _prompt
 		var has_key := txt.begins_with("[E] ")
@@ -2365,60 +3175,66 @@ func _draw_reticle(ci: CanvasItem) -> void:
 		if pa > 0 and txt.ends_with(")") and txt.contains("PTS"):
 			price = txt.substr(pa + 1, txt.length() - pa - 2).replace(" NEEDED", "")
 			txt = txt.substr(0, pa).strip_edges()
+		var acc := Color(0.86, 0.30, 0.26) if locked else COL_AMBER
 		var main_w := _tw(_font_b, txt, 15)
-		var price_w := (_tw(_font_c, price, 15) + 22.0) if price != "" else 0.0
-		var key_w := 30.0 if has_key else 0.0
-		var total := key_w + main_w + price_w + 28.0
-		var y := c.y + 104.0
+		var price_w := (_tw(_font_c, price, 15) + 26.0) if price != "" else 0.0
+		var key_w := (_keycap_w("E", 13) + 12.0) if has_key else 0.0
+		var total := key_w + main_w + price_w + 40.0
+		var y := clampf(sz.y * 0.70, c.y + 96.0, sz.y - 190.0)
 		var r := Rect2(c.x - total * 0.5, y - 17.0, total, 34.0)
-		ci.draw_rect(r, Color(0.02, 0.025, 0.03, 0.72), true)
-		ci.draw_rect(Rect2(r.position.x, r.position.y, 2.0, r.size.y), Color(COL_RED if locked else COL_AMBER, 0.95), true)
-		var tx := r.position.x + 14.0
+		ci.draw_style_box(_sb_pill_locked if locked else _sb_pill, r)
+		var tx := r.position.x + 18.0
 		if has_key:
-			_keycap(ci, Vector2(tx, y), "E", 13, COL_DIM if locked else COL_AMBER)
+			_keycap(ci, Vector2(tx, y), "E", 13, acc)
 			tx += key_w
-		_txt(ci, _font_b, Vector2(tx, y + 5.0), txt, 15, Color(COL_TEXT, 0.72 if locked else 0.96))
+		_txt(ci, _font_b, Vector2(tx, y + 5.0), txt, 15, Color(0.86, 0.80, 0.78, 0.82) if locked else Color(1.0, 0.99, 0.96, 0.98))
 		if price != "":
-			_txt(ci, _font_c, Vector2(tx + main_w + 14.0, y + 5.0), price, 15, Color(COL_RED if locked else COL_AMBER, 0.98))
+			var sep_x := tx + main_w + 12.0
+			ci.draw_rect(Rect2(sep_x, y - 8.0, 1.0, 16.0), Color(1, 1, 1, 0.16), true)
+			_txt(ci, _font_c, Vector2(sep_x + 12.0, y + 5.0), price, 15, Color(acc, 0.98))
 		if _prompt_detail != "":
-			var dw := _tw(_font, _prompt_detail, 11) + 24.0
-			ci.draw_rect(Rect2(c.x - dw * 0.5, y + 20.0, dw, 20.0), Color(0.02, 0.025, 0.03, 0.62), true)
-			_txt(ci, _font, Vector2(c.x - 300.0, y + 34.0), _prompt_detail, 11, Color(0.80, 0.84, 0.82, 0.98), HORIZONTAL_ALIGNMENT_CENTER, 600.0)
-
+			var dw := minf(_tw(_font, _prompt_detail, 11) + 28.0, 640.0)
+			ci.draw_style_box(_sb_glass, Rect2(c.x - dw * 0.5, y + 21.0, dw, 20.0))
+			_txt(ci, _font, Vector2(c.x - 310.0, y + 35.0), _prompt_detail, 11, Color(0.82, 0.86, 0.84, 0.96), HORIZONTAL_ALIGNMENT_CENTER, 620.0)
 
 func _draw_banners(ci: CanvasItem) -> void:
 	var sz := _banners.size
 	var cx := sz.x * 0.5
-	# ---- Toast stack under the compass ----
-	var ty := 78.0
+	# ---- Finale first: multi-phase boss bar + evac countdown under the compass (toasts stack below it) ----
+	var ty := 80.0
+	if _boss_frac >= 0.0 or _evac_t >= 0.0:
+		ty = _draw_finale(ci, sz) + 24.0
+	# ---- Toast stack ----
 	for t in _toasts:
 		var age := float(t["age"])
 		var dur := float(t["dur"])
 		var al := clampf(age / 0.15, 0.0, 1.0) * clampf((dur - age) / 0.5, 0.0, 1.0)
 		var txt := str(t["text"])
 		var tw := _tw(_font_b, txt, 13)
-		var r := Rect2(cx - tw * 0.5 - 14.0, ty - 15.0, tw + 28.0, 22.0)
+		# A long toast (intel log lines) would run under the contract card / camera stamp: drop it below them
+		if tw > sz.x - 760.0 and ty < 132.0:
+			ty = 132.0
+		var r := Rect2(cx - tw * 0.5 - 16.0, ty - 15.0, tw + 32.0, 22.0)
 		var good := bool(t.get("good", false))
-		ci.draw_rect(r, Color(0.02, 0.06, 0.035, 0.80 * al) if good else Color(0.02, 0.025, 0.03, 0.62 * al), true)
-		ci.draw_rect(Rect2(r.position.x, r.position.y, 2.0, r.size.y), Color(COL_GREEN if good else COL_AMBER, 0.9 * al), true)
-		_txt(ci, _font_b, Vector2(cx - tw * 0.5, ty), txt, 13, Color(COL_GREEN, al) if good else Color(0.96, 0.90, 0.74, al))
+		ci.draw_rect(r, Color(0.02, 0.06, 0.035, 0.78 * al) if good else Color(0.015, 0.018, 0.022, 0.64 * al), true)
+		ci.draw_rect(r, Color(1, 1, 1, 0.06 * al), false, 1.0)
+		ci.draw_rect(Rect2(r.position.x, r.position.y, 3.0, r.size.y), Color(COL_GREEN if good else COL_AMBER, 0.92 * al), true)
+		_txt(ci, _font_b, Vector2(cx - tw * 0.5, ty), txt, 13, Color(COL_GREEN, al) if good else Color(0.96, 0.92, 0.80, al))
 		ty += 26.0
 	# ---- Wave banner ----
 	if _banner_age < _banner_dur and _banner_title != "":
 		var u := _banner_age / _banner_dur
 		var al2 := clampf(_banner_age / 0.25, 0.0, 1.0) * clampf((_banner_dur - _banner_age) / 0.7, 0.0, 1.0)
-		var by := sz.y * 0.27
+		var by := maxf(sz.y * 0.27, ty + 70.0)
 		var spread := lerpf(0.0, 1.0, 1.0 - exp(-_banner_age * 6.0))
-		var tw2 := _tw(_font_b, _banner_title, 46)
+		var tw2 := _tw(_font_b, _banner_title, 44)
 		var line_w := (tw2 * 0.5 + 60.0) * spread
 		ci.draw_line(Vector2(cx - line_w, by - 46.0), Vector2(cx + line_w, by - 46.0), Color(_banner_col, 0.55 * al2), 1.0)
 		ci.draw_line(Vector2(cx - line_w, by + 14.0), Vector2(cx + line_w, by + 14.0), Color(_banner_col, 0.55 * al2), 1.0)
-		_txt(ci, _font_b, Vector2(cx - 500.0, by), _banner_title, 46, Color(_banner_col, al2), HORIZONTAL_ALIGNMENT_CENTER, 1000.0)
+		ci.draw_rect(Rect2(cx - 3.0, by - 49.0, 6.0, 6.0), Color(_banner_col, 0.85 * al2), true)
+		_txt(ci, _font_b, Vector2(cx - 500.0, by), _banner_title, 44, Color(_banner_col, al2), HORIZONTAL_ALIGNMENT_CENTER, 1000.0)
 		if _banner_sub != "":
-			_txt(ci, _font_b, Vector2(cx - 500.0, by + 38.0), _banner_sub, 14, Color(COL_TEXT, al2 * (0.6 + 0.4 * u)), HORIZONTAL_ALIGNMENT_CENTER, 1000.0)
-	# ---- Finale: boss health + evac countdown ----
-	if _boss_frac >= 0.0 or _evac_t >= 0.0:
-		_draw_finale(ci, sz)
+			_txt(ci, _font_wide, Vector2(cx - 500.0, by + 38.0), _banner_sub, 13, Color(COL_TEXT, al2 * (0.6 + 0.4 * u)), HORIZONTAL_ALIGNMENT_CENTER, 1000.0)
 	# ---- Generator surge flash ----
 	if _surge_t >= 0.0:
 		var su := clampf(_surge_t / _surge_dur, 0.0, 1.0)
@@ -2430,37 +3246,100 @@ func _draw_banners(ci: CanvasItem) -> void:
 		_draw_boot(ci, sz)
 
 
-func _draw_finale(ci: CanvasItem, sz: Vector2) -> void:
+## Multi-phase boss bar + evac countdown. Returns the bottom y of what it drew.
+func _draw_finale(ci: CanvasItem, sz: Vector2) -> float:
 	var cx := sz.x * 0.5
-	var bw := minf(460.0, sz.x * 0.44)
+	var bw := clampf(sz.x * 0.36, 380.0, 600.0)
 	var bx := cx - bw * 0.5
-	var by := 162.0
+	var y := 68.0
 	var t_now := float(Time.get_ticks_msec()) * 0.001
 	if _boss_frac >= 0.0:
-		var name_s := _boss_name if _boss_name != "" else "WARDEN JUGGERNAUT"
-		_txt(ci, _font_b, Vector2(bx, by - 8.0), name_s, 13, Color(0.96, 0.36, 0.28, 0.95))
-		var pct_s := "%d%%" % int(ceil(_boss_frac * 100.0)) if _boss_frac > 0.0 else "DOWN"
-		_txt(ci, _font_b, Vector2(bx, by - 8.0), pct_s, 12, Color(COL_TEXT, 0.82), HORIZONTAL_ALIGNMENT_RIGHT, bw)
-		ci.draw_rect(Rect2(bx - 1.0, by - 1.0, bw + 2.0, 8.0), Color(0.0, 0.0, 0.0, 0.62), true)
-		ci.draw_rect(Rect2(bx, by, bw * clampf(_boss_ghost, 0.0, 1.0), 6.0), Color(0.96, 0.76, 0.34, 0.55), true)
-		ci.draw_rect(Rect2(bx, by, bw * clampf(_boss_frac, 0.0, 1.0), 6.0), Color(0.86, 0.16, 0.12, 0.95), true)
-		for k in range(1, 10):
-			var tx := bx + bw * float(k) / 10.0
-			ci.draw_line(Vector2(tx, by), Vector2(tx, by + 6.0), Color(0.0, 0.0, 0.0, 0.45), 1.0)
-		ci.draw_rect(Rect2(bx - 1.0, by - 1.0, bw + 2.0, 8.0), Color(0.62, 0.20, 0.16, 0.7), false, 1.0)
+		var p2 := _boss_phase >= 2
+		var accent := Color(1.0, 0.40, 0.16) if p2 else Color(0.90, 0.22, 0.17)
+		var has_wp := _boss_wp_frac >= 0.0 and _boss_wp_label != ""
+		var bh := 62.0 + (20.0 if has_wp else 0.0)
+		var back := Rect2(bx - 16.0, y, bw + 32.0, bh)
+		ci.draw_style_box(_sb_glass, back)
+		ci.draw_rect(Rect2(back.position.x, back.position.y, back.size.x, 1.0), Color(accent, 0.75), true)
+		# Row 1: NAME  [+N]  .......  [PHASE]
+		var ny := y + 19.0
+		var name_s := (_boss_name if _boss_name != "" else "WARDEN JUGGERNAUT").to_upper()
+		_txt(ci, _font_wide, Vector2(bx, ny), name_s, 14, Color(0.98, 0.96, 0.92, 0.98))
+		var nx := bx + _tw(_font_wide, name_s, 14) + 8.0
+		if _boss_extra > 0:
+			_pill(ci, Vector2(nx, ny - 13.0), "+%d" % _boss_extra, Color(0.95, 0.36, 0.30), 9)
+		if p2:
+			var pulse := 0.5 + 0.5 * absf(sin(t_now * 4.5))
+			var ptxt := "PHASE II  ·  OVERDRIVE"
+			var pw := _tw(_font_wide, ptxt, 10) + 18.0
+			var pr := Rect2(bx + bw - pw, ny - 14.0, pw, 18.0)
+			ci.draw_rect(pr.grow(2.0 + 2.0 * pulse), Color(accent, 0.12 * pulse), true)
+			ci.draw_rect(pr, Color(accent, 0.55 + 0.35 * pulse), true)
+			_txt(ci, _font_wide, Vector2(pr.position.x, ny - 1.0), ptxt, 10, Color(1.0, 0.97, 0.92), HORIZONTAL_ALIGNMENT_CENTER, pw)
+		else:
+			var ptxt1 := "PHASE I"
+			_txt(ci, _font_wide, Vector2(bx + bw - _tw(_font_wide, ptxt1, 10), ny - 1.0), ptxt1, 10, Color(COL_DIM, 0.85))
+		# Row 2: health bar with damage-drain ghost and the phase-2 notch
+		var bar_y := y + 28.0
+		var bar_h := 8.0
+		ci.draw_rect(Rect2(bx - 1.0, bar_y - 1.0, bw + 2.0, bar_h + 2.0), Color(0.0, 0.0, 0.0, 0.62), true)
+		ci.draw_rect(Rect2(bx, bar_y, bw * clampf(_boss_ghost, 0.0, 1.0), bar_h), Color(1.0, 0.88, 0.66, 0.78), true)
+		ci.draw_rect(Rect2(bx, bar_y, bw * clampf(_boss_frac, 0.0, 1.0), bar_h), Color(accent, 0.96), true)
+		ci.draw_rect(Rect2(bx, bar_y, bw * clampf(_boss_frac, 0.0, 1.0), 2.0), Color(1.0, 0.80, 0.70, 0.35), true)
+		for k in range(1, 20):
+			if k == 10:
+				continue
+			var tx := bx + bw * float(k) / 20.0
+			ci.draw_line(Vector2(tx, bar_y), Vector2(tx, bar_y + bar_h), Color(0.0, 0.0, 0.0, 0.32), 1.0)
+		var nxp := bx + bw * 0.5
+		var notch_c := Color(1.0, 1.0, 1.0, 0.35) if p2 else Color(1.0, 0.95, 0.85, 0.95)
+		ci.draw_line(Vector2(nxp, bar_y - 4.0), Vector2(nxp, bar_y + bar_h + 4.0), Color(0.0, 0.0, 0.0, 0.7), 3.0)
+		ci.draw_line(Vector2(nxp, bar_y - 4.0), Vector2(nxp, bar_y + bar_h + 4.0), notch_c, 1.5)
+		ci.draw_colored_polygon(PackedVector2Array([Vector2(nxp - 4.0, bar_y - 8.0), Vector2(nxp + 4.0, bar_y - 8.0), Vector2(nxp, bar_y - 3.0)]), notch_c)
+		ci.draw_rect(Rect2(bx - 1.0, bar_y - 1.0, bw + 2.0, bar_h + 2.0), Color(accent, 0.45), false, 1.0)
+		# Row 3: subtitle  .......  pct
+		var sy := bar_y + bar_h + 16.0
+		if _boss_subtitle != "":
+			_txt(ci, _font_wide, Vector2(bx, sy), _boss_subtitle, 9, Color(COL_DIM, 0.92))
+		var pct_s := ("%d%%" % int(ceil(_boss_frac * 100.0))) if _boss_frac > 0.0 else "DOWN"
+		_txt(ci, _font_b, Vector2(bx + bw - 80.0, sy), pct_s, 11, Color(COL_TEXT, 0.9), HORIZONTAL_ALIGNMENT_RIGHT, 80.0)
+		# Row 4: destructible weak point sub-bar
+		if has_wp:
+			var wy := sy + 18.0
+			var teal := Color(0.36, 0.92, 0.86)
+			var wl := "WEAKPOINT: " + _boss_wp_label
+			var broke := _boss_wp_frac <= 0.0
+			var lc := Color(0.95, 0.36, 0.30, 0.9) if broke else Color(teal, 0.95)
+			_txt(ci, _font_wide, Vector2(bx, wy), wl, 9, lc)
+			var wx0 := bx + _tw(_font_wide, wl, 9) + 12.0
+			var wx1 := bx + bw
+			if broke:
+				var flash := _wp_rupture_t > 0.0 and fmod(t_now, 0.16) < 0.09
+				var rt := "RUPTURED!" if _wp_rupture_t > 0.0 else "RUPTURED"
+				var rc := Color(1.0, 1.0, 1.0, 1.0) if flash else Color(1.0, 0.30, 0.22, 0.95 if _wp_rupture_t > 0.0 else 0.7)
+				if _wp_rupture_t > 0.0:
+					ci.draw_rect(Rect2(wx0, wy - 10.0, wx1 - wx0, 13.0), Color(1.0, 0.25, 0.18, 0.18 if flash else 0.08), true)
+				_txt(ci, _font_wide, Vector2(wx0, wy), rt, 10 if _wp_rupture_t > 0.0 else 9, rc, HORIZONTAL_ALIGNMENT_CENTER, wx1 - wx0)
+			else:
+				ci.draw_rect(Rect2(wx0, wy - 5.0, wx1 - wx0, 3.0), Color(0.0, 0.0, 0.0, 0.6), true)
+				ci.draw_rect(Rect2(wx0, wy - 5.0, (wx1 - wx0) * clampf(_boss_wp_frac, 0.0, 1.0), 3.0), Color(teal, 0.92), true)
+		y = back.end.y
 	if _evac_t >= 0.0:
-		var ey := by + 30.0
+		var ey := y + 30.0
 		var secs := int(ceil(_evac_t))
 		var urgent := _evac_t <= 10.0 and _evac_t > 0.0
-		var pulse := 0.65 + 0.35 * absf(sin(t_now * 6.0)) if urgent else 1.0
+		var pulse2 := 0.65 + 0.35 * absf(sin(t_now * 6.0)) if urgent else 1.0
 		var col := (COL_RED if urgent else COL_AMBER)
 		var evac_s := "EVAC  T-%02d:%02d" % [int(secs / 60.0), secs % 60]
 		var ew := _tw(_font_c, evac_s, 20)
-		ci.draw_rect(Rect2(cx - ew * 0.5 - 12.0, ey - 19.0, ew + 24.0, 26.0), Color(0.02, 0.025, 0.03, 0.6), true)
-		ci.draw_rect(Rect2(cx - ew * 0.5 - 12.0, ey - 19.0, 2.0, 26.0), Color(col, 0.9), true)
-		_txt(ci, _font_c, Vector2(cx - ew * 0.5, ey), evac_s, 20, Color(col, pulse))
+		ci.draw_style_box(_sb_glass, Rect2(cx - ew * 0.5 - 14.0, ey - 19.0, ew + 28.0, 26.0))
+		ci.draw_rect(Rect2(cx - ew * 0.5 - 14.0, ey - 19.0, 3.0, 26.0), Color(col, 0.9), true)
+		_txt(ci, _font_c, Vector2(cx - ew * 0.5, ey), evac_s, 20, Color(col, pulse2))
+		y = ey + 8.0
 		if _evac_msg != "":
-			_txt(ci, _font_b, Vector2(cx - 400.0, ey + 20.0), _evac_msg, 12, Color(COL_TEXT, 0.85), HORIZONTAL_ALIGNMENT_CENTER, 800.0)
+			_txt(ci, _font_wide, Vector2(cx - 400.0, ey + 21.0), _evac_msg, 11, Color(COL_TEXT, 0.85), HORIZONTAL_ALIGNMENT_CENTER, 800.0)
+			y = ey + 26.0
+	return y
 
 
 func _draw_boot(ci: CanvasItem, sz: Vector2) -> void:

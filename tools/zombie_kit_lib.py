@@ -1070,9 +1070,11 @@ def unwrap_atlases(ob, finals, angle=66.0, margin=0.006):
 
 
 
-def bake_atlases(kit, ob, finals, res=1024, ao_dist=0.12, ao_samples=48, ao_floor=0.35, ao_tint=0.55, quality=88, normal_strength=None):
+def bake_atlases(kit, ob, finals, res=1024, ao_dist=0.12, ao_samples=48, ao_floor=0.35, ao_tint=0.55, quality=88, normal_strength=None,
+                 res_map=None):
     """Bake colour / roughness / metallic / tangent normal / AO of the source shaders into
-    <kit>_<final>_{base,normal,orm}.jpg and return {final: material}."""
+    <kit>_<final>_{base,normal,orm}.jpg and return {final: material}.
+    res_map: optional {final: px} for atlases that should bake smaller than `res` (GLB size budgets)."""
     sc = bpy.context.scene
     sc.render.engine = 'CYCLES'
     sc.cycles.device = 'CPU'
@@ -1088,7 +1090,8 @@ def bake_atlases(kit, ob, finals, res=1024, ao_dist=0.12, ao_samples=48, ao_floo
     imgs = {}
     for fin in finals:
         for p in ("col", "rough", "metal", "normal", "ao"):
-            im = bpy.data.images.new(f"bake_{fin}_{p}", res, res, alpha=False, float_buffer=True)
+            px = int((res_map or {}).get(fin, res))
+            im = bpy.data.images.new(f"bake_{fin}_{p}", px, px, alpha=False, float_buffer=True)
             im.colorspace_settings.name = 'Non-Color' if p != "col" else 'Linear Rec.709'
             fill = {"normal": (0.5, 0.5, 1.0, 1.0), "ao": (1, 1, 1, 1)}.get(p, (0, 0, 0, 1))
             im.generated_color = fill
@@ -1202,13 +1205,13 @@ def freeze(ob):
 
 
 
-def export_glb(path, objects):
+def export_glb(path, objects, jpeg_q=86):
     bpy.ops.object.select_all(action='DESELECT')
     for o in objects:
         o.select_set(True)
     bpy.context.view_layer.objects.active = objects[0]
     want = dict(filepath=path, export_format='GLB', use_selection=True, export_yup=True, export_apply=False,
-                export_image_format='JPEG', export_image_quality=86, export_jpeg_quality=86,
+                export_image_format='JPEG', export_image_quality=jpeg_q, export_jpeg_quality=jpeg_q,
                 export_tangents=True, export_normals=True, export_texcoords=True, export_materials='EXPORT',
                 export_cameras=False, export_lights=False, export_animations=False, export_skins=False,
                 export_extras=False, export_attributes=False, export_vertex_color='NONE',

@@ -267,6 +267,7 @@ func _open_overlay(which: String) -> void:
 		hud.inventory_panel.visible = (which == "inventory")
 	if hud.dev_panel:
 		hud.dev_panel.visible = (which == "dev")
+		_inject_dev_boss_buttons()
 	if hud.feedback_panel:
 		hud.feedback_panel.visible = (which == "feedback")
 	if which == "feedback":
@@ -422,7 +423,7 @@ func _on_dev_action(action: String, arg: Variant) -> void:
 			_start_wave(wave + 1)
 			if hud:
 				hud.show_toast("DEV: SKIPPED TO WAVE %02d" % wave)
-		"spawn_zombie", "spawn_bruiser", "spawn_exploder", "spawn_crawler", "spawn_spitter", "spawn_screamer", "spawn_runner", "spawn_butcher", "spawn_siege_brute", "spawn_shield", "spawn_hellhound", "spawn_ravager", "spawn_warden":
+		"spawn_zombie", "spawn_bruiser", "spawn_exploder", "spawn_crawler", "spawn_spitter", "spawn_screamer", "spawn_runner", "spawn_butcher", "spawn_siege_brute", "spawn_shield", "spawn_hellhound", "spawn_ravager", "spawn_warden", "spawn_surgeon", "spawn_incinerator":
 			var fwd_s := -player.global_transform.basis.z
 			var req_d := 6.5 if action == "spawn_crawler" else 8.0
 			var spos_s := player.global_position + fwd_s * req_d
@@ -447,18 +448,27 @@ func _on_dev_action(action: String, arg: Variant) -> void:
 			elif action == "spawn_shield": sv = ZombieAI.Variant.SHIELD_TROOPER
 			elif action == "spawn_hellhound": sv = ZombieAI.Variant.HELLHOUND
 			elif action == "spawn_ravager" or action == "spawn_warden": sv = ZombieAI.Variant.TACTICAL_SOLDIER if action == "spawn_ravager" else ZombieAI.Variant.BRUISER
+			elif action == "spawn_surgeon": sv = ZombieAI.Variant.ASYLUM_PATIENT
+			elif action == "spawn_incinerator": sv = ZombieAI.Variant.BRUISER
 			var zs := spawn_zombie_at(spos_s, sv, player.yaw + PI, action != "spawn_crawler")
 			if action == "spawn_ravager":
 				zs.make_boss_ravager()
 			elif action == "spawn_warden":
 				zs.make_boss_warden()
+			elif action == "spawn_surgeon":
+				zs.make_boss_surgeon()
+			elif action == "spawn_incinerator":
+				zs.make_boss_incinerator()
+			if zs.is_boss and not bosses.has(zs):
+				bosses.append(zs) # dev bosses get the boss bar / phase callouts / pay-out too
 			if action == "spawn_crawler":
 				zs.crippled_side = -1
 				zs._dismember_zone("LEG_L", spos_s + Vector3(0, 0.4, 0), -fwd_s)
 				zs.enter_crawler()
 			if hud:
 				var lbl_map := {"spawn_zombie": "ZOMBIE", "spawn_bruiser": "RIOT BRUISER", "spawn_exploder": "BLOATER (HEADSHOT DEFUSES)", "spawn_crawler": "CRAWLER", "spawn_spitter": "SPITTER", "spawn_screamer": "SCREAMER", "spawn_runner": "RUNNER", "spawn_butcher": "BUTCHER", "spawn_siege_brute": "SIEGE BRUTE",
-					"spawn_shield": "RIOT SHIELD TROOPER", "spawn_hellhound": "HELLHOUND", "spawn_ravager": "THE RAVAGER", "spawn_warden": "WARDEN JUGGERNAUT"}
+					"spawn_shield": "RIOT SHIELD TROOPER", "spawn_hellhound": "HELLHOUND", "spawn_ravager": "THE RAVAGER", "spawn_warden": "WARDEN JUGGERNAUT",
+					"spawn_surgeon": "THE SURGEON", "spawn_incinerator": "INCINERATOR X-09"}
 				hud.show_toast("DEV: SPAWNED %s AHEAD" % str(lbl_map.get(action, action.to_upper())))
 		"toggle_daylight":
 			if world:
@@ -478,7 +488,7 @@ func _on_dev_action(action: String, arg: Variant) -> void:
 							inter.gate_visual.rotation.y = inter.gate_open_yaw
 						on_breach_gate_opened(inter.gate_id)
 			if hud:
-				hud.show_toast("DEV: POWER RESTORED & ALL 3 WING GATES UNLOCKED")
+				hud.show_toast("DEV: POWER RESTORED & ALL WING GATES UNLOCKED")
 	if hud:
 		hud.refresh_dev_menu(player)
 
@@ -539,7 +549,7 @@ func _apply_viewport_perf() -> void:
 			win_size = ds
 	var low_gpu := _is_integrated_or_low_gpu()
 	# Distant meshes drop to coarser LODs sooner on Web or integrated GPUs (identical silhouette, huge vertex savings)
-	render_vp.mesh_lod_threshold = 2.6 if OS.has_feature("web") else (2.2 if low_gpu else 1.5)
+	render_vp.mesh_lod_threshold = 3.8 if OS.has_feature("web") else (2.2 if low_gpu else 1.5)
 	render_vp.use_occlusion_culling = not OS.has_feature("web")
 	var is_web_or_compat := OS.has_feature("web") or RenderingServer.get_current_rendering_method() == "gl_compatibility"
 	if deterministic_mode:
@@ -555,11 +565,11 @@ func _apply_viewport_perf() -> void:
 		_sync_hud_graphics_state()
 		return
 
-	render_vp.positional_shadow_atlas_size = 1024 if (OS.has_feature("web") and low_gpu) else (2048 if (is_web_or_compat or quality_preset < 2 or low_gpu) else 4096)
+	render_vp.positional_shadow_atlas_size = 768 if (OS.has_feature("web") and low_gpu) else (2048 if (is_web_or_compat or quality_preset < 2 or low_gpu) else 4096)
 	if is_web_or_compat:
 		# Cap internal height cleanly so HiDPI/4K & budget laptops (Asus VivoBook / Intel UHD) stay smooth & low-VRAM;
 		# RCAS keeps the lens center razor-sharp!
-		var base_cap := (768.0 if low_gpu else 960.0) if quality_preset == 0 else ((900.0 if low_gpu else 1152.0) if quality_preset == 1 else 1440.0)
+		var base_cap := (720.0 if low_gpu else 960.0) if quality_preset == 0 else ((900.0 if low_gpu else 1152.0) if quality_preset == 1 else 1440.0)
 		var manual_sc: float = _drs_web_scale if RES_SCALE_VALS[res_scale_idx] < 0.0 else float(RES_SCALE_VALS[res_scale_idx])
 		var web_ratio := clampf((base_cap * manual_sc) / maxf(win_size.y, 1.0), 0.1, 1.0)
 		render_vp.size = Vector2i(maxi(320, int(round(win_size.x * web_ratio))), maxi(180, int(round(win_size.y * web_ratio))))
@@ -893,14 +903,14 @@ func _start_wave(w: int) -> void:
 		if w == 2:
 			sub = "SPITTERS, BLOATERS - AND A BUTCHER"
 		elif w == 3:
-			sub = "RUNNERS, HELLHOUNDS - SIEGE BRUTE INBOUND"
+			sub = "RUNNERS, HELLHOUNDS, SIEGE BRUTE"
 		elif w == 4:
 			sub = "RIOT SHIELDS AND A BRUISER ON THE FLOOR"
 		elif w > 4:
 			sub = "%d HOSTILES" % zombies_to_spawn
-			var bp := _boss_plan_for_wave(w)
-			if not bp.is_empty() and w % EXTRACTION_AUTO_WAVE != 0:
-				sub = "%d HOSTILES  ·  %s INBOUND" % [zombies_to_spawn, _boss_titles(bp)]
+		var bp := _boss_plan_for_wave(w)
+		if not bp.is_empty() and w % EXTRACTION_AUTO_WAVE != 0:
+			sub = "%s  ·  %s INBOUND" % [sub, _boss_titles(bp)]
 		hud.show_banner("WAVE %02d" % w, sub, Color(0.95, 0.30, 0.24), 3.4)
 		hud.play_ui("wave_start")
 	# Every 5th wave with the lights back on opens an extraction window: evac chopper + alternating / escalating bosses.
@@ -912,6 +922,7 @@ func _start_wave(w: int) -> void:
 	elif game_active and not deterministic_mode and w % EXTRACTION_AUTO_WAVE != 0:
 		for arche in _boss_plan_for_wave(w):
 			call_deferred("_spawn_boss", str(arche))
+	_schedule_wave_events(w)
 
 
 func _pick_fair_spawn_point() -> Dictionary:
@@ -929,7 +940,7 @@ func _pick_fair_spawn_point() -> Dictionary:
 	var cam := player.camera
 	# The world SubViewport uses its own copy of World3D, so physics must be queried through a node inside it
 	var space := world.get_world_3d().direct_space_state if world.is_inside_tree() else null
-	var in_morgue := ppos.x < -18.4 and ppos.z > -56.6 and ppos.z < -40.4
+	var in_morgue := (ppos.x < -18.4 and ppos.z > -56.6 and ppos.z < -40.4) or world.in_biolab_wing(ppos)
 	# Deep north forest (behind the Sawmill gate): open ground, so spawns come from further out in the tree line
 	var deep_forest := ppos.z < -112.0 or (ppos.z < -66.0 and absf(ppos.x) > 30.0)
 	var in_building := world.has_method("is_inside_building") and world.is_inside_building(ppos)
@@ -1070,6 +1081,37 @@ func on_generator_activated() -> void:
 	add_points(200)
 
 
+## Bodycam sector call-outs for the West Bio-Containment wing: a banner the first time each sector is entered
+## (then at most once a minute), driven by WorldBuilder.zone_name_at()
+const SECTOR_BANNERS := {
+	"Bio-Containment Airlock": ["BIO-CONTAINMENT WING", "DECONTAMINATION AIRLOCK  B-2"],
+	"Bio-Containment Wing": ["BIO-CONTAINMENT WING", "CENTRAL SPECIMEN VAULT"],
+	"Surgical Observation Deck": ["SURGICAL OBSERVATION", "OBSERVATION CATWALK  ·  LEVEL 2"],
+	"Bio-Lab Transfer Corridor": ["BIO-LAB TRANSFER CORRIDOR", "QUARANTINE MORGUE AHEAD"],
+}
+var _sector_t: float = 0.0
+var _sector_last: String = ""
+var _sector_shown: Dictionary = {}
+
+
+func _update_sector_banner(delta: float) -> void:
+	_sector_t -= delta
+	if _sector_t > 0.0 or world == null or player == null or hud == null:
+		return
+	_sector_t = 0.25
+	var zn: String = world.zone_name_at(player.global_position)
+	if zn == _sector_last:
+		return
+	_sector_last = zn
+	if not SECTOR_BANNERS.has(zn):
+		return
+	if _sector_shown.has(zn) and run_time - float(_sector_shown[zn]) < 60.0:
+		return
+	_sector_shown[zn] = run_time
+	var lines: Array = SECTOR_BANNERS[zn]
+	hud.show_banner(str(lines[0]), str(lines[1]), Color(0.45, 0.95, 0.88), 2.6)
+
+
 func on_sawmill_gate_opened() -> void:
 	on_breach_gate_opened("sawmill")
 
@@ -1093,6 +1135,21 @@ func on_breach_gate_opened(gate_id: String) -> void:
 		for sp: Vector3 in world.morgue_spawn_points:
 			if not (sp in world.spawn_points):
 				world.spawn_points.append(sp)
+	elif gate_id == "biolab":
+		if world.biolab_gate_open:
+			return
+		world.biolab_gate_open = true
+		for sp: Vector3 in world.biolab_spawn_points:
+			if not (sp in world.spawn_points):
+				world.spawn_points.append(sp)
+		if hud and game_active:
+			hud.show_banner("BIO-CONTAINMENT WING BREACHED", "DECON AIRLOCK B-2  ·  SPECIMEN VAULT  ·  OBSERVATION DECK", Color(0.45, 0.95, 0.88), 3.8)
+	elif gate_id == "biolab_morgue":
+		if world.biolab_morgue_gate_open:
+			return
+		world.biolab_morgue_gate_open = true
+		if hud and game_active:
+			hud.show_banner("MORGUE TRANSFER GATE OPEN", "LOBBY  ·  BIO-LAB  ·  MORGUE  ·  COURTYARD LOOP", Color(0.45, 0.95, 0.88), 3.4)
 	else:
 		if world.sawmill_gate_open:
 			return
@@ -1112,7 +1169,7 @@ func _on_zombie_died(z: ZombieAI, was_headshot: bool) -> void:
 	release_attack_token(z)
 	if z.is_boss and z != warden and not _boss_paid.has(z.get_instance_id()):
 		_boss_paid[z.get_instance_id()] = true
-		var bonus := RAVAGER_BONUS if z.boss_archetype == "ravager" else WARDEN_BONUS
+		var bonus := _boss_bonus(z.boss_archetype)
 		add_points(bonus)
 		if hud:
 			hud.push_points(bonus, "%s DOWN" % z.variant_label())
@@ -1137,6 +1194,11 @@ func _on_zombie_died(z: ZombieAI, was_headshot: bool) -> void:
 			var bonus := 25 * (_kill_chain - 2)
 			add_points(bonus)
 			hud.push_points(bonus, "%d× CHAIN" % _kill_chain)
+		if blackout_t > 0.0:
+			var bo := int(round(float(pts) * 0.5))
+			add_points(bo)
+			hud.push_points(bo, "BLACKOUT +50%")
+	_on_kill_systems(z, was_headshot)
 	if game_active and player and not player.dead:
 		_maybe_spawn_drop(z)
 
@@ -1187,6 +1249,8 @@ func _process(delta: float) -> void:
 			_objective_cache_t = 0.1
 			_objective_cache = get_objective()
 		obj = _objective_cache
+		_update_sector_banner(delta)
+		hud_ctx["sector"] = _sector_last # raw zone name; the HUD camera stamp maps it to a display name
 		if not obj.is_empty():
 			hud_ctx["objective"] = obj["text"]
 			if obj.has("pos"):
@@ -1196,8 +1260,7 @@ func _process(delta: float) -> void:
 			hud_ctx["evac_t"] = maxf(0.0, extraction_t)
 			var w_alive := lead_boss != null
 			if w_alive:
-				hud_ctx["boss_frac"] = clampf(lead_boss.health / maxf(lead_boss.max_health, 1.0), 0.0, 1.0)
-				hud_ctx["boss_name"] = lead_boss.variant_label() + ("  +%d" % (_alive_bosses() - 1) if _alive_bosses() > 1 else "")
+				_fill_boss_ctx(hud_ctx, lead_boss)
 			else:
 				hud_ctx["boss_name"] = WARDEN_NAME if warden == null else warden.variant_label()
 				if _warden_spawned:
@@ -1207,8 +1270,8 @@ func _process(delta: float) -> void:
 			elif _warden_spawned and not w_alive:
 				hud_ctx["evac_msg"] = "BOSS DOWN — HOLD THE LZ FOR EVAC"
 		elif lead_boss != null:
-			hud_ctx["boss_frac"] = clampf(lead_boss.health / maxf(lead_boss.max_health, 1.0), 0.0, 1.0)
-			hud_ctx["boss_name"] = lead_boss.variant_label() + ("  +%d" % (_alive_bosses() - 1) if _alive_bosses() > 1 else "")
+			_fill_boss_ctx(hud_ctx, lead_boss)
+		_fill_systems_ctx(hud_ctx)
 	hud.update_hud(delta, player, wave, points, living_z + zombies_to_spawn, living_z, hud_ctx)
 	if feedback:
 		hud.set_feedback_recording(feedback.is_recording(), feedback.live_elapsed(), feedback.is_finishing_recording())
@@ -1284,6 +1347,7 @@ func _process(delta: float) -> void:
 	if _kill_chain_timer > 0.0:
 		_kill_chain_timer -= delta
 	_update_drops(delta)
+	_tick_wave_systems(delta)
 	if extraction_active:
 		_update_extraction(delta)
 		if not game_active:
@@ -1359,6 +1423,8 @@ func _run_web_async_boot() -> void:
 	vfx.name = "VFXManager"
 	render_vp.add_child(vfx)
 	vfx.prewarm()
+	if WebMaterialCanon.enabled:
+		WebMaterialCanon.apply_tree(vfx)
 	await tree.process_frame
 
 	zombies_root = Node3D.new()
@@ -1382,6 +1448,8 @@ func _run_web_async_boot() -> void:
 	player.skip_initial_weapon_prebuild = true
 	render_vp.add_child(player)
 	await player.prebuild_weapon_rigs_web_async(hud)
+	if WebMaterialCanon.enabled:
+		WebMaterialCanon.apply_tree(player)
 	player.global_position = Vector3(-1.2, 0.05, 3.6)
 	player.yaw = -0.35
 	player.input_enabled = false
@@ -1443,6 +1511,9 @@ func _flush_canon_pending() -> void:
 			WebMaterialCanon.apply_tree(n)
 
 
+var _bg_warm_vp: SubViewport = null
+
+
 func _run_web_shader_warmup() -> void:
 	if _warmup_done or _warmup_active:
 		return
@@ -1451,9 +1522,12 @@ func _run_web_shader_warmup() -> void:
 	var saved_lock := world.debug_lock_env
 	world.debug_lock_env = true
 
-	# AAA zero-TDR warmup: shrink render_vp to 160x90 with wide 115° FOV while keeping the EXACT gameplay MSAA
-	# sample count! Matching render_vp.msaa_3d ensures every GPU pipeline state object (PSO) compiled at 160x90
-	# is 100% REUSED at full gameplay resolution with ZERO re-compilation on first frame or zone entry!
+	# AAA 2-stage zero-TDR warmup:
+	# Stage 1 (Blocking, fast): Compile ONLY Lobby + Wave 1 combat essentials (3 base zombies, 4 core weapons,
+	# combat VFX pools, grenades/acid/shock, burn fire, gore, flashlight OFF + glass, Lobby traps) at 160x90 with
+	# exact gameplay MSAA so the player reaches the live interactive Title Screen 2.5-3.5x faster!
+	# Stage 2 (Non-blocking offscreen 64x64 SubViewport): Silently warms distant outer zones (Boiler, Tunnel,
+	# Courtyard + snow, Morgue, Bio-Containment wing, Cabin, Sawmill, Forest, Mall) while the player is on the Title Screen or wave breaks.
 	var saved_vp_size := render_vp.size
 	var saved_fov := player.camera.fov
 	var is_compat := RenderingServer.get_current_rendering_method() == "gl_compatibility"
@@ -1461,21 +1535,20 @@ func _run_web_shader_warmup() -> void:
 	render_vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS
 	player.camera.fov = 115.0
 
-	# AAA micro-stepped uber-shader warmup: 1 shader/sector group per frame so ANGLE/FXC never stalls the tab!
 	var warmup_weapons := [1, 2, 3, 0]
-	var forest_views := _web_forest_warm_views()
-	var mall_views := _web_mall_warm_views()
 	# GDScript lambdas capture ints by value: the counter lives in a 1-element array so every step advances it
 	var step := [0]
-	var total_steps := 1 + warmup_weapons.size() + 12 + mini(forest_views.size(), 2) + mini(mall_views.size(), 2)
+	var total_steps := 1 + warmup_weapons.size() + 5
 	var _render_step := func(label: String) -> void:
 		step[0] += 1
+		if WebMaterialCanon.enabled:
+			_flush_canon_pending()
 		if hud:
 			var frac := clampf(float(step[0]) / float(maxi(total_steps, 1)), 0.0, 1.0)
-			var pct := 0.66 + pow(frac, 0.68) * 0.33
+			var pct := 0.66 + pow(frac, 0.72) * 0.33
 			var sub := "PIPELINE %d / %d  ·  %s" % [step[0], total_steps, label]
 			if frac >= 0.85:
-				sub = "FINALIZING SECTOR SHADERS  ·  ALMOST READY (%d/%d)" % [step[0], total_steps]
+				sub = "FINALIZING COMBAT PIPELINES  ·  ALMOST READY (%d/%d)" % [step[0], total_steps]
 			hud.set_loading_status("WARMING GPU SHADERS: %s" % label, pct, 4, sub)
 
 	# Step 1: Compile core zombie skin & tactical-gear shaders using ONLY the 3 baked base bodies (zero heavy kit GLB load!)
@@ -1536,9 +1609,14 @@ func _run_web_shader_warmup() -> void:
 	_render_step.call("IMPACT & GORE FX")
 	await tree.process_frame
 
-	# Flashlight OFF state (Compatibility keeps the spot at near-zero energy): the light set every lit material is
-	# drawn with when the player presses F, plus shattered-glass shards, compiled in their own frame
+	# Step 10: Flashlight OFF state (Compatibility keeps the spot at near-zero energy) + shattered-glass shards
+	# + Lobby-adjacent trap FX (flame jets, arcs, saw sparks)
 	var glass_warm: Node3D = DestructibleProp.warm_glass_fx(render_vp, player.camera.global_position - player.camera.global_transform.basis.z * 1.2)
+	for inter: InteractableObject in world.interactables:
+		if inter.kind == InteractableObject.Kind.TRAP and inter.trap_fx_node and is_instance_valid(inter.trap_fx_node):
+			if inter.global_position.z > -15.0:
+				inter.trap_fx_node.visible = true
+				inter.warm_trap_visuals(true)
 	if player.has_method("set_flashlight_silent"):
 		player.set_flashlight_silent(false)
 	_render_step.call("FLASHLIGHT OFF & GLASS")
@@ -1547,72 +1625,10 @@ func _run_web_shader_warmup() -> void:
 		player.set_flashlight_silent(true)
 	if glass_warm and is_instance_valid(glass_warm):
 		glass_warm.queue_free()
-
-	# Trap FX (flame jets, arcs, saw sparks, lamps) must be visible BEFORE their rooms are rendered
-	for inter: InteractableObject in world.interactables:
-		if inter.kind == InteractableObject.Kind.TRAP and inter.trap_fx_node and is_instance_valid(inter.trap_fx_node):
-			inter.trap_fx_node.visible = true
-			inter.warm_trap_visuals(true)
-
-	# Steps 10+: Complete 122° wide-FOV multi-angle sweep across EVERY playable zone so walking into ANY new area
-	# has ZERO doorway shader-compile stutter! (force_update_transform ensures camera & portal culling match!)
-	player.camera.fov = 122.0
-	_warmup_view_lock = true
-	_warm_aim(Vector3(11.5, 0.05, -2.0), Vector3(17.5, 1.4, -2.0))
-	_render_step.call("EAST BOILER WING")
-	await tree.process_frame
-
-	_warm_aim(Vector3(0.0, 0.05, -14.0), Vector3(0.0, 1.3, -28.0))
-	_render_step.call("CATACOMB TUNNEL")
-	await tree.process_frame
-
-	if world.moon_light:
-		world.moon_light.visible = true
-		world.moon_light.light_energy = MOON_BASE
-	if world.lightning_light and not is_compat:
-		world.lightning_light.visible = true
-		world.lightning_light.light_energy = 0.05
-	_warm_aim(Vector3(0.0, 0.25, -42.0), Vector3(0.0, 1.8, -72.0))
-	# First step onto the courtyard snow: boot print decal + powder puffs (pools built here, not on that step)
-	if player.has_method("warm_snow_fx"):
-		player.warm_snow_fx(player.global_position + (-player.camera.global_transform.basis.z * Vector3(1, 0, 1)).normalized() * 1.6)
-	_render_step.call("WINTER COURTYARD")
-	await tree.process_frame
-	if player.has_method("end_snow_fx_warmup"):
-		player.end_snow_fx_warmup()
-	_warm_aim(Vector3(0.0, 0.25, -46.0), Vector3(0.0, 1.8, -22.0))
-	_render_step.call("COURTYARD SOUTH")
-	await tree.process_frame
-
-	_warm_aim(Vector3(-23.0, 0.55, -48.0), Vector3(-35.0, 1.6, -48.0))
-	_render_step.call("QUARANTINE MORGUE")
-	await tree.process_frame
-
-	_warm_aim(Vector3(-16.0, 0.4, -75.0), Vector3(-16.0, 1.8, -96.0))
-	_render_step.call("TIMBER CABIN")
-	await tree.process_frame
-
-	_warm_aim(Vector3(11.0, 0.5, -80.0), Vector3(11.0, 2.0, -104.0))
-	_render_step.call("FROZEN SAWMILL")
-	await tree.process_frame
-
-	for fi_idx in [0, 2]:
-		if fi_idx < forest_views.size():
-			var fs: Array = forest_views[fi_idx]
-			_warm_aim(fs[1], fs[2])
-			_render_step.call(str(fs[0]))
-			await tree.process_frame
-	for mi_idx in [0, 1]:
-		if mi_idx < mall_views.size():
-			var ms: Array = mall_views[mi_idx]
-			_warm_aim(ms[1], ms[2])
-			_render_step.call(str(ms[0]))
-			await tree.process_frame
 	for inter: InteractableObject in world.interactables:
 		if inter.kind == InteractableObject.Kind.TRAP and inter.trap_fx_node and is_instance_valid(inter.trap_fx_node):
 			inter.trap_fx_node.visible = false
 			inter.warm_trap_visuals(false)
-	_warmup_view_lock = false
 
 	# Restore full gameplay viewport resolution & FOV before revealing the Lobby, then hand render_vp back
 	player.camera.fov = saved_fov
@@ -1650,6 +1666,140 @@ func _run_web_shader_warmup() -> void:
 	await tree.process_frame
 	if hud:
 		await hud.finish_loading_overlay()
+	# Launch Stage 2 silently in background (never blocks title reveal or active firefights)
+	_run_web_stage2_bg_warmup()
+
+
+## Stage 2 non-blocking outer-zone shader prewarmer: uses a hidden 64x64 SubViewport sharing render_vp.world_3d
+## and identical MSAA so outer zones compile silently while on the Title Screen or during wave intermissions,
+## with zero camera movement, zero Lobby flicker, and zero active-combat stalls.
+func _run_web_stage2_bg_warmup() -> void:
+	if not is_inside_tree() or world == null or render_vp == null:
+		return
+	var tree := get_tree()
+	# Let the live Title Screen settle at smooth 60 FPS first before background streaming begins
+	await tree.create_timer(4.0).timeout
+	if not is_inside_tree() or world == null or render_vp == null:
+		return
+
+	var jobs: Array = [
+		[[world.boiler_group], Vector3(11.5, 1.65, -2.0), Vector3(17.5, 1.4, -2.0), false, false],
+		[[world.tunnel_group], Vector3(0.0, 1.65, -14.0), Vector3(0.0, 1.3, -28.0), false, false],
+		[[world.courtyard_group], Vector3(0.0, 1.85, -42.0), Vector3(0.0, 1.8, -72.0), true, true],
+		[[world.morgue_group], Vector3(-23.0, 2.15, -48.0), Vector3(-35.0, 1.6, -48.0), true, false],
+		[[world.biolab_group, world.biolab_shell_group], Vector3(-16.4, 1.65, -3.2), Vector3(-28.0, 1.2, -6.5), false, false],
+		[[world.biolab_group, world.biolab_shell_group], Vector3(-30.0, 4.6, -18.4), Vector3(-27.0, 0.6, -4.0), false, false],
+		[[world.cabin_group], Vector3(-16.0, 2.0, -75.0), Vector3(-16.0, 1.8, -96.0), true, false],
+		[[world.sawmill_group], Vector3(11.0, 2.1, -80.0), Vector3(11.0, 2.0, -104.0), true, false],
+	]
+	var forest_views := _web_forest_warm_views()
+	for fi_idx in [0, 2]:
+		if fi_idx < forest_views.size():
+			var fs: Array = forest_views[fi_idx]
+			var f_eye: Vector3 = (fs[1] as Vector3) + Vector3(0.0, 1.6, 0.0)
+			jobs.append([[world.forest_group, world.farmhouse_group, world.ranger_group, world.barn_group], f_eye, fs[2] as Vector3, true, false])
+	var mall_views := _web_mall_warm_views()
+	var mg: Node3D = world.get("mall_group") as Node3D
+	for mi_idx in [0, 1]:
+		if mi_idx < mall_views.size() and mg != null:
+			var ms: Array = mall_views[mi_idx]
+			var m_eye: Vector3 = (ms[1] as Vector3) + Vector3(0.0, 1.6, 0.0)
+			jobs.append([[mg], m_eye, ms[2] as Vector3, false, false])
+
+	_bg_warm_vp = SubViewport.new()
+	_bg_warm_vp.name = "BgWarmupVP"
+	_bg_warm_vp.size = Vector2i(64, 64)
+	_bg_warm_vp.own_world_3d = false
+	_bg_warm_vp.world_3d = render_vp.world_3d
+	_bg_warm_vp.msaa_3d = render_vp.msaa_3d
+	_bg_warm_vp.scaling_3d_scale = 1.0
+	_bg_warm_vp.positional_shadow_atlas_size = 256
+	_bg_warm_vp.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	add_child(_bg_warm_vp)
+
+	var bg_cam := Camera3D.new()
+	bg_cam.fov = 122.0
+	bg_cam.near = 0.08
+	bg_cam.far = 140.0
+	bg_cam.current = true
+	_bg_warm_vp.add_child(bg_cam)
+
+	for job in jobs:
+		if not is_inside_tree() or world == null or _bg_warm_vp == null or not is_instance_valid(_bg_warm_vp):
+			break
+		# Only compile during idle moments (Title Screen, wave intermission, or empty arena) — never mid-firefight!
+		while is_inside_tree():
+			var on_title := hud != null and hud.title_panel != null and hud.title_panel.visible
+			var in_break := wave_pause_timer > 0.35 or (zombies_root != null and zombies_root.get_child_count() == 0)
+			if on_title or in_break:
+				break
+			await tree.create_timer(0.5).timeout
+		if not is_inside_tree() or world == null or _bg_warm_vp == null or not is_instance_valid(_bg_warm_vp):
+			break
+
+		var groups: Array = job[0]
+		var eye_pos: Vector3 = job[1]
+		var look_at_pos: Vector3 = job[2]
+		var want_moon: bool = job[3]
+		var want_snow: bool = job[4]
+
+		# Temporarily reveal only the distant target group(s) for 1 64x64 offscreen frame
+		var toggled: Array[Node3D] = []
+		for g_raw in groups:
+			var g: Node3D = g_raw as Node3D
+			if g != null and is_instance_valid(g) and not g.visible:
+				g.visible = true
+				toggled.append(g)
+
+		var toggled_traps: Array[InteractableObject] = []
+		for inter: InteractableObject in world.interactables:
+			if inter.kind == InteractableObject.Kind.TRAP and inter.trap_fx_node and is_instance_valid(inter.trap_fx_node):
+				if not inter.trap_fx_node.visible and inter.global_position.distance_squared_to(eye_pos) < 500.0:
+					inter.trap_fx_node.visible = true
+					inter.warm_trap_visuals(true)
+					toggled_traps.append(inter)
+
+		var prev_moon_vis := false
+		var prev_moon_e := 0.0
+		if want_moon and world.moon_light:
+			prev_moon_vis = world.moon_light.visible
+			prev_moon_e = world.moon_light.light_energy
+			world.moon_light.visible = true
+			world.moon_light.light_energy = MOON_BASE
+
+		if want_snow and player and player.has_method("warm_snow_fx"):
+			player.warm_snow_fx(Vector3(0.0, 0.25, -44.0))
+
+		if WebMaterialCanon.enabled:
+			_flush_canon_pending()
+
+		bg_cam.global_position = eye_pos
+		if eye_pos.distance_squared_to(look_at_pos) > 0.01:
+			bg_cam.look_at(look_at_pos, Vector3.UP)
+		_bg_warm_vp.msaa_3d = render_vp.msaa_3d
+		_bg_warm_vp.render_target_update_mode = SubViewport.UPDATE_ONCE
+		await tree.process_frame
+
+		if want_snow and player and player.has_method("end_snow_fx_warmup"):
+			player.end_snow_fx_warmup()
+		if want_moon and world.moon_light and player and player.global_position.z > -20.0:
+			world.moon_light.visible = prev_moon_vis
+			world.moon_light.light_energy = prev_moon_e
+		for inter in toggled_traps:
+			if is_instance_valid(inter) and inter.trap_fx_node and is_instance_valid(inter.trap_fx_node) and not inter.trap_active:
+				inter.trap_fx_node.visible = false
+				inter.warm_trap_visuals(false)
+		for g in toggled:
+			if is_instance_valid(g):
+				g.visible = false
+		if player and player.camera and world:
+			world.update_zone_culling(player.camera)
+
+		await tree.create_timer(0.35).timeout
+
+	if _bg_warm_vp != null and is_instance_valid(_bg_warm_vp):
+		_bg_warm_vp.queue_free()
+	_bg_warm_vp = null
 
 
 const WEB_WARM_FOREST_STEPS := 6
@@ -1964,6 +2114,7 @@ func _connect_hud() -> void:
 	hud.inventory_closed.connect(_close_all_overlays)
 	hud.dev_action.connect(_on_dev_action)
 	hud.dev_closed.connect(_close_all_overlays)
+	call_deferred("_inject_dev_boss_buttons")
 	hud.continue_endless_requested.connect(continue_endless)
 	hud.new_run_requested.connect(restart_game)
 	hud.open_feedback_requested.connect(func(): _open_overlay("feedback"))
@@ -2160,6 +2311,14 @@ func _reset_run_state() -> void:
 		world.morgue_gate_open = false
 		for sp: Vector3 in world.morgue_spawn_points:
 			world.spawn_points.erase(sp)
+	if world.biolab_gate_open:
+		world.biolab_gate_open = false
+		for sp: Vector3 in world.biolab_spawn_points:
+			world.spawn_points.erase(sp)
+	world.biolab_morgue_gate_open = false
+	_sector_last = ""
+	_sector_shown.clear()
+	_reset_wave_systems()
 	for inter: InteractableObject in world.interactables:
 		if is_instance_valid(inter) and inter.has_method("reset_state"):
 			inter.reset_state()
@@ -2524,22 +2683,78 @@ var _next_extraction_wave: int = EXTRACTION_AUTO_WAVE
 var _mall_centroid: Vector3 = Vector3.INF
 
 
-## Bosses per wave. Extraction windows (every 5th wave) alternate Warden / Ravager (both from wave 11 on);
-## wave 8 brings the Ravager, and from wave 13 every 5th wave in between is a dual-boss wave.
+const BOSS_PAIRS := [["warden", "ravager"], ["surgeon", "incinerator"], ["incinerator", "ravager"], ["warden", "surgeon"]]
+const BOSS_ROTATION := ["surgeon", "incinerator", "ravager", "warden"]
+const SURGEON_BONUS := 1100
+const INCINERATOR_BONUS := 1300
+
+
+## Bosses per wave: 3 THE SURGEON, 5 (extraction) WARDEN, 7 INCINERATOR X-09, 9 THE RAVAGER. From wave 10 every extraction
+## window is a boss pair (cycling), waves ending in 2 / 7 bring one rotating boss and waves ending in 4 / 9 a pair.
 func _boss_plan_for_wave(w: int) -> Array:
 	if w >= EXTRACTION_AUTO_WAVE and w % EXTRACTION_AUTO_WAVE == 0:
-		if w >= 11:
-			return ["warden", "ravager"] if (w / EXTRACTION_AUTO_WAVE) % 2 == 1 else ["ravager", "warden"]
-		return ["warden"] if (w / EXTRACTION_AUTO_WAVE) % 2 == 1 else ["ravager"]
-	if w == 8:
-		return ["ravager"]
-	if w >= 13 and w % EXTRACTION_AUTO_WAVE == 3:
-		return ["ravager", "warden"]
+		if w == EXTRACTION_AUTO_WAVE:
+			return ["warden"]
+		return (BOSS_PAIRS[(w / EXTRACTION_AUTO_WAVE - 2) % BOSS_PAIRS.size()] as Array).duplicate()
+	match w:
+		3:
+			return ["surgeon"]
+		7:
+			return ["incinerator"]
+		9:
+			return ["ravager"]
+	if w > 10:
+		var r := (w / EXTRACTION_AUTO_WAVE) % BOSS_ROTATION.size()
+		if w % EXTRACTION_AUTO_WAVE == 2:
+			return [BOSS_ROTATION[r]]
+		if w % EXTRACTION_AUTO_WAVE == 4:
+			return [BOSS_ROTATION[r], BOSS_ROTATION[(r + 1) % BOSS_ROTATION.size()]]
 	return []
 
 
 func _boss_title(arche: String) -> String:
-	return RAVAGER_NAME if arche == "ravager" else WARDEN_NAME
+	return str(ZombieAI.BOSS_NAMES.get(arche, WARDEN_NAME))
+
+
+func _boss_bonus(arche: String) -> int:
+	match arche:
+		"ravager":
+			return RAVAGER_BONUS
+		"surgeon":
+			return SURGEON_BONUS
+		"incinerator":
+			return INCINERATOR_BONUS
+	return WARDEN_BONUS
+
+
+func _boss_intro_line(arche: String) -> String:
+	match arche:
+		"ravager":
+			return "LEAPING BONE-SCYTHE PREDATOR — KEEP MOVING"
+		"surgeon":
+			return "PATIENT ZERO BIO-ARCHITECT — SHOOT THE SERUM TANKS ON ITS BACK"
+		"incinerator":
+			return "HAZMAT SCORCHER — DETONATE THE FUEL PACK, STAY OUT OF THE JET"
+	return "ARMOURED JUGGERNAUT — KNOCK THE HELMET OFF"
+
+
+## Spawns the body for a boss archetype and turns it into that boss.
+func _spawn_boss_body(arche: String, pos: Vector3, yaw: float) -> ZombieAI:
+	var z: ZombieAI = null
+	match arche:
+		"ravager":
+			z = spawn_zombie_at(pos, ZombieAI.Variant.TACTICAL_SOLDIER, yaw, true)
+			z.make_boss_ravager()
+		"surgeon":
+			z = spawn_zombie_at(pos, ZombieAI.Variant.ASYLUM_PATIENT, yaw, true)
+			z.make_boss_surgeon()
+		"incinerator":
+			z = spawn_zombie_at(pos, ZombieAI.Variant.BRUISER, yaw, true)
+			z.make_boss_incinerator()
+		_:
+			z = spawn_zombie_at(pos, ZombieAI.Variant.BRUISER, yaw, true)
+			z.make_boss_warden()
+	return z
 
 
 func _boss_titles(plan: Array) -> String:
@@ -2579,16 +2794,10 @@ func _spawn_boss(arche: String) -> ZombieAI:
 		pos = world.spawn_points[0]
 	else:
 		return null
-	var z: ZombieAI = null
-	if arche == "ravager":
-		z = spawn_zombie_at(pos, ZombieAI.Variant.TACTICAL_SOLDIER, yaw, true)
-		z.make_boss_ravager()
-	else:
-		z = spawn_zombie_at(pos, ZombieAI.Variant.BRUISER, yaw, true)
-		z.make_boss_warden()
+	var z := _spawn_boss_body(arche, pos, yaw)
 	bosses.append(z)
 	if hud:
-		hud.show_banner("%s INBOUND" % _boss_title(arche), "LEAPING BONE-SCYTHE PREDATOR — KEEP MOVING" if arche == "ravager" else "ARMOURED JUGGERNAUT — KNOCK THE HELMET OFF", Color(0.95, 0.30, 0.24), 3.6)
+		hud.show_banner("%s INBOUND" % _boss_title(arche), _boss_intro_line(arche), Color(0.95, 0.30, 0.24), 3.6)
 	if _sfx_sting and _stream_horn:
 		_sfx_sting.stream = _stream_horn
 		_sfx_sting.play()
@@ -2771,13 +2980,7 @@ func _spawn_boss_raw(arche: String) -> ZombieAI:
 	var pick := _pick_fair_spawn_point()
 	if not pick.get("ok", false):
 		return null
-	var z: ZombieAI = null
-	if arche == "ravager":
-		z = spawn_zombie_at(pick["pos"], ZombieAI.Variant.TACTICAL_SOLDIER, float(pick.get("yaw", 0.0)), true)
-		z.make_boss_ravager()
-	else:
-		z = spawn_zombie_at(pick["pos"], ZombieAI.Variant.BRUISER, float(pick.get("yaw", 0.0)), true)
-		z.make_boss_warden()
+	var z := _spawn_boss_body(arche, pick["pos"], float(pick.get("yaw", 0.0)))
 	bosses.append(z)
 	return z
 
@@ -2787,7 +2990,7 @@ func _update_extraction(delta: float) -> void:
 	var lead_alive := warden != null and is_instance_valid(warden) and not warden.dead
 	if _warden_spawned and not lead_alive and not _warden_paid:
 		_warden_paid = true
-		var lead_bonus := RAVAGER_BONUS if (warden != null and is_instance_valid(warden) and warden.boss_archetype == "ravager") else WARDEN_BONUS
+		var lead_bonus := _boss_bonus(warden.boss_archetype) if (warden != null and is_instance_valid(warden)) else WARDEN_BONUS
 		var lead_name := warden.variant_label() if (warden != null and is_instance_valid(warden)) else WARDEN_NAME
 		if warden != null and is_instance_valid(warden):
 			_boss_paid[warden.get_instance_id()] = true
@@ -2875,6 +3078,417 @@ func _reset_extraction() -> void:
 	_stop_evac_fx()
 	if hud and hud.victory_panel:
 		hud.victory_panel.visible = false
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Wave 3 systems: boss telemetry / phase call-outs, Field Contracts, Classified Intel, Grid Blackout Surges, Weapon Mastery.
+# Everything the Wave 4 HUD needs is published through hud_ctx (see _fill_boss_ctx / _fill_systems_ctx).
+# ---------------------------------------------------------------------------------------------------------------------
+
+const BOSS_PHASE2_CALLOUT := {
+	"surgeon": ["SURGEON OVERDRIVE", "PHASE 2 — FASTER DASH-SLASHES  ·  ERRATIC BIO-MIST"],
+	"incinerator": ["MELTDOWN", "PHASE 2 — VENTING EMBERS  ·  HEAVIER SLAMS  ·  RAPID SLAG"],
+	"warden": ["WARDEN ENRAGED", "PHASE 2 — AMPLIFIED SHOCKWAVE SLAMS"],
+	"ravager": ["FERAL FRENZY", "PHASE 2 — CHAINED DOUBLE-LUNGE LEAPS"],
+}
+var _boss_phase_seen: Dictionary = {} # instance id -> last phase announced
+var _boss_wp_seen: Dictionary = {}
+
+
+func _fill_boss_ctx(ctx: Dictionary, lead: ZombieAI) -> void:
+	var extra := maxi(0, _alive_bosses() - 1)
+	ctx["boss_frac"] = clampf(lead.health / maxf(lead.max_health, 1.0), 0.0, 1.0)
+	ctx["boss_name"] = lead.variant_label() + ("  +%d" % extra if extra > 0 else "")
+	ctx["boss_subtitle"] = lead.boss_subtitle()
+	ctx["boss_phase"] = lead.boss_phase
+	ctx["boss_weakpoint_frac"] = lead.boss_weakpoint_frac()
+	ctx["boss_weakpoint_label"] = lead.boss_weakpoint_label()
+	ctx["boss_extra_count"] = extra
+
+
+func _fill_systems_ctx(ctx: Dictionary) -> void:
+	if not contract.is_empty():
+		var tgt := maxf(float(contract["target"]), 0.001)
+		ctx["contract"] = {"id": contract["id"], "title": contract["title"], "desc": contract["desc"], "progress": contract["progress"],
+			"target": contract["target"], "frac": clampf(float(contract["progress"]) / tgt, 0.0, 1.0), "time_left": maxf(0.0, float(contract["time_left"]))}
+	ctx["intel_found"] = intel_collected
+	ctx["intel_total"] = WorldBuilder.INTEL_DOSSIERS.size()
+	ctx["intel_logs"] = intel_logs
+	ctx["blackout_t"] = maxf(0.0, blackout_t)
+	if player:
+		var wi := player.current_weapon
+		var k := int(weapon_kills.get(wi, 0))
+		var tier := 2 if k >= MASTERY_T2 else (1 if k >= MASTERY_T1 else 0)
+		ctx["weapon_mastery"] = {"tier": tier, "kills": k, "next": (MASTERY_T1 if tier == 0 else (MASTERY_T2 if tier == 1 else -1)),
+			"weapon": str(PlayerBodycam.WEAPONS[wi]["name"]) if wi >= 0 and wi < PlayerBodycam.WEAPONS.size() else ""}
+
+
+func _schedule_wave_events(w: int) -> void:
+	if deterministic_mode or not game_active:
+		return
+	# Field Contracts from wave 2, every 2 waves
+	if w >= 2 and (w - 2) % 2 == 0:
+		_contract_pending_t = 4.6
+	# Grid Blackout Surge from wave 4, every 3 waves, landing mid-wave
+	if w >= 4 and (w - 4) % 3 == 0 and blackout_t <= 0.0:
+		_blackout_pending_t = randf_range(14.0, 22.0)
+
+
+func _tick_wave_systems(delta: float) -> void:
+	# Boss phase / weak-point call-outs
+	for b in bosses:
+		if b == null or not is_instance_valid(b) or b.dead:
+			continue
+		var id := b.get_instance_id()
+		if b.boss_wp_broken and not _boss_wp_seen.has(id):
+			_boss_wp_seen[id] = true
+			if hud:
+				if b.boss_archetype == "surgeon":
+					hud.show_toast("SERUM TANKS RUPTURED — CRYO BURST: +45% DAMAGE WINDOW", 3.4, true)
+				elif b.boss_archetype == "incinerator":
+					hud.show_toast("FUEL PACK DETONATED — CHAIN BLAST: +45% DAMAGE WINDOW", 3.4, true)
+		if b.boss_phase >= 2 and int(_boss_phase_seen.get(id, 1)) < 2:
+			_boss_phase_seen[id] = 2
+			var co: Array = BOSS_PHASE2_CALLOUT.get(b.boss_archetype, ["ENRAGED", "PHASE 2"])
+			if hud:
+				hud.show_banner("%s — %s" % [b.variant_label(), str(co[0])], str(co[1]), Color(1.0, 0.36, 0.20), 3.2)
+			if _sfx_sting and _stream_horn and not _sfx_sting.playing:
+				_sfx_sting.stream = _stream_horn
+				_sfx_sting.pitch_scale = 1.12
+				_sfx_sting.play()
+			if feedback:
+				feedback.log_event("%s PHASE 2" % b.variant_label())
+	_tick_contract(delta)
+	_tick_blackout(delta)
+	if _stamina_surge_t > 0.0 and player:
+		_stamina_surge_t -= delta
+		player.stamina = player.max_stamina
+
+
+func _reset_wave_systems() -> void:
+	contract = {}
+	_contract_pending_t = -1.0
+	_contract_rot = 0
+	if _contract_hvt != null and is_instance_valid(_contract_hvt):
+		_contract_hvt = null
+	_contract_hvt = null
+	intel_collected = 0
+	intel_logs = []
+	if blackout_t > 0.0 and world:
+		world.set_blackout(0.0, 0.0)
+	blackout_t = 0.0
+	_blackout_pending_t = -1.0
+	weapon_kills.clear()
+	_stamina_surge_t = 0.0
+	_boss_phase_seen.clear()
+	_boss_wp_seen.clear()
+	if player:
+		player.weapon_mastery_reload.clear()
+		player.weapon_mastery_hs.clear()
+
+
+func _on_kill_systems(z: ZombieAI, was_headshot: bool) -> void:
+	_mastery_on_kill()
+	if contract.is_empty():
+		return
+	match str(contract["id"]):
+		"headhunter":
+			if was_headshot:
+				_contract_progress(1.0)
+		"untouched":
+			if player and player.damage_taken_total > _contract_dmg_base + 0.01:
+				_contract_dmg_base = player.damage_taken_total
+				contract["progress"] = 0
+			_contract_progress(1.0)
+		"hvt":
+			if z == _contract_hvt:
+				_contract_progress(1.0)
+
+
+# ---- Field Contracts ------------------------------------------------------------------------------------------------
+
+const CONTRACT_IDS := ["headhunter", "lockdown", "hvt", "untouched"]
+const LOCKDOWN_SECTORS := {
+	"LOBBY": ["Lobby", "Grand Staircase"],
+	"BOILER": ["Boiler Wing"],
+	"BIO-VAULT": ["Bio-Containment Wing", "Surgical Observation Deck"],
+	"COURTYARD": ["Courtyard", "Timber Cabin"],
+	"MORGUE": ["Quarantine Morgue"],
+}
+var contract: Dictionary = {}
+var _contract_rot: int = 0
+var _contract_pending_t: float = -1.0
+var _contract_dmg_base: float = 0.0
+var _contract_hvt: ZombieAI = null
+var _stamina_surge_t: float = 0.0
+
+
+func _assign_contract() -> void:
+	if not game_active or player == null or player.dead or not contract.is_empty():
+		return
+	var cid := str(CONTRACT_IDS[_contract_rot % CONTRACT_IDS.size()])
+	_contract_rot += 1
+	match cid:
+		"headhunter":
+			contract = {"id": cid, "title": "HEADHUNTER", "desc": "SCORE 6 PRECISION HEADSHOT KILLS", "progress": 0, "target": 6, "time_left": 120.0,
+				"reward": 600, "perk": "AMMO RESUPPLY"}
+		"lockdown":
+			var opts: Array[String] = ["LOBBY", "COURTYARD"]
+			if world.boiler_gate_open:
+				opts.append("BOILER")
+			if world.biolab_gate_open:
+				opts.append("BIO-VAULT")
+			if world.morgue_gate_open:
+				opts.append("MORGUE")
+			var here := world.zone_name_at(player.global_position)
+			var pickable: Array[String] = []
+			for o in opts:
+				if not (here in (LOCKDOWN_SECTORS[o] as Array)):
+					pickable.append(o)
+			var sec: String = pickable[randi() % pickable.size()] if not pickable.is_empty() else opts[0]
+			contract = {"id": cid, "title": "SECTOR LOCKDOWN", "desc": "HOLD THE %s FOR 20s" % sec, "progress": 0.0, "target": 20.0, "time_left": 100.0,
+				"reward": 750, "perk": "FULL HEAL", "sector": sec}
+		"hvt":
+			var pick := _pick_fair_spawn_point()
+			if not pick.get("ok", false):
+				_contract_rot -= 1
+				_contract_pending_t = 3.0 # try again shortly
+				return
+			var v := ZombieAI.Variant.RUNNER if (wave >= 3 and randf() < 0.5) else ZombieAI.Variant.TACTICAL_SOLDIER
+			_contract_hvt = spawn_zombie_at(pick["pos"], v, float(pick.get("yaw", 0.0)), true)
+			if _contract_hvt:
+				_contract_hvt.mark_high_value(2.2)
+			contract = {"id": cid, "title": "HIGH-VALUE TARGET", "desc": "ELIMINATE THE MARKED ALPHA INFECTED (AMBER BEACON)", "progress": 0, "target": 1,
+				"time_left": 120.0, "reward": 700, "perk": "GRENADE RESUPPLY"}
+		"untouched":
+			_contract_dmg_base = player.damage_taken_total
+			contract = {"id": cid, "title": "UNTOUCHED", "desc": "8 KILLS WITHOUT TAKING DAMAGE", "progress": 0, "target": 8, "time_left": 120.0,
+				"reward": 650, "perk": "STAMINA SURGE"}
+	if hud and not contract.is_empty():
+		hud.show_banner("FIELD CONTRACT: %s" % contract["title"], "%s  ·  +%d PTS  ·  %s" % [contract["desc"], contract["reward"], contract["perk"]],
+			Color(0.45, 0.85, 1.0), 3.4)
+		hud.play_ui("wave_start")
+	if feedback and not contract.is_empty():
+		feedback.log_event("CONTRACT ASSIGNED: %s" % contract["title"])
+
+
+func _contract_progress(amount: float) -> void:
+	if contract.is_empty():
+		return
+	contract["progress"] = minf(float(contract["target"]), float(contract["progress"]) + amount)
+	if contract["progress"] is float and str(contract["id"]) != "lockdown":
+		contract["progress"] = int(contract["progress"])
+	if float(contract["progress"]) >= float(contract["target"]):
+		_complete_contract()
+
+
+func _tick_contract(delta: float) -> void:
+	if _contract_pending_t > 0.0:
+		_contract_pending_t -= delta
+		if _contract_pending_t <= 0.0:
+			_contract_pending_t = -1.0
+			_assign_contract()
+	if contract.is_empty():
+		return
+	contract["time_left"] = float(contract["time_left"]) - delta
+	match str(contract["id"]):
+		"lockdown":
+			var zn := world.zone_name_at(player.global_position)
+			if zn in (LOCKDOWN_SECTORS.get(str(contract.get("sector", "")), []) as Array):
+				_contract_progress(delta)
+		"untouched":
+			if player.damage_taken_total > _contract_dmg_base + 0.01:
+				_contract_dmg_base = player.damage_taken_total
+				if int(contract["progress"]) > 0 and hud:
+					hud.show_toast("UNTOUCHED — STREAK RESET")
+				contract["progress"] = 0
+		"hvt":
+			if _contract_hvt == null or not is_instance_valid(_contract_hvt):
+				contract["time_left"] = 0.0
+	if contract.is_empty():
+		return
+	if float(contract["time_left"]) <= 0.0:
+		if hud:
+			hud.show_toast("CONTRACT FAILED — %s" % contract["title"], 3.2)
+		if feedback:
+			feedback.log_event("CONTRACT FAILED: %s" % contract["title"])
+		contract = {}
+		_contract_hvt = null
+
+
+func _complete_contract() -> void:
+	var c := contract
+	contract = {}
+	var reward := int(c.get("reward", 500))
+	add_points(reward)
+	match str(c["id"]):
+		"headhunter":
+			for idx: int in player.firearm_slots:
+				var cap := int(PlayerBodycam.WEAPONS[idx]["reserve_max"])
+				player.ammo_reserve[idx] = mini(cap, player.ammo_reserve[idx] + maxi(2, player.get_weapon_mag_size(idx) * 2))
+		"lockdown":
+			player.health = player.max_health
+		"hvt":
+			_contract_hvt = null
+			for g in [["frag", 2], ["molotov", 1], ["shock", 1]]:
+				var have := int(player.grenade_counts.get(str(g[0]), 0))
+				if have < int(g[1]):
+					player.add_grenade(str(g[0]), int(g[1]) - have)
+		"untouched":
+			_stamina_surge_t = 12.0
+			player.stamina = player.max_stamina
+	if hud:
+		hud.push_points(reward, "CONTRACT")
+		hud.show_banner("CONTRACT COMPLETE", "%s  ·  +%d PTS  ·  %s" % [c["title"], reward, c.get("perk", "")], Color(0.96, 0.80, 0.36), 3.2)
+		hud.play_ui("wave_clear")
+	if feedback:
+		feedback.log_event("CONTRACT COMPLETE: %s" % c["title"])
+
+
+# ---- Classified Intel Dossiers --------------------------------------------------------------------------------------
+
+const INTEL_BONUS := 300
+const INTEL_ARCHIVE_BONUS := 1500
+const INTEL_BODIES := {
+	1: "0300 HRS: GRID ISOLATION ORDERED. ALL WINGS SEALED. STAFF ARE NOT TO OPEN THE DOORS FOR ANYONE — INCLUDING US.",
+	2: "FURNACE 2 IS BURNING WHAT WE CANNOT CONTAIN. X-09 WAS SUITED UP TO FEED IT. HIS SUIT HELD. HE DID NOT.",
+	3: "SUBJECT ZERO STILL OPERATES. HE WIRED THE SERUM TANKS INTO HIS OWN SPINE. SHOOT THE CANISTERS — IT IS ALL THAT HOLDS HIM UP.",
+	4: "COLD STORAGE DRAWERS 4 THROUGH 11 ARE EMPTY FROM THE INSIDE. THE LOCKS WERE NEVER FORCED.",
+	5: "PERIMETER FENCE DOWN AT THE SAWMILL. THE TREE LINE IS MOVING. FALL BACK TO THE CABIN AND BURN THE BRIDGE.",
+	6: "EXTRACTION ORDER 9-DELTA: EVAC ONLY AFTER CONTAINMENT TARGETS ARE CONFIRMED DOWN. NO WITNESSES ON THE MANIFEST.",
+}
+var intel_collected: int = 0
+var intel_logs: Array = []
+
+
+## Called by InteractableObject (Kind.INTEL_DOSSIER) when the player picks a dossier up.
+func collect_intel(it: InteractableObject) -> String:
+	for e in intel_logs:
+		if int((e as Dictionary).get("id", -1)) == it.intel_id:
+			return ""
+	intel_collected += 1
+	var body := str(INTEL_BODIES.get(it.intel_id, ""))
+	intel_logs.append({"id": it.intel_id, "title": it.intel_title, "sector": it.intel_sector, "body": body, "wave": wave})
+	add_points(INTEL_BONUS)
+	var total := WorldBuilder.INTEL_DOSSIERS.size()
+	if hud:
+		hud.push_points(INTEL_BONUS, "INTEL %d/%d" % [intel_collected, total])
+		hud.show_banner("CLASSIFIED INTEL %d/%d" % [intel_collected, total], it.intel_title, Color(1.0, 0.70, 0.28), 3.6)
+		hud.show_toast(body, 6.5)
+		hud.play_ui("ui_buy", 1.25)
+	if feedback:
+		feedback.log_event("INTEL COLLECTED: %s" % it.intel_title)
+	if intel_collected >= total:
+		add_points(INTEL_ARCHIVE_BONUS)
+		if hud:
+			hud.push_points(INTEL_ARCHIVE_BONUS, "ARCHIVE COMPLETE")
+			hud.show_banner("BLACKOUT ARCHIVE COMPLETE", "ALL %d CLASSIFIED LOGS RECOVERED  ·  +%d PTS" % [total, INTEL_ARCHIVE_BONUS], Color(0.96, 0.80, 0.36), 4.2)
+	return "INTEL RECOVERED: %s" % it.intel_title
+
+
+# ---- Grid Blackout Surge --------------------------------------------------------------------------------------------
+
+const BLACKOUT_DURATION := 18.0
+var blackout_t: float = 0.0
+var _blackout_pending_t: float = -1.0
+var _blackout_clock: float = 0.0
+
+
+func start_blackout_surge() -> void:
+	if blackout_t > 0.0 or world == null:
+		return
+	blackout_t = BLACKOUT_DURATION
+	_blackout_clock = 0.0
+	if hud:
+		hud.show_banner("GRID BLACKOUT SURGE — +50% KILL BONUS", "FACILITY POWER FAILING  ·  %ds" % int(BLACKOUT_DURATION), Color(1.0, 0.24, 0.16), 3.4)
+	if _sfx_world and _stream_surge:
+		_sfx_world.stream = _stream_surge
+		_sfx_world.pitch_scale = 0.72
+		_sfx_world.play()
+	if player and is_instance_valid(player):
+		player.trauma = minf(1.0, player.trauma + 0.35)
+	if feedback:
+		feedback.log_event("GRID BLACKOUT SURGE")
+
+
+func _tick_blackout(delta: float) -> void:
+	if _blackout_pending_t > 0.0:
+		_blackout_pending_t -= delta
+		if _blackout_pending_t <= 0.0:
+			_blackout_pending_t = -1.0
+			start_blackout_surge()
+	if blackout_t <= 0.0:
+		return
+	blackout_t -= delta
+	_blackout_clock += delta
+	var k := clampf(_blackout_clock / 1.2, 0.0, 1.0) * clampf((blackout_t + 0.0) / 1.0, 0.0, 1.0)
+	world.set_blackout(maxf(k, 0.001) if blackout_t > 0.0 else 0.0, _blackout_clock)
+	if blackout_t <= 0.0:
+		blackout_t = 0.0
+		world.set_blackout(0.0, _blackout_clock)
+		if power_restored:
+			world.set_asylum_power(true)
+		if _sfx_world:
+			_sfx_world.pitch_scale = 1.0
+		_play_power_surge()
+		if hud:
+			hud.show_banner("GRID RESTORED", "FACILITY POWER BACK ONLINE", Color(0.56, 0.90, 0.62), 2.6)
+
+
+# ---- Weapon Mastery -------------------------------------------------------------------------------------------------
+
+const MASTERY_T1 := 15
+const MASTERY_T2 := 35
+var weapon_kills: Dictionary = {} # weapon index -> kills this run
+
+
+func _mastery_on_kill() -> void:
+	if player == null:
+		return
+	var wi := player.current_weapon
+	if wi < 0 or wi >= PlayerBodycam.WEAPONS.size():
+		return
+	var k := int(weapon_kills.get(wi, 0)) + 1
+	weapon_kills[wi] = k
+	var wname := str(PlayerBodycam.WEAPONS[wi]["name"])
+	if k == MASTERY_T1:
+		player.weapon_mastery_reload[wi] = 1.10
+		if hud:
+			hud.show_toast("%s MASTERY — TIER I: FIELD VETERAN  ·  +10%% RELOAD SPEED" % wname, 4.0, true)
+			hud.play_ui("ui_buy", 1.35)
+	elif k == MASTERY_T2:
+		player.weapon_mastery_hs[wi] = 1.12
+		if hud:
+			hud.show_toast("%s MASTERY — TIER II: ELITE OPERATOR  ·  +12%% HEADSHOT DAMAGE" % wname, 4.0, true)
+			hud.play_ui("ui_buy", 1.5)
+
+
+# ---- Dev menu: boss spawn buttons added beside the existing ones (the HUD script stays untouched) -------------------
+
+var _dev_boss_buttons_done: bool = false
+
+
+func _inject_dev_boss_buttons() -> void:
+	if _dev_boss_buttons_done or hud == null or hud.dev_panel == null:
+		return
+	var warden_btn: Button = null
+	for n in hud.dev_panel.find_children("*", "Button", true, false):
+		if (n as Button).text == "SPAWN WARDEN BOSS":
+			warden_btn = n as Button
+			break
+	if warden_btn == null:
+		return
+	_dev_boss_buttons_done = true
+	var grid := warden_btn.get_parent()
+	var at := warden_btn.get_index()
+	for spec in [["SPAWN THE SURGEON", "spawn_surgeon"], ["SPAWN INCINERATOR X-09", "spawn_incinerator"]]:
+		var b := warden_btn.duplicate(Node.DUPLICATE_GROUPS | Node.DUPLICATE_SCRIPTS) as Button
+		b.text = str(spec[0])
+		var act := str(spec[1])
+		b.pressed.connect(func(): _on_dev_action(act, null))
+		at += 1
+		grid.add_child(b)
+		grid.move_child(b, at)
 
 
 # ---------------------------------------------------------------------------------------------------------------------

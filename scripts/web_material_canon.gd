@@ -26,6 +26,7 @@ const META_DONE := &"_web_canon"
 static var _done := {}            # BaseMaterial3D -> true once normalised (or found ineligible)
 static var _flat_normal: ImageTexture
 static var _white: ImageTexture
+static var _black: ImageTexture
 static var enabled := false
 static var converted := 0
 
@@ -40,17 +41,20 @@ static func setup() -> void:
 	var w := Image.create(1, 1, false, Image.FORMAT_RGB8)
 	w.set_pixel(0, 0, Color.WHITE)
 	_white = ImageTexture.create_from_image(w)
+	var b := Image.create(1, 1, false, Image.FORMAT_RGB8)
+	b.set_pixel(0, 0, Color.BLACK)
+	_black = ImageTexture.create_from_image(b)
 
 
 ## True when the material really emits light (an enabled emission that is black and untextured does not).
 static func emits(m: BaseMaterial3D) -> bool:
 	if m == null or not m.emission_enabled:
 		return false
-	return m.emission_texture != null or m.emission != Color.BLACK
+	return (m.emission_texture != null and m.emission_texture != _black) or m.emission != Color.BLACK
 
 
 static func is_fallback(tex: Texture2D) -> bool:
-	return tex != null and (tex == _flat_normal or tex == _white)
+	return tex != null and (tex == _flat_normal or tex == _white or tex == _black)
 
 
 ## Canonicalize every geometry instance under `root` (inclusive).
@@ -129,14 +133,25 @@ static func _normalize(m: BaseMaterial3D) -> bool:
 		m.emission_enabled = true
 		m.emission_operator = BaseMaterial3D.EMISSION_OP_ADD
 		changed = true
-	# Roughness channel is part of the shader key. glTF materials read G of their metal/rough map, so untextured and
-	# grayscale single-map materials (assets/textures/*_rough.jpg: R == G == B, block-compressed as DXT1) read G too.
+	if m.emission_enabled and m.emission_texture == null and m.emission_operator == BaseMaterial3D.EMISSION_OP_ADD:
+		m.emission_texture = _black
+	# WebGL2 only: fold rare clearcoat / rim-light flags into standard PBR roughness so they don't spawn
+	# 6 extra StandardMaterial3D shader families (~36 blocking ANGLE/FXC program links!).
+	if m.clearcoat_enabled:
+		m.clearcoat_enabled = false
+		m.roughness = maxf(m.roughness * 0.88, 0.08)
+		changed = true
+	if m.rim_enabled:
+		m.rim_enabled = false
+		changed = true
+	# Roughness & metallic channels are part of the shader key. glTF ORM materials read G for roughness and B for
+	# metallic, so untextured materials MUST match G / B (not R!) to collapse into the exact same WebGL2 shader!
 	var rt := m.roughness_texture
 	if is_orm or rt == null or (m.roughness_texture_channel == BaseMaterial3D.TEXTURE_CHANNEL_RED and _is_grayscale_rough(rt)):
 		if m.roughness_texture_channel != BaseMaterial3D.TEXTURE_CHANNEL_GREEN:
 			m.roughness_texture_channel = BaseMaterial3D.TEXTURE_CHANNEL_GREEN
 			changed = true
-	if (is_orm or m.metallic_texture == null) and m.metallic_texture_channel != BaseMaterial3D.TEXTURE_CHANNEL_RED:
-		m.metallic_texture_channel = BaseMaterial3D.TEXTURE_CHANNEL_RED
+	if (is_orm or m.metallic_texture == null) and m.metallic_texture_channel != BaseMaterial3D.TEXTURE_CHANNEL_BLUE:
+		m.metallic_texture_channel = BaseMaterial3D.TEXTURE_CHANNEL_BLUE
 		changed = true
 	return changed

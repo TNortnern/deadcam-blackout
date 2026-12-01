@@ -287,9 +287,36 @@ var _leg_hits_r: int = 0
 var _cripple_timer: float = 0.0 # temporary limp from a stray leg shot
 var _wave_hp_k: float = 1.0 # HP multiplier applied by apply_wave_scaling (bosses read it too)
 var wave_scale_applied: int = 0
-var boss_archetype: String = "" # "warden" | "ravager"
+var boss_archetype: String = "" # "warden" | "ravager" | "surgeon" | "incinerator"
+## Multi-phase bosses: 1 until the HP threshold (or a ruptured weak point) flips them into their escalated phase 2
+var boss_phase: int = 1
+var _boss_wp_hp: float = 0.0 # destructible weak point (Surgeon serum tanks / Incinerator fuel pack)
+var _boss_wp_max: float = 0.0
+var boss_wp_broken: bool = false
+var _boss_vuln_t: float = 0.0 # bonus-damage window after a weak-point rupture
+var _boss_alt_cd: float = 0.0 # second special (bio-mist / slag lob) on its own cooldown
+var _boss_dash: bool = false # CHARGE state is the Surgeon's dash-slash, not a bruiser ram
+var _boss_wp_mats: Array[BaseMaterial3D] = []
+var _boss_fx_t: float = 0.0
+var _jet_yaw0: float = 0.0
+var _jet_tick: float = 0.0
+var _jet_dmg_t: float = 0.0
+var _rav_double: bool = false
+var _slag_node: MeshInstance3D = null
+var _slag_vel: Vector3 = Vector3.ZERO
+var _slag_live: bool = false
+var _slag_trail_t: float = 0.0
+var high_value_target: bool = false
+var _hvt_beacon: Node3D = null
+var _hvt_mat: StandardMaterial3D = null
 var _lod_level: int = 0 # 0 near, 1 far (>24 m), 2 very far: animation / nav / LOS / springs throttled
 var _lod_tick: int = 0
+# Per-entity uncanny cadence, seeded from the instance id so a horde never moves in robotic lockstep
+var _gait_rate: float = 1.0 # walk-cycle playback multiplier
+var _gait_asym: float = 0.0 # -1..1 favoured leg: uneven hip sway and a hitch on one side
+var _neck_cant: float = 0.0 # resting head tilt (rad)
+var _twitch_seed: float = 0.0
+var _twitch_cd: float = 2.0 # seconds to the next involuntary neck / shoulder spasm
 var _anim_accum: float = 0.0
 var _anim_manual: bool = false
 var _anim_mode_orig: int = -1
@@ -492,6 +519,10 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 	var _pelvis_vel_y: float = 0.0
 	var _spring_rot: Dictionary = {} # bone_idx -> Vector3
 	var _spring_vel: Dictionary = {} # bone_idx -> Vector3
+	var _look := Vector2.ZERO # smoothed head-tracking yaw / pitch toward the player (character space)
+	var _last_state: int = -1
+	var _u_head := Vector3.ZERO
+	var _u_neck := Vector3.ZERO
 
 	# Electrocution pose layer (character-space rotations added on top of every other layer)
 	var sh_spine := Vector3.ZERO
@@ -721,6 +752,53 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 	func add_pelvis_drop(vel_y: float) -> void:
 		_pelvis_vel_y = clampf(_pelvis_vel_y + vel_y, -3.5, 1.5)
 
+	## One-shot secondary motion on attack phase changes: the body loads into the wind-up, and the strike releases with
+	## a whip through the spine and the swinging arm (springs, so it settles organically into the authored pose)
+	func _on_state_enter(st: int) -> void:
+		var z := zombie
+		if z.is_crawler or z.attack_kind != "swipe":
+			return
+		var s := float(z.attack_side)
+		var heavy := 0.75 if z._is_heavy() else 1.0
+		if st == State.WINDUP:
+			add_pelvis_drop(-0.75 * heavy)
+			add_spring_impulse(z.spine2_bone, Vector3(-1.6, -2.2 * s, 0.0) * heavy)
+		elif st == State.STRIKE:
+			add_pelvis_drop(-0.55 * heavy)
+			add_spring_impulse(z.spine2_bone, Vector3(3.2, 6.0 * s, 0.0) * heavy)
+			add_spring_impulse(z.spine1_bone, Vector3(1.8, 3.0 * s, 0.0) * heavy)
+			add_spring_impulse(z.head_bone, Vector3(2.4, -2.0 * s, 0.0) * heavy)
+			var arm := z.r_arm_bone if s > 0.0 else z.l_arm_bone
+			add_spring_impulse(arm, Vector3(6.5, 2.5 * s, -3.0 * s) * heavy)
+
+	## Organic idle layer for near bodies: head tracks the player with lag, a per-entity resting neck cant drifts, and
+	## involuntary spasms fire on a random clock through the existing bone springs. Writes _u_head / _u_neck.
+	func _uncanny_head(sk: Skeleton3D, rig_basis: Basis, d: float) -> void:
+		var z := zombie
+		var want := Vector2.ZERO
+		if z.target and is_instance_valid(z.target):
+			var head_w := sk.global_transform * sk.get_bone_global_pose(z.head_bone).origin
+			var to_t := (z.target.global_position + Vector3(0.0, 1.45, 0.0)) - head_w
+			if to_t.length_squared() < 256.0:
+				var loc := rig_basis.inverse() * to_t
+				want.x = clampf(atan2(loc.x, loc.z), -0.55, 0.55)
+				want.y = clampf(-atan2(loc.y, Vector2(loc.x, loc.z).length()), -0.32, 0.28)
+		var lock := 1.0 if z.state == State.WINDUP else 0.62
+		_look = _look.lerp(want * lock, 1.0 - exp(-d * (9.0 if z.state == State.WINDUP else 4.5)))
+		z._twitch_cd -= d
+		if z._twitch_cd <= 0.0:
+			z._twitch_cd = randf_range(1.4, 5.2)
+			if z.state == State.CHASE:
+				var tw := Vector3(randf_range(-2.4, 1.4), randf_range(-4.6, 4.6), randf_range(-3.6, 3.6))
+				add_spring_impulse(z.head_bone, tw)
+				add_spring_impulse(z.neck_bone, tw * 0.45)
+				if randf() < 0.3:
+					add_spring_impulse(z.l_shoulder_bone if randf() < 0.5 else z.r_shoulder_bone, Vector3(-5.0, 0.0, randf_range(-4.0, 4.0)))
+		var t := float(Time.get_ticks_msec()) * 0.001
+		var cant := z._neck_cant + sin(t * 0.41 + z._twitch_seed) * 0.035 + sin(t * 1.13 + z._twitch_seed * 2.0) * 0.015
+		_u_head = Vector3(_look.y * 0.55, _look.x * 0.62, cant)
+		_u_neck = Vector3(_look.y * 0.25, _look.x * 0.34, cant * 0.4)
+
 	func _rotate_bone_char(sk: Skeleton3D, rig_basis: Basis, sk_world_basis: Basis, bone_idx: int, angles: Vector3) -> void:
 		if bone_idx < 0 or angles.length_squared() < 1e-6:
 			return
@@ -786,8 +864,15 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 		var sk := get_skeleton()
 		if sk == null:
 			return
+		var st_now := int(zombie.state)
+		if st_now != _last_state:
+			if not zombie.deterministic_pose:
+				_on_state_enter(st_now)
+			_last_state = st_now
 
 		var kn := maxf(zombie._kneel_amt, zombie._shock_kneel)
+		var uncanny: bool = not zombie.deterministic_pose and zombie._lod_level == 0 and not zombie.is_crawler and zombie.head_bone >= 0 and zombie.neck_bone >= 0 \
+				and (zombie.state == State.CHASE or zombie.state == State.WINDUP or zombie.state == State.STRIKE or zombie.state == State.RECOVER)
 		var has_springs := not _spring_vel.is_empty() or not _spring_rot.is_empty() or absf(_pelvis_spring_y) > 0.002 or absf(_pelvis_vel_y) > 0.01
 		var is_attack := zombie.state == State.WINDUP or zombie.state == State.STRIKE or zombie.state == State.RECOVER or zombie.state == State.SPECIAL or zombie.state == State.GRAB or zombie.state == State.CHARGE or zombie.state == State.LEAP or zombie.state == State.KNOCKDOWN or (zombie.state == State.STAGGER and zombie.parry_vulnerable > 0.0)
 		var is_burning := zombie.burn_timer > 0.0
@@ -795,7 +880,7 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 		var has_dismember := not zombie.dismembered.is_empty()
 		var has_heavy_pose := kn > 0.001 or zombie._vent_timer > 0.0 or zombie._armor_flinch > 0.001
 		var has_guard: bool = zombie.variant == Variant.SHIELD_TROOPER and zombie._shield_guard > 0.01
-		if not has_springs and not is_attack and not is_burning and not has_limp and not has_dismember and not has_heavy_pose and not is_shocked and not has_guard:
+		if not has_springs and not is_attack and not is_burning and not has_limp and not has_dismember and not has_heavy_pose and not is_shocked and not has_guard and not uncanny:
 			return
 		_compose_shock(zombie)
 
@@ -987,14 +1072,20 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 			var wu := clampf(1.0 - zombie.state_timer / maxf(zombie._windup_dur, 0.01), 0.0, 1.0)
 			var e := sin(wu * PI * 0.5)
 			var s := float(zombie.attack_side)
-			atk_spine = Vector3(-0.30 * e, -0.40 * s * e, -0.10 * s * e)
+			# Late anticipation coil: after the arm draw the torso keeps winding and the drawn arm trembles under load right
+			# before release, so the strike reads clearly (fair to parry / dodge) without changing its timing
+			var coil := smoothstep(0.45, 0.92, wu)
+			var trem := sin(wu * 61.0 + zombie.anim_phase) * 0.028 * coil
+			atk_spine = Vector3(-0.30 * e - 0.10 * coil + trem, (-0.40 * e - 0.20 * coil) * s, -0.10 * s * e)
+			# Chin tucks and the head counter-turns over the coiled shoulder: the eyes stay locked on the target
+			atk_head = Vector3(0.14 * coil, 0.12 * s * coil, 0.0)
 			if s > 0:
-				atk_arm_r = Vector3(-0.88 * e, -0.25 * e, 0.35 * e)
-				atk_fore_r = Vector3(-0.55 * e, 0.0, 0.0)
+				atk_arm_r = Vector3(-0.88 * e - 0.28 * coil + trem, -0.25 * e - 0.18 * coil, 0.35 * e + 0.10 * coil)
+				atk_fore_r = Vector3(-0.55 * e - 0.25 * coil, 0.0, 0.0)
 				atk_arm_l = Vector3(-0.20 * e, 0.12 * e, -0.18 * e)
 			else:
-				atk_arm_l = Vector3(-0.88 * e, 0.25 * e, -0.35 * e)
-				atk_fore_l = Vector3(-0.55 * e, 0.0, 0.0)
+				atk_arm_l = Vector3(-0.88 * e - 0.28 * coil + trem, 0.25 * e + 0.18 * coil, -0.35 * e - 0.10 * coil)
+				atk_fore_l = Vector3(-0.55 * e - 0.25 * coil, 0.0, 0.0)
 				atk_arm_r = Vector3(-0.20 * e, -0.12 * e, 0.18 * e)
 		elif zombie.state == State.STRIKE:
 			var st := clampf(1.0 - zombie.state_timer / maxf(zombie._strike_dur, 0.01), 0.0, 1.0)
@@ -1083,11 +1174,17 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 		atk_arm_r += sh_arm_r
 		atk_fore_l += sh_fore_l
 		atk_fore_r += sh_fore_r
+		var u_neck := Vector3.ZERO
+		var u_head := Vector3.ZERO
+		if uncanny and not is_shocked:
+			_uncanny_head(sk, rig_basis, clampf(delta, 0.0001, 0.05))
+			u_neck = _u_neck
+			u_head = _u_head
 		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.spine_bone, _spring_rot.get(zombie.spine_bone, Vector3.ZERO) + atk_spine * 0.35)
 		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.spine1_bone, _spring_rot.get(zombie.spine1_bone, Vector3.ZERO) + atk_spine * 0.45)
 		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.spine2_bone, _spring_rot.get(zombie.spine2_bone, Vector3.ZERO) + atk_spine * 0.65)
-		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.neck_bone, _spring_rot.get(zombie.neck_bone, Vector3.ZERO) + sh_neck)
-		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.head_bone, _spring_rot.get(zombie.head_bone, Vector3.ZERO) + atk_head)
+		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.neck_bone, _spring_rot.get(zombie.neck_bone, Vector3.ZERO) + sh_neck + u_neck)
+		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.head_bone, _spring_rot.get(zombie.head_bone, Vector3.ZERO) + atk_head + u_head)
 
 		if is_shocked and not zombie.is_crawler:
 			# The electrocution poses are authored from arms hanging at the sides of the posed torso, but the walk cycle
@@ -1364,6 +1461,13 @@ func _ready() -> void:
 	_strafe_sign = 1.0 if (int(get_instance_id()) % 2 == 0) else -1.0
 	health = max_health
 	anim_phase = randf() * TAU
+	var cad := RandomNumberGenerator.new()
+	cad.seed = hash(int(get_instance_id()))
+	_gait_rate = cad.randf_range(0.90, 1.10)
+	_gait_asym = cad.randf_range(-0.38, 0.38)
+	_neck_cant = cad.randf_range(-0.11, 0.11)
+	_twitch_seed = cad.randf() * 100.0
+	_twitch_cd = cad.randf_range(1.0, 4.0)
 	growl_timer = randf_range(1.2, 4.5)
 	_build_body()
 	_setup_audio()
@@ -2525,8 +2629,8 @@ func _request_token() -> bool:
 
 
 func apply_burn(dur: float, dps: float = 26.0, from_stream: bool = false) -> void:
-	if dead:
-		return
+	if dead or boss_archetype == "incinerator":
+		return # sealed, fire-proofed hazmat rig
 	var was_burning := burn_timer > 0.05
 	burn_timer = maxf(burn_timer, dur)
 	if from_stream:
@@ -4216,6 +4320,8 @@ func _physics_process(delta: float) -> void:
 	_tick_status_effects(delta)
 	if is_boss:
 		_tick_boss_beacon(delta)
+	if is_boss or high_value_target or _slag_live:
+		_tick_boss_systems(delta)
 	_tick_heavy_variant(delta)
 
 	if dead:
@@ -4390,12 +4496,18 @@ func _physics_process(delta: float) -> void:
 
 		if state == State.SPECIAL:
 			state_timer -= delta
-			var planted := _special == "spit" or _special.begins_with("cleave") or _special.begins_with("siege_pound") or _special == "slam"
+			var planted := _special == "spit" or _special.begins_with("cleave") or _special.begins_with("siege_pound") or _special == "slam" \
+				or _special == "surgeon_mist" or _special.begins_with("incin_")
 			if _special != "scream" and not _special.ends_with("_hit"):
 				var turn := 2.2 if (_special == "slam" or _special == "siege_pound") else (1.6 if _special.begins_with("cleave") else 5.0)
 				# the spit locks its aim for the last 0.25 s so a sidestep during the hiss is a real dodge
 				if _special == "spit" and state_timer < 0.25:
 					turn = 0.0
+				# the dash-slash commits its line for the last 0.15 s; the napalm sweep steers the body itself
+				if (_special == "surgeon_dash" and state_timer < 0.15) or _special == "incin_jet_fire":
+					turn = 0.0
+				elif _special == "incin_jet" or _special == "incin_slag":
+					turn = 3.0
 				rotation.y = lerp_angle(rotation.y, desired_yaw, delta * turn)
 			velocity.x = lerp(velocity.x, 0.0, delta * 10.0) + _knockback_vel.x
 			velocity.z = lerp(velocity.z, 0.0, delta * 10.0) + _knockback_vel.z
@@ -4408,8 +4520,18 @@ func _physics_process(delta: float) -> void:
 				sp_lean = -0.26
 			elif _special.begins_with("cleave"):
 				sp_lean = 0.22 if _special.ends_with("_hit") else -0.12
+			elif _special == "surgeon_dash":
+				sp_lean = 0.46 # deep predatory crouch while the canisters hiss
+			elif _special == "surgeon_mist" or _special == "incin_slag":
+				sp_lean = -0.20
+			elif _special.begins_with("incin_jet"):
+				sp_lean = 0.06
 			rig_root.rotation.x = lerp(rig_root.rotation.x, sp_lean, delta * 9.0)
 			move_and_slide()
+			if is_boss and (_special.begins_with("surgeon_") or _special.begins_with("incin_")):
+				_tick_boss_special(delta, dir_to_player, dist, dy_player)
+				if dead or state != State.SPECIAL:
+					return
 			if _special.ends_with("_hit") and not strike_hit_done and state_timer <= _special_dur * 0.55:
 				strike_hit_done = true
 				_resolve_cleaver_hit(_special, raw_to, dist, dy_player)
@@ -4523,7 +4645,7 @@ func _physics_process(delta: float) -> void:
 			rotation.y = lerp_angle(rotation.y, desired_yaw if (dist < 4.0 or kiting) else steer_yaw, delta * (9.0 if variant == Variant.HELLHOUND else 6.5))
 
 			if anim_player and not deterministic_pose:
-				anim_player.speed_scale = clampf(effective_speed / 2.15, 0.12 if shock_timer > 0.0 else 0.45, 1.85)
+				anim_player.speed_scale = clampf(effective_speed / 2.15 * _gait_rate, 0.12 if shock_timer > 0.0 else 0.45, 1.85)
 			# Runner approach telegraph snarl when closing inside 7.5m
 			if variant == Variant.RUNNER and not _runner_telegraphed and dist < 7.5 and has_los:
 				_runner_telegraphed = true
@@ -4564,6 +4686,8 @@ func _physics_process(delta: float) -> void:
 
 			# --- Ranged / special openers (telegraphed, on their own cooldown) ---
 			var level := absf(dy_player) < 0.9
+			if is_boss and not is_crawler and has_los and shock_timer <= 0.0 and _boss_opener(dist, dy_player):
+				return
 			if not is_crawler and _special_cd <= 0.0 and has_los and shock_timer <= 0.0:
 				if variant == Variant.SPITTER and dist > 3.4 and dist < 15.0:
 					_start_special("spit", SPIT_WINDUP)
@@ -4572,7 +4696,7 @@ func _physics_process(delta: float) -> void:
 					_start_special("scream_wind", 0.45)
 					_play_voice(_snarl_streams[0] if not _snarl_streams.is_empty() else null, 1.35, 1.0)
 					return
-				if (variant == Variant.BRUISER or variant == Variant.SIEGE_BRUTE) and level and dist > 4.6 and dist < 13.0 and _request_token():
+				if (variant == Variant.BRUISER or variant == Variant.SIEGE_BRUTE) and boss_archetype != "incinerator" and level and dist > 4.6 and dist < 13.0 and _request_token():
 					_start_special("charge", 0.78 if variant == Variant.BRUISER else 0.92)
 					return
 				if variant == Variant.RUNNER and level and dist > 3.4 and dist < 6.4 and is_on_floor() and crippled_side == 0 and _request_token():
@@ -4587,7 +4711,7 @@ func _physics_process(delta: float) -> void:
 
 			var can_windup := dist <= _trigger_range and absf(dy_player) < 1.35 and attack_cd <= 0.0 and shock_timer <= 0.0
 			if can_windup and has_los and _request_token():
-				if variant == Variant.BRUISER and not is_crawler and _slam_cd <= 0.0 and randf() < 0.6:
+				if variant == Variant.BRUISER and not is_crawler and _slam_cd <= 0.0 and randf() < (0.85 if boss_phase == 2 else 0.6):
 					_start_special("slam", 0.85)
 					return
 				if variant == Variant.BUTCHER and not is_crawler:
@@ -4611,7 +4735,7 @@ func _physics_process(delta: float) -> void:
 					# Bone-scythe flurry: three rapid alternating lunge slashes
 					attack_side = 1 if randf() < 0.5 else -1
 					attack_kind = "swipe"
-					_combo_left = 2
+					_combo_left = 3 if boss_phase == 2 else 2
 					_play_tele(_sfx_stalker_roar if _sfx_stalker_roar else _sfx_butcher_roar, randf_range(1.05, 1.18), 2.0)
 					return
 				var l_bad := dismembered.has("ARM_L") or (disabled_arm_timer > 0.0 and disabled_arm_side == -1)
@@ -4642,8 +4766,13 @@ func _physics_process(delta: float) -> void:
 				else:
 					var sway_amp := 0.14 if crippled_side != 0 else 0.055
 					var cripple_drop := -0.14 if crippled_side != 0 else 0.0
-					rig_root.rotation.z = lerpf(rig_root.rotation.z, sin(anim_phase) * sway_amp + float(crippled_side) * 0.10, delta * 8.0)
-					rig_root.position = rig_root.position.lerp(Vector3(0.0, cripple_drop + absf(sin(anim_phase * 2.0)) * 0.032, 0.0), delta * 8.0)
+					# Per-entity asymmetric gait: the favoured leg sways wider and the other side hitches, so no two
+					# bodies in a horde share the same rhythm
+					var sp := sin(anim_phase)
+					var asym := 1.0 + _gait_asym * signf(sp)
+					var hitch := maxf(0.0, -sp * signf(_gait_asym)) * absf(_gait_asym) * 0.030
+					rig_root.rotation.z = lerpf(rig_root.rotation.z, sp * sway_amp * asym + float(crippled_side) * 0.10 + _gait_asym * 0.025, delta * 8.0)
+					rig_root.position = rig_root.position.lerp(Vector3(0.0, cripple_drop + absf(sin(anim_phase * 2.0)) * 0.032 * asym - hitch, 0.0), delta * 8.0)
 
 	move_and_slide()
 	_check_wall_slam()
@@ -4817,6 +4946,8 @@ func apply_shot(hits: Array, weapon_idx: int) -> Dictionary:
 	var sever := float((hits[0] as Dictionary).get("sever", 1.0))
 	var tank_hits := 0
 	var tank_pos := Vector3.ZERO
+	var wp_hits := 0
+	var wp_pos := Vector3.ZERO
 	var siege_brace := false
 	var butcher_deflect := false
 	var deflect_pos := Vector3.ZERO
@@ -4874,7 +5005,7 @@ func apply_shot(hits: Array, weapon_idx: int) -> Dictionary:
 					if _helmet_hp <= 0.0:
 						helmet_broken = true
 				else:
-					zone_mult = 2.65
+					zone_mult = 2.65 * _mastery_hs_k(weapon_idx)
 					poise_mult = 2.4
 					any_hs = true
 					primary_zone = "HEAD"
@@ -4890,6 +5021,18 @@ func apply_shot(hits: Array, weapon_idx: int) -> Dictionary:
 			"LEG_L", "LEG_R":
 				zone_mult = 0.68
 				poise_mult = 1.25
+		# Boss weak points: Surgeon serum tanks / Incinerator fuel pack (rear upper torso; AP rounds punch through from the front)
+		if _boss_wp_hp > 0.0 and hz != "LEG_L" and hz != "LEG_R" and hz != "HEAD" and BOSS_WP_PARTS.has(boss_archetype):
+			if _is_boss_wp_hit(hpos, hdir):
+				zone_mult = 1.75
+				poise_mult = 1.3
+				_boss_wp_hp -= amt * (1.3 if ap_hit else 1.0)
+				wp_hits += 1
+				wp_pos = hpos
+			elif ap_hit and hz == "CHEST":
+				_boss_wp_hp -= amt * 0.45
+				wp_hits += 1
+				wp_pos = hpos
 		# Locational armour / weak points of the heavy variants
 		if variant == Variant.SIEGE_BRUTE and _back_tank_hp > 0.0 and (hz == "CHEST" or hz == "ARM_L" or hz == "ARM_R") and _is_back_tank_hit(hpos, hdir):
 			# Pressurised back tank: 2.2x, straight through the boiler armour
@@ -4914,7 +5057,7 @@ func apply_shot(hits: Array, weapon_idx: int) -> Dictionary:
 			elif hz == "LEG_L" or hz == "LEG_R":
 				_kneel_leg_accum += amt
 
-		var fd := amt * zone_mult
+		var fd := amt * zone_mult * (1.45 if _boss_vuln_t > 0.0 else 1.0)
 		total_dmg += fd
 		health -= fd
 		poise += amt * poise_mult
@@ -5019,19 +5162,23 @@ func apply_shot(hits: Array, weapon_idx: int) -> Dictionary:
 	if sk_mod and sk_mod is ZombieSkeletonModifier:
 		var sm := sk_mod as ZombieSkeletonModifier
 		var offset_right := (inv_rig * (avg_pos - face_focus_position())).x
+		# -1..1 lateral side of the impact (body-local +x, the same side as ARM_L), for twist / shoulder punch direction
+		var side_k := clampf(offset_right / 0.20, -1.0, 1.0)
 		match primary_zone:
 			"HEAD":
-				sm.add_spring_impulse(head_bone, bend_axis * (13.5 * k) + Vector3(0.0, -signf(offset_right) * 8.5 * k, 0.0))
-				sm.add_spring_impulse(neck_bone, bend_axis * (7.5 * k))
+				sm.add_spring_impulse(head_bone, bend_axis * (13.5 * k) + Vector3(0.0, -signf(offset_right) * 8.5 * k, -side_k * 4.5 * k))
+				sm.add_spring_impulse(neck_bone, bend_axis * (7.5 * k) + Vector3(0.0, -side_k * 3.0 * k, 0.0))
 				sm.add_spring_impulse(spine2_bone, bend_axis * (4.2 * k))
 			"ARM_L":
 				sm.add_spring_impulse(l_arm_bone, Vector3(-11.0 * k, 9.5 * k, -6.5 * k))
 				sm.add_spring_impulse(l_forearm_bone, Vector3(-7.0 * k, 0.0, 0.0))
+				sm.add_spring_impulse(l_shoulder_bone, Vector3(-13.0 * k, 0.0, 7.5 * k))
 				sm.add_spring_impulse(spine2_bone, Vector3(-2.5 * k, -9.5 * k, 3.0 * k))
 				sm.add_spring_impulse(spine1_bone, Vector3(-1.5 * k, -4.5 * k, 0.0))
 			"ARM_R":
 				sm.add_spring_impulse(r_arm_bone, Vector3(-11.0 * k, -9.5 * k, 6.5 * k))
 				sm.add_spring_impulse(r_forearm_bone, Vector3(-7.0 * k, 0.0, 0.0))
+				sm.add_spring_impulse(r_shoulder_bone, Vector3(-13.0 * k, 0.0, -7.5 * k))
 				sm.add_spring_impulse(spine2_bone, Vector3(-2.5 * k, 9.5 * k, -3.0 * k))
 				sm.add_spring_impulse(spine1_bone, Vector3(-1.5 * k, 4.5 * k, 0.0))
 			"LEG_L":
@@ -5045,9 +5192,13 @@ func apply_shot(hits: Array, weapon_idx: int) -> Dictionary:
 				sm.add_spring_impulse(spine_bone, Vector3(4.5 * k, 3.0 * k, 4.5 * k))
 				sm.add_pelvis_drop(-2.2 * k)
 			_:
-				sm.add_spring_impulse(spine2_bone, bend_axis * (10.5 * k))
-				sm.add_spring_impulse(spine1_bone, bend_axis * (6.2 * k))
-				sm.add_spring_impulse(head_bone, -bend_axis * (5.5 * k))
+				sm.add_spring_impulse(spine2_bone, bend_axis * (10.5 * k) + Vector3(0.0, -side_k * 6.5 * k, side_k * 2.2 * k))
+				sm.add_spring_impulse(spine1_bone, bend_axis * (6.2 * k) + Vector3(0.0, -side_k * 3.0 * k, 0.0))
+				# Head whips the opposite way a beat behind the torso (the neck lags the punched chest)
+				sm.add_spring_impulse(head_bone, -bend_axis * (5.5 * k) + Vector3(0.0, side_k * 3.5 * k, 0.0))
+				if absf(side_k) > 0.35:
+					# Off-centre chest hit: the struck shoulder is driven back
+					sm.add_spring_impulse(l_shoulder_bone if side_k > 0.0 else r_shoulder_bone, Vector3(-12.0 * k, 0.0, 7.0 * signf(side_k) * k) * absf(side_k))
 				sm.add_pelvis_drop(-0.8 * k)
 
 	if sk_mod and sk_mod is ZombieSkeletonModifier:
@@ -5063,6 +5214,8 @@ func apply_shot(hits: Array, weapon_idx: int) -> Dictionary:
 			smh.add_pelvis_drop(-1.4)
 	if butcher_deflect and VFXManager.instance:
 		VFXManager.instance.spawn_parry_sparks(deflect_pos, (-hd_world + Vector3.UP * 0.4).normalized())
+	if wp_hits > 0:
+		_on_boss_wp_hit(wp_pos, hd_world)
 	if tank_hits > 0:
 		if VFXManager.instance:
 			VFXManager.instance.spawn_parry_sparks(tank_pos, (-hd_world + Vector3.UP * 0.5).normalized())
@@ -5118,6 +5271,10 @@ func apply_shot(hits: Array, weapon_idx: int) -> Dictionary:
 		_interrupt_spit(hd_world)
 	if variant == Variant.SIEGE_BRUTE and tank_hits > 0 and _back_tank_hp <= 0.0 and _vent_timer <= 0.0 and not _tank_blown:
 		_rupture_tank()
+	if wp_hits > 0 and _boss_wp_hp <= 0.0 and not boss_wp_broken:
+		_rupture_boss_wp()
+		return {"headshot": any_hs, "killed": false, "corpse_hit": false, "dismembered": did_dismember, "zone": primary_zone, "armor_block": false,
+			"helmet_hit": helmet_hit, "helmet_broken": helmet_broken, "shield_hit": shield_hit, "weak_point_broken": true}
 	if variant == Variant.BUTCHER and _kneel_leg_accum >= 75.0:
 		_kneel_leg_accum = 0.0
 		if _start_kneel() and target and is_instance_valid(target) and target.has_signal("score_event"):
@@ -5266,7 +5423,7 @@ static func preload_kits() -> void:
 			var kp := str(kp_raw)
 			if not _kit_cache.has(kp) and ResourceLoader.exists(kp):
 				_kit_cache[kp] = load(kp)
-	for kp2 in [RAVAGER_KIT_PATH, HOUND_MODEL_PATH]:
+	for kp2 in [RAVAGER_KIT_PATH, HOUND_MODEL_PATH, SURGEON_KIT_PATH, INCINERATOR_KIT_PATH]:
 		if not _kit_cache.has(kp2) and ResourceLoader.exists(kp2):
 			_kit_cache[kp2] = load(kp2)
 
@@ -5291,8 +5448,34 @@ static func prewarm_asset(path: String) -> bool:
 
 func variant_label() -> String:
 	if is_boss:
-		return "THE RAVAGER" if boss_archetype == "ravager" else "WARDEN JUGGERNAUT"
+		return str(BOSS_NAMES.get(boss_archetype, "WARDEN JUGGERNAUT"))
+	if high_value_target:
+		return "ALPHA INFECTED"
 	return str(VARIANT_LABELS.get(variant, "INFECTED"))
+
+
+const BOSS_NAMES := {"warden": "WARDEN JUGGERNAUT", "ravager": "THE RAVAGER", "surgeon": "THE SURGEON", "incinerator": "INCINERATOR X-09"}
+const BOSS_SUBTITLES := {"warden": "ASYLUM ENFORCER", "ravager": "APEX BONE PREDATOR", "surgeon": "PATIENT ZERO BIO-ARCHITECT",
+	"incinerator": "HAZMAT SCORCHER JUGGERNAUT"}
+const BOSS_WP_LABELS := {"surgeon": "SERUM TANKS", "incinerator": "FUEL BACKPACK"}
+const BOSS_WP_PARTS := {"surgeon": "Spine2__SerumTanks", "incinerator": "Spine2__FuelBackpack"}
+const SURGEON_KIT_PATH := "res://assets/models/zombie_kit_surgeon.glb"
+const INCINERATOR_KIT_PATH := "res://assets/models/zombie_kit_incinerator.glb"
+
+
+func boss_subtitle() -> String:
+	return str(BOSS_SUBTITLES.get(boss_archetype, ""))
+
+
+## Weak-point HUD readout: -1 when this boss has none (or it is not a boss), else remaining fraction 0..1.
+func boss_weakpoint_frac() -> float:
+	if not is_boss or _boss_wp_max <= 0.0:
+		return -1.0
+	return clampf(_boss_wp_hp / _boss_wp_max, 0.0, 1.0)
+
+
+func boss_weakpoint_label() -> String:
+	return str(BOSS_WP_LABELS.get(boss_archetype, "")) if (is_boss and _boss_wp_max > 0.0) else ""
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -5644,6 +5827,31 @@ static func _tune_kit_material(mat: Material) -> Material:
 		hw.clearcoat = 0.6
 		hw.clearcoat_roughness = 0.15
 		out = hw
+	elif "surgeonglass" in nm:
+		# Cryo-serum canisters + loupe lenses: wet glass over bioluminescent teal fluid (pulsed per boss instance)
+		var sgl := src.duplicate() as BaseMaterial3D
+		sgl.roughness = minf(sgl.roughness, 0.14)
+		sgl.clearcoat_enabled = true
+		sgl.clearcoat = 0.9
+		sgl.clearcoat_roughness = 0.06
+		sgl.emission_enabled = true
+		sgl.albedo_color = Color(0.62, 1.0, 0.92)
+		sgl.emission = Color(0.10, 0.95, 0.78)
+		sgl.emission_energy_multiplier = 0.30
+		if sgl.albedo_texture:
+			sgl.emission_texture = sgl.albedo_texture
+		out = sgl
+	elif "incinvisor" in nm:
+		# Cracked amber hazmat visor, pressure-gauge face and igniter tip: furnace-lit from inside
+		var iv := src.duplicate() as BaseMaterial3D
+		iv.roughness = minf(iv.roughness, 0.16)
+		iv.emission_enabled = true
+		iv.emission = Color(1.0, 0.50, 0.10)
+		iv.albedo_color = Color(0.74, 0.62, 0.52)
+		iv.emission_energy_multiplier = 0.32 # glows, but the cracks and grime still read
+		if iv.albedo_texture:
+			iv.emission_texture = iv.albedo_texture
+		out = iv
 	elif "riotarmor" in nm or "riotfabric" in nm:
 		var ra := src.duplicate() as BaseMaterial3D
 		ra.albedo_color = Color(0.62, 0.63, 0.66)
@@ -5744,6 +5952,21 @@ func _death_extras() -> void:
 		_tele_drips.emitting = false
 	if variant == Variant.SIEGE_BRUTE and _vent_timer > 0.0 and not _tank_blown:
 		_tank_blast(false) # killed while venting: the tank goes up with the body
+	if _hvt_beacon and is_instance_valid(_hvt_beacon):
+		_hvt_beacon.visible = false
+	if boss_archetype == "surgeon" and CombatDirector.instance:
+		# The serum lines burst with the body: a last corrosive cryo-acid spill
+		CombatDirector.instance.spawn_acid_pool(global_position, 2.0, 5.0)
+		if VFXManager.instance:
+			VFXManager.instance.spawn_tinted_mist(_boss_wp_world_pos(), Vector3.UP, Color(0.35, 1.0, 0.85, 0.75), 1.8)
+	elif boss_archetype == "incinerator" and not boss_wp_broken and CombatDirector.instance:
+		# Killed with the fuel pack intact: it cooks off over the corpse
+		boss_wp_broken = true
+		CombatDirector.instance.tank_blast(_boss_wp_world_pos(), 4.6, 110.0, self)
+		if _kit_parts.has("Spine2__FuelBackpack") and is_instance_valid(_kit_parts["Spine2__FuelBackpack"]):
+			(_kit_parts["Spine2__FuelBackpack"] as Node3D).visible = false
+	if _slag_node and is_instance_valid(_slag_node) and not _slag_live:
+		_slag_node.visible = false
 
 
 func _stamp_killer() -> void:
@@ -6169,6 +6392,23 @@ func _start_special(kind: String, dur: float) -> void:
 	match kind:
 		"slam":
 			_play_voice(_snarl_streams[0] if not _snarl_streams.is_empty() else null, 0.58, 3.0)
+			if boss_archetype == "warden" and boss_phase == 2 and CombatDirector.instance:
+				# Phase 2: amplified shockwave slam with a wide floor warning ring
+				CombatDirector.instance.show_slam_telegraph(global_position + Vector3(sin(rotation.y), 0.0, cos(rotation.y)) * 1.25, 4.4, dur, self, "slam")
+		"surgeon_dash":
+			_play_tele(_sfx_siege_vent, 1.65, 4.0)
+			_play_voice(_snarl_streams[0] if not _snarl_streams.is_empty() else null, 1.25, 2.0)
+		"surgeon_mist":
+			_play_tele(_sfx_siege_vent, 1.25, 5.0)
+		"incin_jet":
+			_play_tele(_sfx_siege_vent, 0.85, 6.0)
+		"incin_jet_fire":
+			_jet_yaw0 = rotation.y
+			_jet_tick = 0.0
+			_jet_dmg_t = 0.0
+			_play_tele(_sfx_siege_vent, 0.60, 8.0)
+		"incin_slag":
+			_play_voice(_growl_streams[0] if not _growl_streams.is_empty() else null, 0.50, 4.0)
 		"charge":
 			_play_voice(_growl_streams[0] if not _growl_streams.is_empty() else null, 0.55, 4.0)
 		"leap":
@@ -6210,12 +6450,51 @@ func _finish_special(dir_to_player: Vector3, dist: float) -> void:
 	match kind:
 		"slam":
 			var fwd := Vector3(sin(rotation.y), 0.0, cos(rotation.y))
+			var amp := boss_phase == 2 and (boss_archetype == "warden" or boss_archetype == "incinerator")
 			if CombatDirector.instance:
-				CombatDirector.instance.ground_slam(global_position + fwd * 1.25, 3.0, attack_damage * 0.95, self)
+				CombatDirector.instance.ground_slam(global_position + fwd * 1.25, 4.4 if amp else 3.0, attack_damage * (1.15 if amp else 0.95), self)
+			if amp and target and is_instance_valid(target) and target.has_method("apply_external_impulse"):
+				var tp := target.global_position - (global_position + fwd * 1.25)
+				if Vector2(tp.x, tp.z).length() < 4.4 and absf(tp.y) < 1.4:
+					target.apply_external_impulse(Vector3(tp.x, 0.0, tp.z).normalized() * 5.0 + Vector3(0.0, 1.5, 0.0)) # heavier shockwave shove
 			state = State.RECOVER
 			state_timer = 1.05
 			attack_cd = 1.5
-			_slam_cd = 5.0
+			_slam_cd = 3.2 if amp else 5.0
+		"surgeon_dash":
+			# Blazing low lunge along a led line through the player
+			var aim := dir_to_player
+			if target and is_instance_valid(target) and target is CharacterBody3D:
+				var tv := (target as CharacterBody3D).velocity
+				var lead := target.global_position + Vector3(tv.x, 0.0, tv.z) * 0.22 - global_position
+				lead.y = 0.0
+				if lead.length() > 0.5:
+					aim = lead.normalized()
+			state = State.CHARGE
+			state_timer = clampf(dist / 13.0 + 0.14, 0.30, 0.85)
+			strike_dir = aim
+			strike_hit_done = false
+			_boss_dash = true
+			_special_cd = randf_range(2.4, 3.0) if boss_phase == 2 else randf_range(4.0, 5.0)
+			_play_voice(_sfx_pounce, randf_range(0.80, 0.90), 3.0)
+		"surgeon_mist":
+			_surgeon_bio_mist()
+			state = State.RECOVER
+			state_timer = 0.50
+			_boss_alt_cd = randf_range(4.0, 5.5) if boss_phase == 2 else randf_range(7.0, 9.0)
+		"incin_jet":
+			_start_special("incin_jet_fire", 1.6)
+		"incin_jet_fire":
+			_boss_jet_light(global_position, 0.0)
+			state = State.RECOVER
+			state_timer = 0.80
+			attack_cd = 1.0
+			_special_cd = randf_range(4.2, 5.0) if boss_phase == 2 else randf_range(6.2, 7.2)
+		"incin_slag":
+			_launch_slag()
+			state = State.RECOVER
+			state_timer = 0.55
+			_boss_alt_cd = randf_range(3.8, 4.6) if boss_phase == 2 else randf_range(7.0, 8.2)
 		"charge":
 			state = State.CHARGE
 			state_timer = 1.5
@@ -6247,6 +6526,10 @@ func _finish_special(dir_to_player: Vector3, dist: float) -> void:
 			velocity = Vector3(dir_to_player.x * sp_r, 6.6, dir_to_player.z * sp_r)
 			floor_snap_length = 0.0
 			_special_cd = randf_range(4.5, 6.5)
+			if boss_phase == 2:
+				# Feral frenzy: every other leap chains straight into a second lunge
+				_rav_double = not _rav_double
+				_special_cd = 0.45 if _rav_double else randf_range(3.2, 4.4)
 			move_and_slide()
 		"spit":
 			if CombatDirector.instance and target and is_instance_valid(target):
@@ -6324,6 +6607,9 @@ func _tick_grab(delta: float, dir_to_player: Vector3, dist: float, dy_player: fl
 
 
 func _tick_charge(delta: float, dir_to_player: Vector3, dist: float, dy_player: float) -> void:
+	if _boss_dash and boss_archetype == "surgeon":
+		_tick_dash_slash(delta, dir_to_player, dist, dy_player)
+		return
 	state_timer -= delta
 	var ram_speed := 7.0 if variant == Variant.SIEGE_BRUTE else 8.0
 	velocity.x = strike_dir.x * ram_speed
@@ -7174,6 +7460,685 @@ func _smash_props(dir: Vector3, radius: float = SMASH_RADIUS) -> void:
 	if fwd.length_squared() < 1e-4:
 		fwd = Vector3(sin(rotation.y), 0.0, cos(rotation.y))
 	get_tree().call_group("destructible_props", "smash_by_charge", global_position + Vector3(0, 0.8, 0), radius, fwd.normalized())
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# THE SURGEON (bio-architect, dash-slash + cryo-acid mist, serum-tank weak point) and INCINERATOR X-09 (hazmat
+# scorcher, sweeping napalm jet + molten slag lob, explosive fuel-pack weak point). Shared multi-phase plumbing below
+# also drives the Warden / Ravager phase-2 escalations.
+# ---------------------------------------------------------------------------------------------------------------------
+
+const BOSS_PHASE2_AT := {"warden": 0.50, "ravager": 0.50, "surgeon": 0.50, "incinerator": 0.45}
+const SERUM_TEAL := Color(0.08, 0.95, 0.76)
+const NAPALM_ORANGE := Color(1.0, 0.46, 0.10)
+
+
+func make_boss_surgeon() -> void:
+	is_boss = true
+	boss_archetype = "surgeon"
+	if rig_root == null:
+		if not ready.is_connected(make_boss_surgeon):
+			ready.connect(make_boss_surgeon, CONNECT_ONE_SHOT)
+		return
+	rig_root.scale = Vector3.ONE * 1.36
+	_model_scale_val = 1.02 * 1.36
+	var k := clampf(_wave_hp_k, 1.0, 2.2)
+	max_health = 1450.0 * k
+	health = max_health
+	_boss_wp_max = max_health * 0.30
+	_boss_wp_hp = _boss_wp_max
+	_helmet_hp = 0.0
+	_helmet_max = 0.0
+	move_speed = 2.85
+	attack_damage = 27.0
+	poise_max = 300.0
+	_windup_dur = 0.40
+	_strike_dur = 0.14
+	_recover_dur = 0.42
+	_trigger_range = 2.4
+	_lunge_speed = 6.5
+	_chest_armor_mult = 0.85
+	_impulse_scale = 0.24
+	kill_points = 650
+	_special_cd = 2.2
+	_boss_alt_cd = 5.0
+	_boss_resize_capsule(0.46, 2.30)
+	_attach_boss_kit(SURGEON_KIT_PATH)
+	_setup_wp_glow("Spine2__SerumTanks", "surgeonglass", SERUM_TEAL, 0.45)
+	_ensure_tele_audio()
+	_play_tele(_sfx_scream if _sfx_scream else _sfx_butcher_roar, 0.62, 6.0)
+
+
+func make_boss_incinerator() -> void:
+	is_boss = true
+	boss_archetype = "incinerator"
+	if rig_root == null:
+		if not ready.is_connected(make_boss_incinerator):
+			ready.connect(make_boss_incinerator, CONNECT_ONE_SHOT)
+		return
+	rig_root.scale = Vector3.ONE * 1.48
+	_model_scale_val = 1.14 * 1.48
+	var k := clampf(_wave_hp_k, 1.0, 2.2)
+	max_health = 1900.0 * k
+	health = max_health
+	_boss_wp_max = max_health * 0.32
+	_boss_wp_hp = _boss_wp_max
+	_helmet_hp = 0.0
+	_helmet_max = 0.0
+	move_speed = 2.15
+	attack_damage = 34.0
+	poise_max = 420.0
+	_windup_dur = 0.55
+	_trigger_range = 2.6
+	_chest_armor_mult = 0.72
+	_impulse_scale = 0.18
+	kill_points = 700
+	_special_cd = 3.0
+	_boss_alt_cd = 4.0
+	_slam_cd = 2.0
+	_boss_resize_capsule(0.52, 2.35)
+	# The Bruiser body arrives wearing the riot kit: strip it for the hazmat kit (headgear is already hidden)
+	for pn in _kit_parts.keys():
+		var old := _kit_parts[pn] as Node
+		if old and is_instance_valid(old):
+			old.queue_free()
+	_kit_parts.clear()
+	for bmi in _body_meshes:
+		if is_instance_valid(bmi):
+			var ln := str(bmi.name).to_lower()
+			if ln.begins_with("skigoggle") or "winterhelmet" in ln or "helmet" in ln:
+				bmi.visible = false
+	_attach_boss_kit(INCINERATOR_KIT_PATH)
+	_setup_wp_glow("Spine2__FuelBackpack", "incinvisor", NAPALM_ORANGE, 0.9)
+	_ensure_tele_audio()
+	_play_tele(_sfx_siege_vent if _sfx_siege_vent else _sfx_butcher_roar, 0.70, 7.0)
+
+
+func _boss_resize_capsule(r: float, h: float) -> void:
+	if _body_col and is_instance_valid(_body_col) and _body_col.shape is CapsuleShape3D:
+		var cap := (_body_col.shape as CapsuleShape3D).duplicate() as CapsuleShape3D
+		cap.radius = r
+		cap.height = h
+		_body_col.shape = cap
+		_body_col.position = Vector3(0.0, cap.height * 0.5, 0.0)
+
+
+func _attach_boss_kit(path: String) -> void:
+	if skeleton == null:
+		return
+	var attach := {}
+	for ka in _kit_attachments:
+		if is_instance_valid(ka):
+			attach[ka.bone_idx] = ka
+	_attach_kit_scene(path, attach)
+
+
+func _ensure_tele_audio() -> void:
+	_ensure_extra_audio()
+	if _tele_audio == null:
+		_tele_audio = AudioStreamPlayer3D.new()
+		_tele_audio.unit_size = 8.0
+		_tele_audio.max_distance = 34.0
+		_tele_audio.volume_db = 5.0
+		_tele_audio.attenuation_filter_cutoff_hz = 12000.0
+		add_child(_tele_audio)
+
+
+## Per-instance emissive copies of only the surfaces of `part` whose material name contains `key`.
+func _setup_wp_glow(part: String, key: String, col: Color, energy: float) -> void:
+	if not _kit_parts.has(part):
+		return
+	var mi := _kit_parts[part] as MeshInstance3D
+	if mi == null or mi.mesh == null:
+		return
+	for si in mi.mesh.get_surface_count():
+		var src := mi.get_active_material(si) as BaseMaterial3D
+		if src == null or not (key in str(src.resource_name).to_lower()):
+			continue
+		var m := src.duplicate() as BaseMaterial3D
+		m.emission_enabled = true
+		m.emission = col
+		m.emission_energy_multiplier = energy
+		if m.albedo_texture and m.emission_texture == null:
+			m.emission_texture = m.albedo_texture
+		mi.set_surface_override_material(si, m)
+		_boss_wp_mats.append(m)
+
+
+func _boss_wp_world_pos() -> Vector3:
+	var pn := str(BOSS_WP_PARTS.get(boss_archetype, ""))
+	if pn != "" and _kit_parts.has(pn) and is_instance_valid(_kit_parts[pn]):
+		return _part_world_center(_kit_parts[pn])
+	var sc := rig_root.scale.x if rig_root else 1.0
+	return global_position + Vector3(0.0, 1.45 * sc, 0.0) - Vector3(sin(rotation.y), 0.0, cos(rotation.y)) * 0.32 * sc
+
+
+func _boss_nozzle_pos() -> Vector3:
+	var fwd := Vector3(sin(rotation.y), 0.0, cos(rotation.y))
+	if _kit_parts.has("RightHand__FlameNozzle") and is_instance_valid(_kit_parts["RightHand__FlameNozzle"]):
+		var p := _part_world_center(_kit_parts["RightHand__FlameNozzle"])
+		# The hand swings with the gait; keep the jet origin at chest height in front of the body
+		return Vector3(p.x, maxf(p.y, global_position.y + 1.25), p.z) + fwd * 0.30
+	var sc := rig_root.scale.x if rig_root else 1.0
+	return global_position + Vector3(0.0, 1.35 * sc, 0.0) + fwd * 0.8
+
+
+func _is_boss_wp_hit(hpos: Vector3, hdir: Vector3) -> bool:
+	var pn := str(BOSS_WP_PARTS.get(boss_archetype, ""))
+	if boss_wp_broken or pn == "" or not _kit_parts.has(pn):
+		return false
+	var part := _kit_parts[pn] as Node3D
+	if part == null or not is_instance_valid(part) or not part.visible:
+		return false
+	var tc := _part_world_center(part)
+	var sc := rig_root.scale.x if rig_root else 1.0
+	if hpos.distance_to(tc) < 0.30 * sc:
+		return true
+	# Anything striking the upper back from behind finds the canisters / fuel cylinders
+	var fwd := Vector3(sin(rotation.y), 0.0, cos(rotation.y))
+	return hdir.normalized().dot(fwd) > 0.30 and hpos.y > global_position.y + (tc.y - global_position.y) * 0.62
+
+
+func _on_boss_wp_hit(pos: Vector3, hd_world: Vector3) -> void:
+	if VFXManager.instance:
+		VFXManager.instance.spawn_parry_sparks(pos, (-hd_world + Vector3.UP * 0.5).normalized())
+		var tint := Color(SERUM_TEAL.r, SERUM_TEAL.g, SERUM_TEAL.b, 0.65) if boss_archetype == "surgeon" else Color(1.0, 0.55, 0.15, 0.7)
+		VFXManager.instance.spawn_tinted_mist(pos, (-hd_world + Vector3.UP).normalized(), tint, 0.9)
+	if impact_audio and _sfx_siege_vent and not impact_audio.playing:
+		impact_audio.stream = _sfx_siege_vent
+		impact_audio.pitch_scale = randf_range(1.6, 1.9)
+		impact_audio.volume_db = -4.0
+		impact_audio.play()
+	if target and is_instance_valid(target) and target.has_signal("score_event") and _boss_wp_hp > 0.0:
+		target.emit_signal("score_event", "WEAK SPOT", 10)
+
+
+func _rupture_boss_wp() -> void:
+	if boss_wp_broken or dead:
+		return
+	boss_wp_broken = true
+	_boss_wp_hp = 0.0
+	var wp := _boss_wp_world_pos()
+	_drop_grab()
+	_release_token()
+	_special = ""
+	_boss_dash = false
+	if CombatDirector.instance:
+		CombatDirector.instance.cancel_slam_telegraph(self)
+	state = State.STAGGER
+	poise = 0.0
+	_react_local = Vector3(0.0, 0.0, 1.0)
+	if boss_archetype == "surgeon":
+		# CRYO BURST: the canisters shatter, flash-freezing the Surgeon in place (2.2 s) and opening a +45% damage window
+		state_timer = 2.2
+		poise_immunity = 2.3
+		_boss_vuln_t = 3.6
+		for m in _boss_wp_mats:
+			if m:
+				m.emission_energy_multiplier = 0.04
+				m.albedo_color = Color(0.32, 0.36, 0.36)
+		if VFXManager.instance:
+			for k in range(8):
+				var a := TAU * float(k) / 8.0
+				var d := Vector3(cos(a), 0.45, sin(a)).normalized()
+				VFXManager.instance.spawn_tinted_mist(wp + d * 0.15, d, Color(0.55, 1.0, 0.95, 0.8), 1.7)
+			VFXManager.instance.spawn_parry_sparks(wp, Vector3.UP)
+		if CombatDirector.instance:
+			CombatDirector.instance.spawn_acid_pool(global_position, 2.0, 5.0)
+		_play_tele(_sfx_siege_vent, 1.35, 7.0)
+		if target and is_instance_valid(target) and target.has_signal("score_event"):
+			target.emit_signal("score_event", "SERUM TANKS RUPTURED", 150)
+	else:
+		# MASSIVE CHAIN DETONATION: the napalm pack goes up, shredding the crowd, chunking the Incinerator, 2.5 s stagger
+		state_timer = 2.5
+		poise_immunity = 2.6
+		_boss_vuln_t = 3.0
+		_vent_timer = 0.0
+		if _kit_parts.has("Spine2__FuelBackpack") and is_instance_valid(_kit_parts["Spine2__FuelBackpack"]):
+			(_kit_parts["Spine2__FuelBackpack"] as Node3D).visible = false
+		if CombatDirector.instance:
+			CombatDirector.instance.tank_blast(wp, 5.2, 140.0, self)
+		health = maxf(1.0, health - max_health * 0.12)
+		if target and is_instance_valid(target) and target.has_method("_spawn_hazard_pool"):
+			target._spawn_hazard_pool("fire", Vector3(global_position.x, global_position.y + 0.02, global_position.z), 6.0, 2.6)
+		if target and is_instance_valid(target) and target.has_signal("score_event"):
+			target.emit_signal("score_event", "FUEL PACK DETONATED", 200)
+	if target and is_instance_valid(target) and "trauma" in target and global_position.distance_to(target.global_position) < 12.0:
+		target.trauma = minf(1.0, float(target.trauma) + 0.30)
+	_enter_boss_phase2()
+
+
+func _enter_boss_phase2() -> void:
+	if boss_phase >= 2 or dead or not is_boss:
+		return
+	boss_phase = 2
+	match boss_archetype:
+		"warden":
+			move_speed *= 1.12
+			attack_damage *= 1.15
+			_slam_cd = 0.0
+		"ravager":
+			move_speed *= 1.10
+			_windup_dur *= 0.80
+			_special_cd = minf(_special_cd, 0.8)
+		"surgeon":
+			move_speed *= 1.22
+			_special_cd = minf(_special_cd, 1.2)
+			_boss_alt_cd = minf(_boss_alt_cd, 2.0)
+		"incinerator":
+			move_speed *= 1.18
+			attack_damage *= 1.12
+			_boss_alt_cd = minf(_boss_alt_cd, 2.0)
+	_ensure_tele_audio()
+	if boss_archetype == "ravager" or boss_archetype == "warden":
+		_play_tele(_sfx_stalker_roar if _sfx_stalker_roar else _sfx_butcher_roar, 0.86 if boss_archetype == "warden" else 1.08, 8.0)
+	elif boss_archetype == "surgeon":
+		_play_tele(_sfx_scream if _sfx_scream else _sfx_butcher_roar, 0.58, 8.0)
+	else:
+		_play_tele(_sfx_butcher_roar if _sfx_butcher_roar else _sfx_siege_vent, 0.66, 8.0)
+	if VFXManager.instance:
+		var chest := global_position + Vector3(0.0, 1.5 * (rig_root.scale.x if rig_root else 1.0), 0.0)
+		for k in range(3):
+			VFXManager.instance.spawn_parry_sparks(chest + Vector3(randf_range(-0.3, 0.3), randf_range(-0.2, 0.3), randf_range(-0.3, 0.3)), Vector3.UP)
+	if target and is_instance_valid(target) and "trauma" in target and global_position.distance_to(target.global_position) < 16.0:
+		target.trauma = minf(1.0, float(target.trauma) + 0.28)
+
+
+## Boss / high-value-target per-frame upkeep (runs before the dead early-out so a lobbed slag glob still lands).
+func _tick_boss_systems(delta: float) -> void:
+	if _slag_live:
+		_tick_slag(delta)
+	if high_value_target:
+		_tick_hvt()
+	if not is_boss or dead:
+		return
+	if _boss_vuln_t > 0.0:
+		_boss_vuln_t -= delta
+	if _boss_alt_cd > 0.0:
+		_boss_alt_cd -= delta
+	if boss_phase == 1 and health < max_health * float(BOSS_PHASE2_AT.get(boss_archetype, 0.5)):
+		_enter_boss_phase2()
+	var t := float(Time.get_ticks_msec()) * 0.001 + anim_phase
+	if not boss_wp_broken and not _boss_wp_mats.is_empty():
+		var dmg_k := 1.0 - boss_weakpoint_frac()
+		var e := 0.42 + 0.16 * sin(t * (2.2 + 5.0 * dmg_k)) + 0.6 * dmg_k
+		if boss_archetype == "incinerator":
+			e = 0.6 + 0.4 * absf(sin(t * (3.0 + 7.0 * dmg_k))) + 1.0 * dmg_k # pressure gauge needle hammering into the red
+		if state == State.SPECIAL and (_special == "surgeon_mist" or _special == "surgeon_dash" or _special == "incin_jet"):
+			e *= 1.6
+		for m in _boss_wp_mats:
+			if m:
+				m.emission_energy_multiplier = e
+	_boss_fx_t -= delta
+	if boss_phase == 2 and _boss_fx_t <= 0.0 and VFXManager.instance:
+		var web := OS.has_feature("web")
+		if boss_archetype == "incinerator":
+			# MELTDOWN: venting embers off the shoulders / scorched pack
+			_boss_fx_t = randf_range(0.18, 0.30) if web else randf_range(0.08, 0.14)
+			var sc := rig_root.scale.x if rig_root else 1.0
+			var p := global_position + Vector3(randf_range(-0.35, 0.35) * sc, randf_range(1.2, 1.7) * sc, randf_range(-0.3, 0.2) * sc)
+			VFXManager.instance.spawn_tinted_mist(p, (Vector3.UP + Vector3(randf_range(-0.3, 0.3), 0.0, randf_range(-0.3, 0.3))).normalized(),
+				Color(1.0, 0.42, 0.08, 0.7), 0.55)
+			if randf() < 0.25:
+				VFXManager.instance.spawn_parry_sparks(p, Vector3.UP)
+		elif boss_archetype == "surgeon":
+			# SURGEON OVERDRIVE: erratic cryo-acid bursts (small pooled acid patches) while it hunts
+			_boss_fx_t = randf_range(2.6, 4.4)
+			if CombatDirector.instance and state == State.CHASE:
+				var off := Vector3(randf_range(-1.6, 1.6), 0.0, randf_range(-1.6, 1.6))
+				CombatDirector.instance.spawn_acid_pool(global_position + off, 1.25, 3.4)
+				VFXManager.instance.spawn_tinted_mist(global_position + off + Vector3(0.0, 0.3, 0.0), Vector3.UP, Color(0.45, 1.0, 0.85, 0.7), 1.1)
+		else:
+			_boss_fx_t = 1.0
+
+
+## Telegraphed boss openers. Returns true when a special started.
+func _boss_opener(dist: float, dy: float) -> bool:
+	match boss_archetype:
+		"surgeon":
+			if _special_cd <= 0.0 and absf(dy) < 1.4 and dist > 3.2 and dist < 11.5 and is_on_floor() and _request_token():
+				_start_special("surgeon_dash", 0.55)
+				return true
+			if _boss_alt_cd <= 0.0 and dist < 10.0 and absf(dy) < 2.5:
+				_start_special("surgeon_mist", 0.75 if boss_phase == 1 else 0.50)
+				return true
+		"incinerator":
+			if _special_cd <= 0.0 and absf(dy) < 1.8 and dist > 2.0 and dist < 8.5:
+				_start_special("incin_jet", 0.75)
+				return true
+			if _boss_alt_cd <= 0.0 and dist > 4.5 and dist < 18.0:
+				_start_special("incin_slag", 0.62)
+				return true
+	return false
+
+
+func _tick_boss_special(delta: float, dir_to_player: Vector3, dist: float, dy_player: float) -> void:
+	var su := clampf(1.0 - state_timer / maxf(_special_dur, 0.01), 0.0, 1.0)
+	var web := OS.has_feature("web")
+	_jet_tick -= delta
+	match _special:
+		"surgeon_dash", "surgeon_mist":
+			# Crouched cryo-hiss: the canisters vent teal vapour while it coils
+			if _jet_tick <= 0.0 and VFXManager.instance and not boss_wp_broken:
+				_jet_tick = 0.16 if web else 0.08
+				var wp := _boss_wp_world_pos()
+				VFXManager.instance.spawn_tinted_mist(wp + Vector3(0.0, 0.25, 0.0), (Vector3.UP + Vector3(randf_range(-0.5, 0.5), 0.0, randf_range(-0.5, 0.5))).normalized(),
+					Color(0.45, 1.0, 0.88, 0.6), 0.5 + 0.6 * su)
+		"incin_jet":
+			# Ignition telegraph: the igniter flares bright orange and spits embers before the jet lights
+			var nz := _boss_nozzle_pos()
+			if _jet_tick <= 0.0 and VFXManager.instance:
+				_jet_tick = 0.10 if web else 0.05
+				VFXManager.instance.spawn_tinted_mist(nz, (Vector3(sin(rotation.y), 0.0, cos(rotation.y)) + Vector3.UP * 0.4).normalized(), Color(1.0, 0.55, 0.12, 0.75), 0.35 + 0.5 * su)
+				if randf() < 0.35:
+					VFXManager.instance.spawn_parry_sparks(nz, Vector3.UP)
+			_boss_jet_light(nz, 1.2 + 4.0 * su)
+		"incin_jet_fire":
+			_tick_napalm_jet(delta, su, dist, dy_player)
+
+
+func _boss_jet_light(pos: Vector3, energy: float) -> void:
+	if OS.has_feature("web"):
+		return # WebGL2: emissive / particle read only, no extra dynamic light
+	if _tele_light == null:
+		_tele_light = OmniLight3D.new()
+		_tele_light.name = "NapalmLight"
+		_tele_light.omni_range = 6.0
+		_tele_light.omni_attenuation = 1.3
+		_tele_light.shadow_enabled = false
+		_tele_light.light_cull_mask = 0xFFFFD
+		_tele_light.light_volumetric_fog_energy = 0.9
+		add_child(_tele_light)
+	_tele_light.light_color = Color(1.0, 0.50, 0.15)
+	_tele_light.visible = energy > 0.01
+	_tele_light.global_position = pos
+	_tele_light.light_energy = energy
+
+
+func _tick_napalm_jet(delta: float, su: float, _dist: float, _dy: float) -> void:
+	# 1.6 s sweeping flame cone: the body yaws across the player's position; cover or a sprint out of the arc dodges it
+	var sweep := 0.62 if boss_phase == 1 else 0.85
+	var yaw := _jet_yaw0 + lerpf(-sweep, sweep, su) * (1.0 if (int(get_instance_id()) & 1) == 0 else -1.0)
+	rotation.y = lerp_angle(rotation.y, yaw, minf(1.0, delta * 14.0))
+	var fwd := Vector3(sin(rotation.y), 0.0, cos(rotation.y))
+	var nz := _boss_nozzle_pos()
+	var web := OS.has_feature("web")
+	var reach := 7.2
+	if _jet_tick <= 0.0 and target and is_instance_valid(target) and target.has_method("emit_enemy_flame_puff"):
+		# Pooled flamethrower napalm billboards (same budget / pooling as the player's flamethrower)
+		var aim := fwd
+		if target is Node3D:
+			var dy := ((target as Node3D).global_position.y + 0.9) - nz.y
+			aim = (fwd * 6.0 + Vector3(0.0, clampf(dy, -1.5, 1.0), 0.0)).normalized()
+		target.emit_enemy_flame_puff(nz, aim, 0.15, randi())
+		if not web:
+			target.emit_enemy_flame_puff(nz, aim, 0.55, randi())
+	if _jet_tick <= 0.0 and VFXManager.instance:
+		_jet_tick = 0.09 if web else 0.045
+		var ds: Array[float] = [1.6, 4.0, 6.4]
+		if web:
+			ds = [3.0]
+		for d in ds:
+			var p := nz + fwd * d + Vector3(0.0, -0.10 * d * 0.25, 0.0) + Vector3(randf_range(-0.12, 0.12), randf_range(-0.08, 0.10), randf_range(-0.12, 0.12)) * (0.4 + d * 0.15)
+			VFXManager.instance.spawn_tinted_mist(p, (fwd + Vector3.UP * 0.25).normalized(), Color(1.0, 0.40 + 0.1 * randf(), 0.08, 0.9), 1.35 + d * 0.16)
+			if not web and d < 3.0:
+				VFXManager.instance.spawn_tinted_mist(p + Vector3(0.0, 0.08, 0.0), fwd, Color(1.0, 0.70, 0.25, 0.85), 0.9)
+		if target and is_instance_valid(target) and target.has_method("_spawn_flame_ember") and randf() < (0.4 if web else 0.8):
+			target._spawn_flame_ember(nz + fwd * randf_range(0.5, 2.5), fwd * randf_range(7.0, 11.0) + Vector3(randf_range(-1.0, 1.0), randf_range(0.5, 2.0), randf_range(-1.0, 1.0)), randf_range(0.4, 0.8))
+	_boss_jet_light(nz + fwd * 2.0, 6.0 + 2.0 * sin(su * 40.0))
+	_jet_dmg_t -= delta
+	if _jet_dmg_t > 0.0:
+		return
+	_jet_dmg_t = 0.20 # damage tick
+	var space := get_world_3d().direct_space_state if is_inside_tree() else null
+	if target and is_instance_valid(target) and not bool(target.get("dead")):
+		var to := target.global_position + Vector3(0.0, 1.0, 0.0) - nz
+		var flat := Vector3(to.x, 0.0, to.z)
+		if flat.length() < reach and absf(target.global_position.y - global_position.y) < 1.8 and flat.normalized().dot(fwd) > cos(deg_to_rad(16.0)):
+			var clear := true
+			if space:
+				var q := PhysicsRayQueryParameters3D.create(nz, target.global_position + Vector3(0.0, 1.0, 0.0), 1)
+				clear = space.intersect_ray(q).is_empty()
+			if clear and target.has_method("take_damage"):
+				if "last_hit_by" in target:
+					target.last_hit_by = "NAPALM JET"
+				target.take_damage(6.5 * (1.2 if boss_phase == 2 else 1.0), nz)
+				if target.has_method("apply_slow"):
+					target.apply_slow(0.85, 0.35)
+	for z_raw in _all_zombies:
+		var oz := z_raw as ZombieAI
+		if oz == null or oz == self or not is_instance_valid(oz) or oz.dead:
+			continue
+		var tz := oz.global_position - global_position
+		if Vector2(tz.x, tz.z).length() < reach and Vector3(tz.x, 0.0, tz.z).normalized().dot(fwd) > cos(deg_to_rad(16.0)):
+			oz.apply_burn(3.0, 24.0)
+
+
+func _surgeon_bio_mist() -> void:
+	var cd := CombatDirector.instance
+	if cd == null:
+		return
+	cd.spawn_acid_pool(global_position, 2.2 if boss_phase == 1 else 2.8, 5.5)
+	var sc := rig_root.scale.x if rig_root else 1.0
+	var mouth := global_position + Vector3(0.0, 1.55 * sc, 0.0) + Vector3(sin(rotation.y), 0.0, cos(rotation.y)) * 0.35
+	if target and is_instance_valid(target):
+		var n := 1 if boss_phase == 1 else 3
+		for i in range(n):
+			var side := Vector3(-cos(rotation.y), 0.0, sin(rotation.y)) * (float(i) - float(n - 1) * 0.5) * 1.6
+			cd.spawn_acid_glob(mouth, target.global_position + side + Vector3(0.0, 0.35, 0.0))
+	if VFXManager.instance:
+		for k in range(8 if not OS.has_feature("web") else 5):
+			var a := TAU * float(k) / 8.0
+			var d := Vector3(cos(a), 0.25, sin(a)).normalized()
+			VFXManager.instance.spawn_tinted_mist(global_position + d * 0.9 + Vector3(0.0, 0.4, 0.0), d, Color(0.45, 1.0, 0.86, 0.7), 1.5)
+	_play_voice(_sfx_spit if _sfx_spit else null, 0.72, 4.0)
+
+
+func _launch_slag() -> void:
+	if target == null or not is_instance_valid(target) or not is_inside_tree():
+		return
+	if _slag_node == null or not is_instance_valid(_slag_node):
+		_slag_node = MeshInstance3D.new()
+		_slag_node.name = "MoltenSlag"
+		var sm := SphereMesh.new()
+		sm.radius = 0.13
+		sm.height = 0.24
+		sm.radial_segments = 12
+		sm.rings = 6
+		var mat := StandardMaterial3D.new()
+		mat.albedo_color = Color(0.30, 0.08, 0.02)
+		mat.roughness = 0.55
+		mat.emission_enabled = true
+		mat.emission = Color(1.0, 0.42, 0.08)
+		mat.emission_energy_multiplier = 3.5
+		sm.material = mat
+		_slag_node.mesh = sm
+		_slag_node.top_level = true
+		_slag_node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		add_child(_slag_node)
+	var origin := _boss_nozzle_pos() + Vector3(0.0, 0.25, 0.0)
+	var tp := target.global_position
+	if target is CharacterBody3D:
+		var tv := (target as CharacterBody3D).velocity
+		tp += Vector3(tv.x, 0.0, tv.z) * 0.35
+	var flight := clampf(origin.distance_to(tp) / 10.5, 0.65, 1.35)
+	_slag_vel = (tp - origin) / flight + Vector3(0.0, 0.5 * 9.5 * flight, 0.0)
+	_slag_node.global_position = origin
+	_slag_node.visible = true
+	_slag_live = true
+	_slag_trail_t = 0.0
+	_play_voice(_growl_streams[0] if not _growl_streams.is_empty() else null, 0.55, 3.0)
+
+
+func _tick_slag(delta: float) -> void:
+	if _slag_node == null or not is_instance_valid(_slag_node):
+		_slag_live = false
+		return
+	var p0 := _slag_node.global_position
+	_slag_vel.y -= 9.5 * delta
+	var p1 := p0 + _slag_vel * delta
+	var space := get_world_3d().direct_space_state if is_inside_tree() else null
+	var hit := {}
+	if space:
+		hit = space.intersect_ray(PhysicsRayQueryParameters3D.create(p0, p1, 1))
+	var direct := false
+	if target and is_instance_valid(target) and p1.distance_to(target.global_position + Vector3(0.0, 0.9, 0.0)) < 0.65:
+		direct = true
+	if not hit.is_empty() or direct or p1.y < global_position.y - 30.0:
+		var ip: Vector3 = hit["position"] if not hit.is_empty() else p1
+		_slag_impact(ip, direct)
+		return
+	_slag_node.global_position = p1
+	_slag_trail_t -= delta
+	if _slag_trail_t <= 0.0 and VFXManager.instance:
+		_slag_trail_t = 0.08 if OS.has_feature("web") else 0.04
+		VFXManager.instance.spawn_tinted_mist(p1, -_slag_vel.normalized(), Color(1.0, 0.45, 0.10, 0.7), 0.45)
+
+
+func _slag_impact(pos: Vector3, direct: bool) -> void:
+	_slag_live = false
+	if _slag_node and is_instance_valid(_slag_node):
+		_slag_node.visible = false
+	var floor_p := pos
+	var space := get_world_3d().direct_space_state if is_inside_tree() else null
+	if space:
+		var fh := space.intersect_ray(PhysicsRayQueryParameters3D.create(pos + Vector3(0.0, 0.6, 0.0), pos + Vector3(0.0, -4.0, 0.0), 1))
+		if not fh.is_empty():
+			floor_p = fh["position"]
+	if VFXManager.instance:
+		VFXManager.instance.spawn_parry_sparks(pos, Vector3.UP)
+		for k in range(4):
+			var a := TAU * float(k) / 4.0
+			VFXManager.instance.spawn_tinted_mist(pos + Vector3(0.0, 0.1, 0.0), Vector3(cos(a), 0.8, sin(a)).normalized(), Color(1.0, 0.42, 0.08, 0.8), 1.2)
+	if target and is_instance_valid(target):
+		if target.has_method("_spawn_hazard_pool"):
+			target._spawn_hazard_pool("fire", floor_p, 8.0 if boss_phase == 2 else 6.5, 2.3)
+		var d := target.global_position.distance_to(floor_p)
+		if (direct or d < 1.2) and target.has_method("take_damage") and not bool(target.get("dead")):
+			if "last_hit_by" in target:
+				target.last_hit_by = "MOLTEN SLAG"
+			target.take_damage(12.0 if direct else 7.0, pos)
+
+
+## THE SURGEON's Phantom Dash-Slash: a ~13 m/s low lunge that rakes the bone-saw across anything on its line.
+func _tick_dash_slash(delta: float, dir_to_player: Vector3, dist: float, dy_player: float) -> void:
+	state_timer -= delta
+	velocity.x = strike_dir.x * 13.0
+	velocity.z = strike_dir.z * 13.0
+	rotation.y = lerp_angle(rotation.y, atan2(strike_dir.x, strike_dir.z), delta * 16.0)
+	rig_root.rotation.x = lerpf(rig_root.rotation.x, 0.42, delta * 12.0)
+	if anim_player and is_instance_valid(anim_player):
+		anim_player.speed_scale = 1.85
+	anim_phase += delta * 16.0
+	move_and_slide()
+	_smash_props(strike_dir, 1.4)
+	_boss_fx_t -= delta
+	if _boss_fx_t <= 0.0 and VFXManager.instance:
+		# cryo after-image streaming off the canisters
+		_boss_fx_t = 0.07 if OS.has_feature("web") else 0.035
+		VFXManager.instance.spawn_tinted_mist(_boss_wp_world_pos(), -strike_dir, Color(0.50, 1.0, 0.90, 0.55), 0.7)
+	if not strike_hit_done and dist < 1.9 and absf(dy_player) < 1.4 and strike_dir.dot(dir_to_player) > 0.0:
+		strike_hit_done = true
+		_tag_attacker()
+		if target.has_method("take_damage"):
+			_stamp_killer(); target.take_damage(attack_damage * 1.15, global_position + Vector3(0.0, 1.3, 0.0))
+		if impact_audio and _sfx_butcher_cleave:
+			impact_audio.stream = _sfx_butcher_cleave
+			impact_audio.pitch_scale = randf_range(1.15, 1.30)
+			impact_audio.volume_db = 3.0
+			impact_audio.play()
+		if state == State.STAGGER and parry_vulnerable > 0.0:
+			_boss_dash = false
+			return # parried mid-lunge
+		if target.has_method("apply_external_impulse"):
+			var side := Vector3(-strike_dir.z, 0.0, strike_dir.x) * (1.0 if randf() < 0.5 else -1.0)
+			target.apply_external_impulse(strike_dir * 4.0 + side * 2.5 + Vector3(0.0, 1.5, 0.0))
+	var hit_wall := false
+	for ci in range(get_slide_collision_count()):
+		var col := get_slide_collision(ci)
+		if col.get_collider() is StaticBody3D and col.get_normal().dot(strike_dir) < -0.6:
+			hit_wall = true
+	if hit_wall or state_timer <= 0.0:
+		_boss_dash = false
+		_release_token()
+		velocity.x *= 0.2
+		velocity.z *= 0.2
+		state = State.STAGGER if hit_wall else State.RECOVER
+		state_timer = 0.9 if hit_wall else 0.55
+		attack_cd = 0.8
+
+
+## Weapon Mastery TIER II: +12% headshot damage for that weapon (tracked by GameManager, mirrored on the player).
+func _mastery_hs_k(weapon_idx: int) -> float:
+	if target and is_instance_valid(target) and "weapon_mastery_hs" in target:
+		return float((target.weapon_mastery_hs as Dictionary).get(weapon_idx, 1.0))
+	return 1.0
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Field Contract "HIGH-VALUE TARGET": an Alpha Infected with a glowing amber beacon and 2.2x health
+# ---------------------------------------------------------------------------------------------------------------------
+
+func mark_high_value(hp_mult: float = 2.2) -> void:
+	if high_value_target:
+		return
+	high_value_target = true
+	max_health *= hp_mult
+	health = max_health
+	kill_points = maxi(kill_points, 300)
+	_hvt_beacon = Node3D.new()
+	_hvt_beacon.name = "AlphaBeacon"
+	var sc := rig_root.scale.x if rig_root else 1.0
+	_hvt_beacon.position = Vector3(0.0, 2.15 * sc, 0.0)
+	add_child(_hvt_beacon)
+	_hvt_mat = StandardMaterial3D.new()
+	_hvt_mat.albedo_color = Color(1.0, 0.62, 0.12)
+	_hvt_mat.emission_enabled = true
+	_hvt_mat.emission = Color(1.0, 0.58, 0.10)
+	_hvt_mat.emission_energy_multiplier = 4.0
+	_hvt_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	var orb := MeshInstance3D.new()
+	var sm := SphereMesh.new()
+	sm.radius = 0.06
+	sm.height = 0.12
+	sm.radial_segments = 12
+	sm.rings = 6
+	sm.material = _hvt_mat
+	orb.mesh = sm
+	orb.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_hvt_beacon.add_child(orb)
+	var halo := MeshInstance3D.new()
+	var tm := TorusMesh.new()
+	tm.inner_radius = 0.13
+	tm.outer_radius = 0.15
+	tm.rings = 24
+	tm.ring_segments = 6
+	tm.material = _hvt_mat
+	halo.mesh = tm
+	halo.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_hvt_beacon.add_child(halo)
+	if not OS.has_feature("web"):
+		var gl := OmniLight3D.new()
+		gl.light_color = Color(1.0, 0.60, 0.15)
+		gl.light_energy = 1.1
+		gl.omni_range = 3.2
+		gl.shadow_enabled = false
+		gl.light_cull_mask = 0xFFFFD
+		gl.light_volumetric_fog_energy = 0.4
+		_hvt_beacon.add_child(gl)
+
+
+func _tick_hvt() -> void:
+	if _hvt_beacon == null or not is_instance_valid(_hvt_beacon):
+		return
+	if dead:
+		_hvt_beacon.visible = false
+		return
+	var t := float(Time.get_ticks_msec()) * 0.001
+	_hvt_beacon.rotation.y = t * 1.6
+	_hvt_beacon.position.y = 2.15 * (rig_root.scale.x if rig_root else 1.0) + 0.04 * sin(t * 2.4)
+	if _hvt_mat:
+		_hvt_mat.emission_energy_multiplier = 2.5 + 2.5 * (0.5 + 0.5 * sin(t * 5.0))
 
 
 # ---------------------------------------------------------------------------------------------------------------------

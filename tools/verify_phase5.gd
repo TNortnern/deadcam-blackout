@@ -251,7 +251,7 @@ func _run() -> void:
 		var map := ZombieAI.nav_map
 		var spawns: Array[Vector3] = []
 		spawns.append_array(w.spawn_points)
-		for extra in [w.sawmill_spawn_points, w.boiler_spawn_points, w.morgue_spawn_points]:
+		for extra in [w.sawmill_spawn_points, w.boiler_spawn_points, w.morgue_spawn_points, w.biolab_spawn_points]:
 			for sp: Vector3 in extra:
 				if not spawns.has(sp):
 					spawns.append(sp)
@@ -259,6 +259,8 @@ func _run() -> void:
 			"lobby": Vector3(-1.2, 0.05, 3.6), "stair landing": Vector3(-8.6, 3.6, -2.0), "tunnel": Vector3(0.0, 0.05, -18.0),
 			"courtyard": Vector3(0.0, 0.2, -40.0), "boiler wing": Vector3(18.0, 0.05, 3.0), "morgue": Vector3(-30.0, 1.3, -48.0),
 			"sawmill yard": Vector3(0.0, 0.6, -85.0), "sawmill shed": Vector3(17.0, 0.6, -82.0),
+			"bio-lab airlock": Vector3(-15.8, 0.05, -4.3), "bio-lab vault": Vector3(-27.0, 0.05, 1.2),
+			"bio-lab transfer corridor": Vector3(-30.0, 1.45, -33.0),
 		}
 		# The 13 deep-forest spawns must be in the spawn set, and every forest building interior must be reachable
 		if w.forest_spawn_points.size() != 13:
@@ -296,6 +298,21 @@ func _run() -> void:
 			print("NAV ", tn, " unreachable_spawns=", unreachable, "/", spawns.size())
 			if unreachable > 0:
 				fails.append("nav: %d spawns cannot reach %s" % [unreachable, tn])
+		# Bio-Lab observation catwalk (y = 3.0): every map spawn reaches the vault floor above; the deck is checked from the
+		# vault, the lobby, the morgue and every wing spawn (180 m forest queries exhaust the path-search polygon budget
+		# on the floor directly beneath the deck, so they are covered by the vault leg instead)
+		var deck := Vector3(-37.1, 3.05, -10.0)
+		var deck_from: Array[Vector3] = [Vector3(-27.0, 0.05, 1.2), Vector3(-1.2, 0.05, 3.6), Vector3(-30.0, 1.3, -48.0)]
+		deck_from.append_array(w.biolab_spawn_points)
+		var deck_bad := 0
+		for ds: Vector3 in deck_from:
+			var dpath := NavigationServer3D.map_get_path(map, ds, deck, true)
+			var dl := dpath[dpath.size() - 1] if dpath.size() > 0 else Vector3.INF
+			if dpath.size() < 2 or Vector2(dl.x - deck.x, dl.z - deck.z).length() > 2.2 or absf(dl.y - deck.y) > 1.6:
+				deck_bad += 1
+		print("NAV bio-lab observation deck unreachable_from=", deck_bad, "/", deck_from.size())
+		if deck_bad > 0:
+			fails.append("nav: bio-lab observation deck unreachable from %d starts" % deck_bad)
 		for dead_end: Vector3 in [Vector3(-5.24, 6.66, 2.2), Vector3(-4.3, 6.58, -2.6)]:
 			var dp := NavigationServer3D.map_get_path(map, Vector3(-1.2, 0.05, 3.6), dead_end, true)
 			if dp.size() >= 2 and dp[dp.size() - 1].distance_to(dead_end) < 1.5:

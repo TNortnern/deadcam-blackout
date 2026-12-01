@@ -1,7 +1,7 @@
 extends StaticBody3D
 class_name InteractableObject
 
-enum Kind { GENERATOR, MYSTERY_BOX, BARRICADE, MELEE_PICKUP, BREACH_GATE, UPGRADE_BENCH, AMMO_CRATE, WALL_BUY, TRAP, PERK, EXFIL_RADIO }
+enum Kind { GENERATOR, MYSTERY_BOX, BARRICADE, MELEE_PICKUP, BREACH_GATE, UPGRADE_BENCH, AMMO_CRATE, WALL_BUY, TRAP, PERK, EXFIL_RADIO, INTEL_DOSSIER }
 const EXFIL_MIN_WAVE := 3
 enum BoxState { IDLE, CYCLING, READY_CLAIM, CLOSING }
 enum TrapState { READY, ACTIVE, COOLDOWN }
@@ -25,6 +25,13 @@ enum TrapState { READY, ACTIVE, COOLDOWN }
 @export var trap_zone_half_extents: Vector3 = Vector3(2.4, 2.2, 2.4)
 @export var perk_id: String = "vitality"
 @export var perk_label: String = "" # empty -> PlayerBodycam.get_perk_label(perk_id)
+## Classified Intel Dossier (Kind.INTEL_DOSSIER): log id 1..6, title shown on pickup, sector label for the prompt
+@export var intel_id: int = 0
+@export var intel_title: String = ""
+@export var intel_sector: String = ""
+var intel_visual: Node3D = null
+var intel_led_mat: StandardMaterial3D = null
+var intel_led_light: OmniLight3D = null
 var lamp_mat: StandardMaterial3D = null
 var drawer_node: Node3D = null
 var _drawer_t: float = 0.0
@@ -154,6 +161,13 @@ func _process(delta: float) -> void:
 		_update_trap(delta)
 	elif kind == Kind.EXFIL_RADIO:
 		_update_exfil_radio()
+	elif kind == Kind.INTEL_DOSSIER and not activated:
+		# Subtle amber status LED breathing on the dossier so it reads in the dark without a beam
+		var pulse := 0.5 + 0.5 * sin(Time.get_ticks_msec() * 0.0042 + float(intel_id))
+		if intel_led_mat:
+			intel_led_mat.emission_energy_multiplier = 1.2 + 3.2 * pulse
+		if intel_led_light and is_instance_valid(intel_led_light):
+			intel_led_light.light_energy = 0.10 + 0.32 * pulse
 	elif kind == Kind.PERK:
 		# Lamp: red while unpowered, pulsing green when ready, steady amber once taken
 		var col := Color(1.0, 0.22, 0.12)
@@ -471,6 +485,11 @@ func reset_state() -> void:
 	elif kind == Kind.BARRICADE:
 		plank_count = max_planks
 		_refresh_planks()
+	elif kind == Kind.INTEL_DOSSIER:
+		visible = true
+		collision_layer = 16 # interaction ray only: never a layer-1 world collider (navmesh fingerprint stays untouched)
+		if intel_led_light and is_instance_valid(intel_led_light):
+			intel_led_light.visible = true
 	elif kind == Kind.GENERATOR and glow_light:
 		glow_light.light_color = Color(1.0, 0.25, 0.15)
 		glow_light.light_energy = 1.1
@@ -771,6 +790,10 @@ func get_prompt(player_points: int, player: Node = null) -> String:
 				"early":
 					return "EXTRACTION RADIO [SURVIVE TO WAVE %d]" % EXFIL_MIN_WAVE
 			return "[E] CALL EXTRACTION ON FIELD RADIO (0 PTS)"
+		Kind.INTEL_DOSSIER:
+			if activated:
+				return ""
+			return "[E] COLLECT CLASSIFIED INTEL DOSSIER"
 	return prompt_text
 
 
@@ -840,6 +863,9 @@ func get_prompt_detail(player: Node = null) -> String:
 		Kind.EXFIL_RADIO:
 			if _exfil_state(_resolve_gm(player)) == "ready":
 				return "SUMMONS THE EVAC CHOPPER  ·  HOLD THE LZ FOR 60s  ·  A WARDEN JUGGERNAUT WILL COME"
+		Kind.INTEL_DOSSIER:
+			if not activated:
+				return "%s  ·  +300 PTS" % (intel_sector if intel_sector != "" else "FIELD LOG")
 	return ""
 
 
@@ -863,6 +889,18 @@ func _cancel_player_reload(player: Node) -> void:
 
 func interact(game_manager: Node, player: Node) -> String:
 	match kind:
+		Kind.INTEL_DOSSIER:
+			if activated:
+				return ""
+			activated = true
+			visible = false
+			collision_layer = 0
+			if intel_led_light and is_instance_valid(intel_led_light):
+				intel_led_light.visible = false
+			_play_spatial(_sfx_latch, 1.25)
+			if game_manager and game_manager.has_method("collect_intel"):
+				return str(game_manager.collect_intel(self))
+			return "INTEL RECOVERED: %s" % intel_title
 		Kind.GENERATOR:
 			if activated:
 				return "Power is already restored."
