@@ -219,6 +219,10 @@ var hud_visible_minimal: bool = true
 var show_crosshair: bool = true
 var show_ads_reticle: bool = false
 var immersive_hud: bool = false
+# BODYCAM MODE = REAL BODYCAM: the in-run HUD drops to raw leaked-footage presentation (camera stamp, PTS, MAG / RSV,
+# hitmarker, damage crush, boss bar, compact contract pill, [E] prompt). Classic Tactical / STANDARD restores the rest.
+var real_bodycam_hud: bool = false
+var raw_footage_hud: bool = false
 var _clean_capture: bool = false
 
 # --- Snapshot of game state the canvases draw from ---
@@ -1317,9 +1321,9 @@ func _build_settings_overlay() -> void:
 	var card := PanelContainer.new()
 	card.set_anchors_preset(Control.PRESET_CENTER)
 	card.offset_left = -330
-	card.offset_top = -310
+	card.offset_top = -332
 	card.offset_right = 330
-	card.offset_bottom = 310
+	card.offset_bottom = 332
 	card.add_theme_stylebox_override("panel", _make_card_style(Color(0.86, 0.66, 0.28, 0.9)))
 
 	var vb := VBoxContainer.new()
@@ -1355,7 +1359,7 @@ func _build_settings_overlay() -> void:
 	vb.add_child(_rule())
 
 	var body := Control.new()
-	body.custom_minimum_size = Vector2(620, 378)
+	body.custom_minimum_size = Vector2(620, 414)
 	body.size_flags_vertical = Control.SIZE_EXPAND_FILL
 
 	# GAME tab
@@ -1363,6 +1367,7 @@ func _build_settings_overlay() -> void:
 	game_tab.set_anchors_preset(Control.PRESET_FULL_RECT)
 	game_tab.add_theme_constant_override("separation", 5)
 	for spec in [
+		["real_bodycam", "BODYCAM MODE"],
 		["sens", "MOUSE SENSITIVITY"], ["ads_sens", "AIM-DOWN-SIGHTS SENSITIVITY"], ["fov", "FIELD OF VIEW"],
 		["volume", "MASTER VOLUME"], ["crosshair", "HIP-FIRE CROSSHAIR"], ["ads_reticle", "ADS AIMING DOT"],
 		["hud_mode", "HUD STYLE"], ["invert_y", "INVERT VERTICAL LOOK"], ["bodycam", "BODYCAM LENS DISTORTION"], ["grain", "SENSOR GRAIN"],
@@ -1467,8 +1472,9 @@ func _option_row(key: String, title: String) -> HBoxContainer:
 	row.add_child(l)
 	var dn := Button.new()
 	dn.text = "‹"
-	dn.custom_minimum_size = Vector2(38, 32)
+	dn.custom_minimum_size = Vector2(38, 28)
 	_style_button(dn, false, 16)
+	_compact_button(dn)
 	dn.pressed.connect(func(): emit_signal("option_action", key, -1))
 	row.add_child(dn)
 	var val := _label("", 13, COL_AMBER, true)
@@ -1478,11 +1484,24 @@ func _option_row(key: String, title: String) -> HBoxContainer:
 	_option_value_lbls[key] = val
 	var up := Button.new()
 	up.text = "›"
-	up.custom_minimum_size = Vector2(38, 32)
+	up.custom_minimum_size = Vector2(38, 28)
 	_style_button(up, false, 16)
+	_compact_button(up)
 	up.pressed.connect(func(): emit_signal("option_action", key, 1))
 	row.add_child(up)
 	return row
+
+
+## Option-row arrows use 2 px vertical content margins (instead of 9) so all GAME rows, BODYCAM MODE included,
+## stack above the RESUME / LOADOUT bar inside the 1280x720 canvas
+func _compact_button(b: Button) -> void:
+	for st in ["normal", "hover", "pressed", "focus", "disabled"]:
+		var sb := b.get_theme_stylebox(st)
+		if sb is StyleBoxFlat:
+			var c := (sb as StyleBoxFlat).duplicate() as StyleBoxFlat
+			c.content_margin_top = 2.0
+			c.content_margin_bottom = 2.0
+			b.add_theme_stylebox_override(st, c)
 
 
 func _show_settings_tab(tname: String) -> void:
@@ -1490,6 +1509,17 @@ func _show_settings_tab(tname: String) -> void:
 		(_settings_tabs[k] as Control).visible = (str(k) == tname)
 	for k in _settings_tab_btns.keys():
 		(_settings_tab_btns[k] as Button).button_pressed = (str(k) == tname)
+
+
+## BODYCAM MODE switch from GameManager: `on` = Real Bodycam look active, `raw_pref` = HUD STYLE is RAW FOOTAGE
+func set_real_bodycam_mode(on: bool, raw_pref: bool = true) -> void:
+	real_bodycam_hud = on
+	raw_footage_hud = on and raw_pref
+	_sig = -1
+	if _panels:
+		_panels.queue_redraw()
+	if _reticle:
+		_reticle.queue_redraw()
 
 
 func update_option_labels(vals: Dictionary) -> void:
@@ -2480,6 +2510,7 @@ func update_hud(delta: float, player: PlayerBodycam, wave: int, points: int, zom
 		sig += hash(str(_contract.get("title", ""))) % 4099 + int(float(_contract.get("progress", 0)) * 10.0) * 19 + int(float(_contract.get("time_left", 0.0))) * 29
 	sig += int(_mastery.get("tier", 0)) * 3001 + int(_mastery.get("kills", 0)) * 47
 	sig += _intel_found * 523 + (1 if _flash_on else 0) * 61 + int(_armor_frac * 20.0) * 67
+	sig += (1 if raw_footage_hud else 0) * 15013
 	# Health regen ticks the HP bar every frame; repaint the panels at most 20 times a second while it runs
 	_panel_redraw_cd = maxf(0.0, _panel_redraw_cd - delta)
 	if sig != _sig and (not _regen or _panel_redraw_cd <= 0.0):
@@ -2603,6 +2634,9 @@ func _pill(ci: CanvasItem, pos: Vector2, text: String, col: Color, size := 10, f
 
 
 func _draw_panels(ci: CanvasItem) -> void:
+	if raw_footage_hud:
+		_draw_raw_panels(ci)
+		return
 	var sz := _panels.size
 	var w := sz.x
 	var h := sz.y
@@ -2830,6 +2864,42 @@ func _draw_panels(ci: CanvasItem) -> void:
 			sx -= cw + 4.0
 
 
+## Raw leaked-footage HUD (REAL BODYCAM + HUD STYLE RAW FOOTAGE): a compact contract pill top-left and a tiny
+## monochrome PTS + MAG / RSV block bottom-right with a quiet [R] pulse on an empty magazine. Everything else stays off
+## the frame (the camera stamp, boss bar, toasts, hitmarker and damage crush live on their own layers).
+func _draw_raw_panels(ci: CanvasItem) -> void:
+	var sz := _panels.size
+	var t_now := Time.get_ticks_msec() * 0.001
+	var mono := Color(0.90, 0.92, 0.90)
+	if not _contract.is_empty():
+		var ct := "CONTRACT · " + _contract_progress_text()
+		var tl := float(_contract.get("time_left", -1.0))
+		if tl > 0.0:
+			ct += "  %ds" % int(ceil(tl))
+		var cw := _tw(_font_wide, ct, 9) + 18.0
+		var cr := Rect2(MARGIN, 26.0, cw, 17.0)
+		ci.draw_rect(cr, Color(0.0, 0.0, 0.0, 0.34), true)
+		ci.draw_rect(Rect2(cr.position.x, cr.position.y, 2.0, cr.size.y), Color(COL_AMBER, 0.85), true)
+		_txt(ci, _font_wide, Vector2(cr.position.x + 10.0, cr.position.y + 12.5), ct, 9, Color(mono, 0.86))
+	var rx := sz.x - MARGIN
+	var by := sz.y - MARGIN
+	if not _is_melee:
+		var empty := _mag <= 0 and not _reloading
+		var pulse := (0.55 + 0.45 * absf(sin(t_now * 5.0))) if empty else 1.0
+		var ammo := "%02d / %03d" % [_mag, _reserve]
+		var aw := _tw(_font_c, ammo, 17)
+		_txt(ci, _font_c, Vector2(rx - aw, by - 4.0), ammo, 17, Color(COL_RED if empty else mono, 0.86 * pulse))
+		var lbl := "MAG / RSV"
+		_txt(ci, _font_wide, Vector2(rx - _tw(_font_wide, lbl, 7), by - 24.0), lbl, 7, Color(mono, 0.42))
+		if empty and _reserve > 0:
+			_keycap(ci, Vector2(rx - aw - 12.0 - _keycap_w("R", 9), by - 10.0), "R", 9, Color(COL_RED, pulse))
+	var pts_s := str(int(round(_points_shown)))
+	var pw := _tw(_font_c, pts_s, 14)
+	var py := by - (40.0 if not _is_melee else 4.0)
+	_txt(ci, _font_c, Vector2(rx - pw, py), pts_s, 14, Color(mono, 0.74))
+	_txt(ci, _font_wide, Vector2(rx - pw - 6.0 - _tw(_font_wide, "PTS", 7), py - 1.0), "PTS", 7, Color(mono, 0.42))
+
+
 ## Mastery tier pill (VET I / ELITE II) with a hairline toward the next tier, drawn right-aligned ending at right_x
 func _draw_mastery(ci: CanvasItem, right_x: float, base_y: float) -> void:
 	if _mastery.is_empty():
@@ -3021,7 +3091,7 @@ func _queue_reticle_redraw_if_dirty(delta: float) -> void:
 	_reticle_safety -= delta
 	var rs := hash([_reticle.size, snappedf(_ads, 0.01), snappedf(_sprint, 0.02), snappedf(_scope, 0.01), _reloading,
 		snappedf(_reload_frac, 0.005), snappedf(_spread_px, 0.25), _is_melee, _melee_focus, _melee_zone, _shotgun,
-		_blocking, _mag, _reserve, _mag_size, _prompt, _prompt_detail, show_crosshair, immersive_hud, show_ads_reticle,
+		_blocking, _mag, _reserve, _mag_size, _prompt, _prompt_detail, show_crosshair, immersive_hud, show_ads_reticle, raw_footage_hud,
 		snappedf(_lean, 0.05), _points])
 	if animated or rs != _reticle_sig or _reticle_safety <= 0.0:
 		_reticle_sig = rs
@@ -3080,8 +3150,8 @@ func _draw_reticle(ci: CanvasItem) -> void:
 					ci.draw_line(p0, p1, Color(0.0, 0.0, 0.0, tick_a * 0.8), 2.4)
 					ci.draw_line(p0, p1, Color(1.0, 0.94, 0.86, tick_a), 1.0)
 
-	# ---- Reload progress ring ----
-	if _reloading:
+	# ---- Reload progress ring (raw footage: the hands tell you) ----
+	if _reloading and not raw_footage_hud:
 		ci.draw_arc(c, 24.0, -PI * 0.5, -PI * 0.5 + TAU, 48, Color(0, 0, 0, 0.35), 3.0, true)
 		ci.draw_arc(c, 24.0, -PI * 0.5, -PI * 0.5 + TAU * _reload_frac, 48, Color(COL_TEXT, 0.9), 2.0, true)
 	# ---- Heavy melee charge ring ----
@@ -3107,7 +3177,7 @@ func _draw_reticle(ci: CanvasItem) -> void:
 	if immersive_hud:
 		pop_right = c.x + 260.0
 		py = c.y + 40.0
-	for i in range(_popups.size()):
+	for i in range(0 if raw_footage_hud else _popups.size()):
 		var pp: Dictionary = _popups[i]
 		var age := float(pp["age"])
 		var al := clampf(1.0 - (age - 0.9) / 0.6, 0.0, 1.0) * clampf(age / 0.06, 0.0, 1.0)
@@ -3119,7 +3189,7 @@ func _draw_reticle(ci: CanvasItem) -> void:
 		_txt(ci, _font_b, Vector2(pop_right - _tw(_font_b, ptxt, fs), py - float(i) * 18.0 - rise), ptxt, fs, Color(pc, al))
 
 	# ---- Lean edge chevrons ----
-	if absf(_lean) > 0.15 and not immersive_hud:
+	if absf(_lean) > 0.15 and not immersive_hud and not raw_footage_hud:
 		var lk := clampf((absf(_lean) - 0.15) / 0.65, 0.0, 1.0)
 		var side := signf(_lean)
 		var ex := (sz.x - 30.0) if side > 0.0 else 30.0
@@ -3145,7 +3215,7 @@ func _draw_reticle(ci: CanvasItem) -> void:
 		_keycap(ci, Vector2(c.x + 92.0, gy - 5.0), "V", 13, COL_RED)
 		ci.draw_rect(Rect2(c.x - gw * 0.5, gy + 12.0, gw, 6.0), Color(0, 0, 0, 0.6), true)
 		ci.draw_rect(Rect2(c.x - gw * 0.5, gy + 12.0, gw * clampf(_grab, 0.0, 1.0), 6.0), Color(COL_RED, 0.95), true)
-	elif not _is_melee and not _reloading:
+	elif not _is_melee and not _reloading and not raw_footage_hud:
 		if _mag <= 0 and _reserve > 0:
 			hint = "RELOAD"
 		elif _mag <= 0 and _reserve <= 0:

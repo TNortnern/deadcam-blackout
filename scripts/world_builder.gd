@@ -1163,7 +1163,7 @@ func set_daylight_mode(enabled: bool) -> void:
 		env.background_energy_multiplier = 0.14 if is_compat else 0.10
 		env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
 		env.ambient_light_color = Color(0.018, 0.022, 0.030) if is_compat else Color(0.008, 0.010, 0.014)
-		env.ambient_light_energy = 0.055 if is_compat else 0.002
+		env.ambient_light_energy = (0.055 if is_compat else 0.002) * _rb_ambient_k()
 		env.ambient_light_sky_contribution = 0.0
 		env.tonemap_exposure = 1.24 if is_compat else 1.06
 		if is_compat:
@@ -1181,6 +1181,81 @@ func set_daylight_mode(enabled: bool) -> void:
 			moon_light.light_energy = 0.0 if is_compat else 0.24
 			moon_light.light_volumetric_fog_energy = 0.06
 			moon_light.rotation_degrees = Vector3(-38.0, 28.0, 0.0)
+	_apply_real_bodycam_lighting()
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# BODYCAM MODE = REAL BODYCAM night lighting: warm fixtures brown out to ~15-22 % and the night ambient / VoxelGI bounce
+# drop, so most corridors sit in true black and the weapon-mounted light carries the frame. Fixtures are dimmed through
+# light_color (energy * colour), so every system that drives light_energy (flicker, shootable lamps, blackout surges,
+# generator power) keeps working untouched. Saturated red / amber / green / electric-blue cue lights stay full strength.
+# Shadows and the Web zero-shadow rules are not touched. Daylight mode and CLASSIC TACTICAL restore the exact originals.
+# ---------------------------------------------------------------------------------------------------------------------
+const RB_AMBIENT_K := 0.4
+const RB_GI_K := 0.45
+var real_bodycam_lighting: bool = false
+var _rb_applied: bool = false
+var _rb_lights: Array = [] # [Light3D, original light_color]
+var _rb_gi: Array = [] # [VoxelGIData, original energy]
+
+
+func set_real_bodycam_lighting(enabled: bool) -> void:
+	real_bodycam_lighting = enabled
+	_apply_real_bodycam_lighting()
+
+
+func _rb_ambient_k() -> float:
+	return RB_AMBIENT_K if (real_bodycam_lighting and not daylight_mode) else 1.0
+
+
+func _rb_dimmable(c: Color) -> bool:
+	var mx := maxf(c.r, maxf(c.g, c.b))
+	if mx <= 0.001:
+		return false
+	var sat := (mx - minf(c.r, minf(c.g, c.b))) / mx
+	if c.r >= c.g and c.r >= c.b and sat > 0.70:
+		return false # emergency red, alarm amber, fire
+	if c.g > c.r * 1.25 and c.g >= c.b * 0.9:
+		return false # green / teal indicators
+	if c.b > c.r and sat > 0.60:
+		return false # electric traps
+	return true
+
+
+func _apply_real_bodycam_lighting() -> void:
+	var want := real_bodycam_lighting and not daylight_mode
+	if want != _rb_applied:
+		_rb_applied = want
+		if want:
+			_rb_lights.clear()
+			for n in find_children("*", "Light3D", true, false):
+				var l := n as Light3D
+				if l == null or l is DirectionalLight3D or l == evac_searchlight or not _rb_dimmable(l.light_color):
+					continue
+				# Each fixture browns out to its own level so the dim pools never read as one uniform dimmer
+				var k := 0.15 + 0.07 * fposmod(float(l.get_instance_id() % 7919) * 0.618034, 1.0)
+				var c0 := l.light_color
+				_rb_lights.append([l, c0])
+				l.light_color = Color(c0.r * k, c0.g * k, c0.b * k, c0.a)
+			_rb_gi.clear()
+			for gi in voxel_gis:
+				if is_instance_valid(gi) and gi.data:
+					_rb_gi.append([gi.data, gi.data.energy])
+					gi.data.energy = gi.data.energy * RB_GI_K
+		else:
+			for pair in _rb_lights:
+				var l := pair[0] as Light3D
+				if is_instance_valid(l):
+					l.light_color = pair[1]
+			_rb_lights.clear()
+			for pair in _rb_gi:
+				var d := pair[0] as VoxelGIData
+				if d:
+					d.energy = float(pair[1])
+			_rb_gi.clear()
+	if world_env and world_env.environment and not daylight_mode and blackout_k <= 0.0:
+		world_env.environment.ambient_light_energy = (0.055 if _is_compat_renderer() else 0.002) * _rb_ambient_k()
+		_mall_ambient_weight = -1.0
 
 
 func _ensure_fog_noise() -> NoiseTexture3D:
@@ -9036,7 +9111,7 @@ func _update_plaza_ambient(cam_pos: Vector3) -> void:
 	_mall_ambient_weight = weight
 	var env := world_env.environment
 	var night := Color(0.018, 0.022, 0.030) if _is_compat_renderer() else Color(0.008, 0.010, 0.014)
-	var base_energy := 0.78 if daylight_mode else (0.055 if _is_compat_renderer() else 0.002)
+	var base_energy := 0.78 if daylight_mode else (0.055 if _is_compat_renderer() else 0.002) * _rb_ambient_k()
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY if daylight_mode and weight == 0.0 else Environment.AMBIENT_SOURCE_COLOR
 	env.ambient_light_sky_contribution = (1.0-weight)*0.78 if daylight_mode else 0.0
 	env.ambient_light_color = night.lerp(Color(0.88,0.91,1.0), weight)

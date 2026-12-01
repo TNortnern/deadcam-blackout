@@ -30,6 +30,20 @@ var r_arm_dmg: float = 0.0
 var left_leg_dmg: float = 0.0
 var right_leg_dmg: float = 0.0
 var dismembered: Dictionary = {} # zone -> true ("HEAD", "ARM_L", "ARM_R", "LEG_L", "LEG_R")
+# REAL BODYCAM eye-shine: the zombie's own glossy eye surfaces get a faint pale retro-reflective glint while it faces the
+# lens 4..26 m out of the dark (material emission only: zero lights, zero extra meshes, off on death / decapitation)
+static var eyeshine_enabled: bool = false
+var _eye_mats: Array[StandardMaterial3D] = []
+var _eye_scanned: bool = false
+var _eye_tick: float = 0.0
+var _eye_e: float = 0.0
+var _eye_glint: MeshInstance3D = null # bodies whose eyes live inside the head skin shader: two tiny socket glints
+static var _eye_glint_mesh: ArrayMesh = null
+static var _eye_glint_mat: StandardMaterial3D = null
+# Eye-socket centres relative to the head bone in the rig's rest frame (metres: up, forward, half separation)
+const EYE_GLINT_UP := 0.092
+const EYE_GLINT_FWD := 0.084
+const EYE_GLINT_SEP := 0.031
 var _frozen_rest_rot: Dictionary = {} # bone_idx -> Quaternion
 var crippled_side: int = 0 # -1 left, +1 right, 0 none
 var is_crawler: bool = false
@@ -2584,6 +2598,123 @@ func _bone_world_pos(b: int, fallback: Vector3) -> Vector3:
 	return to_global(fallback)
 
 
+func _scan_eye_mats() -> void:
+	_eye_scanned = true
+	for mi in _body_meshes:
+		if not is_instance_valid(mi) or mi.mesh == null:
+			continue
+		for si in mi.mesh.get_surface_count():
+			var m := mi.get_active_material(si) as StandardMaterial3D
+			if m == null:
+				continue
+			var id := m.resource_name.to_lower()
+			if not ("eye" in id) or "lash" in id or "brow" in id or "lid" in id:
+				continue
+			var em := m.duplicate() as StandardMaterial3D
+			em.emission_enabled = true
+			em.emission = Color(0.80, 0.86, 0.82)
+			em.emission_energy_multiplier = 0.0
+			mi.set_surface_override_material(si, em)
+			_eye_mats.append(em)
+	if _eye_mats.is_empty() and variant != Variant.HELLHOUND and skeleton and head_bone >= 0:
+		_build_eye_glint()
+
+
+## Two 9 mm pale unshaded specks seated in the eye sockets on the head bone (no light, no shadow). Their quads face the
+## character's forward axis with back-face culling, so they can only ever be seen from in front of the face.
+func _build_eye_glint() -> void:
+	if _eye_glint_mesh == null:
+		var st := SurfaceTool.new()
+		st.begin(Mesh.PRIMITIVE_TRIANGLES)
+		var h := 0.0045
+		for sx: float in [-1.0, 1.0]:
+			var c := Vector3(sx * EYE_GLINT_SEP, 0.0, 0.0)
+			var q := [c + Vector3(-h, -h, 0.0), c + Vector3(h, -h, 0.0), c + Vector3(h, h, 0.0), c + Vector3(-h, h, 0.0)]
+			var uv := [Vector2(0, 1), Vector2(1, 1), Vector2(1, 0), Vector2(0, 0)]
+			for idx: int in [0, 1, 2, 0, 2, 3]:
+				st.set_normal(Vector3(0, 0, 1))
+				st.set_uv(uv[idx])
+				st.add_vertex(q[idx])
+		_eye_glint_mesh = st.commit()
+		_eye_glint_mat = StandardMaterial3D.new()
+		_eye_glint_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		_eye_glint_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		_eye_glint_mat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+		_eye_glint_mat.albedo_color = Color(0.78, 0.84, 0.80, 1.0)
+		_eye_glint_mat.albedo_texture = _eye_glint_tex()
+		_eye_glint_mat.cull_mode = BaseMaterial3D.CULL_BACK
+		_eye_glint_mat.disable_receive_shadows = true
+	var to_sk := Basis()
+	if rig_root:
+		to_sk = _accum_local_to(skeleton, rig_root).basis.inverse()
+	var rest := skeleton.get_bone_global_rest(head_bone)
+	var pos_sk := rest.origin + to_sk * Vector3(0.0, EYE_GLINT_UP, EYE_GLINT_FWD)
+	var ba := BoneAttachment3D.new()
+	ba.name = "EyeGlint"
+	ba.bone_name = skeleton.get_bone_name(head_bone)
+	skeleton.add_child(ba)
+	ba.bone_idx = head_bone
+	_eye_glint = MeshInstance3D.new()
+	_eye_glint.mesh = _eye_glint_mesh
+	_eye_glint.material_override = _eye_glint_mat
+	_eye_glint.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_eye_glint.layers = 8
+	_eye_glint.visible = false
+	_eye_glint.transform = rest.affine_inverse() * Transform3D(to_sk, pos_sk)
+	ba.add_child(_eye_glint)
+
+
+## Soft round falloff for the glint specks (16 px, generated once)
+static func _eye_glint_tex() -> ImageTexture:
+	var img := Image.create(16, 16, false, Image.FORMAT_RGBA8)
+	for y in 16:
+		for x in 16:
+			var d := Vector2(x - 7.5, y - 7.5).length() / 7.5
+			var a := clampf(1.0 - d, 0.0, 1.0)
+			img.set_pixel(x, y, Color(1.0, 1.0, 1.0, a * a))
+	return ImageTexture.create_from_image(img)
+
+
+func _update_eyeshine(delta: float) -> void:
+	_eye_tick -= delta
+	if _eye_tick > 0.0:
+		return
+	_eye_tick = 0.12
+	if not _eye_scanned:
+		if _body_meshes.is_empty():
+			return
+		_scan_eye_mats()
+	if _eye_mats.is_empty() and _eye_glint == null:
+		_eye_e = 0.0
+		return
+	var want := 0.0
+	if eyeshine_enabled and not dead and not dismembered.has("HEAD") and is_inside_tree():
+		var vp := get_viewport()
+		var cam := vp.get_camera_3d() if vp else null
+		if cam:
+			var to_cam := cam.global_position - face_focus_position()
+			var d := to_cam.length()
+			if d > 4.0 and d < 26.0:
+				var flat := Vector3(to_cam.x, 0.0, to_cam.z).normalized()
+				var facing := global_transform.basis.z.dot(flat)
+				# Retro-reflection needs a light beside the lens: only inside the player's lit flashlight beam
+				var pl := target as PlayerBodycam
+				var lit := false
+				if pl and pl.flashlight_on and is_instance_valid(pl.flashlight):
+					lit = (-pl.flashlight.global_transform.basis.z).dot(-to_cam / d) > 0.80
+				if facing > 0.55 and lit:
+					# Strongest at mid range (the pupils catch the beam), fading near the lens and into the far fog
+					want = smoothstep(0.55, 0.92, facing) * smoothstep(4.0, 7.0, d) * (1.0 - smoothstep(18.0, 26.0, d)) * 2.4
+	if absf(want - _eye_e) < 0.01:
+		return
+	_eye_e = want
+	for em in _eye_mats:
+		em.emission_energy_multiplier = want
+	if _eye_glint:
+		_eye_glint.visible = want > 0.05
+		_eye_glint.transparency = clampf(1.0 - want / 2.4, 0.0, 1.0)
+
+
 func face_focus_position() -> Vector3:
 	if variant == Variant.HELLHOUND and _hound_nodes.has("Head") and is_instance_valid(_hound_nodes["Head"]):
 		return (_hound_nodes["Head"] as Node3D).global_transform * Vector3(0.0, 0.03, 0.12)
@@ -4387,6 +4518,8 @@ func _damp_settling_ragdoll() -> void:
 func _physics_process(delta: float) -> void:
 	if deterministic_pose:
 		return
+	if eyeshine_enabled or _eye_e > 0.0:
+		_update_eyeshine(delta)
 
 	_shadow_tick = (_shadow_tick + 1) & 3
 	if _shadow_tick == (int(get_instance_id()) & 3) and target and is_instance_valid(target):

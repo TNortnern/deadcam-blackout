@@ -2086,6 +2086,11 @@ var opt_invert_y: bool = false
 var opt_bodycam: int = 100
 var opt_grain: int = 2
 var opt_vsync: bool = true
+# BODYCAM MODE: REAL BODYCAM (default) = chest-mounted lens, wide free-aim deadzone, weapon-mounted light, crushed
+# night lighting, cold CMOS grade and raw-footage HUD. CLASSIC TACTICAL = the previous eye-level tactical feel.
+var opt_real_bodycam: bool = true
+var opt_real_crosshair: bool = false # Real Bodycam keeps its own crosshair preference (OFF: aim by gun + light)
+var opt_raw_hud: bool = true # Real Bodycam HUD STYLE: RAW FOOTAGE (true) or STANDARD
 var best_wave: int = 0
 var best_kills: int = 0
 var run_time: float = 0.0
@@ -2192,6 +2197,9 @@ func _load_settings() -> void:
 	opt_bodycam = clampi(int(cf.get_value("game", "bodycam", opt_bodycam)), 0, 100)
 	opt_grain = clampi(int(cf.get_value("game", "grain", opt_grain)), 0, 2)
 	opt_vsync = bool(cf.get_value("game", "vsync", opt_vsync))
+	opt_real_bodycam = bool(cf.get_value("game", "real_bodycam", opt_real_bodycam))
+	opt_real_crosshair = bool(cf.get_value("game", "real_crosshair", opt_real_crosshair))
+	opt_raw_hud = bool(cf.get_value("game", "raw_hud", opt_raw_hud))
 	best_wave = int(cf.get_value("record", "wave", 0))
 	best_kills = int(cf.get_value("record", "kills", 0))
 
@@ -2212,9 +2220,32 @@ func _save_settings() -> void:
 	cf.set_value("game", "bodycam", opt_bodycam)
 	cf.set_value("game", "grain", opt_grain)
 	cf.set_value("game", "vsync", opt_vsync)
+	cf.set_value("game", "real_bodycam", opt_real_bodycam)
+	cf.set_value("game", "real_crosshair", opt_real_crosshair)
+	cf.set_value("game", "raw_hud", opt_raw_hud)
 	cf.set_value("record", "wave", best_wave)
 	cf.set_value("record", "kills", best_kills)
 	cf.save(SETTINGS_PATH)
+
+
+## Pushes BODYCAM MODE to every system that changes with it. Lighting, grade and HUD only switch outside the automated
+## deterministic / benchmark runs (their captures and numbers stay comparable); the player camera itself is gated by
+## PlayerBodycam.deterministic_camera, so verification views and hit rays never move.
+func _real_look_on() -> bool:
+	return opt_real_bodycam and not deterministic_mode and not bench_mode
+
+
+func _apply_real_bodycam_mode() -> void:
+	var look_on := _real_look_on()
+	if player:
+		player.real_bodycam_mode = opt_real_bodycam
+	if world and world.has_method("set_real_bodycam_lighting"):
+		world.set_real_bodycam_lighting(look_on)
+	ZombieAI.eyeshine_enabled = look_on
+	if hud:
+		hud.set_real_bodycam_mode(look_on, opt_raw_hud)
+		if hud.post_mat:
+			hud.post_mat.set_shader_parameter("raw_bodycam_mix", 1.0 if look_on else 0.0)
 
 
 func get_fisheye_strength() -> float:
@@ -2230,12 +2261,13 @@ func _apply_options() -> void:
 		player.ads_sens_mult = opt_ads_sens
 		player.base_fov = opt_fov
 		player.invert_y = opt_invert_y
+	_apply_real_bodycam_mode()
 	var master := AudioServer.get_bus_index("Master")
 	if master >= 0:
 		AudioServer.set_bus_mute(master, opt_volume <= 0)
 		AudioServer.set_bus_volume_db(master, linear_to_db(maxf(float(opt_volume) / 100.0, 0.001)))
 	if hud:
-		hud.show_crosshair = opt_crosshair
+		hud.show_crosshair = opt_real_crosshair if _real_look_on() else opt_crosshair
 		hud.show_ads_reticle = opt_ads_reticle
 		hud.immersive_hud = opt_hud_immersive
 		if hud.post_mat and not deterministic_mode:
@@ -2246,9 +2278,10 @@ func _apply_options() -> void:
 			"ads_sens": "%d%%" % int(round(opt_ads_sens * 100.0)),
 			"fov": "%d°" % int(opt_fov),
 			"volume": ("%d%%" % opt_volume) if opt_volume > 0 else "MUTED",
-			"crosshair": "ON" if opt_crosshair else "OFF",
+			"real_bodycam": "REAL BODYCAM" if opt_real_bodycam else "CLASSIC TACTICAL",
+			"crosshair": "ON" if (opt_real_crosshair if opt_real_bodycam else opt_crosshair) else "OFF",
 			"ads_reticle": "ON" if opt_ads_reticle else "OFF",
-			"hud_mode": "IMMERSIVE" if opt_hud_immersive else "STANDARD",
+			"hud_mode": "IMMERSIVE" if opt_hud_immersive else ("RAW FOOTAGE" if (opt_real_bodycam and opt_raw_hud) else "STANDARD"),
 			"invert_y": "ON" if opt_invert_y else "OFF",
 			"bodycam": ("%d%%" % opt_bodycam) if opt_bodycam > 0 else "OFF",
 			"grain": GRAIN_NAMES[opt_grain],
@@ -2261,9 +2294,23 @@ func _on_option_action(key: String, dir: int) -> void:
 		"ads_sens": opt_ads_sens = clampf(snappedf(opt_ads_sens + 0.05 * dir, 0.01), 0.3, 1.0)
 		"fov": opt_fov = clampf(opt_fov + 2.0 * dir, 80.0, 110.0)
 		"volume": opt_volume = clampi(opt_volume + 10 * dir, 0, 100)
-		"crosshair": opt_crosshair = not opt_crosshair
+		"real_bodycam": opt_real_bodycam = not opt_real_bodycam
+		"crosshair":
+			if opt_real_bodycam:
+				opt_real_crosshair = not opt_real_crosshair
+			else:
+				opt_crosshair = not opt_crosshair
 		"ads_reticle": opt_ads_reticle = not opt_ads_reticle
-		"hud_mode": opt_hud_immersive = not opt_hud_immersive
+		"hud_mode":
+			if opt_real_bodycam:
+				# RAW FOOTAGE -> STANDARD -> IMMERSIVE -> RAW FOOTAGE (reversed with the left arrow)
+				var cur := 2 if opt_hud_immersive else (0 if opt_raw_hud else 1)
+				var nxt := posmod(cur + dir, 3)
+				opt_hud_immersive = nxt == 2
+				if nxt != 2:
+					opt_raw_hud = nxt == 0
+			else:
+				opt_hud_immersive = not opt_hud_immersive
 		"invert_y": opt_invert_y = not opt_invert_y
 		"bodycam": opt_bodycam = clampi(opt_bodycam + 20 * dir, 0, 100)
 		"grain": opt_grain = posmod(opt_grain + dir, GRAIN_NAMES.size())

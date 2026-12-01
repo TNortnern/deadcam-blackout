@@ -1041,6 +1041,25 @@ var _free_aim: Vector2 = Vector2.ZERO
 var _free_aim_vis: Vector2 = Vector2.ZERO
 var _free_aim_vis_v: Vector2 = Vector2.ZERO
 var _cam_follow_lag: float = 3.3 # 1/s: how fast the torso camera catches up with the wrists at the hip
+# BODYCAM MODE = REAL BODYCAM (GameManager.opt_real_bodycam, default on). Inert while deterministic_camera is true.
+# Chest-mounted lens (1.38 / 0.94 m, sternum offset), wide persistent free-aim cone the chest only lazily squares up to,
+# centred low-chest hip framing, chest-cam "punch-out" point-shoot ADS (no eye-level teleport), boosted harness roll /
+# CQB cant, and a flashlight riding the weapon rail. CLASSIC TACTICAL (false) keeps every previous value exactly.
+var real_bodycam_mode: bool = false
+const RB_FREE_AIM_HIP := Vector2(0.215, 0.155)
+const RB_FREE_AIM_ADS := Vector2(0.068, 0.048)
+const RB_FREE_AIM_DIRECT := 0.22 # share of each mouse delta that turns the chest inside the cone (the wrists take ~78 %)
+const RB_ALIGN_MOVING := 0.95 # 1/s: the chest squares up with the gun while walking / sprinting
+const RB_ALIGN_RIM := 0.18 # 1/s: standing still, only a gun held at the very rim of the cone drifts back
+const RB_CAM_STAND := 1.38
+const RB_CAM_CROUCH := 0.94
+const RB_STERNUM_X := 0.032
+const RB_ROLL_K := 1.85
+const RB_LEAN_CANT := 0.45 # ~26 deg CQB weapon cant at full lean (classic 0.22)
+const RB_ADS_FOV_DROP := 9.0
+var _rb_sternum: float = 0.0
+var _vm_rest_rot: Vector3 = Vector3.ZERO # hip/ADS rest rotation of the weapon this frame (flashlight rail reference)
+var _rb_mount_w: float = 1.0 # 1 = flashlight rides the weapon rail, 0 = chest lens (melee / grenade stow)
 var free_aim_offset: Vector2:
 	get:
 		return _free_aim
@@ -3258,17 +3277,29 @@ func _apply_deterministic_auto_iris() -> void:
 
 func _update_flashlight_and_iris(delta: float) -> void:
 	if deterministic_camera:
+		_reset_rail_light()
 		_apply_deterministic_auto_iris()
 		return
 
 	var k := 1.0 - exp(-delta * 10.0)
 	_ads_blend = lerpf(_ads_blend, 1.0 if is_ads else 0.0, 1.0 - exp(-delta * 14.0))
-	camera.position.y = lerpf(0.0, 0.065, _ads_blend)
+	var rb := real_bodycam_mode
+	# Real bodycam: the lens never leaves the chest on ADS (only the scoped sniper lifts to the eyepiece)
+	camera.position.y = lerpf(0.0, 0.065, _ads_blend if (not rb or current_weapon == 7) else 0.0)
 
 	var flash_rim := 0.14 if muzzle_elapsed < 0.05 else 0.0
 	var base_rim := 0.46 if is_reloading else lerpf(0.22, 0.28, _ads_blend)
-	vm_rim.light_energy = lerpf(vm_rim.light_energy, base_rim + flash_rim, k)
 	var rim_pos_tgt := Vector3(-0.22, -0.06, -0.02) if is_reloading else Vector3(-0.24, 0.15, -0.04)
+	if rb:
+		# The viewmodel is outside the weapon light's cull mask: a cool fill out in front of the muzzle stands in for the
+		# beam's bounce, so hands and gun read as dark silhouettes against the hot spot instead of vanishing in black
+		base_rim = (0.40 if is_reloading else 0.30) + 0.22 * clampf(_iris_wall_dim - 1.0, 0.0, 0.6) / 0.6
+		rim_pos_tgt = Vector3(0.03, -0.02, -1.05) if not is_reloading else Vector3(-0.10, -0.02, -0.80)
+	# Matte bounce in Real Bodycam (no clipped specular streaks on the slide / receiver); classic keeps its default
+	var rim_spec := 0.12 if rb else 0.5
+	if absf(vm_rim.light_specular - rim_spec) > 0.001:
+		vm_rim.light_specular = rim_spec
+	vm_rim.light_energy = lerpf(vm_rim.light_energy, base_rim + flash_rim, k)
 	vm_rim.position = vm_rim.position.lerp(rim_pos_tgt, k)
 	if dust_motes:
 		dust_motes.emitting = (global_position.z > -26.5)
@@ -3280,7 +3311,31 @@ func _update_flashlight_and_iris(delta: float) -> void:
 	hip_e = lerpf(hip_e, 34.0, snow_w)
 	var ads_e := lerpf(72.0, 118.0, tunnel_w)
 	ads_e = lerpf(ads_e, 78.0, snow_w)
+	if rb:
+		# Harsh focused weapon light: brighter hot centre over a tighter cone (the ADS cone tightens only a little)
+		hip_e = lerpf(lerpf(38.0, 46.0, tunnel_w), 34.0, snow_w)
+		ads_e = lerpf(lerpf(50.0, 60.0, tunnel_w), 42.0, snow_w)
+		if _is_compat_renderer:
+			# Compatibility / WebGL2 has no auto-exposure to pull the hot spot back: same look, less raw energy
+			hip_e *= 0.62
+			ads_e *= 0.62
 	var target_e := lerpf(hip_e, ads_e, _ads_blend)
+	# Weapon-rail mount (camera-local): the beam rides the live weapon holder 1:1, so free aim, recoil kick, wall tuck,
+	# lean cant and reload tilts all swing it. Measured as the holder's deviation from its hip/ADS rest pose so the
+	# beam centre sits on the barrel line (= the aimed bullet line) instead of the model's static grip cant.
+	var mount_xf := Transform3D(Basis(), Vector3(0.09, -0.07, -0.44))
+	var rb_mount := 0.0
+	if rb and weapon_pivot and weapon_clearance:
+		rb_mount = clampf(_rb_mount_w, 0.0, 1.0)
+		var vm_xf := weapon_clearance.transform * weapon_pivot.transform
+		var dev := (vm_xf.basis.orthonormalized() * Basis.from_euler(_vm_rest_rot).inverse()).orthonormalized()
+		var fa_b := Basis.from_euler(Vector3(_free_aim_vis.y, _free_aim_vis.x, 0.0))
+		# Melee / grenade stow hands the beam back to the chest lens (still following the free-aim wrists)
+		var rail_b := dev if rb_mount >= 0.999 else fa_b.slerp(dev, rb_mount)
+		var rail_p := vm_xf.origin + dev * Vector3(0.0, -0.02, -0.14)
+		# Keep the emitter close to the lens (~14 cm fwd/right) so it never pokes through a wall the camera is against
+		rail_p = Vector3(clampf(rail_p.x, -0.10, 0.16), clampf(rail_p.y, -0.20, 0.02), clampf(rail_p.z, -0.46, -0.18))
+		mount_xf = Transform3D(rail_b, Vector3(0.09, -0.07, -0.44).lerp(rail_p, rb_mount))
 
 	# Forward beam raycast for subtle bodycam exposure pump + physical wall bounce light
 	var space := get_world_3d().direct_space_state
@@ -3289,14 +3344,24 @@ func _update_flashlight_and_iris(delta: float) -> void:
 	if space and flashlight_on:
 		var orig := camera.global_position
 		var fwd := -camera.global_transform.basis.z
+		if rb:
+			# Cast down the weapon light's own axis so the close-wall response follows the beam, not the lens
+			fwd = -(camera.global_transform.basis * mount_xf.basis).z
 		var q := PhysicsRayQueryParameters3D.create(orig, orig + fwd * 12.0, 1 | 4)
 		q.exclude = [get_rid()]
 		beam_hit = space.intersect_ray(q)
 		if beam_hit:
 			var dist := orig.distance_to(beam_hit["position"])
-			if dist < 2.8:
+			var is_z := beam_hit.get("collider") is ZombieAI
+			if rb and not is_z and dist < 2.5:
+				# Cheap night CMOS: a concrete wall inside 2.5 m clips the hotspot to hard white instead of dimming
+				# (Compatibility has no auto-exposure: a mild cut there, the post shader's CMOS shoulder still clips the centre)
+				hit_dim = lerpf(0.62 if _is_compat_renderer else 1.55, 1.0, smoothstep(0.5, 2.5, dist))
+			elif dist < 2.8:
 				# Zombies get a deeper close-range cut than walls: pale cloth/skin is the first thing to clip
-				var hit_floor := 0.30 if beam_hit.get("collider") is ZombieAI else 0.44
+				var hit_floor := 0.30 if is_z else 0.44
+				if rb:
+					hit_floor = 0.52
 				hit_dim = lerpf(hit_floor, 1.0, smoothstep(0.55, 2.8, dist))
 	# Any live zombie filling the beam cone (not just the centre ray) inside 2.8 m also tightens the curve
 	if flashlight_on and game_manager and game_manager.zombies_root:
@@ -3316,23 +3381,34 @@ func _update_flashlight_and_iris(delta: float) -> void:
 	_iris_wall_dim = lerpf(_iris_wall_dim, hit_dim, 1.0 - exp(-delta * 8.0))
 	if cam_attrs:
 		var exp_tgt := lerpf(0.90, 1.06, _iris_wall_dim)
+		if rb and _is_compat_renderer:
+			exp_tgt = minf(exp_tgt, 1.0)
 		cam_attrs.exposure_multiplier = lerpf(cam_attrs.exposure_multiplier, exp_tgt, 1.0 - exp(-delta * 6.5))
-	if flashlight.position.distance_squared_to(Vector3(0.09, -0.07, -0.44)) > 1e-6:
-		flashlight.position = Vector3(0.09, -0.07, -0.44)
+	if rb:
+		# Slight downward throw of the rail light so the hot spot lands on the aim point at room distances
+		var rb_xf := mount_xf * Transform3D(Basis.from_euler(Vector3(lerpf(-0.030, -0.006, _ads_blend), 0.0, 0.0)), Vector3.ZERO)
+		flashlight.transform = rb_xf
+		# The volumetric cone mesh rides the same rail (tip at the emitter, opening down the beam)
+		flashlight_cone.transform = rb_xf * Transform3D(Basis.from_euler(Vector3(-PI * 0.5, 0.0, 0.0)), Vector3(0.0, 0.0, -2.51))
+	else:
+		if flashlight.position.distance_squared_to(Vector3(0.09, -0.07, -0.44)) > 1e-6:
+			flashlight.position = Vector3(0.09, -0.07, -0.44)
+		_reset_rail_light()
 	# Authentic weapon-mounted tactical flashlight coupling: beam physically swings & jolts with muzzle sway, recoil & reloads!
 	var beam_jolt_x := 0.0
 	var beam_jolt_y := 0.0
-	if not deterministic_camera:
+	if not deterministic_camera and not rb:
 		var hip_w := lerpf(1.0, 0.25, _ads_blend)
 		beam_jolt_x = recoil_vel.y * 0.68 + reload_rot_off.x * 0.28 - _sprint_blend * 0.14 - sway_offset.y * 1.15 * hip_w
 		beam_jolt_y = -sway_offset.x * 1.45 * hip_w + reload_rot_off.y * 0.24 + _sprint_blend * 0.12
-	var frot := Vector3(lerpf(-0.10, 0.04, _ads_blend) + beam_jolt_x, lerpf(0.0, -0.025, _ads_blend) + beam_jolt_y, 0.0)
-	if flashlight.rotation.distance_squared_to(frot) > 1e-6:
-		flashlight.rotation = frot
-	var sang := lerpf(55.0, 32.0, _ads_blend)
+	if not rb:
+		var frot := Vector3(lerpf(-0.10, 0.04, _ads_blend) + beam_jolt_x, lerpf(0.0, -0.025, _ads_blend) + beam_jolt_y, 0.0)
+		if flashlight.rotation.distance_squared_to(frot) > 1e-6:
+			flashlight.rotation = frot
+	var sang := (lerpf(44.0, 37.0, _ads_blend) if _is_compat_renderer else lerpf(31.0, 27.0, _ads_blend)) if rb else lerpf(55.0, 32.0, _ads_blend)
 	if absf(flashlight.spot_angle - sang) > 0.02:
 		flashlight.spot_angle = sang
-	var satt := lerpf(0.68, 0.52, _ads_blend)
+	var satt := (lerpf(2.8, 2.4, _ads_blend) if _is_compat_renderer else lerpf(0.60, 0.52, _ads_blend)) if rb else lerpf(0.68, 0.52, _ads_blend)
 	if absf(flashlight.spot_angle_attenuation - satt) > 0.002:
 		flashlight.spot_angle_attenuation = satt
 	var vfog_e := lerpf(0.72, 0.28, _ads_blend)
@@ -3377,6 +3453,16 @@ func _update_flashlight_and_iris(delta: float) -> void:
 			cam_attrs.auto_exposure_enabled = true
 		if cam_attrs.dof_blur_far_enabled:
 			cam_attrs.dof_blur_far_enabled = false
+
+
+## Puts the flashlight / beam cone back on the classic chest mount (roll and cone pose a Real Bodycam frame may leave)
+func _reset_rail_light() -> void:
+	if absf(vm_rim.light_specular - 0.5) > 0.001:
+		vm_rim.light_specular = 0.5
+	if absf(flashlight.rotation.z) > 1e-6:
+		flashlight.rotation.z = 0.0
+	if flashlight_cone.position.distance_squared_to(Vector3(0.09, -0.07, -2.95)) > 1e-6 or absf(flashlight_cone.rotation.x + PI * 0.5) > 1e-4:
+		flashlight_cone.transform = Transform3D(Basis.from_euler(Vector3(-PI * 0.5, 0.0, 0.0)), Vector3(0.09, -0.07, -2.95))
 
 
 func v_dot(v: Vector3, fwd: Vector3) -> float:
@@ -3969,16 +4055,34 @@ func _weapon_weight_k(idx: int) -> float:
 	return 1.0
 
 
+## True while REAL BODYCAM drives the live camera (never during deterministic verification views)
+func _rb_active() -> bool:
+	return real_bodycam_mode and not deterministic_camera
+
+
+func _rb_scoped() -> bool:
+	return current_weapon == 7 and sniper_scope_alpha > 0.5
+
+
+## Free-aim cone half-extents (radians) for the current mode and ADS blend
+func _free_aim_limits(ads: float) -> Vector2:
+	if _rb_active():
+		if _rb_scoped():
+			return Vector2.ZERO
+		return RB_FREE_AIM_HIP.lerp(RB_FREE_AIM_ADS, ads)
+	return FREE_AIM_HIP.lerp(FREE_AIM_ADS, ads)
+
+
 func _apply_free_aim_input(dx: float, dy: float) -> void:
 	# Part of every mouse delta turns the torso camera at once; the rest swings the wrists inside the free-aim cone, and
 	# whatever overflows the cone turns the torso too. Aim (yaw + free aim) always equals the summed mouse input.
 	var ads := clampf(_ads_blend, 0.0, 1.0)
-	var direct := lerpf(FREE_AIM_DIRECT, 1.0, ads)
-	if grabbed_by != null or (current_weapon == 7 and sniper_scope_alpha > 0.5):
+	var direct := RB_FREE_AIM_DIRECT if _rb_active() else lerpf(FREE_AIM_DIRECT, 1.0, ads)
+	if grabbed_by != null or _rb_scoped():
 		direct = 1.0
 	yaw += dx * direct
 	pitch = clampf(pitch + dy * direct, -1.35, 1.35)
-	var lim := FREE_AIM_HIP.lerp(FREE_AIM_ADS, ads)
+	var lim := _free_aim_limits(ads)
 	var fx := _free_aim.x + dx * (1.0 - direct)
 	var fy := _free_aim.y + dy * (1.0 - direct)
 	var cx := clampf(fx, -lim.x, lim.x)
@@ -3990,11 +4094,18 @@ func _apply_free_aim_input(dx: float, dy: float) -> void:
 
 func _update_free_aim(delta: float) -> void:
 	var ads := clampf(_ads_blend, 0.0, 1.0)
-	var lim := FREE_AIM_HIP.lerp(FREE_AIM_ADS, ads)
+	var lim := _free_aim_limits(ads)
 	# Shouldering the weapon squeezes the cone: the overflow is handed to the torso camera as the cone tightens
 	var cx := clampf(_free_aim.x, -lim.x, lim.x)
 	var cy := clampf(_free_aim.y, -lim.y, lim.y)
 	var kf := 1.0 - exp(-delta * lerpf(_cam_follow_lag, 9.0, ads) * (1.35 if is_sprinting else 1.0))
+	if _rb_active():
+		# Real bodycam: the gun STAYS where it was aimed. Walking squares the chest up with it; standing still only a gun
+		# parked on the outer rim drifts back, very slowly. Aim (yaw + free aim) is conserved either way.
+		var moving := Vector2(velocity.x, velocity.z).length() > 0.6
+		var rim := maxf(absf(cx) / maxf(lim.x, 1e-4), absf(cy) / maxf(lim.y, 1e-4))
+		var rate := RB_ALIGN_MOVING * (1.3 if is_sprinting else 1.0) if moving else RB_ALIGN_RIM * smoothstep(0.82, 1.0, rim)
+		kf = 1.0 - exp(-delta * rate)
 	var tx := (_free_aim.x - cx) + cx * kf
 	var ty := (_free_aim.y - cy) + cy * kf
 	if absf(tx) > 1e-7 or absf(ty) > 1e-7:
@@ -4011,11 +4122,29 @@ func _aim_basis() -> Basis:
 	if deterministic_camera:
 		return b
 	var off := _free_aim * (1.0 - clampf(_ads_blend, 0.0, 1.0))
+	if real_bodycam_mode:
+		# Chest-cam ADS keeps its own +-3.9 deg free aim: rounds always follow the physical barrel (scope = lens centre)
+		off = _free_aim * (1.0 - (sniper_scope_alpha if current_weapon == 7 else 0.0))
 	if off.length_squared() < 1e-10:
 		return b
 	b = Basis(Vector3.UP, off.x) * b
 	b = Basis(b.x.normalized(), off.y) * b
 	return b.orthonormalized()
+
+
+## Height from the chest-mounted lens up to the shoulder / eye line hand throws leave from (0 in Classic Tactical)
+func _rb_shoulder_lift() -> float:
+	if not _rb_active():
+		return 0.0
+	return (1.05 - RB_CAM_CROUCH) if is_crouching else (1.56 - RB_CAM_STAND)
+
+
+## Launch basis for projectiles (bow / crossbow / flamethrower / RPG). REAL BODYCAM sends them down the aimed barrel like
+## the hitscan rounds; CLASSIC TACTICAL and deterministic runs keep the exact camera centre they always used.
+func _projectile_basis() -> Basis:
+	if real_bodycam_mode and not deterministic_camera:
+		return _aim_basis()
+	return camera.global_transform.basis
 
 
 func _lean_dir_of(ev: InputEvent) -> int:
@@ -5298,19 +5427,25 @@ func _process(delta: float) -> void:
 	var bob_amp := (0.042 if is_sprinting else 0.022) if horiz_spd > 0.35 else 0.005
 	# Stomp: the view drops and pitches down onto the boot; kicks lean the camera into the blow
 	var stomp_k := sin(clampf(_stomp_drop, 0.0, 1.0) * PI * 0.5)
-	var target_h := (1.05 if is_crouching else 1.56) - _land_dip - 0.13 * stomp_k - 0.055 * absf(_lean_cur)
+	var rb := real_bodycam_mode # deterministic_camera already returned above
+	var stand_h := (RB_CAM_CROUCH if is_crouching else RB_CAM_STAND) if rb else (1.05 if is_crouching else 1.56)
+	var target_h := stand_h - _land_dip - 0.13 * stomp_k - 0.055 * absf(_lean_cur)
 	# A low pelvis sine stays underneath (the body really does rise and fall), the heel-strike springs give it the punch
 	_head_base_y = lerpf(_head_base_y, target_h + sin(bob_phase * 2.0) * bob_amp * 0.42, 1.0 - exp(-delta * 15.0))
-	head.position = Vector3(lean_dist + _cam_spring_pos.x, _head_base_y + _cam_spring_pos.y + breath_pos_y, _cam_spring_pos.z)
+	# Chest harness sits a hair right of the sternum (eases in / out when BODYCAM MODE is switched live)
+	_rb_sternum = lerpf(_rb_sternum, RB_STERNUM_X if rb else 0.0, 1.0 - exp(-delta * 8.0))
+	head.position = Vector3(lean_dist + _rb_sternum + _cam_spring_pos.x, _head_base_y + _cam_spring_pos.y + breath_pos_y, _cam_spring_pos.z)
 	_grenade_camera_offsets(_grenade_vis_time())
 	_update_reload_cam_spring(delta)
 	head.rotation.x = clampf(pitch + recoil_vel.y + hit_pitch_kick + shake_p + breath_y + _harness_pitch - 0.30 * stomp_k - 0.045 * _kick_tilt + _grenade_cam_p + _rl_cam_rot.x + _cam_spring_rot.x + breath_pitch + _rec_rot.x * 0.10 - inspect_look, -1.42, 1.42)
 	head.rotation.y = shake_y + breath_x + _rl_cam_rot.y + _cam_spring_rot.y
 	# Smooth base roll separately so hit_roll_kick NEVER accumulates across render frames!
-	_base_head_roll = lerpf(_base_head_roll, -iv.x * 0.048 + sin(bob_phase) * bob_amp * 0.34 + step_roll_impulse + _harness_roll, 1.0 - exp(-delta * 12.0))
-	head.rotation.z = _base_head_roll + hit_roll_kick + shake_r + 0.055 * _kick_tilt + _grenade_cam_r + _rl_cam_rot.z + _cam_spring_rot.z + lean_roll + _rec_rot.z * 0.22
+	# Real bodycam: the unstabilised chest harness rolls ~1.85x harder on turns, heel strikes, recoil and hits
+	var roll_k := RB_ROLL_K if rb else 1.0
+	_base_head_roll = lerpf(_base_head_roll, -iv.x * 0.048 + sin(bob_phase) * bob_amp * 0.34 + (step_roll_impulse + _harness_roll) * roll_k, 1.0 - exp(-delta * 12.0))
+	head.rotation.z = _base_head_roll + (hit_roll_kick + _cam_spring_rot.z) * roll_k + shake_r + 0.055 * _kick_tilt + _grenade_cam_r + _rl_cam_rot.z + lean_roll + _rec_rot.z * 0.22 * roll_k
 	# Guard brace: a slight protective roll of the view toward the raised weapon
-	camera.rotation.z = lerpf(-0.061, -0.042, _ads_blend) + recoil_roll + 0.022 * (_melee_guard_brace if current_weapon == 3 else 0.0)
+	camera.rotation.z = lerpf(-0.061, -0.042, _ads_blend) + recoil_roll * roll_k + 0.022 * (_melee_guard_brace if current_weapon == 3 else 0.0)
 
 	# Reloads & Bow re-nock advance in _physics_process; smoothly relax offsets when idle
 	if not is_reloading and not (current_weapon == 4 and _bow_nock_timer > 0.0):
@@ -5339,8 +5474,20 @@ func _process(delta: float) -> void:
 	if has_added_optic and is_instance_valid(holo_quad):
 		# Zero aftermarket Red-Dot Optic dead-center to camera aim ray (ads_pos.y + holo_pos.y == 0.0)!
 		ads_p_eff = Vector3(-holo_quad.position.x, -holo_quad.position.y, ads_p_eff.z)
-	var base_pos: Vector3 = (w["hip_pos"] as Vector3).lerp(ads_p_eff, _ads_blend)
-	var base_rot: Vector3 = (w["hip_rot"] as Vector3).lerp(w["ads_rot"] as Vector3, _ads_blend)
+	var hip_p: Vector3 = w["hip_pos"]
+	var hip_r: Vector3 = w["hip_rot"]
+	var rb_frame := rb and current_weapon != 3 and current_weapon != 4 and not bool(w.get("is_melee", false))
+	if rb_frame:
+		# Centred low-chest framing: both silhouetted forearms meet bottom-centre of the chest lens
+		hip_p = Vector3(hip_p.x * 0.40, hip_p.y - 0.025, hip_p.z)
+		hip_r = hip_r + Vector3(0.0, 0.012, 0.0)
+		if current_weapon != 7 and current_weapon != 16 and current_weapon != 17:
+			# Chest-cam punch-out ADS: arms drive forward into a centred point-shoot stance with the sights held
+			# ~9.5 cm under the lens instead of teleporting the rear sight onto it (scoped sniper / launchers excepted)
+			ads_p_eff = Vector3(ads_p_eff.x + 0.015, ads_p_eff.y - 0.095, hip_p.z - 0.045)
+	var base_pos: Vector3 = hip_p.lerp(ads_p_eff, _ads_blend)
+	var base_rot: Vector3 = hip_r.lerp(w["ads_rot"] as Vector3, _ads_blend)
+	_vm_rest_rot = base_rot
 	if is_instance_valid(holo_quad):
 		var want_holo := (bool(w["has_holo"]) or has_attachment(current_weapon, "optic")) and not bool(w.get("is_melee", false)) and not _quick_melee_active and not is_reloading and sniper_scope_alpha < 0.92
 		holo_quad.visible = want_holo
@@ -5455,16 +5602,24 @@ func _process(delta: float) -> void:
 	var tuck_r := (Vector3(0.30, 0.20, 0.36) if pistolish else Vector3(0.42, 0.28, 0.22)) * _wall_tuck
 	var fa_w := _free_aim_vis * (1.0 - ads_k * 0.82)
 	var lean_c := _lean_cur * lerpf(1.0, 0.25, ads_k)
+	var cant_k := 0.22
+	if rb:
+		# The barrel visibly tracks the full free aim (also in chest-cam ADS); CQB lean cants the weapon hard
+		fa_w = _free_aim_vis * (1.0 - (sniper_scope_alpha if current_weapon == 7 else 0.0))
+		lean_c = _lean_cur * lerpf(1.0, 0.6, ads_k)
+		cant_k = RB_LEAN_CANT
 	var hb_tremor := heart * 0.0016
 	var fx_p := _rec_pos + _equip_p + tuck_p + _vm_spring_p * lerpf(1.0, 0.4, ads_k) \
 			+ Vector3(-fa_w.x * 0.32 - lean_c * 0.012, fa_w.y * 0.24 - 0.006 * absf(lean_c) + hb_tremor, 0.0)
 	var fx_r := _rec_rot + _equip_r + tuck_r + _vm_spring_r * lerpf(1.0, 0.35, ads_k) \
-			+ Vector3(fa_w.y + hb_tremor * 1.5, fa_w.x, -lean_c * 0.22 + fa_w.x * 0.35)
+			+ Vector3(fa_w.y + hb_tremor * 1.5, fa_w.x, -lean_c * cant_k + fa_w.x * 0.35)
 	_vm_fx_p = fx_p
 	_vm_fx_r = fx_r
 	weapon_pivot.position = base_vp + _vm_rl_p + fx_p
 	weapon_pivot.rotation = base_vr + _vm_rl_r + fx_r
 	_sync_melee_left_grip()
+	var mount_tgt := 0.0 if (current_weapon == 3 or _quick_melee_active) else 1.0 - clampf(absf(g_stow), 0.0, 1.0)
+	_rb_mount_w = lerpf(_rb_mount_w, mount_tgt, 1.0 - exp(-delta * 10.0))
 
 	var ads_fov_val := float(w.get("ads_fov", 60.5))
 	if current_weapon == 7:
@@ -5488,7 +5643,9 @@ func _process(delta: float) -> void:
 		sniper_scope_alpha = 0.0
 		sniper_iris_scale = 1.0
 		# Guard brace-in: the view tightens ~2.5 deg while the guard is up
-		var target_fov := lerpf(base_fov, ads_fov_val, _ads_blend) + _sprint_blend * 5.5 + recoil_fov - 2.5 * (_melee_guard_brace if current_weapon == 3 else 0.0) + _rl_fov_kick
+		# Real bodycam ADS is a mild chest-cam push (-9 deg), not an eye-level sight zoom
+		var ads_fov_eff := (base_fov - RB_ADS_FOV_DROP) if rb else ads_fov_val
+		var target_fov := lerpf(base_fov, ads_fov_eff, _ads_blend) + _sprint_blend * 5.5 + recoil_fov - 2.5 * (_melee_guard_brace if current_weapon == 3 else 0.0) + _rl_fov_kick
 		camera.fov = lerpf(camera.fov, target_fov, 1.0 - exp(-delta * 14.0))
 		if weapon_rig_holder and not weapon_rig_holder.visible:
 			weapon_rig_holder.visible = true
@@ -7796,7 +7953,7 @@ func _fire_bow_arrow(power: float, weapon_idx: int = 4) -> void:
 		led_light = eh[1]
 	_fx_parent().add_child(arrow_node)
 	var cam_orig := camera.global_position
-	var cam_fwd := -camera.global_transform.basis.z
+	var cam_fwd := -_projectile_basis().z
 	var speed := 76.0 if is_xbow else lerpf(24.0, 62.0, power)
 
 	# Unified zeroed ballistic solution:
@@ -9455,13 +9612,15 @@ func trigger_melee_throw() -> bool:
 	_melee_charge = 0.0
 	_lmb_pending = false
 	_spend_stamina(_melee_stamina_cost("throw"))
-	var cb := camera.global_transform.basis
+	var cb := _projectile_basis()
 	var fwd := -cb.z
-	var start := camera.global_position + fwd * 0.55 + cb.x * 0.14 - cb.y * 0.06
-	var aim_pt := camera.global_position + fwd * 40.0
+	# Real bodycam: the lens sits on the chest, but the weapon leaves the hand above the shoulder (eye line)
+	var eye := camera.global_position + Vector3.UP * _rb_shoulder_lift()
+	var start := eye + fwd * 0.55 + cb.x * 0.14 - cb.y * 0.06
+	var aim_pt := eye + fwd * 40.0
 	var space := get_world_3d().direct_space_state
 	if space:
-		var q := PhysicsRayQueryParameters3D.create(camera.global_position, aim_pt, 1)
+		var q := PhysicsRayQueryParameters3D.create(eye, aim_pt, 1)
 		q.exclude = [get_rid()]
 		var h := space.intersect_ray(q)
 		if not h.is_empty():
@@ -13304,7 +13463,7 @@ func _fire_flamethrower(w: Dictionary) -> void:
 	_flame_firing_timer = 0.16
 	_spawn_flame_jet_stream(w)
 	var origin := camera.global_position
-	var fwd := -camera.global_transform.basis.z
+	var fwd := -_projectile_basis().z
 	var space := get_world_3d().direct_space_state
 	var reach := 11.5
 	var dmg_scale := 1.45 if is_weapon_upgraded(current_weapon) else 1.0
@@ -13376,10 +13535,11 @@ func _fire_flamethrower(w: Dictionary) -> void:
 
 func _fire_rpg_rocket() -> void:
 	var origin := camera.global_position
-	var fwd := -camera.global_transform.basis.z
+	var launch_b := _projectile_basis()
+	var fwd := -launch_b.z
 	var space := get_world_3d().direct_space_state
 	var base_dmg := float(WEAPONS[17]["damage"]) * (1.45 if is_weapon_upgraded(17) else 1.0)
-	var spawn_p := origin + fwd * 0.65 - camera.global_transform.basis.y * 0.06
+	var spawn_p := origin + fwd * 0.65 - launch_b.y * 0.06
 	var max_spawn_d := origin.distance_to(spawn_p)
 	var spawn_nrm := Vector3.UP
 	if space:
