@@ -1126,17 +1126,17 @@ var _cam_follow_lag: float = 3.3 # 1/s: how fast the torso camera catches up wit
 # centred low-chest hip framing, chest-cam "punch-out" point-shoot ADS (no eye-level teleport), boosted harness roll /
 # CQB cant, and a flashlight riding the weapon rail. CLASSIC TACTICAL (false) keeps every previous value exactly.
 var real_bodycam_mode: bool = false
-# Weapon-class free-aim cones in REAL BODYCAM mode:
-# Hipfire swings wide and organic on outstretched wrists (authentic Bodycam low-ready);
-# ADS tightens sharply so front & rear iron sights lock cleanly straight forward onto the target!
-const RB_FREE_AIM_HIP_PISTOL := Vector2(0.350, 0.240)  # ±20.0° yaw x ±13.8° pitch
-const RB_FREE_AIM_ADS_PISTOL := Vector2(0.030, 0.022)  # ±1.7°  yaw x ±1.25° pitch (tight sight-aligned bodycam inertia)
-const RB_FREE_AIM_HIP_SMG := Vector2(0.280, 0.195)     # ±16.0° yaw x ±11.2° pitch
-const RB_FREE_AIM_ADS_SMG := Vector2(0.026, 0.020)     # ±1.5°  yaw x ±1.15° pitch
-const RB_FREE_AIM_HIP := Vector2(0.225, 0.158)         # ±12.9° yaw x ±9.0° pitch (rifles / shotguns)
-const RB_FREE_AIM_ADS := Vector2(0.022, 0.016)         # ±1.25° yaw x ±0.9° pitch
+# Weapon-class free-aim cones in REAL BODYCAM mode (pistols swing wide on outstretched arms; shouldered rifles stay tighter).
+# ADS keeps true independent Bodycam free-aim while orbiting around the camera eye so the iron sights & barrel always
+# point straight forward along the exact bullet line at every angle inside the cone!
+const RB_FREE_AIM_HIP_PISTOL := Vector2(0.384, 0.262)  # ±22.0° yaw x ±15.0° pitch
+const RB_FREE_AIM_ADS_PISTOL := Vector2(0.175, 0.122)  # ±10.0° yaw x ±7.0° pitch
+const RB_FREE_AIM_HIP_SMG := Vector2(0.297, 0.209)     # ±17.0° yaw x ±12.0° pitch
+const RB_FREE_AIM_ADS_SMG := Vector2(0.131, 0.096)     # ±7.5°  yaw x ±5.5° pitch
+const RB_FREE_AIM_HIP := Vector2(0.236, 0.166)         # ±13.5° yaw x ±9.5° pitch (rifles / shotguns)
+const RB_FREE_AIM_ADS := Vector2(0.096, 0.070)         # ±5.5°  yaw x ±4.0° pitch
 const RB_FREE_AIM_HIP_HEAVY := Vector2(0.175, 0.131)   # ±10.0° yaw x ±7.5° pitch (M249 / flamer / RPG)
-const RB_FREE_AIM_ADS_HEAVY := Vector2(0.020, 0.015)   # ±1.15° yaw x ±0.85° pitch
+const RB_FREE_AIM_ADS_HEAVY := Vector2(0.070, 0.052)   # ±4.0°  yaw x ±3.0° pitch
 const RB_FREE_AIM_DIRECT := 0.18 # fallback chest share (real mode scales by weapon class + deadzone rim proximity)
 const RB_ALIGN_MOVING := 0.85 # 1/s: the chest lazily squares up with the gun while walking / sprinting
 const RB_ALIGN_RIM := 0.14 # 1/s: standing still, only a gun parked at the very outer rim drifts slowly back
@@ -1145,7 +1145,7 @@ const RB_CAM_CROUCH := 0.94
 const RB_STERNUM_X := 0.032
 const RB_ROLL_K := 1.85
 const RB_LEAN_CANT := 0.45 # ~26 deg CQB weapon cant at full lean (classic 0.22)
-const RB_ADS_FOV_DROP := 11.0
+const RB_ADS_FOV_DROP := 9.0
 var _rb_sternum: float = 0.0
 var _vm_rest_rot: Vector3 = Vector3.ZERO # hip/ADS rest rotation of the weapon this frame (flashlight rail reference)
 var _rb_mount_w: float = 1.0 # 1 = flashlight rides the weapon rail, 0 = chest lens (melee / grenade stow)
@@ -3408,8 +3408,8 @@ func _update_flashlight_and_iris(delta: float) -> void:
 	var k := 1.0 - exp(-delta * 10.0)
 	_ads_blend = lerpf(_ads_blend, 1.0 if is_ads else 0.0, 1.0 - exp(-delta * 14.0))
 	var rb := real_bodycam_mode
-	# Real bodycam: raise smoothly into cheek-weld / sight-line height on ADS so iron sights & optics align 1:1 with the aim ray
-	camera.position.y = lerpf(0.0, 0.065, _ads_blend)
+	# Real bodycam: the lens stays on the chest harness (only the scoped sniper lifts to the eyepiece)
+	camera.position.y = lerpf(0.0, 0.065, _ads_blend if (not rb or current_weapon == 7) else 0.0)
 
 	var flash_rim := 0.14 if muzzle_elapsed < 0.05 else 0.0
 	var base_rim := 0.46 if is_reloading else lerpf(0.22, 0.28, _ads_blend)
@@ -4224,11 +4224,9 @@ func _apply_free_aim_input(dx: float, dy: float) -> void:
 	var lim := _free_aim_limits(ads)
 	var direct := lerpf(FREE_AIM_DIRECT, 1.0, ads)
 	if _rb_active():
-		# Smoothly ramp chest turn from near-zero in the inner hip deadzone to 0.55 near the outer rim;
-		# in ADS blend directly up to 0.90 so aiming down iron sights tracks crisply with subtle organic inertia
+		# Smoothly ramp chest turn from near-zero in the inner deadzone to 0.55 near the outer rim (no hard wall bump!)
 		var rim_f := maxf(absf(_free_aim.x) / maxf(lim.x, 1e-4), absf(_free_aim.y) / maxf(lim.y, 1e-4))
-		var hip_direct := lerpf(_rb_inner_direct(), 0.55, smoothstep(0.55, 1.0, rim_f))
-		direct = lerpf(hip_direct, 0.90, ads)
+		direct = lerpf(_rb_inner_direct(), 0.55, smoothstep(0.55, 1.0, rim_f))
 	if grabbed_by != null or _rb_scoped():
 		direct = 1.0
 	yaw += dx * direct
@@ -4250,12 +4248,11 @@ func _update_free_aim(delta: float) -> void:
 	var cy := clampf(_free_aim.y, -lim.y, lim.y)
 	var kf := 1.0 - exp(-delta * lerpf(_cam_follow_lag, 9.0, ads) * (1.35 if is_sprinting else 1.0))
 	if _rb_active():
-		# Real bodycam: at the hip the gun stays where aimed (walking lazily squares up);
-		# raising into ADS pulls the camera cleanly behind the iron sights so the barrel aims straight forward!
+		# Real bodycam: the gun STAYS where it was aimed (both hip & ADS!). Walking squares the chest up with it;
+		# standing still only a gun parked on the outer rim drifts back, very slowly. Aim (yaw + free aim) is conserved.
 		var moving := Vector2(velocity.x, velocity.z).length() > 0.6
 		var rim := maxf(absf(cx) / maxf(lim.x, 1e-4), absf(cy) / maxf(lim.y, 1e-4))
 		var rate := RB_ALIGN_MOVING * (1.3 if is_sprinting else 1.0) if moving else RB_ALIGN_RIM * smoothstep(0.82, 1.0, rim)
-		rate = lerpf(rate, 8.5, ads)
 		kf = 1.0 - exp(-delta * rate)
 	var tx := (_free_aim.x - cx) + cx * kf
 	var ty := (_free_aim.y - cy) + cy * kf
@@ -5767,23 +5764,33 @@ func _process(delta: float) -> void:
 	var lean_c := _lean_cur * lerpf(1.0, 0.25, ads_k)
 	var cant_k := 0.22
 	if rb:
-		# Barrel tracks free aim (wide at hip, tight micro-inertia in ADS); CQB lean cants the weapon naturally
+		# The barrel visibly tracks the full free aim (both hip & ADS); CQB lean cants the weapon hard
 		fa_w = _free_aim_vis * (1.0 - (sniper_scope_alpha if current_weapon == 7 else 0.0))
-		lean_c = _lean_cur * lerpf(1.0, 0.45, ads_k)
+		lean_c = _lean_cur * lerpf(1.0, 0.6, ads_k)
 		cant_k = RB_LEAN_CANT
 	var hb_tremor := heart * 0.0016
 	var is_handgun := _weapon_weight_class(current_weapon) == 0
-	# In ADS damp lateral parallax translation and wrist roll so front & rear iron sights stay dead-aligned straight forward!
-	var ads_par := lerpf(1.0, 0.14, ads_k) if rb else 1.0
-	var ads_roll_d := lerpf(1.0, 0.06, ads_k) if rb else 1.0
-	var fa_tx := ((0.29 if is_handgun else 0.32) * ads_par) if rb else 0.32
-	var fa_ty := ((0.27 if is_handgun else 0.25) * ads_par) if rb else 0.24
-	var fa_tz := (0.015 * ads_par) if rb else 0.0
-	var fa_roll := ((0.40 if is_handgun else 0.34) * ads_roll_d) if rb else 0.35
+	var fa_tx := (0.29 if is_handgun else 0.32) if rb else 0.32
+	var fa_ty := (0.27 if is_handgun else 0.25) if rb else 0.24
+	var fa_tz := (0.015 if is_handgun else 0.015) if rb else 0.0
+	var fa_roll := (0.42 if is_handgun else 0.35) if rb else 0.35
+	var hip_fa_p := Vector3(-fa_w.x * fa_tx, fa_w.y * fa_ty, absf(fa_w.x) * fa_tz)
+	var hip_fa_r := Vector3(fa_w.y, fa_w.x, fa_w.x * fa_roll)
+	var fa_p := hip_fa_p
+	var fa_r := hip_fa_r
+	if rb and ads_k > 0.001:
+		# True Bodycam free-aim ADS: orbit the raised sights around the camera eye origin (0,0,0) by the exact
+		# _aim_basis() rotation! The weapon still swings freely ±10°x±7° (pistols) / ±5.5°x±4° (rifles) across the
+		# screen independently of the torso camera, while rear notch, front post, barrel & bullet stay 100% collinear!
+		var eye_b := Basis(Vector3.UP, fa_w.x) * Basis(Vector3.RIGHT, fa_w.y)
+		var ads_fa_p := (eye_b * base_vp) - base_vp
+		var ads_fa_r := (eye_b * Basis.from_euler(base_vr)).get_euler() - base_vr + Vector3(0.0, 0.0, fa_w.x * 0.08)
+		fa_p = hip_fa_p.lerp(ads_fa_p, ads_k)
+		fa_r = hip_fa_r.lerp(ads_fa_r, ads_k)
 	var fx_p := _rec_pos + _equip_p + tuck_p + _vm_spring_p * lerpf(1.0, 0.4, ads_k) + _flame_vib_p \
-			+ Vector3(-fa_w.x * fa_tx - lean_c * 0.012, fa_w.y * fa_ty - 0.006 * absf(lean_c) + hb_tremor, absf(fa_w.x) * fa_tz)
+			+ fa_p + Vector3(-lean_c * 0.012, -0.006 * absf(lean_c) + hb_tremor, 0.0)
 	var fx_r := _rec_rot + _equip_r + tuck_r + _vm_spring_r * lerpf(1.0, 0.35, ads_k) + _flame_vib_r \
-			+ Vector3(fa_w.y + hb_tremor * 1.5, fa_w.x, -lean_c * cant_k + fa_w.x * fa_roll)
+			+ fa_r + Vector3(hb_tremor * 1.5, 0.0, -lean_c * cant_k)
 	_vm_fx_p = fx_p
 	_vm_fx_r = fx_r
 	weapon_pivot.position = base_vp + _vm_rl_p + fx_p
