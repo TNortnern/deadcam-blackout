@@ -2,26 +2,23 @@
 
 importer="texture"
 type="CompressedTexture2D"
-uid="uid://b70hlgok4e2xm"
-path.bptc="res://.godot/imported/weapon_flamethrower_Image_1.jpg-d58ba1754a6d38c6e7568b8a9b9f8887.bptc.ctex"
-path.astc="res://.godot/imported/weapon_flamethrower_Image_1.jpg-d58ba1754a6d38c6e7568b8a9b9f8887.astc.ctex"
+uid="uid://dorut8pcs21a2"
+path.s3tc="res://.godot/imported/soot_billow.png-40185a36344ee2d7bf2b9bf83f685f40.s3tc.ctex"
+path.etc2="res://.godot/imported/soot_billow.png-40185a36344ee2d7bf2b9bf83f685f40.etc2.ctex"
 metadata={
 "imported_formats": ["s3tc_bptc", "etc2_astc"],
 "vram_texture": true
 }
-generator_parameters={
-"md5": "565c35c4c46f77d89b11901ffa30a2f7"
-}
 
 [deps]
 
-source_file="res://assets/models/weapon_flamethrower_Image_1.jpg"
-dest_files=["res://.godot/imported/weapon_flamethrower_Image_1.jpg-d58ba1754a6d38c6e7568b8a9b9f8887.bptc.ctex", "res://.godot/imported/weapon_flamethrower_Image_1.jpg-d58ba1754a6d38c6e7568b8a9b9f8887.astc.ctex"]
+source_file="res://assets/textures/soot_billow.png"
+dest_files=["res://.godot/imported/soot_billow.png-40185a36344ee2d7bf2b9bf83f685f40.s3tc.ctex", "res://.godot/imported/soot_billow.png-40185a36344ee2d7bf2b9bf83f685f40.etc2.ctex"]
 
 [params]
 
 compress/mode=2
-compress/high_quality=true
+compress/high_quality=false
 compress/lossy_quality=0.7
 compress/uastc_level=0
 compress/rdo_quality_loss=0.0

@@ -22,6 +22,8 @@ uniform float atlas_fps : hint_range(4.0, 32.0) = 18.0;
 uniform float flip_x : hint_range(-1.0, 1.0) = 1.0;
 uniform float age_norm : hint_range(0.0, 1.0) = 0.0;
 uniform float blue_core : hint_range(0.0, 1.0) = 0.0;
+// Flamethrower stream puffs only: 1 at the nozzle (white-hot pressurised core), easing to 0 downrange
+uniform float nozzle_core : hint_range(0.0, 1.0) = 0.0;
 
 uniform float flame_speed : hint_range(0.5, 8.0) = 2.6;
 uniform float phase_seed = 0.0;
@@ -36,6 +38,11 @@ uniform float low_lick : hint_range(0.0, 1.0) = 0.0;
 uniform float view_fade : hint_range(0.0, 1.0) = 0.0;
 // Dedicated billowing fire-underlit smoke plume rising above burning pools
 uniform float smoke_plume_mode : hint_range(0.0, 1.0) = 0.0;
+// Rising flames from the 64-frame video plume (fire_plume_sheet_64.png: 8 x 8 cells of a real rising liquid-fuel fire
+// on black) instead of the procedural tongue field. Neighbouring frames cross-blend so it plays like continuous video.
+uniform sampler2D plume_tex : source_color, filter_linear_mipmap, repeat_disable;
+uniform float use_plume : hint_range(0.0, 1.0) = 0.0;
+uniform float plume_fps : hint_range(4.0, 60.0) = 24.0;
 
 // Ground-hugging burning fuel bed (Molotov / napalm pools)
 uniform float ground_fire_mode : hint_range(0.0, 1.0) = 0.0;
@@ -186,37 +193,8 @@ float fire_cell_edge(vec2 p) {
 }
 #endif
 
-// Physical flame temperature ramp (HDR). The keys are the reference brush fire's *display* colours run backwards
-// through each renderer's measured output transform (a calibration chart rendered in-game), because one set of HDR
-// inputs cannot survive both: Forward+ AgX bends orange toward yellow-peach (so its keys hold green very low), while the
-// Compatibility pipeline crushes shadows and clips early to salmon-white (so its keys stay low and greener).
-//   T 0.00 charred soot   T 0.07 deep crimson edge (~150,30,8)   T 0.25 fiery orange-red (~212,78,18)
-//   T 0.45 blazing orange (~238,128,36)   T 0.70 incandescent gold (~250,180,75)   T 1.00 white-yellow core (~255,232,165)
-#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
-const vec3 FIRE_K0 = vec3(0.150, 0.034, 0.012);
-const vec3 FIRE_K1 = vec3(0.577, 0.151, 0.020);
-const vec3 FIRE_K2 = vec3(0.876, 0.209, 0.025);
-const vec3 FIRE_K3 = vec3(1.035, 0.347, 0.058);
-const vec3 FIRE_K4 = vec3(1.190, 0.572, 0.138);
-const vec3 FIRE_K5 = vec3(2.100, 0.700, 0.120);
-#else
-const vec3 FIRE_K0 = vec3(0.030, 0.010, 0.005);
-const vec3 FIRE_K1 = vec3(0.354, 0.023, 0.001);
-const vec3 FIRE_K2 = vec3(0.840, 0.028, 0.000);
-const vec3 FIRE_K3 = vec3(1.407, 0.084, 0.003);
-const vec3 FIRE_K4 = vec3(1.993, 0.271, 0.018);
-const vec3 FIRE_K5 = vec3(4.000, 1.035, 0.134);
-#endif
-
-vec3 fire_blackbody(float T) {
-	T = clamp(T, 0.0, 1.0);
-	vec3 c = mix(FIRE_K0, FIRE_K1, smoothstep(0.0, 0.07, T));
-	c = mix(c, FIRE_K2, smoothstep(0.07, 0.25, T));
-	c = mix(c, FIRE_K3, smoothstep(0.25, 0.45, T));
-	c = mix(c, FIRE_K4, smoothstep(0.45, 0.70, T));
-	c = mix(c, FIRE_K5, smoothstep(0.70, 1.00, T));
-	return c;
-}
+// Physical flame temperature ramp (HDR), calibrated per renderer: see fire_ramp.gdshaderinc
+#include "res://shaders/fire_ramp.gdshaderinc"
 
 const vec3 FIRE_BLUE = vec3(0.26, 0.52, 1.90);
 
@@ -350,8 +328,17 @@ vec4 flame_tongue(vec2 uv, float t) {
 	float bw = clamp(bz * (base_blue * 0.14 + blue_core), 0.0, 1.0);
 	col = mix(col, FIRE_BLUE * ik * (0.75 + 0.5 * n), bw * 0.72);
 	if (blue_core > 0.01) {
-		float cone = (1.0 - smoothstep(0.05, 0.36, h)) * (1.0 - smoothstep(0.10, 0.55, abs(xs))) * smoothstep(0.1, 0.5, field);
-		col = mix(col, FIRE_BLUE * ik, cone * blue_core * 0.80);
+		// blue_core >= ~0.95 is the flamethrower's gas pilot: an electric-blue cone with a white-hot inner tip
+		float pilot = smoothstep(0.90, 1.0, blue_core);
+		// (pilot: the orange is cut back to a small tip and the cone is a green-leaning blue, because blue blended
+		// over orange lands on magenta / lavender under both output transforms)
+		// (kept moderate: the filmic transform bleaches a bright saturated blue toward lavender-white)
+		vec3 pblue = mix(FIRE_BLUE, vec3(0.06, 0.34, 1.20), pilot);
+		col *= mix(1.0, 0.15, pilot * (1.0 - smoothstep(0.62, 0.90, h)));
+		float cone = (1.0 - smoothstep(0.05, mix(0.36, 0.82, pilot), h)) * (1.0 - smoothstep(0.10, mix(0.55, 0.75, pilot), abs(xs))) * smoothstep(0.1, 0.5, field);
+		col = mix(col, pblue * ik, cone * blue_core * mix(0.80, 0.98, pilot));
+		float tip = pilot * (1.0 - smoothstep(0.04, 0.30, h)) * (1.0 - smoothstep(0.0, 0.22, abs(xs))) * smoothstep(0.2, 0.6, field);
+		col = mix(col, vec3(0.55, 0.80, 1.30) * ik, tip * 0.55);
 	}
 
 	// Rich rolling dark soot smoke billowing above and around the tips, underlit glowing orange from the blaze below
@@ -362,6 +349,54 @@ vec4 flame_tongue(vec2 uv, float t) {
 	vec3 soot = mix(vec3(0.026, 0.023, 0.022), vec3(0.22, 0.064, 0.014), smoothstep(-0.38, 0.04, field));
 
 	float a = clamp(max(fire_a, smoke * 0.74), 0.0, 1.0);
+	float fw = fire_a / max(a, 0.001);
+	return vec4(mix(soot, col, clamp(fw, 0.0, 1.0)), a);
+}
+
+vec3 plume_frame(float f, vec2 cuv) {
+	f = mod(f, 64.0);
+	vec2 cell = vec2(mod(f, 8.0), floor(f * 0.125));
+	return texture(plume_tex, (cell + cuv) * 0.125).rgb;
+}
+
+// Rising fire from the video plume. Its luminance drives the calibrated heat ramp (crisp white-gold core -> rich
+// amber-orange body -> deep crimson tips), so the plate's own peach cast never reaches the screen on either renderer.
+vec4 flame_plume(vec2 uv, float t) {
+	float sd = phase_seed;
+	float ik = pow(max(intensity, 0.0), 0.65);
+	float h = 1.0 - uv.y; // 0 at the fuel surface
+	vec2 cuv = uv;
+	if (flip_x < 0.0) {
+		cuv.x = 1.0 - cuv.x;
+	}
+	// Heat shimmer rising through the flame body (the root stays planted on the fuel)
+	vec2 w = vec2(fire_gnoise(vec2(uv.x * 3.1 + sd, h * 2.4 - t * 1.3)), fire_gnoise(vec2(uv.x * 2.7 - sd, h * 2.0 - t * 1.1) + 5.3)) - 0.5;
+	cuv += w * vec2(0.040, 0.028) * smoothstep(0.04, 0.5, h);
+	// Ground-licking variant: only the dense lower body of the plume, spread wide
+	cuv.y = mix(cuv.y, 0.42 + cuv.y * 0.58, low_lick);
+	cuv = clamp(cuv, vec2(0.012), vec2(0.988));
+	float ff = TIME * plume_fps * (0.80 + 0.07 * flame_speed) + sd * 9.71;
+	float fa = floor(ff);
+	vec3 tex = mix(plume_frame(fa, cuv), plume_frame(fa + 1.0, cuv), smoothstep(0.0, 1.0, fract(ff)));
+	float lum = max(tex.r, max(tex.g, tex.b));
+	float fine = fire_gnoise(vec2(uv.x * 9.0 - sd, h * 7.0 - t * 2.6));
+	lum *= 0.86 + 0.28 * fine;
+
+	float win = (1.0 - smoothstep(0.80, 0.99, abs(uv.x - 0.5) * 2.0)) * (1.0 - smoothstep(0.86, 0.995, h)) * smoothstep(0.0, 0.05, h);
+	float fire_a = smoothstep(0.06, 0.30, lum) * win;
+	float T = pow(lum, 1.25) * 0.93 - smoothstep(0.45, 0.95, h) * 0.14 + (fine - 0.5) * 0.10;
+	// Hot layers burn denser, not whiter: the heat ramp already carries the core, so extra intensity is mostly coverage
+	vec3 col = fire_blackbody(T) * mix(1.0, ik, 0.35);
+	// Faint blue oxygen-rich root where the vapour first ignites over the fuel
+	float bz = (1.0 - smoothstep(0.0, 0.10, h)) * (1.0 - smoothstep(0.08, 0.30, abs(uv.x - 0.5))) * fire_a;
+	col = mix(col, FIRE_BLUE * ik * 0.8, clamp(bz * (base_blue * 0.14 + blue_core), 0.0, 1.0) * 0.7);
+
+	// Heavy oily charcoal soot rolling off the flame tips, underlit orange by the blaze below
+	float sh = smoothstep(0.30, 0.70, h) * (1.0 - smoothstep(0.86, 0.995, h));
+	float smoke_n = fire_contrast(fire_fbm2(vec2(uv.x * 2.2 + sd * 0.5, h * 1.7 - t * 0.55)), 2.1);
+	float smoke = sh * smoothstep(0.30, 0.64, smoke_n) * smoke_mix * (1.0 - smoothstep(0.55, 0.95, abs(uv.x - 0.5) * 2.0)) * (1.0 - fire_a);
+	vec3 soot = mix(vec3(0.024, 0.021, 0.020), vec3(0.20, 0.060, 0.014), (1.0 - smoothstep(0.35, 0.80, h)) * 0.8);
+	float a = clamp(max(fire_a, smoke * 0.80), 0.0, 1.0);
 	float fw = fire_a / max(a, 0.001);
 	return vec4(mix(soot, col, clamp(fw, 0.0, 1.0)), a);
 }
@@ -471,6 +506,16 @@ vec4 napalm_ball(vec2 uv, float t) {
 	if (blue_core > 0.01) {
 		float core = (1.0 - smoothstep(0.0, 0.42, rad)) * smoothstep(0.10, 0.65, heat);
 		col = mix(col, FIRE_BLUE * intensity, core * blue_core * 0.82);
+	}
+	if (nozzle_core > 0.01) {
+		// Pressurised fuel leaving the nozzle: a dense incandescent white-hot core with a faint pale-cyan rim (the
+		// first ~0.14 s of flight), cooling into saturated gold and amber further down the stream
+		float core_r = 1.0 - smoothstep(0.0, 0.46, rad_w);
+		float hot = core_r * smoothstep(0.10, 0.45, heat_raw) * nozzle_core;
+		col = mix(col, vec3(1.0, 0.88, 0.60) * intensity * 1.15, hot * 0.72);
+		float rim = smoothstep(0.30, 0.50, rad_w) * (1.0 - smoothstep(0.50, 0.70, rad_w)) * fire_a;
+		col = mix(col, vec3(0.70, 0.84, 1.0) * intensity, rim * nozzle_core * 0.14);
+		fire_a = max(fire_a, hot * 0.9);
 	}
 	// Thick dark-brown oily napalm smoke curling around cooling edges & tail
 	float smoke_env = clamp(1.0 - rad * (0.90 + 0.06 * age_norm), 0.0, 1.0);
@@ -585,6 +630,8 @@ void fragment() {
 #else
 		res = (has_fire_tex > 0.5) ? napalm_sheet(UV, t) : napalm_ball(UV, t);
 #endif
+	} else if (use_plume > 0.5) {
+		res = flame_plume(UV, t);
 	} else {
 		res = flame_tongue(UV, t);
 	}

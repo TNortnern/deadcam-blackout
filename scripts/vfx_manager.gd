@@ -27,6 +27,8 @@ var _tex_wood_hole: Texture2D
 var _tex_wood_hole_n: Texture2D
 var _tex_smoke_puff: Texture2D
 var _tex_spark_streak: Texture2D
+var _tex_gore_drop: ImageTexture # wet arterial droplet (irregular round mask + glossy crimson body)
+var _tex_gore_streak: ImageTexture # stretched teardrop splash streak
 var _sfx_impact_hard: AudioStream
 
 var _soft_lit_shader: Shader
@@ -88,6 +90,8 @@ func _load_resources() -> void:
 	_tex_spark_streak = load("res://assets/textures/spark_streak.png")
 	_sfx_impact_hard = load("res://assets/audio/impact_hard.wav")
 	_soft_lit_shader = load("res://shaders/soft_lit_particle.gdshader")
+	_tex_gore_drop = _make_gore_texture(64, 64, false)
+	_tex_gore_streak = _make_gore_texture(32, 128, true)
 	_blood_pool_shader = load("res://shaders/blood_pool.gdshader")
 
 func _allocate_pools() -> void:
@@ -171,15 +175,23 @@ func _allocate_pools() -> void:
 		))
 
 	var n_streak := 4 if is_web else POOL_BLOOD_STREAKS
+	# Arterial splash streaks: soft stretched wet teardrops (round head, thinning tail) in glossy crimson
 	var streak_quad := QuadMesh.new()
-	streak_quad.size = Vector2(0.028, 0.17)
+	streak_quad.size = Vector2(0.026, 0.15)
 	var streak_mat := StandardMaterial3D.new()
-	streak_mat.albedo_texture = _tex_spark_streak if _tex_spark_streak else _tex_blood_mist
-	streak_mat.albedo_color = Color(0.26, 0.005, 0.007, 0.96)
+	streak_mat.albedo_texture = _tex_gore_streak
+	streak_mat.albedo_color = Color(0.40, 0.020, 0.024, 0.95)
+	# A faint crimson self-glow keeps back-lit drops reading as blood, never as black slivers
+	streak_mat.emission_enabled = true
+	streak_mat.emission = Color(0.20, 0.006, 0.008)
+	streak_mat.emission_energy_multiplier = 0.35
 	streak_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	streak_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
-	streak_mat.roughness = 0.10
-	streak_mat.metallic_specular = 0.78
+	streak_mat.roughness = 0.12
+	streak_mat.metallic_specular = 0.72
+	streak_mat.rim_enabled = true
+	streak_mat.rim = 0.35
+	streak_mat.rim_tint = 0.2
 	streak_mat.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
 	streak_quad.material = streak_mat
 	for i in n_streak:
@@ -207,13 +219,26 @@ func _allocate_pools() -> void:
 		add_child(p)
 		_streak_pool.append(p)
 
+	# Heavy wet gore droplets (decapitations, axe / bat heavies, head shots): camera-facing irregular blood drops with a
+	# glossy dark-crimson body and a wet highlight, shrinking as they fall. No hard-edged geometry at all.
 	var n_chunk := 3 if is_web else POOL_TISSUE_CHUNKS
-	var chunk_box := BoxMesh.new()
-	chunk_box.size = Vector3(0.024, 0.018, 0.030)
+	var chunk_box := QuadMesh.new()
+	chunk_box.size = Vector2(0.030, 0.030)
 	var chunk_mat := StandardMaterial3D.new()
-	chunk_mat.albedo_color = Color(0.14, 0.014, 0.016, 1.0)
-	chunk_mat.roughness = 0.24
-	chunk_mat.metallic_specular = 0.58
+	chunk_mat.albedo_texture = _tex_gore_drop
+	chunk_mat.albedo_color = Color(0.42, 0.020, 0.024, 1.0)
+	chunk_mat.emission_enabled = true
+	chunk_mat.emission = Color(0.20, 0.006, 0.008)
+	chunk_mat.emission_energy_multiplier = 0.30
+	chunk_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	chunk_mat.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
+	chunk_mat.billboard_mode = BaseMaterial3D.BILLBOARD_PARTICLES
+	chunk_mat.vertex_color_use_as_albedo = true
+	chunk_mat.roughness = 0.10
+	chunk_mat.metallic_specular = 0.75
+	chunk_mat.rim_enabled = true
+	chunk_mat.rim = 0.4
+	chunk_mat.rim_tint = 0.25
 	chunk_box.material = chunk_mat
 	var chunk_pm := ParticleProcessMaterial.new()
 	chunk_pm.direction = Vector3(0, 0.25, 1)
@@ -221,17 +246,32 @@ func _allocate_pools() -> void:
 	chunk_pm.initial_velocity_min = 2.4
 	chunk_pm.initial_velocity_max = 6.8
 	chunk_pm.gravity = Vector3(0, -13.0, 0)
-	chunk_pm.angular_velocity_min = -320.0
-	chunk_pm.angular_velocity_max = 320.0
-	chunk_pm.scale_min = 0.6
-	chunk_pm.scale_max = 1.45
+	chunk_pm.damping_min = 0.4
+	chunk_pm.damping_max = 1.4
+	chunk_pm.angle_min = -180.0
+	chunk_pm.angle_max = 180.0
+	chunk_pm.scale_min = 0.40
+	chunk_pm.scale_max = 1.20
+	var drop_curve := Curve.new()
+	drop_curve.add_point(Vector2(0.0, 1.0))
+	drop_curve.add_point(Vector2(0.7, 0.85))
+	drop_curve.add_point(Vector2(1.0, 0.35))
+	var drop_curve_tex := CurveTexture.new()
+	drop_curve_tex.curve = drop_curve
+	chunk_pm.scale_curve = drop_curve_tex
+	var drop_grad := Gradient.new()
+	drop_grad.offsets = PackedFloat32Array([0.0, 0.75, 1.0])
+	drop_grad.colors = PackedColorArray([Color(1, 1, 1, 1), Color(0.85, 0.8, 0.8, 1), Color(0.6, 0.5, 0.5, 0.0)])
+	var drop_grad_tex := GradientTexture1D.new()
+	drop_grad_tex.gradient = drop_grad
+	chunk_pm.color_ramp = drop_grad_tex
 	for i in n_chunk:
 		var p := GPUParticles3D.new()
-		p.name = "TissueChunks_%d" % i
+		p.name = "GoreDroplets_%d" % i
 		p.one_shot = true
 		p.explosiveness = 0.96
 		p.emitting = false
-		p.amount = 8 if is_web else 10
+		p.amount = 10 if is_web else 18
 		p.lifetime = 0.65
 		p.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		p.process_material = chunk_pm
@@ -301,6 +341,40 @@ func _allocate_pools() -> void:
 		ap.max_distance = 22.0
 		add_child(ap)
 		_audio_pool.append(ap)
+
+## Procedural wet blood texture (white-ish body for the material tint, alpha = shape). Round mode: an irregular
+## droplet with a soft rim and a bright wet highlight; streak mode: a teardrop with a round head thinning into a tail.
+static func _make_gore_texture(w: int, h: int, streak: bool) -> ImageTexture:
+	var img := Image.create_empty(w, h, false, Image.FORMAT_RGBA8)
+	for y in range(h):
+		for x in range(w):
+			var u := (float(x) + 0.5) / float(w) * 2.0 - 1.0
+			var v := (float(y) + 0.5) / float(h) * 2.0 - 1.0
+			var a := 0.0
+			var shade := 1.0
+			if streak:
+				# head near the top (v = -0.62), tapering tail toward the bottom
+				var t := clampf((v + 0.62) / 1.55, 0.0, 1.0)
+				var rad := lerpf(0.95, 0.10, pow(t, 0.75)) if v > -0.62 else sqrt(maxf(0.0, 1.0 - pow((v + 0.62) / 0.36, 2.0))) * 0.95
+				var wob := 1.0 + 0.10 * sin(v * 11.0 + 1.3)
+				var d := absf(u) / maxf(rad * wob, 0.001)
+				a = clampf((1.0 - d) * 3.2, 0.0, 1.0) * (1.0 - smoothstep(0.88, 1.0, v))
+				shade = 0.78 + 0.22 * (1.0 - absf(u))
+				var hl := exp(-pow((u + 0.28) / 0.18, 2.0) - pow((v + 0.66) / 0.14, 2.0))
+				shade += hl * 0.9
+			else:
+				var ang := atan2(v, u)
+				var rr := sqrt(u * u + v * v)
+				var edge := 0.74 + 0.08 * sin(ang * 3.0 + 0.7) + 0.05 * sin(ang * 5.0 + 2.1) + 0.03 * sin(ang * 9.0)
+				a = clampf((edge - rr) * 9.0, 0.0, 1.0)
+				# domed liquid body: darker rim, glossy highlight up-left, faint caustic down-right
+				shade = 0.62 + 0.38 * sqrt(clampf(1.0 - rr / edge, 0.0, 1.0))
+				shade += exp(-pow((u + 0.26) / 0.16, 2.0) - pow((v + 0.28) / 0.13, 2.0)) * 1.1
+				shade += exp(-pow((u - 0.30) / 0.22, 2.0) - pow((v - 0.34) / 0.10, 2.0)) * 0.25
+			var c := clampf(shade, 0.0, 1.0)
+			img.set_pixel(x, y, Color(c, c, c, a))
+	img.generate_mipmaps()
+	return ImageTexture.create_from_image(img)
 
 func _make_soft_lit_emitter(
 	ename: String, tex: Texture2D, tint: Color, amount: int, lifetime: float,

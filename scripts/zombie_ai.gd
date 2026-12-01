@@ -107,6 +107,22 @@ var _burn_char_mats: Array[ShaderMaterial] = []
 var _burn_char_inited: bool = false
 var _burn_panic_cd: float = 0.0
 var _burn_heat_level: float = 0.0
+var _burn_flail: float = 0.0 # 1 -> 0 ignition panic (frantic face / chest swatting), drives the procedural flail
+# Ragdoll tumble telemetry + stair impact thuds (see _tick_ragdoll_tumble)
+var _rag_prev_v: Dictionary = {} # PhysicalBone3D -> last linear velocity
+var _rag_thud_cd: float = 0.0
+var _rag_thud_flip: bool = false
+var _rag_on_slope: bool = false
+var _rag_slope_n: Vector3 = Vector3.UP
+var _rag_probe_tick: int = 0
+var stair_thud_count: int = 0
+var _rag_tumble_kick: Vector3 = Vector3.ZERO # stair-tumble death: one head-over-heels angular kick once the body is live
+var ragdoll_roll_accum: float = 0.0 # radians the torso has rotated while tumbling (review telemetry)
+var _rag_prev_basis: Basis = Basis.IDENTITY
+# Living knockdown slides / tumbles down stairs and slopes
+var _kd_last_dmg_y: float = 0.0
+var _kd_sliding: bool = false
+var _kd_stair_hits: int = 0
 var _corpse_smolder_timer: float = 0.0
 static var _burn_fire_shader: Shader = null
 static var _burn_fire_tex: Texture2D = null
@@ -120,6 +136,8 @@ func _ensure_burn_fx() -> void:
 		_burn_fire_shader = load("res://shaders/realistic_fire.gdshader") as Shader
 		if _burn_fire_shader and ResourceLoader.exists("res://assets/textures/fire_noise_256.png"):
 			_burn_fire_shader.set_default_texture_parameter(&"noise_tex", load("res://assets/textures/fire_noise_256.png") as Texture2D)
+		if _burn_fire_shader and ResourceLoader.exists("res://assets/textures/fire_plume_sheet_64.png"):
+			_burn_fire_shader.set_default_texture_parameter(&"plume_tex", load("res://assets/textures/fire_plume_sheet_64.png") as Texture2D)
 	if _burn_fire_tex == null and ResourceLoader.exists("res://assets/textures/fire_plume_sheet.png"):
 		_burn_fire_tex = load("res://assets/textures/fire_plume_sheet.png") as Texture2D
 	if _burn_smoke_tex == null and ResourceLoader.exists("res://assets/textures/gunsmoke_wisp.png"):
@@ -127,13 +145,17 @@ func _ensure_burn_fx() -> void:
 	if _burn_fire_shader == null:
 		return
 
-	# Anchor photoreal 4x4 flipbook flames directly to skeleton bones so fire moves 1:1 with torso, head, arms & ragdoll!
+	# Anchor photoreal video-plume flames directly to skeleton bones so fire moves 1:1 with torso, head, arms & ragdoll!
 	var slots: Array[Dictionary] = [
 		{"bone": spine2_bone, "pos": Vector3(0.0, 0.06, 0.14), "size": Vector2(0.58, 0.86), "fps": 18.0, "flip": 1.0},
 		{"bone": spine2_bone, "pos": Vector3(0.02, 0.10, -0.14), "size": Vector2(0.54, 0.82), "fps": 16.0, "flip": -1.0},
 		{"bone": head_bone, "pos": Vector3(0.0, 0.14, 0.04), "size": Vector2(0.44, 0.68), "fps": 21.0, "flip": 1.0},
 		{"bone": l_arm_bone, "pos": Vector3(0.0, 0.08, 0.04), "size": Vector2(0.40, 0.62), "fps": 19.5, "flip": -1.0},
 		{"bone": r_arm_bone, "pos": Vector3(0.0, 0.08, 0.04), "size": Vector2(0.40, 0.62), "fps": 20.5, "flip": 1.0},
+		# Engulfing shoulder / flank sheets so the whole upper body reads as on fire, not a few floating cards
+		{"bone": spine2_bone, "pos": Vector3(0.20, 0.16, 0.0), "size": Vector2(0.46, 0.74), "fps": 17.0, "flip": -1.0},
+		{"bone": spine2_bone, "pos": Vector3(-0.20, 0.16, 0.0), "size": Vector2(0.46, 0.74), "fps": 19.0, "flip": 1.0},
+		{"bone": hips_bone, "pos": Vector3(0.0, 0.10, 0.10), "size": Vector2(0.50, 0.66), "fps": 18.5, "flip": 1.0},
 	]
 	if OS.has_feature("web"):
 		slots = [slots[0], slots[2], slots[3]]
@@ -162,6 +184,9 @@ func _ensure_burn_fx() -> void:
 			sm.set_shader_parameter("fire_tex", _burn_fire_tex)
 			sm.set_shader_parameter("has_fire_tex", 1.0)
 		sm.set_shader_parameter("atlas_fps", float(cfg["fps"]))
+		# Engulfing flames play the 64-frame video plume (smooth cross-blended frames, calibrated heat colours)
+		sm.set_shader_parameter("use_plume", 1.0)
+		sm.set_shader_parameter("plume_fps", float(cfg["fps"]) + 4.0)
 		sm.set_shader_parameter("flip_x", float(cfg["flip"]))
 		sm.set_shader_parameter("flame_speed", 3.2 + float(si) * 0.42)
 		sm.set_shader_parameter("phase_seed", float(si) * 3.17 + randf() * 6.0)
@@ -186,7 +211,7 @@ func _ensure_burn_fx() -> void:
 	# Rising dark oily smoke wisps anchored to upper spine so burning zombies trail black soot
 	if _burn_smoke_tex != null and not _burn_attachments.is_empty():
 		var smoke_host: Node3D = _burn_attachments[0]
-		var sm_cnt := 1 if OS.has_feature("web") else 2
+		var sm_cnt := 1 if OS.has_feature("web") else 3
 		for ki in range(sm_cnt):
 			var smat := StandardMaterial3D.new()
 			smat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
@@ -194,9 +219,9 @@ func _ensure_burn_fx() -> void:
 			smat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 			smat.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
 			smat.albedo_texture = _burn_smoke_tex
-			smat.albedo_color = Color(0.04, 0.036, 0.034, 0.44)
+			smat.albedo_color = Color(0.03, 0.027, 0.025, 0.58)
 			var sqm := QuadMesh.new()
-			sqm.size = Vector2(0.72, 0.72)
+			sqm.size = Vector2(0.86, 0.86)
 			sqm.material = smat
 			var smi := MeshInstance3D.new()
 			smi.mesh = sqm
@@ -209,6 +234,15 @@ func _ensure_burn_fx() -> void:
 				"phase": float(ki) / float(sm_cnt),
 				"speed": randf_range(0.65, 0.95),
 			})
+
+
+## Seconds a fire-killed corpse keeps smouldering (shorter on the web build)
+static func _smolder_len() -> float:
+	return 2.4 if OS.has_feature("web") else 5.0
+
+
+func _end_corpse_smolder() -> void:
+	_set_burn_fx_visible(false)
 
 
 func _set_burn_fx_visible(vis: bool) -> void:
@@ -240,7 +274,7 @@ func _update_burn_fx_visuals(delta: float, strength: float) -> void:
 			snode.position = Vector3(sin(cyc * TAU) * 0.14, 0.34 + cyc * 1.15, cos(cyc * TAU) * 0.12)
 			var sc_s := lerpf(0.55, 1.45, cyc)
 			snode.scale = Vector3(sc_s, sc_s, 1.0)
-			smat.albedo_color.a = sin(cyc * PI) * 0.44 * clampf(s * 1.25, 0.0, 1.0)
+			smat.albedo_color.a = sin(cyc * PI) * 0.58 * clampf(s * 1.25, 0.0, 1.0)
 
 
 func _apply_burn_char(target_char: float) -> void:
@@ -1246,13 +1280,18 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 		if is_burning and zombie.state != State.KNOCKDOWN and zombie.state != State.GRAB:
 			# Frantic burning flail & writhing upper body when engulfed in fire!
 			var bt := float(Time.get_ticks_msec()) * 0.011 + zombie.anim_phase * 1.4
-			var b_amp := 1.0 if zombie.state == State.STAGGER else 0.55
-			atk_spine += Vector3(-0.18 * b_amp + sin(bt * 1.3) * 0.14 * b_amp, sin(bt * 1.7) * 0.24 * b_amp, cos(bt * 1.4) * 0.12 * b_amp)
-			atk_head += Vector3(-0.34 * b_amp + sin(bt * 2.3) * 0.22 * b_amp, cos(bt * 2.1) * 0.34 * b_amp, 0.0)
-			atk_arm_r += Vector3(-1.05 * b_amp + sin(bt * 2.2) * 0.55 * b_amp, -0.42 * b_amp, 0.35 * b_amp)
-			atk_arm_l += Vector3(-1.05 * b_amp + cos(bt * 2.4) * 0.55 * b_amp, 0.42 * b_amp, -0.35 * b_amp)
-			atk_fore_r += Vector3(-0.62 * b_amp, 0.0, 0.0)
-			atk_fore_l += Vector3(-0.62 * b_amp, 0.0, 0.0)
+			var pf := zombie._burn_flail
+			var b_amp := maxf(1.0 if zombie.state == State.STAGGER else 0.55, pf * 1.15)
+			# Ignition panic: hands claw up at the burning face / chest, quicker and more ragged while pf is high,
+			# with short convulsive coughs jerking the head forward
+			var fr_k := 1.0 + pf * 0.9
+			var cough := maxf(0.0, sin(bt * 3.1)) * maxf(0.0, sin(bt * 0.9 + 0.6)) * (0.18 + 0.22 * pf)
+			atk_spine += Vector3(-0.18 * b_amp + sin(bt * 1.3 * fr_k) * 0.14 * b_amp + cough * 0.5, sin(bt * 1.7 * fr_k) * 0.24 * b_amp, cos(bt * 1.4) * 0.12 * b_amp)
+			atk_head += Vector3(-0.34 * b_amp + sin(bt * 2.3 * fr_k) * 0.22 * b_amp + cough, cos(bt * 2.1 * fr_k) * 0.34 * b_amp, 0.0)
+			atk_arm_r += Vector3(-1.05 * b_amp - 0.45 * pf + sin(bt * 2.2 * fr_k) * 0.55 * b_amp, -0.42 * b_amp, 0.35 * b_amp)
+			atk_arm_l += Vector3(-1.05 * b_amp - 0.45 * pf + cos(bt * 2.4 * fr_k) * 0.55 * b_amp, 0.42 * b_amp, -0.35 * b_amp)
+			atk_fore_r += Vector3(-0.62 * b_amp - 0.55 * pf, 0.0, 0.0)
+			atk_fore_l += Vector3(-0.62 * b_amp - 0.55 * pf, 0.0, 0.0)
 
 		var leg_l_mod := Vector3.ZERO
 		var leg_r_mod := Vector3.ZERO
@@ -2904,10 +2943,13 @@ func apply_burn(dur: float, dps: float = 26.0, from_stream: bool = false) -> voi
 	# Fire-panic stagger & burning agony shriek on ignition and periodic sustained roasting!
 	if (not was_burning or (from_stream and _burn_panic_cd <= 0.0)):
 		_burn_panic_cd = 0.95
-		if growl_player and _death_stream and not growl_player.playing:
+		# Panic flail: a frantic first second of swatting at the face and chest, easing into a writhing burn
+		_burn_flail = 1.0 if not was_burning else maxf(_burn_flail, 0.7)
+		if growl_player and _death_stream and (not growl_player.playing or not was_burning):
+			# Agonised, strangled shriek on ignition (higher and wavering on every fresh stream lick)
 			growl_player.stream = _death_stream
-			growl_player.pitch_scale = 0.78 if _is_heavy() else randf_range(1.16, 1.38)
-			growl_player.volume_db = -3.0
+			growl_player.pitch_scale = 0.78 if _is_heavy() else randf_range(1.16, 1.42)
+			growl_player.volume_db = -2.0 if not was_burning else -4.0
 			growl_player.play()
 		if not _is_heavy() and (state == State.CHASE or state == State.WINDUP or state == State.SPECIAL or state == State.GRAB):
 			_drop_grab()
@@ -3776,6 +3818,7 @@ func apply_knockback(imp: Vector3) -> void:
 		return
 	var horiz := Vector3(imp.x, 0.0, imp.z) * _impulse_scale
 	_knockback_vel = (_knockback_vel + horiz).limit_length(10.0)
+	_knockback_edge_check(_knockback_vel)
 
 
 func apply_status_damage(dmg: float) -> void:
@@ -3786,7 +3829,7 @@ func apply_status_damage(dmg: float) -> void:
 		var died_shocked := shock_timer > 0.05
 		var died_burning := burn_timer > 0.05
 		if died_burning:
-			_corpse_smolder_timer = 1.80
+			_corpse_smolder_timer = _smolder_len()
 			_apply_burn_char(maxf(_burn_char, 0.85))
 		else:
 			_set_burn_fx_visible(false)
@@ -3820,6 +3863,8 @@ func apply_status_damage(dmg: float) -> void:
 func _tick_status_effects(delta: float) -> void:
 	if _burn_panic_cd > 0.0:
 		_burn_panic_cd = maxf(0.0, _burn_panic_cd - delta)
+	if _burn_flail > 0.0:
+		_burn_flail = maxf(0.0, _burn_flail - delta * 0.75)
 	if dead:
 		if _corpse_shock_timer > 0.0:
 			_tick_corpse_shock(delta)
@@ -3829,9 +3874,10 @@ func _tick_status_effects(delta: float) -> void:
 			_exploder_light.visible = false
 		if _corpse_smolder_timer > 0.0 and not death_settled:
 			_corpse_smolder_timer = maxf(0.0, _corpse_smolder_timer - delta)
-			var sm_u := clampf(_corpse_smolder_timer / 1.80, 0.0, 1.0)
+			var sm_u := clampf(_corpse_smolder_timer / _smolder_len(), 0.0, 1.0)
 			_set_burn_fx_visible(sm_u > 0.02)
-			_update_burn_fx_visuals(delta, sm_u * 0.85)
+			# Flames die back fast, then the charred body keeps smouldering: low licks, thick smoke, glowing char
+			_update_burn_fx_visuals(delta, maxf(smoothstep(0.55, 1.0, sm_u) * 0.85, 0.24 * minf(1.0, sm_u * 6.0)))
 			if _status_light and is_instance_valid(_status_light):
 				_status_light.visible = false
 			if _corpse_smolder_timer <= 0.0:
@@ -4139,8 +4185,10 @@ func _add_pbone(sim: PhysicalBoneSimulator3D, b_idx: int, end_idx: int, radius: 
 	var pb := PhysicalBone3D.new()
 	pb.bone_name = skeleton.get_bone_name(b_idx)
 	pb.mass = mass
-	pb.friction = 0.86
-	pb.bounce = 0.04
+	# Low enough that a limp body slides and rolls over stair nosings and ledges instead of sticking like Velcro,
+	# with a touch of bounce so each step knocks it on (damping is raised on flat ground, see _damp_settling_ragdoll)
+	pb.friction = 0.42
+	pb.bounce = 0.12
 	pb.collision_layer = 32
 	pb.collision_mask = 1
 	pb.can_sleep = true
@@ -4277,7 +4325,18 @@ func _freeze_ragdoll_to_static() -> void:
 		_boss_beacon.visible = false
 	if _boss_strobe_mat:
 		_boss_strobe_mat.emission_energy_multiplier = 0.12
-	_set_burn_fx_visible(false)
+	if _corpse_smolder_timer > 0.15 and not _burn_attachments.is_empty():
+		# Frozen charred corpse keeps smouldering (static bones; the flame / smoke shaders still animate) and goes out later
+		_set_burn_fx_visible(true)
+		_update_burn_fx_visuals(0.0, 0.24)
+		for se: Dictionary in _burn_smoke_entries:
+			# The wisps only drift while the body is processed: hide them rather than leave smoke frozen in the air
+			if is_instance_valid(se.get("node")):
+				(se["node"] as Node3D).visible = false
+		if is_inside_tree():
+			get_tree().create_timer(maxf(_corpse_smolder_timer, 2.5)).timeout.connect(_end_corpse_smolder)
+	else:
+		_set_burn_fx_visible(false)
 	burn_timer = 0.0
 	_corpse_smolder_timer = 0.0
 	shock_timer = 0.0
@@ -4466,6 +4525,18 @@ func _enter_ragdoll(shot_dir: Vector3, _total_dmg: float, primary_zone: String, 
 			_add_pending(_pb_hips, swing * ((12.0 + 2.0 * kb_len) * imp_k))
 			_add_pending(_pb_head, sd * (6.0 * imp_k))
 			_ragdoll_vel_cap = 8.0
+		"stair_tumble":
+			# Killed mid-tumble down a flight: the upper body pitches forward and down the steps while the legs kick up
+			# and back, starting a head-over-heels roll that the slope torque keeps going to the bottom landing
+			_slump_t = 0.0
+			var tk := clampf(hurl.length() / 6.0, 0.5, 1.3)
+			_add_pending(_pb_spine2, hurl_dir * (34.0 * tk) + Vector3(0.0, -8.0, 0.0))
+			_add_pending(_pb_head, hurl_dir * (6.0 * tk) + Vector3(0.0, -2.0, 0.0))
+			_add_pending(_pb_hips, hurl_dir * (20.0 * tk) + Vector3(0.0, 3.0, 0.0))
+			_add_pending(_pb_l_leg, -hurl_dir * (4.0 * tk) + Vector3(0.0, 9.0 * tk, 0.0))
+			_add_pending(_pb_r_leg, -hurl_dir * (4.0 * tk) + Vector3(0.0, 9.0 * tk, 0.0))
+			_ragdoll_vel_cap = 8.0
+			_rag_tumble_kick = hurl_dir * tk
 	_pending_impulse_frames = 1
 
 
@@ -4503,6 +4574,112 @@ func _tick_ragdoll_slump(delta: float) -> void:
 	for pb in [_pb_l_leg, _pb_r_leg]:
 		if is_instance_valid(pb):
 			(pb as PhysicalBone3D).apply_central_impulse((fwd * _slump_knee + Vector3.DOWN * 0.3) * (g * (pb as PhysicalBone3D).mass))
+
+
+## Staircase / slope tumbling for a killed ragdoll. Probes the floor under the pelvis (mask 1), applies a down-slope
+## gravitational tumble torque about UP x slope_down so the torso flips head-over-heels down the flight, and plays a
+## heavy body thud (alternating takes, 3D at the bone) with a blood smear for every hard step / wall impact.
+## Returns true while the body must stay undamped and unfrozen (on a slope, or still moving fast).
+func _tick_ragdoll_tumble(delta: float) -> bool:
+	if not is_instance_valid(_pb_hips):
+		return false
+	_rag_thud_cd = maxf(0.0, _rag_thud_cd - delta)
+	var hp := _pb_hips.global_position
+	_rag_probe_tick = (_rag_probe_tick + 1) % 3
+	if _rag_probe_tick == 0:
+		var space := get_world_3d().direct_space_state
+		_rag_on_slope = false
+		if space:
+			var q := PhysicsRayQueryParameters3D.create(hp + Vector3(0.0, 0.2, 0.0), hp - Vector3(0.0, 1.1, 0.0), 1)
+			var h := space.intersect_ray(q)
+			if not h.is_empty():
+				_rag_slope_n = (h["normal"] as Vector3).normalized()
+				_rag_on_slope = _rag_slope_n.y < 0.94 and _rag_slope_n.y > 0.35
+	if _rag_tumble_kick.length_squared() > 0.0001 and _pending_impulse_frames == 0:
+		var kd := Vector3(_rag_tumble_kick.x, 0.0, _rag_tumble_kick.z).normalized()
+		var kax := Vector3.UP.cross(kd).normalized()
+		var kk := clampf(_rag_tumble_kick.length(), 0.5, 1.3)
+		for pb in [_pb_hips, _pb_spine2, _pb_head]:
+			if is_instance_valid(pb):
+				(pb as PhysicalBone3D).angular_velocity += kax * 6.5 * kk
+		_rag_tumble_kick = Vector3.ZERO
+	var lin := _pb_hips.linear_velocity
+	var ang := _pb_hips.angular_velocity
+	var moving := lin.length() > 0.85 or ang.length() > 1.6
+	if _rag_on_slope and _ragdoll_age < 5.5 and _pending_impulse_frames == 0:
+		var down := Vector3(_rag_slope_n.x, 0.0, _rag_slope_n.z)
+		if down.length_squared() > 0.0004:
+			down = down.normalized()
+			var axis := Vector3.UP.cross(down).normalized()
+			# Head-over-heels: spin the torso about the slope's roll axis (capped so it never turns into a wheel)
+			for pb in [_pb_hips, _pb_spine2]:
+				if is_instance_valid(pb):
+					var b := pb as PhysicalBone3D
+					var along := b.angular_velocity.dot(axis)
+					if along < 7.0:
+						b.angular_velocity += axis * minf(15.0 * delta, 7.0 - along)
+					# Gravity's along-slope pull past the reduced friction: the body keeps going instead of parking
+					b.linear_velocity += down * (2.2 * (1.0 - _rag_slope_n.y) * 9.8 * delta)
+	# Hard impacts: sudden velocity change on the pelvis / chest / head (one thud per 0.24 s)
+	if _ragdoll_age > 0.30 and _pending_impulse_frames == 0:
+		for pb in [_pb_hips, _pb_spine2, _pb_head]:
+			if not is_instance_valid(pb):
+				continue
+			var b := pb as PhysicalBone3D
+			var v := b.linear_velocity
+			if _rag_prev_v.has(b):
+				var pv: Vector3 = _rag_prev_v[b]
+				var dv := (v - pv).length()
+				if dv > 2.2 and pv.length() > 1.5 and _rag_thud_cd <= 0.0 and (_rag_on_slope or not death_landed or pv.length() > 2.4):
+					_ragdoll_stair_thud(b.global_position, dv)
+			_rag_prev_v[b] = v
+	else:
+		for pb in [_pb_hips, _pb_spine2, _pb_head]:
+			if is_instance_valid(pb):
+				_rag_prev_v[pb] = (pb as PhysicalBone3D).linear_velocity
+	# Roll telemetry: total rotation of the torso while the body tumbles
+	if is_instance_valid(_pb_spine2):
+		var bb := _pb_spine2.global_transform.basis.orthonormalized()
+		if _ragdoll_age > 0.02:
+			ragdoll_roll_accum += (_rag_prev_basis.inverse() * bb).get_rotation_quaternion().get_angle()
+		_rag_prev_basis = bb
+	return _rag_on_slope or moving
+
+
+static var _sfx_stair_thuds: Array[AudioStream] = []
+
+
+func _ragdoll_stair_thud(at: Vector3, dv: float) -> void:
+	_rag_thud_cd = 0.24
+	stair_thud_count += 1
+	if _sfx_stair_thuds.is_empty():
+		for pth in ["res://assets/audio/ragdoll_stair_thud_a.wav", "res://assets/audio/ragdoll_stair_thud_b.wav"]:
+			if ResourceLoader.exists(pth):
+				_sfx_stair_thuds.append(load(pth))
+	_rag_thud_flip = not _rag_thud_flip
+	if impact_audio and not _sfx_stair_thuds.is_empty():
+		# The corpse root never moves during ragdoll: carry the emitter to the impacting bone
+		impact_audio.global_position = at
+		impact_audio.stream = _sfx_stair_thuds[(1 if _rag_thud_flip else 0) % _sfx_stair_thuds.size()]
+		impact_audio.pitch_scale = randf_range(0.90, 1.08)
+		impact_audio.volume_db = lerpf(-4.0, 3.0, clampf((dv - 2.2) / 5.0, 0.0, 1.0))
+		impact_audio.play()
+	if VFXManager.instance and is_inside_tree():
+		var space := get_world_3d().direct_space_state
+		if space:
+			var h := space.intersect_ray(PhysicsRayQueryParameters3D.create(at + Vector3(0.0, 0.3, 0.0), at - Vector3(0.0, 1.0, 0.0), 1))
+			if not h.is_empty():
+				var s := randf_range(0.35, 0.6)
+				VFXManager.instance.spawn_blood_decal(h["position"] as Vector3, h["normal"] as Vector3, Vector3(s, 0.4, s * 1.4))
+
+
+func _undamp_ragdoll() -> void:
+	_ragdoll_settle_damped = false
+	for entry in _pb_entries:
+		var pb := entry["pb"] as PhysicalBone3D
+		if is_instance_valid(pb):
+			pb.linear_damp = 0.02
+			pb.angular_damp = 0.06
 
 
 func _damp_settling_ragdoll() -> void:
@@ -4595,6 +4772,7 @@ func _physics_process(delta: float) -> void:
 					_pending_impulses.clear()
 			if _slump_t > 0.0:
 				_tick_ragdoll_slump(delta)
+			var tumbling := _tick_ragdoll_tumble(delta)
 			if _ragdoll_age < 0.28:
 				# Anti-tunnel / anti-constraint-explosion clamp (7.2 m/s, 8.0-8.5 for hurls: < one capsule per tick)
 				var cap_sq := _ragdoll_vel_cap * _ragdoll_vel_cap
@@ -4602,7 +4780,11 @@ func _physics_process(delta: float) -> void:
 					var pb_c := entry["pb"] as PhysicalBone3D
 					if is_instance_valid(pb_c) and pb_c.linear_velocity.length_squared() > cap_sq:
 						pb_c.linear_velocity = pb_c.linear_velocity.limit_length(_ragdoll_vel_cap)
-			if death_landed and not _ragdoll_settle_damped and _ragdoll_age > 0.45:
+			if tumbling:
+				# Still rolling, or lying on a staircase / slope: keep the body limp and free so it carries on down
+				if _ragdoll_settle_damped:
+					_undamp_ragdoll()
+			elif death_landed and not _ragdoll_settle_damped and _ragdoll_age > 0.45:
 				_damp_settling_ragdoll()
 
 			_sync_bones_from_jolt()
@@ -4639,7 +4821,8 @@ func _physics_process(delta: float) -> void:
 			else:
 				_ragdoll_settle_timer = 0.0
 
-			if _ragdoll_settle_timer >= 0.38 or (death_landed and _ragdoll_age >= 2.8) or _ragdoll_age >= 6.5:
+			var landed_cap := 5.5 if (tumbling or _rag_on_slope) else 2.8
+			if _ragdoll_settle_timer >= 0.38 or (death_landed and _ragdoll_age >= landed_cap) or _ragdoll_age >= 6.5:
 				_freeze_ragdoll_to_static()
 		return
 
@@ -5510,7 +5693,7 @@ func apply_shot(hits: Array, weapon_idx: int) -> Dictionary:
 		burn_timer = 0.0
 		_release_token()
 		if was_on_fire:
-			_corpse_smolder_timer = 1.65
+			_corpse_smolder_timer = _smolder_len()
 			_apply_burn_char(maxf(_burn_char, 0.78))
 		else:
 			_set_burn_fx_visible(false)
@@ -6331,6 +6514,9 @@ func enter_knockdown(world_dir: Vector3) -> bool:
 	_release_token()
 	state = State.KNOCKDOWN
 	_knock_t = 0.0
+	_kd_last_dmg_y = global_position.y
+	_kd_sliding = false
+	_kd_slide = Vector3.ZERO
 	var loc := global_transform.basis.inverse() * world_dir
 	_knock_face_down = loc.z > 0.25
 	_knock_dur_down = randf_range(0.75, 1.15) * (0.8 if _is_tactical else 1.0)
@@ -6367,9 +6553,44 @@ func _tick_knockdown(delta: float) -> void:
 		rig_root.rotation.x = sgn * 1.46 * lay
 		rig_root.rotation.z = sin(_knock_t * 7.0) * 0.09 * lay * (1.0 - lay) * 4.0
 		rig_root.position = Vector3(0.0, 0.14 * lay, 0.0)
-	velocity.x = lerpf(velocity.x, 0.0, delta * 7.0) + _knockback_vel.x
-	velocity.z = lerpf(velocity.z, 0.0, delta * 7.0) + _knockback_vel.z
+	# Down a staircase / slope: the limp body keeps its momentum and slides / tumbles down the flight (gravity's along-
+	# slope pull past reduced friction), staying down while it moves; every ~1.2 m of drop slams it into the steps
+	var on_slope := false
+	var hv := Vector3(velocity.x, 0.0, velocity.z)
+	if is_on_floor():
+		var fn := get_floor_normal()
+		if fn.y < 0.94:
+			var down := Vector3(fn.x, 0.0, fn.z)
+			if down.length_squared() > 0.0004:
+				on_slope = true
+				down = down.normalized()
+				if not _kd_sliding and _kd_slide.length_squared() < 0.01:
+					# First contact with the flight: the momentum it carries is turned down the slope
+					_kd_slide = down * maxf(hv.dot(down), 0.0)
+				var sin_t := sqrt(maxf(0.0, 1.0 - fn.y * fn.y))
+				_kd_slide += down * (9.8 * maxf(0.0, sin_t - 0.18 * fn.y)) * 1.35 * delta
+	if not on_slope and is_on_floor():
+		_kd_slide = _kd_slide.lerp(Vector3.ZERO, minf(1.0, delta * 3.2))
+	_kd_slide = _kd_slide.limit_length(6.5)
+	_kd_sliding = _kd_slide.length() > 0.9
+	if _kd_sliding and _knock_t > FALL and _knock_t < t_down_end + 0.2:
+		_knock_t = minf(_knock_t, t_down_end - 0.02)
+		rig_root.rotation.z += sin(_knock_t * 11.0) * 0.18 * clampf(_kd_slide.length() / 4.0, 0.0, 1.0)
+	if on_slope or _kd_sliding:
+		# Down the flight: follow the slide (gravity along the slope + carried momentum), never a runaway sum
+		var tgt := _kd_slide + _knockback_vel
+		hv = hv.lerp(tgt, minf(1.0, delta * 6.0))
+	else:
+		hv = Vector3(lerpf(velocity.x, 0.0, delta * 7.0) + _knockback_vel.x, 0.0, lerpf(velocity.z, 0.0, delta * 7.0) + _knockback_vel.z)
+	# A bowled-over body skids, it is not fired out of a cannon: cap the horizontal speed (the old running sum of
+	# knockback reached ~26 m/s and launched bodies clean over a whole staircase)
+	hv = hv.limit_length(KNOCKDOWN_MAX_SPEED)
+	velocity.x = hv.x
+	velocity.z = hv.z
 	move_and_slide()
+	_tick_knockdown_fall_damage()
+	if dead:
+		return
 	if _knock_t >= t_down_end + GETUP:
 		state = State.CHASE
 		_knock_lay = 0.0
@@ -6379,6 +6600,78 @@ func _tick_knockdown(delta: float) -> void:
 		poise = 0.0
 		poise_immunity = 0.8
 		attack_cd = maxf(attack_cd, 0.5)
+
+
+var _kd_slide: Vector3 = Vector3.ZERO
+const KNOCKDOWN_MAX_SPEED := 6.0
+
+
+## Stair-tumble / fall damage while knocked down: each ~1.2 m of vertical drop crashes the body into the steps for
+## 18-45 damage (heavy thud + blood on the step). A badly hurt zombie dies mid-tumble into a head-over-heels ragdoll.
+func _tick_knockdown_fall_damage() -> void:
+	if dead:
+		return
+	if global_position.y > _kd_last_dmg_y:
+		_kd_last_dmg_y = global_position.y
+		return
+	var drop := _kd_last_dmg_y - global_position.y
+	if drop < 1.2:
+		return
+	_kd_last_dmg_y = global_position.y
+	_kd_stair_hits += 1
+	stair_thud_count += 1
+	var down := Vector3(_kd_slide.x, 0.0, _kd_slide.z)
+	if down.length_squared() < 0.04:
+		down = Vector3(velocity.x, 0.0, velocity.z)
+	down = down.normalized() if down.length_squared() > 0.0004 else -global_transform.basis.z
+	var dmg := clampf(12.0 + drop * 13.0 + _kd_slide.length() * 2.0, 18.0, 45.0)
+	var at := global_position + Vector3(0.0, 0.35, 0.0)
+	if _sfx_stair_thuds.is_empty():
+		for pth in ["res://assets/audio/ragdoll_stair_thud_a.wav", "res://assets/audio/ragdoll_stair_thud_b.wav"]:
+			if ResourceLoader.exists(pth):
+				_sfx_stair_thuds.append(load(pth))
+	_rag_thud_flip = not _rag_thud_flip
+	if impact_audio and not _sfx_stair_thuds.is_empty():
+		impact_audio.stream = _sfx_stair_thuds[(1 if _rag_thud_flip else 0) % _sfx_stair_thuds.size()]
+		impact_audio.pitch_scale = randf_range(0.88, 1.04)
+		impact_audio.volume_db = 2.0
+		impact_audio.play()
+	if VFXManager.instance:
+		VFXManager.instance.spawn_blood_decal(global_position + Vector3(0.0, 0.02, 0.0), get_floor_normal() if is_on_floor() else Vector3.UP, Vector3(0.5, 0.4, 0.8), down)
+	# Prime a down-slope head-over-heels hurl in case this crash is the one that kills it
+	_death_hurl_kind = "stair_tumble"
+	_death_hurl = down * clampf(_kd_slide.length() + 2.0, 3.0, 8.0)
+	_death_hurl_msec = Time.get_ticks_msec()
+	apply_shot([{"zone": "CHEST", "pos": at, "dir": (down + Vector3.DOWN * 0.4).normalized(), "dmg": dmg, "dist": 1.0, "sever": 0.0}], 3)
+	_death_hurl_kind = ""
+	if dead and target and is_instance_valid(target) and target.has_signal("score_event"):
+		target.emit_signal("score_event", "STAIR TUMBLE", 40)
+
+
+## Heavy knockback toward a staircase / slope / drop-off (dropkick, full-weight bat or crowbar, blast, boot) bowls the
+## zombie over so it slides and tumbles down instead of stepping back onto the landing.
+func _knockback_edge_check(horiz: Vector3) -> void:
+	if dead or state == State.KNOCKDOWN or not is_inside_tree() or horiz.length() < 5.5 or not _can_be_knocked_down():
+		return
+	var dir := horiz.normalized()
+	var space := get_world_3d().direct_space_state
+	if space == null:
+		return
+	var tip := false
+	if is_on_floor() and get_floor_normal().y < 0.94 and Vector3(get_floor_normal().x, 0.0, get_floor_normal().z).dot(dir) > 0.25:
+		tip = true # already standing on the flight, knocked down it
+	else:
+		var probe := global_position + dir * 1.0 + Vector3(0.0, 0.5, 0.0)
+		var h := space.intersect_ray(PhysicsRayQueryParameters3D.create(probe, probe - Vector3(0.0, 2.6, 0.0), 1))
+		if h.is_empty():
+			tip = true # open drop-off (catwalk edge)
+		else:
+			var hy := (h["position"] as Vector3).y
+			var hn := (h["normal"] as Vector3)
+			if hy < global_position.y - 0.35 or (hn.y < 0.94 and hn.y > 0.35 and Vector3(hn.x, 0.0, hn.z).dot(dir) > 0.25):
+				tip = true
+	if tip:
+		enter_knockdown(dir)
 
 
 func is_downed() -> bool:
@@ -6487,11 +6780,18 @@ func apply_melee(hit: Dictionary, opts: Dictionary) -> Dictionary:
 	_melee_limb_consequences(zone, hit, opts, res, hp_before, was_full, dism_before, kb, events)
 	reaction = str(res.get("reaction", ""))
 	res["events"] = events
+	var heavy_blow := not is_shove and not bool(opts.get("gun_bash", false)) and (bool(opts.get("heavy", false)) or m_cls == "blunt" or m_cls == "bar" or m_cls == "axe")
+	if heavy_blow or (is_shove and kb.length() >= 10.0):
+		_interrupt_voice(dead)
 	if dead:
 		res["killed"] = true
 		res["reaction"] = reaction
 		return res
 	apply_knockback(kb)
+	if not res.get("corpse_hit", false) and kb.length_squared() > 0.01:
+		_melee_body_whip(kb, heavy_blow, bool(opts.get("heavy", false)))
+	if is_shove and kb.length() >= 10.0:
+		_dropkick_domino(kb)
 	var b_dps := float(opts.get("bleed_dps", 0.0))
 	if b_dps > 0.0:
 		apply_bleed(float(opts.get("bleed_dur", 3.0)), b_dps)
@@ -6504,6 +6804,64 @@ func apply_melee(hit: Dictionary, opts: Dictionary) -> Dictionary:
 		state_timer = maxf(state_timer, 0.62)
 		_react_local = Vector3(0.0, 0.0, -1.0)
 	return res
+
+
+## A full-weight blow knocks the wind / jaw out of it: the growl or shriek in flight is cut off and replaced by a choked,
+## pitch-dropped grunt (dying bodies keep their own death vocal).
+func _interrupt_voice(killed: bool) -> void:
+	if growl_player == null or killed:
+		return
+	if growl_player.playing:
+		growl_player.stop()
+	if not _pain_streams.is_empty():
+		growl_player.stream = _pain_streams[randi() % _pain_streams.size()]
+		growl_player.pitch_scale = randf_range(0.60, 0.72) * (0.85 if _is_heavy() else 1.0)
+		growl_player.volume_db = -2.5
+		growl_player.play()
+		pain_sfx_cd = maxf(pain_sfx_cd, 0.45)
+
+
+## Directional upper-body whip: a heavy horizontal club / bar / axe swing snaps the torso and head sideways along the
+## swing, a frontal blow reels them back (character-space spring velocities: x pitch, y yaw, z roll).
+func _melee_body_whip(kb: Vector3, heavy_blow: bool, charged: bool) -> void:
+	if sk_mod == null or not (sk_mod is ZombieSkeletonModifier):
+		return
+	var loc := global_transform.basis.orthonormalized().inverse() * kb.normalized()
+	var k := (1.0 if heavy_blow else 0.55) * (1.3 if charged else 1.0) * (0.45 if _is_heavy() else 1.0)
+	var sm := sk_mod as ZombieSkeletonModifier
+	sm.add_spring_impulse(spine2_bone, Vector3(loc.z * 6.0, loc.x * 6.5, -loc.x * 8.5) * k)
+	sm.add_spring_impulse(head_bone, Vector3(loc.z * 8.0, loc.x * 10.0, -loc.x * 11.0) * k)
+	if absf(loc.x) > 0.35:
+		# The trailing arm flops across with the torso
+		var arm := l_arm_bone if loc.x > 0.0 else r_arm_bone
+		sm.add_spring_impulse(arm, Vector3(-2.0, loc.x * 5.0, -loc.x * 6.0) * k)
+
+
+## Dropkick launch: the body is driven back into whoever stands behind it, staggering or bowling them over.
+func _dropkick_domino(kb: Vector3) -> void:
+	var dir := Vector3(kb.x, 0.0, kb.z)
+	if dir.length_squared() < 0.01:
+		return
+	dir = dir.normalized()
+	for z_raw in _all_zombies:
+		var oz := z_raw as ZombieAI
+		if oz == null or oz == self or not is_instance_valid(oz) or oz.dead:
+			continue
+		var to := oz.global_position - global_position
+		to.y = 0.0
+		var along := to.dot(dir)
+		if along < 0.2 or along > 2.6 or (to - dir * along).length() > 0.85 or absf(oz.global_position.y - global_position.y) > 1.2:
+			continue
+		var k := 1.0 - along / 2.6
+		oz.apply_knockback(dir * lerpf(3.0, 6.5, k))
+		if along < 1.4 and oz._can_be_knocked_down():
+			oz.enter_knockdown(dir)
+		elif oz.state != State.KNOCKDOWN and not oz._is_heavy():
+			oz._drop_grab()
+			oz._release_token()
+			oz.state = State.STAGGER
+			oz.state_timer = maxf(oz.state_timer, 0.55)
+			oz._react_local = Vector3(0.0, 0.0, -1.0)
 
 
 func _melee_limb_consequences(zone: String, hit: Dictionary, opts: Dictionary, res: Dictionary, hp_before: float, was_full: bool,

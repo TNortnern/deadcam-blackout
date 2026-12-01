@@ -2,21 +2,21 @@
 
 importer="texture"
 type="CompressedTexture2D"
-uid="uid://4cctnikf32bv"
-path.bptc="res://.godot/imported/weapon_flamethrower_Image_2.jpg-79e57e6acebd1da8c4d081da2cb63364.bptc.ctex"
-path.astc="res://.godot/imported/weapon_flamethrower_Image_2.jpg-79e57e6acebd1da8c4d081da2cb63364.astc.ctex"
+uid="uid://ce6hy7qiutfla"
+path.bptc="res://.godot/imported/weapon_flamethrower_weapon_flamethrower_steel_normal.jpg-ae70fbe13c3dc2f526ebfa2f4b3b9626.bptc.ctex"
+path.astc="res://.godot/imported/weapon_flamethrower_weapon_flamethrower_steel_normal.jpg-ae70fbe13c3dc2f526ebfa2f4b3b9626.astc.ctex"
 metadata={
 "imported_formats": ["s3tc_bptc", "etc2_astc"],
 "vram_texture": true
 }
 generator_parameters={
-"md5": "ebc903d828b107c5e8edf73e5a413bc8"
+"md5": "06aced3e7f0d2f761f871e767de80716"
 }
 
 [deps]
 
-source_file="res://assets/models/weapon_flamethrower_Image_2.jpg"
-dest_files=["res://.godot/imported/weapon_flamethrower_Image_2.jpg-79e57e6acebd1da8c4d081da2cb63364.bptc.ctex", "res://.godot/imported/weapon_flamethrower_Image_2.jpg-79e57e6acebd1da8c4d081da2cb63364.astc.ctex"]
+source_file="res://assets/models/weapon_flamethrower_weapon_flamethrower_steel_normal.jpg"
+dest_files=["res://.godot/imported/weapon_flamethrower_weapon_flamethrower_steel_normal.jpg-ae70fbe13c3dc2f526ebfa2f4b3b9626.bptc.ctex", "res://.godot/imported/weapon_flamethrower_weapon_flamethrower_steel_normal.jpg-ae70fbe13c3dc2f526ebfa2f4b3b9626.astc.ctex"]
 
 [params]
 
