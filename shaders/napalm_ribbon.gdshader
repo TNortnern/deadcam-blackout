@@ -38,6 +38,8 @@ uniform float w_tail_s = 0.0;
 uniform float w_head_s = 8.0;
 uniform float w_far = 1.2;
 uniform float w_bloom = 0.0;
+// 1 while the trigger is held: the pressurised liquid-fuel core (white-gold rod through the first ~38 % of the jet)
+uniform float fuel_core : hint_range(0.0, 1.0) = 0.0;
 
 #include "res://shaders/fire_ramp.gdshaderinc"
 
@@ -55,7 +57,19 @@ const float HEAT_FAR = 0.84;
 const float EDGE_COOL = 0.24;
 const float HEAT_CONTRAST = 1.75; // stretch the heat about mid-orange: hot gold tongues over deep red folds
 const float OCC_BOOST = 0.14;
+const float FUEL_MIX = 0.92;
+const float FUEL_BOOST = 0.55;
+const float LIP_MIX = 0.34;
+#define CORE_COL FIRE_CORE_WHITE
+const vec3 FUEL_COL = vec3(1.0, 0.86, 0.58);
 #else
+// Forward+ (AgX): the cyan lip over the white core and a pale fuel rod read white-lavender. A rich incandescent
+// white-gold instead: a warmer core, a gold-leaning rod and only a trace of the lip.
+const float LIP_MIX = 0.10;
+const vec3 CORE_COL = vec3(4.20, 3.05, 1.55);
+const vec3 FUEL_COL = vec3(1.0, 0.79, 0.44);
+const float FUEL_MIX = 0.80;
+const float FUEL_BOOST = 1.35;
 const float HEAT_CONTRAST = 1.0;
 const float OCC_BOOST = 0.0;
 const float RIB_GAIN = 0.46;
@@ -146,6 +160,31 @@ void fragment() {
 	// so the stream reads as a widening cone (not a thin wire) when seen from behind the nozzle
 	float sheath = (1.0 - smoothstep(0.10, 0.95, abs(across) * 2.0 + (nz.g - 0.5) * 0.40)) * smoothstep(0.015, 0.08, u);
 	lum = max(lum, sheath * (0.34 + 0.40 * nz2.b) * (1.0 - smoothstep(0.30, 0.62, tu)));
+	float rope = 0.0;
+	float fuel = 0.0;
+	if (card_mode < 0.5) {
+		// Pressurised fuel core: a narrow blazing rope down the centre line of every plane, unbroken from the nozzle
+		// into the far flame front (u 0 -> ~0.9). Its absolute half-width grows from ~3.5 cm at the shroud to ~11 cm
+		// downrange (the planes themselves flare ~9x wider), so in first person it reads as one tapering, sagging jet
+		// crossing the frame from the wand to the aim point even with nothing to splash against.
+		float rib_w = max(v_uvq.z, 0.05);
+		float half_w = mix(0.035, 0.11, smoothstep(0.0, 0.85, u)) / rib_w;
+		float wob = (nz.r - 0.5) * 0.05 * smoothstep(0.1, 0.6, u);
+		float d_core = abs(across + wob);
+		rope = (1.0 - smoothstep(half_w * 0.35, half_w, d_core)) * smoothstep(0.0, 0.012, u) * (1.0 - smoothstep(0.62, 0.95, u + (nz2.g - 0.5) * 0.12));
+		// Dense fuel boils at the rope surface: brighter knots streaming downrange, never gaps
+		rope *= 0.80 + 0.20 * nz2.b;
+		lum = max(lum, rope * mix(0.92, 0.70, smoothstep(0.2, 0.9, u)));
+		// Pressurised liquid fuel: an intense narrow white-gold rod inside the rope through the first ~38 % of the jet
+		// (1.2 cm at the nozzle, ~2.6 cm where it starts to break up), so spraying reads as burning napalm forced out
+		// of the wand under pressure, not as a flame cloud
+		if (fuel_core > 0.001) {
+			float fw = mix(0.012, 0.026, smoothstep(0.0, 0.38, u)) / rib_w;
+			fuel = (1.0 - smoothstep(fw * 0.40, fw, d_core)) * (1.0 - smoothstep(0.22, 0.38, u + (nz2.g - 0.5) * 0.06))
+					* smoothstep(0.0, 0.006, u) * fuel_core * (0.86 + 0.14 * nz2.b);
+			lum = max(lum, fuel);
+		}
+	}
 	if (card_mode > 0.5) {
 		// The cross-section is the dense body of the jet: never let a dark gap of the plate punch a hole in it
 		lum = max(lum, shape * (0.16 + 0.22 * nz.g) * smoothstep(0.15, 0.45, tu));
@@ -169,11 +208,13 @@ void fragment() {
 	// world space (it used to be the first quarter of the drawn length, i.e. almost 3 m of a full stream)
 	float core_zone = (1.0 - smoothstep(0.08, 0.26, tu)) * (1.0 - smoothstep(0.35, 1.15, u * stream_len));
 	float core = core_zone * smoothstep(0.36, 0.82, lum);
-	col = mix(col, FIRE_CORE_WHITE, core * CORE_MIX);
+	col = mix(col, CORE_COL, core * CORE_MIX);
 	float lip = core_zone * smoothstep(0.10, 0.28, abs(across)) * (1.0 - smoothstep(0.28, 0.46, abs(across)));
-	col = mix(col, FIRE_CYAN_LIP, lip * smoothstep(0.08, 0.38, lum) * 0.34);
+	// (no cyan on the fuel rope itself: blue over white-gold bleaches to lavender under the filmic transform)
+	col = mix(col, FIRE_CYAN_LIP, lip * smoothstep(0.08, 0.38, lum) * LIP_MIX * (1.0 - rope));
+	col = mix(col, FUEL_COL, fuel * FUEL_MIX);
 
-	float a = smoothstep(0.030, 0.26, lum) * shape * card_w;
+	float a = max(smoothstep(0.030, 0.26, lum) * shape * card_w, fuel * 0.96);
 	// Soft feathered edges across the planes, organic (noise-eroded) rather than straight
 	if (card_mode < 0.5) {
 		a *= 1.0 - smoothstep(0.72 - 0.20 * nz.g, 1.0, abs(across) * 2.0);
@@ -211,7 +252,7 @@ void fragment() {
 	}
 	// Energy-conserving premultiplied stacking: converged brightness stays rich golden-orange -> crimson tongues
 	// with a blinding white-hot nozzle core instead of blowing out to featureless white mist when 16 cards align!
-	vec3 rgb = col * intensity * (card_mode > 0.5 ? CARD_GAIN : RIB_GAIN);
+	vec3 rgb = col * intensity * (card_mode > 0.5 ? CARD_GAIN : RIB_GAIN) * (1.0 + FUEL_BOOST * fuel);
 	ALBEDO = rgb * a + halo_rgb;
 	float occ_lo = ((card_mode > 0.5) ? 0.48 : 0.56) + OCC_BOOST;
 	float occ_hi = min(((card_mode > 0.5) ? 0.84 : 0.92) + OCC_BOOST * 0.5, 0.97);

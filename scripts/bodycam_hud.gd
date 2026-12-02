@@ -2243,6 +2243,12 @@ func show_banner(title: String, sub: String, col := COL_TEXT, dur := 3.2) -> voi
 
 
 func show_hit(is_headshot: bool, killed: bool = false) -> void:
+	# RAW FOOTAGE is unedited bodycam video: no arcade hit X over the frame (the hit-confirm tick still plays).
+	# STANDARD HUD keeps the marker.
+	if raw_footage_hud:
+		if hit_marker and hit_marker.visible:
+			hit_marker.visible = false
+		return
 	hit_marker.trigger(is_headshot, killed)
 
 

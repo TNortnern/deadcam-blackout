@@ -202,10 +202,20 @@ void fragment() {
 		// under the hot spot keep a readable step instead of all landing on 0
 		graded = graded * graded / (graded + vec3(0.034)) * 1.034;
 		float hot = smoothstep(0.58, 0.96, lr);
-		graded *= 1.0 + 0.24 * hot;
-		// Clip neutral/cold flashlight hotspots to white, but preserve warm white-gold inside fire cores
-		float white_clip = smoothstep(0.86, 1.12, lr) * 0.55 * (1.0 - warm_fire_keep * 0.68);
-		graded = mix(graded, vec3(1.0), white_clip);
+		graded *= 1.0 + 0.08 * hot;
+		// Smooth photographic shoulder on the brightest channel (hue kept): everything above the knee is compressed
+		// asymptotically toward 1 instead of being mixed / clipped to flat white, so a flashlit wall at 1.3 m keeps its
+		// plaster grain under the hot spot and a lit zombie at 6.5 m keeps skin and blood detail instead of
+		// posterising to flat white and flat red (the old 1.24x boost + 55 % white mix did exactly that)
+		float g_max = max(graded.r, max(graded.g, graded.b));
+		const float KNEE = 0.70;
+		if (g_max > KNEE) {
+			float g_c = KNEE + (1.0 - KNEE) * (1.0 - exp(-(g_max - KNEE) / (1.0 - KNEE)));
+			graded *= g_c / g_max;
+		}
+		// Only the very top of a neutral / cold hot spot bleaches gently toward white (cheap sensor), never fire cores
+		float white_bleach = smoothstep(0.88, 1.30, lr) * 0.30 * (1.0 - warm_fire_keep * 0.75) * (1.0 - red_keep * 0.8);
+		graded = mix(graded, vec3(max(graded.r, max(graded.g, graded.b))), white_bleach);
 		col = mix(col, graded, raw_bodycam_mix);
 		grain_shadow_k = mix(1.0, mix(1.85, 0.50, clamp(lr * 3.2, 0.0, 1.0)), raw_bodycam_mix);
 	}

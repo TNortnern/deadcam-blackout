@@ -532,6 +532,8 @@ var weapon_pivot: Node3D
 var weapon_rig_holder: Node3D
 var holo_quad: MeshInstance3D
 var optic_hood: Node3D
+var _optic_clamp: Node3D = null
+var _optic_riser: Node3D = null # M16A2 carry-handle mount under the RMR clamp (optic_reflex_rmr.glb CarryRiser)
 var _optic_rest_pos: Vector3 = Vector3(0.0, 0.072, -0.12)
 var vm_rim: OmniLight3D
 # REAL BODYCAM viewmodel fill (layer 2 only): the weapon light's own spill / back-scatter raking the gun, arms, sights,
@@ -549,6 +551,11 @@ var muzzle_light: OmniLight3D
 var muzzle_vm_light: OmniLight3D
 var _is_compat_renderer: bool = false
 var _fx_flash_light: OmniLight3D
+# Compatibility / WebGL2: the frag detonation's room flash. A wide downward SPOT hung over the blast (always visible at
+# zero energy): the pooled omni above is one of 11+ omnis in reach in the lobby and the 8-omni-per-mesh cap dropped it,
+# so a frag barely lit the hall there.
+var _fx_flash_spot: SpotLight3D = null
+var _fx_flash_spot_peak: float = 0.0
 var _fx_flash_age: float = 0.0
 var _fx_flash_dur: float = 0.0
 var _fx_flash_peak: float = 0.0
@@ -787,6 +794,46 @@ var _melee_move: String = "slash_rl"
 var _melee_win0: float = 0.10 # seconds into the swing when the edge becomes live
 var _melee_win1: float = 0.24 # seconds into the swing when the edge stops being live
 var _melee_prev_u: float = 0.0
+# Viewmodel swing layer (unfiltered, see _melee_swing_pose): current offsets and whether a swing drew last frame
+var _vm_sw_p: Vector3 = Vector3.ZERO
+var _vm_sw_r: Vector3 = Vector3.ZERO
+var _vm_sw_live: bool = false
+var _flash_pull: float = 0.0 # 0..1 weapon light eased back from the rail to the lens (wall inside 1.3 m)
+# Compatibility / WebGL2 weapon-light calibration (no auto-exposure, no projector gobo). Fitted on frame-mean luma against
+# Forward+ (refine wave D, both 1600x900): floor 1.0 / 1.5 / 2.5 m, wall 0.6 / 1.3 / 2.6 / 3.3 m, lobby and tunnel all
+# land within +-30 %, and the response stays monotonic (a closer surface always reads brighter).
+var cb_scale: float = 0.44 # share of the Forward+ hip / ADS energy
+var cb_near: float = 0.45 # graded down only inside ~1.2 m (cb_d0 .. cb_d1) so plaster keeps texture at arm's length
+var cb_d0: float = 0.5
+var cb_d1: float = 1.2
+var cb_spill: float = 0.15 # unshadowed halo spot as a share of the core (stands in for the gobo's reflector ring)
+var cb_spill_close: float = 0.0 # extra halo fill from a wall inside ~1.6 m (the halo already carries it)
+var cb_satt: float = 5.0 # Compatibility's cone exponent runs the other way round from the gobo'd Forward+ spot: ~5 feathers a hot centre out to a rim that is gone before the cone edge
+var cb_ang: float = 34.0
+var cb_spill_range: float = 5.5
+var cb_tunnel_k: float = 0.84
+var cb_far: float = 1.35 # gain once the beam runs out into open space (rooms / corridors seen end to end)
+var cb_far_d0: float = 8.0
+var cb_far_d1: float = 11.5
+var cb_att: float = 1.12 # distance falloff exponent (Forward+'s auto-exposure steepens the perceived falloff; Compatibility has none)
+const MELEE_BURY := 0.026
+const MELEE_LAYER_TRIM_DB := 3.5
+# Mastering headroom (wave D): frag / molotov / shock / bolt blasts and heavy melee impacts sat on the -0.3 dBFS
+# master limiter for 4-6 % of their samples. Trimmed so they stay the loudest events in the mix without pinning it.
+const BLAST_TRIM_DB := 3.0
+# Near blasts ride the 3D player's max_db clamp (unit_size boosts them past it), so the trim has to come off the clamp
+const BLAST_MAX_DB := 6.0 - BLAST_TRIM_DB
+# frag / shock / bolt detonations are dense, long full-band bursts: they need ~5 dB off the clamp to stay under 0.5 %
+# of samples on the limiter ceiling (still the loudest events: ~13 dB RMS above a pistol shot)
+const DETONATION_MAX_DB := 1.0
+# Concurrent blasts (wave E): 2-3 frags / shock / bolt detonations inside ~0.45 s summed into the -0.3 dBFS limiter
+# (3 frags at once sat on its ceiling for ~4 % of their samples). Each blast arriving while others still ring comes in
+# 4.5 dB lower per blast already sounding, and those still sounding ease down 4.5 dB too (3.5 dB left a same-frame
+# triple at ~0.8 %; 4.5 dB keeps every cluster under 0.5 %); same-frame onsets are also staggered by 6-20 ms.
+const BLAST_DUCK_WINDOW := 0.45
+const BLAST_DUCK_DB := 4.5
+var _blast_recent: Array = [] # [ticks_msec, AudioStreamPlayer3D] of detonations inside BLAST_DUCK_WINDOW
+const HEAVY_MELEE_TRIM_DB := 2.5 # share of the swing the edge travels into a body before the hit resolves
 var _melee_swing_hits: Dictionary = {} # ZombieAI -> true (one hit per body per swing)
 var _melee_hits_left: int = 1
 var _melee_any_hit: bool = false
@@ -1009,7 +1056,7 @@ const FRAG_CORE_DMG := 340.0
 const FRAG_DISMEMBER_RADIUS := 4.2
 const FRAG_KNOCKDOWN_RADIUS := 6.8
 const FRAG_SELF_RADIUS := 5.5
-const FRAG_SELF_MAX := 52.0
+const FRAG_SELF_MAX := 105.0 # a frag cooked off in the hand kills an unarmoured player
 const MOLOTOV_RADIUS := 5.4
 const MOLOTOV_DUR := 10.0
 const MOLOTOV_SPLASH_RADIUS := 4.8
@@ -1625,28 +1672,35 @@ func _build_rig() -> void:
 	holo_quad.layers = 2
 	weapon_pivot.add_child(holo_quad)
 
-	# Modular Tactical Red-Dot Sight slim machined aluminum housing (direct sibling on weapon_pivot so it NEVER vanishes on reload and tracks hinged/reciprocating parts!)
+	# Optional red-dot: a miniature reflex sight (RMR pattern) built in Blender with real PBR maps
+	# (tools/build_optic_rmr.py -> assets/models/optic_reflex_rmr.glb): forged hard-anodised housing with a chamfered
+	# window frame, recessed canted objective, windage / elevation screws, LED emitter and a picatinny cross-bolt clamp
+	# (rifles; slide-cut pistols mount it directly). A direct sibling on weapon_pivot, so it never vanishes on reload and
+	# _pose_optic_hood can ride it on reciprocating parts.
 	optic_hood = Node3D.new()
 	optic_hood.name = "ModularOpticHood"
 	optic_hood.visible = false
-	var h_metal := _make_vm_mat(Color(0.11, 0.12, 0.13), 0.34, 0.84, 0.62, Color.BLACK, "metal_tactical")
-	var h_lens := StandardMaterial3D.new()
-	h_lens.albedo_color = Color(0.10, 0.24, 0.22, 0.16)
-	h_lens.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	h_lens.roughness = 0.08
-	h_lens.metallic = 0.15
-	h_lens.cull_mode = BaseMaterial3D.CULL_DISABLED
-	var base_b := BoxMesh.new(); base_b.size = Vector3(0.024, 0.007, 0.048); base_b.material = h_metal
-	var riser_b := BoxMesh.new(); riser_b.size = Vector3(0.020, 0.005, 0.036); riser_b.material = h_metal
-	var side_b := BoxMesh.new(); side_b.size = Vector3(0.0024, 0.020, 0.032); side_b.material = h_metal
-	var top_b := BoxMesh.new(); top_b.size = Vector3(0.025, 0.0024, 0.032); top_b.material = h_metal
-	var lens_q := QuadMesh.new(); lens_q.size = Vector2(0.021, 0.018); lens_q.material = h_lens
-	_add_vm_mesh(optic_hood, base_b, Vector3(0.0, -0.0155, 0.0))
-	_add_vm_mesh(optic_hood, riser_b, Vector3(0.0, -0.0110, 0.0))
-	_add_vm_mesh(optic_hood, side_b, Vector3(-0.0118, 0.0005, 0.0))
-	_add_vm_mesh(optic_hood, side_b, Vector3(0.0118, 0.0005, 0.0))
-	_add_vm_mesh(optic_hood, top_b, Vector3(0.0, 0.0112, 0.0))
-	_add_vm_mesh(optic_hood, lens_q, Vector3(0.0, 0.0005, -0.012))
+	var optic_ps := load("res://assets/models/optic_reflex_rmr.glb") as PackedScene if ResourceLoader.exists("res://assets/models/optic_reflex_rmr.glb") else null
+	if optic_ps:
+		var optic := optic_ps.instantiate() as Node3D
+		optic.name = "ReflexRMR"
+		optic_hood.add_child(optic)
+		var lens_mat := StandardMaterial3D.new()
+		lens_mat.albedo_color = Color(0.10, 0.22, 0.20, 0.14)
+		lens_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		lens_mat.roughness = 0.04
+		lens_mat.metallic = 0.25
+		lens_mat.metallic_specular = 0.9
+		lens_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+		lens_mat.render_priority = 6
+		for mn in optic.find_children("*", "MeshInstance3D", true, false):
+			var mi := mn as MeshInstance3D
+			mi.layers = 2
+			mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			if str(mi.name).begins_with("Lens"):
+				mi.material_override = lens_mat
+		_optic_clamp = optic.find_child("Clamp", true, false) as Node3D
+		_optic_riser = optic.find_child("CarryRiser", true, false) as Node3D
 	weapon_pivot.add_child(optic_hood)
 
 	flashlight = SpotLight3D.new()
@@ -1678,13 +1732,26 @@ func _build_rig() -> void:
 	camera.add_child(flashlight)
 	_preload_flashlight_click() # first F press must not hit the disk mid-fight
 
-	# Compatibility stub kept disabled (outer spill is baked into the 1024px TIR optical cookie)
+	# Outer spill: Forward+ keeps it disabled (the gobo carries the reflector halo). Compatibility / WebGL2 has no gobo:
+	# there it is a wide soft unshadowed spot riding the weapon light (_update_flashlight_spill), always visible at zero
+	# energy so toggling the light never changes the light set.
 	flashlight_spill = SpotLight3D.new()
+	flashlight_spill.name = "FlashlightSpill"
 	flashlight_spill.light_energy = 0.0
 	flashlight_spill.spot_range = 0.01
 	flashlight_spill.shadow_enabled = false
 	flashlight_spill.light_bake_mode = Light3D.BAKE_DISABLED
 	flashlight_spill.visible = false
+	if is_compat:
+		flashlight_spill.spot_range = 5.5
+		flashlight_spill.spot_attenuation = 1.6
+		flashlight_spill.spot_angle = 72.0
+		# Compatibility's cone exponent: ~3 fades the halo out to nothing at its rim (0.9 ended on a visible ring)
+		flashlight_spill.spot_angle_attenuation = 3.0
+		flashlight_spill.light_specular = 0.08
+		flashlight_spill.light_volumetric_fog_energy = 0.0
+		flashlight_spill.light_cull_mask = 0xFFFFD
+		flashlight_spill.visible = true
 	camera.add_child(flashlight_spill)
 
 	# Single unshadowed dynamic bounce light driven by the flashlight hit ray (zero GI grid relight)
@@ -1766,6 +1833,22 @@ func _build_rig() -> void:
 		_fx_flash_light.light_volumetric_fog_energy = 0.0
 		_fx_flash_light.visible = true
 		add_child(_fx_flash_light)
+		_fx_flash_spot = SpotLight3D.new()
+		_fx_flash_spot.name = "FragFlashSpot"
+		_fx_flash_spot.top_level = true
+		_fx_flash_spot.light_color = Color(1.0, 0.88, 0.70)
+		_fx_flash_spot.light_energy = 0.0
+		_fx_flash_spot.spot_range = 18.0
+		_fx_flash_spot.spot_attenuation = 0.75
+		_fx_flash_spot.spot_angle = 88.0
+		_fx_flash_spot.spot_angle_attenuation = 0.45
+		_fx_flash_spot.shadow_enabled = false
+		_fx_flash_spot.light_bake_mode = Light3D.BAKE_DISABLED
+		_fx_flash_spot.light_cull_mask = 0xFFFFD
+		_fx_flash_spot.light_volumetric_fog_energy = 0.0
+		_fx_flash_spot.visible = true
+		add_child(_fx_flash_spot)
+		_fx_flash_spot.global_transform = Transform3D(Basis(Vector3.RIGHT, -PI * 0.5), Vector3(0.0, -200.0, 0.0))
 		# Second (and last) pooled world light on this renderer: the burning-pool firelight. Always visible at zero
 		# energy, so lighting a fire never changes the light set of nearby draws (no shader-variant link mid-fight).
 		# It is a wide downward SPOT hung over the fire, not an omni: this renderer lights each mesh with at most 8
@@ -1777,8 +1860,8 @@ func _build_rig() -> void:
 		_pool_fire_light.top_level = true
 		_pool_fire_light.light_color = Color(1.0, 0.44, 0.09)
 		_pool_fire_light.light_energy = 0.0
-		_pool_fire_light.spot_range = 12.0
-		_pool_fire_light.spot_attenuation = 1.0
+		_pool_fire_light.spot_range = 14.0
+		_pool_fire_light.spot_attenuation = 0.85
 		_pool_fire_light.spot_angle = 86.0
 		_pool_fire_light.spot_angle_attenuation = 0.35
 		_pool_fire_light.shadow_enabled = false
@@ -1806,14 +1889,16 @@ func _build_rig() -> void:
 			lim.soft_clip_db = 0.0
 			AudioServer.add_bus_effect(master_idx, lim)
 
+	# Everyday combat sits ~3.5 dB under the old levels, so regular shots and melee stay clear of the -0.3 dBFS
+	# limiter ceiling and a frag detonation keeps real dynamic punch above them
 	sfx_gun = AudioStreamPlayer.new()
-	sfx_gun.volume_db = -1.0
+	sfx_gun.volume_db = -4.5
 	sfx_gun.max_polyphony = 6
 	add_child(sfx_gun)
 	_sfx_gun_pool.clear()
 	for _gi in range(6):
 		var gp := AudioStreamPlayer.new()
-		gp.volume_db = -1.0
+		gp.volume_db = -4.5
 		add_child(gp)
 		_sfx_gun_pool.append(gp)
 
@@ -1869,7 +1954,7 @@ func _build_rig() -> void:
 	add_child(sfx_armor_fb)
 
 	sfx_hit = AudioStreamPlayer.new()
-	sfx_hit.volume_db = -1.5
+	sfx_hit.volume_db = -5.0
 	add_child(sfx_hit)
 
 	sfx_hit_tick = AudioStreamPlayer.new()
@@ -1977,7 +2062,7 @@ func _start_concussion(strength: float) -> void:
 	_concussion_strength = maxf(strength, _concussion_strength * _concussion_left / maxf(_concussion_duration, 0.01))
 	_concussion_duration = lerpf(1.5, 2.45, _concussion_strength)
 	_concussion_left = _concussion_duration
-	_tinnitus.volume_db = lerpf(-21.0, -12.0, _concussion_strength)
+	_tinnitus.volume_db = lerpf(-18.0, -8.0, _concussion_strength)
 	_tinnitus.pitch_scale = 2.5 / _concussion_duration
 	_tinnitus.play()
 
@@ -1988,7 +2073,7 @@ func _update_concussion(dt: float) -> void:
 	_concussion_left = maxf(0.0, _concussion_left - dt)
 	var elapsed := _concussion_duration - _concussion_left
 	var envelope := smoothstep(0.015, 0.065, elapsed) * (1.0 - smoothstep(0.14, _concussion_duration, elapsed))
-	var cutoff := lerpf(3500.0, 1250.0, _concussion_strength)
+	var cutoff := lerpf(2300.0, 700.0, pow(_concussion_strength, 0.6))
 	_concussion_filter.cutoff_hz = exp(lerpf(log(20000.0), log(cutoff), envelope))
 	if _concussion_left <= 0.0:
 		_clear_concussion()
@@ -3439,6 +3524,17 @@ func _build_single_weapon_rig(i: int) -> void:
 				_tame_bright_metal_rig(inst, 0.36, 0.46)
 			if i <= 2:
 				_split_weapon_rig_meshes(inst, i)
+			if i == 1:
+				# The M16A2 REFLEX's stock sight was a primitive slab (box + cylinder + ring, flat untextured grey in ADS):
+				# it now carries the Blender PBR RMR on its carry-handle riser (optic_hood, window centre on holo_pos).
+				# Delete the primitives outright, BEFORE part collection: _collect_weapon_parts files any node named
+				# "Cylinder" under the revolver "cylinder" group, and _reset_weapon_parts re-showed the grey disc.
+				for nn in ["Cube", "Cylinder", "ReflexHood"]:
+					var rn := inst.find_child(nn, true, false)
+					while rn:
+						rn.get_parent().remove_child(rn)
+						rn.free()
+						rn = inst.find_child(nn, true, false)
 			holder.add_child(inst)
 			_collect_weapon_parts(inst, parts)
 			if i == 1:
@@ -3665,7 +3761,7 @@ func _equip_weapon(idx: int, force_preview: bool = false) -> void:
 		_pose_bow_rig()
 
 	var use_holo := bool(w["has_holo"]) or has_attachment(idx, "optic")
-	var show_hood := has_attachment(idx, "optic") and not bool(w["has_holo"])
+	var show_hood := has_attachment(idx, "optic") or bool(w["has_holo"])
 	var hpos: Vector3 = w.get("holo_pos", Vector3.ZERO)
 	if hpos == Vector3.ZERO:
 		hpos = Vector3(0.0, 0.072, -0.12)
@@ -3676,11 +3772,19 @@ func _equip_weapon(idx: int, force_preview: bool = false) -> void:
 		optic_hood.visible = show_hood
 		optic_hood.position = hpos
 		optic_hood.rotation = Vector3.ZERO
+		if is_instance_valid(_optic_clamp):
+			# handguns take the sight on a slide cut; long guns on its picatinny cross-bolt clamp
+			_optic_clamp.visible = _weapon_weight_class(idx) > 0
+		if is_instance_valid(_optic_riser):
+			# only the M16A2 has a carry handle: the riser saddle is measured on it (flush, zero gap)
+			_optic_riser.visible = idx == 1
 	if is_instance_valid(weapon_pivot) and get_tree() and get_tree().paused:
 		weapon_pivot.position = w["hip_pos"]
 		weapon_pivot.rotation = w["hip_rot"]
 		_vm_fx_p = Vector3.ZERO
 		_vm_fx_r = Vector3.ZERO
+		_vm_sw_p = Vector3.ZERO
+		_vm_sw_r = Vector3.ZERO
 		_equip_p = Vector3.ZERO
 		_equip_r = Vector3.ZERO
 		_equip_v = Vector3.ZERO
@@ -3817,8 +3921,9 @@ func _update_flashlight_and_iris(delta: float) -> void:
 			# Compatibility / WebGL2 has no auto-exposure to pull the hot spot back: same look, less raw energy.
 			# (lower still now that the cone feathers from the centre: at 0.62 the whole disc sat above white and
 			# the falloff could not show)
-			hip_e *= 0.40
-			ads_e *= 0.40
+			# (the brick tunnel needs none of the desktop's extra tunnel energy: its walls hold the light close in)
+			hip_e *= cb_scale * lerpf(1.0, cb_tunnel_k, tunnel_w)
+			ads_e *= cb_scale * lerpf(1.0, cb_tunnel_k, tunnel_w)
 	var target_e := lerpf(hip_e, ads_e, _ads_blend)
 	# Weapon-rail mount (camera-local): the beam rides the live weapon holder 1:1, so free aim, recoil kick, wall tuck,
 	# lean cant and reload tilts all swing it. Measured as the holder's deviation from its hip/ADS rest pose so the
@@ -3840,7 +3945,9 @@ func _update_flashlight_and_iris(delta: float) -> void:
 	# Forward beam raycast for subtle bodycam exposure pump + physical wall bounce light
 	var space := get_world_3d().direct_space_state
 	var hit_dim := 1.0
+	var beam_d := 99.0
 	var beam_hit := {}
+	var close_lens_d := 99.0
 	var vm_b_tgt := 0.0
 	var vm_b_col := Color(0.92, 0.88, 0.82)
 	if space and flashlight_on:
@@ -3859,14 +3966,25 @@ func _update_flashlight_and_iris(delta: float) -> void:
 		var q := PhysicsRayQueryParameters3D.create(orig, orig + fwd * 12.0, 1 | 4)
 		q.exclude = [get_rid()]
 		beam_hit = space.intersect_ray(q)
+		beam_d = 12.0
 		if beam_hit:
 			var dist := orig.distance_to(beam_hit["position"])
+			beam_d = dist
 			var is_z := beam_hit.get("collider") is ZombieAI
-			if rb and not is_z and dist < 2.5:
-				# Cheap night CMOS: a concrete wall inside 2.5 m clips the hotspot to hard white instead of dimming
-				# (Compatibility has no auto-exposure: a mild cut there, the post shader's CMOS shoulder still clips the centre)
-				# (kept mild: a 1.55x boost left nothing but a white disc and black everywhere else)
-				hit_dim = lerpf(0.56 if _is_compat_renderer else 1.10, 1.0, smoothstep(0.5, 2.5, dist))
+			close_lens_d = camera.global_position.distance_to(beam_hit["position"])
+			if rb and not is_z and dist < (7.0 if _is_compat_renderer else 2.6):
+				# Graded close-wall falloff: the weapon light eases down as a wall closes in, so plaster, wainscot and
+				# blood at 1.3 m keep their texture under the hot spot instead of clipping to a flat white disc (the old
+				# 1.10-1.55x CMOS boost). Compatibility has no auto-exposure: it grades from 5 m and cuts much deeper.
+				if _is_compat_renderer:
+					# Monotonic close-to-far grade: flat at cb_near inside cb_d0, easing to full by cb_d1. The old curve
+					# (0.05 at 1 m) left the floor 1-2.5 m ahead 92 % black while the far field ran 4-6x brighter
+					# than Forward+; the base energy (cb_scale) now carries the long range instead.
+					# (no per-surface gain: keying energy to the centre ray's normal stepped the whole beam x3 across every
+					# skirting / floor edge and burnt anything lying on a floor to white)
+					hit_dim = lerpf(cb_near, 1.0, smoothstep(cb_d0, cb_d1, dist))
+				else:
+					hit_dim = lerpf(0.62, 1.0, smoothstep(0.45, 2.6, dist))
 			elif dist < 2.8:
 				# Zombies get a deeper close-range cut than walls: pale cloth/skin is the first thing to clip
 				var hit_floor := 0.30 if is_z else 0.44
@@ -3896,15 +4014,25 @@ func _update_flashlight_and_iris(delta: float) -> void:
 		if zc_near < 2.8:
 			hit_dim = minf(hit_dim, lerpf((0.46 if _is_compat_renderer else 0.26) if rb else 0.34, 1.0, smoothstep(0.6, 2.8, zc_near)))
 
+	if rb and _is_compat_renderer and flashlight_on and beam_d < 98.0:
+		# Compatibility: a monotonic close-to-far grade, the beam carrying a little further down open rooms
+		hit_dim *= lerpf(1.0, cb_far, smoothstep(cb_far_d0, cb_far_d1, beam_d))
 	_iris_wall_dim = lerpf(_iris_wall_dim, hit_dim, 1.0 - exp(-delta * 8.0))
 	if cam_attrs:
 		var exp_tgt := lerpf(0.90, 1.06, _iris_wall_dim)
 		if rb and _is_compat_renderer:
 			exp_tgt = minf(exp_tgt, 1.0)
 		cam_attrs.exposure_multiplier = lerpf(cam_attrs.exposure_multiplier, exp_tgt, 1.0 - exp(-delta * 6.5))
+	# A wall inside 1.3 m: the emitter eases back from the rail to the lens. Left on the rail it sits a hand's width
+	# from the surface right behind the gun, so the whole lit patch hid behind the slide (WebGL2 went 99 % black at
+	# 0.6 m); from the lens the beam opens over the wall the camera actually sees.
+	var pull_tgt := (1.0 - smoothstep(0.55, 1.3, close_lens_d)) if flashlight_on else 0.0
+	_flash_pull = lerpf(_flash_pull, pull_tgt, 1.0 - exp(-delta * 9.0))
 	if rb:
 		# Slight downward throw at hip so the hot spot lands on the aim point; dead-center straight behind the front sight in ADS
 		var rb_xf := mount_xf * Transform3D(Basis.from_euler(Vector3(lerpf(-0.030, 0.0, _ads_blend), 0.0, 0.0)), Vector3.ZERO)
+		if _flash_pull > 0.001:
+			rb_xf.origin = rb_xf.origin.lerp(Vector3(0.03, -0.045, -0.02), _flash_pull)
 		flashlight.transform = rb_xf
 		# The volumetric cone mesh rides the same rail (tip at the emitter, opening down the beam)
 		flashlight_cone.transform = rb_xf * Transform3D(Basis.from_euler(Vector3(-PI * 0.5, 0.0, 0.0)), Vector3(0.0, 0.0, -2.51))
@@ -3925,12 +4053,20 @@ func _update_flashlight_and_iris(delta: float) -> void:
 			flashlight.rotation = frot
 	# Compatibility / WebGL2 has no projector gobo: instead of a flat-topped disc (angle attenuation 2.8) the cone is a
 	# little wider with a sub-linear attenuation, so the beam is a tight hot core that feathers out to nothing
-	var sang := (lerpf(45.0, 39.0, _ads_blend) if _is_compat_renderer else lerpf(31.0, 27.0, _ads_blend)) if rb else lerpf(55.0, 32.0, _ads_blend)
+	# (Compatibility: the core cone sits well inside the 72 deg spill, so its rim lands on the halo instead of on black)
+	var sang := (lerpf(cb_ang, cb_ang - 5.0, _ads_blend) if _is_compat_renderer else lerpf(31.0, 27.0, _ads_blend)) if rb else lerpf(55.0, 32.0, _ads_blend)
+	if rb and _flash_pull > 0.001:
+		sang += 6.0 * _flash_pull # pressed against a wall the reflector's spill opens the patch a little
 	if absf(flashlight.spot_angle - sang) > 0.02:
 		flashlight.spot_angle = sang
-	var satt := (lerpf(1.25, 1.10, _ads_blend) if _is_compat_renderer else lerpf(0.60, 0.52, _ads_blend)) if rb else lerpf(0.68, 0.52, _ads_blend)
+	# Compatibility (no projector gobo): a sub-linear exponent (1 - rim^0.46) gives a hot centre that feathers out
+	# gradually and meets the cone edge with a gentle slope instead of a flat-topped disc with a hard rim; the wide
+	# spill spot below fills the halo past that edge
+	var satt := (lerpf(cb_satt, cb_satt * 0.91, _ads_blend) if _is_compat_renderer else lerpf(0.60, 0.52, _ads_blend)) if rb else lerpf(0.68, 0.52, _ads_blend)
 	if absf(flashlight.spot_angle_attenuation - satt) > 0.002:
 		flashlight.spot_angle_attenuation = satt
+	if rb and _is_compat_renderer and absf(flashlight.spot_attenuation - cb_att) > 0.002:
+		flashlight.spot_attenuation = cb_att
 	var vfog_e := lerpf(0.72, 0.28, _ads_blend)
 	if absf(flashlight.light_volumetric_fog_energy - vfog_e) > 0.002:
 		flashlight.light_volumetric_fog_energy = vfog_e
@@ -3942,6 +4078,7 @@ func _update_flashlight_and_iris(delta: float) -> void:
 	if absf(flashlight.light_energy - fe_set) > 0.02 or (not flashlight_on and flashlight.light_energy != fe_set):
 		flashlight.light_energy = fe_set
 	_update_flashlight_bounce(beam_hit, fe, k)
+	_update_flashlight_spill(rb, fe, beam_hit, close_lens_d, delta)
 	_vm_bounce_k = lerpf(_vm_bounce_k, vm_b_tgt if flashlight_on else 0.0, 1.0 - exp(-delta * 7.0))
 	_vm_bounce_col = _vm_bounce_col.lerp(vm_b_col, 1.0 - exp(-delta * 5.0))
 	_update_vm_fill(rb, target_e, k)
@@ -4231,7 +4368,7 @@ func add_attachment(idx: int, mod_key: String) -> void:
 	if idx == current_weapon:
 		var w: Dictionary = WEAPONS[idx]
 		var use_holo := bool(w["has_holo"]) or has_attachment(idx, "optic")
-		var show_hood := has_attachment(idx, "optic") and not bool(w["has_holo"])
+		var show_hood := has_attachment(idx, "optic") or bool(w["has_holo"])
 		var hpos: Vector3 = w.get("holo_pos", Vector3.ZERO)
 		if hpos == Vector3.ZERO:
 			hpos = Vector3(0.0, 0.072, -0.12)
@@ -5099,6 +5236,8 @@ func _reset_bodycam_layers() -> void:
 	_insp_r = Vector3.ZERO
 	_vm_fx_p = Vector3.ZERO
 	_vm_fx_r = Vector3.ZERO
+	_vm_sw_p = Vector3.ZERO
+	_vm_sw_r = Vector3.ZERO
 	_last_local_vel = Vector3.ZERO
 	if head:
 		head.position.x = 0.0
@@ -5127,6 +5266,33 @@ func _surface_bounce_color(surf: String) -> Color:
 			return Color(0.68, 0.62, 0.54)
 		_:
 			return Color(0.92, 0.88, 0.82)
+
+
+## Compatibility / WebGL2 only: a wide, dim, unshadowed spot riding the weapon light. It draws the soft outer halo
+## around the hot core (this renderer has no gobo), and when a wall closes in it carries the warm bounce fill the
+## Forward+ omni bounce gives (an omni here would be one of 11+ in the lobby and dropped by the 8-omni-per-mesh cap;
+## spots have their own budget). Always visible at zero energy so the light set never changes mid-fight.
+func _update_flashlight_spill(rb: bool, flash_e: float, hit: Dictionary, close_d: float, delta: float) -> void:
+	if flashlight_spill == null or not _is_compat_renderer:
+		return
+	var k := 1.0 - exp(-delta * 10.0)
+	var close_k := 1.0 - smoothstep(0.45, 1.6, close_d)
+	var tgt := 0.0
+	var col := Color(0.95, 0.96, 1.0)
+	if flashlight_on:
+		# The halo carries ~20 % of the core at the beam edge (feathers the rim); a close wall adds the bounce fill.
+		# flash_e already carries the close-wall dim, so the spill eases down with the core.
+		tgt = flash_e * (cb_spill if rb else 0.16) + flash_e * cb_spill_close * close_k
+		if not hit.is_empty() and close_k > 0.0:
+			var cn = hit.get("collider")
+			var surf := str(cn.get_meta(&"surface", "")) if (cn != null and cn is Object and (cn as Object).has_meta(&"surface")) else ""
+			col = col.lerp(_surface_bounce_color(surf), 0.65 * close_k)
+	flashlight_spill.transform = flashlight.transform
+	flashlight_spill.light_energy = lerpf(flashlight_spill.light_energy, tgt, k)
+	flashlight_spill.light_color = flashlight_spill.light_color.lerp(col, k)
+	flashlight_spill.spot_angle = lerpf(72.0, 80.0, close_k)
+	if absf(flashlight_spill.spot_range - cb_spill_range) > 0.01:
+		flashlight_spill.spot_range = cb_spill_range
 
 
 func _update_flashlight_bounce(hit: Dictionary, flash_e: float, k: float) -> void:
@@ -5181,7 +5347,7 @@ func set_deterministic_view(pos: Vector3, look_yaw: float, look_pitch: float, we
 			flashlight.light_energy = _flashlight_off_energy()
 	else:
 		flashlight.visible = flashlight_on
-	flashlight_spill.visible = false
+	flashlight_spill.visible = _is_compat_renderer # Compat spill stays in the light set at zero energy
 	flashlight_cone.visible = _should_show_flashlight_cone()
 	if flashlight_bounce and not flashlight_on:
 		flashlight_bounce.visible = false
@@ -6153,7 +6319,7 @@ func _process(delta: float) -> void:
 		var want_holo := (bool(w["has_holo"]) or has_attachment(current_weapon, "optic")) and not bool(w.get("is_melee", false)) and not _quick_melee_active and not is_reloading and sniper_scope_alpha < 0.92
 		holo_quad.visible = want_holo
 	if is_instance_valid(optic_hood):
-		var want_hood := has_attachment(current_weapon, "optic") and not bool(w["has_holo"]) and not bool(w.get("is_melee", false)) and not _quick_melee_active and sniper_scope_alpha < 0.92
+		var want_hood := (has_attachment(current_weapon, "optic") or bool(w["has_holo"])) and not bool(w.get("is_melee", false)) and not _quick_melee_active and sniper_scope_alpha < 0.92
 		optic_hood.visible = want_hood
 
 	var sway_scale := lerpf(1.0, 0.18, _ads_blend) * (0.6 if perks.has("deadshot") else 1.0)
@@ -6193,24 +6359,23 @@ func _process(delta: float) -> void:
 	)
 	var melee_p := Vector3.ZERO
 	var melee_r := Vector3.ZERO
-	if _melee_timer > 0.0:
-		# Wind-up eases back, the strike snaps through, the follow-through hangs for a beat, then recovers
-		var mu := clampf(1.0 - _melee_timer / maxf(_melee_dur, 0.01), 0.0, 1.0)
-		var wu_f := clampf(_melee_win0 / maxf(_melee_dur, 0.01), 0.05, 0.6)
-		# Asymmetric weight curve: a deliberate wind-up that loads a touch past the pose just before release
-		# (anticipation), then an explosive snap through the impact zone that brakes into the follow-through
-		var wl := clampf(mu / maxf(wu_f * 0.92, 0.01), 0.0, 1.0)
-		var load_k := wl * wl * (3.0 - 2.0 * wl) + 0.10 * smoothstep(0.55, 1.0, wl) * (1.0 - smoothstep(wu_f, wu_f + 0.05, mu))
-		var wind := load_k * (1.0 - smoothstep(wu_f, wu_f + 0.08, mu))
-		var sx := clampf((mu - wu_f) / 0.14, 0.0, 1.0)
-		var slash := (1.0 - pow(1.0 - sx, 3.0)) * (1.0 - smoothstep(0.62, 1.0, mu))
-		if _melee_is_heavy:
-			wind = 1.0 - smoothstep(wu_f * 0.5, wu_f + 0.10, mu)
-			slash *= 1.08
-		var mvp: Dictionary = MELEE_MOVES.get(_melee_move, MELEE_MOVES["slash_rl"])
-		melee_p = (mvp["wp"] as Vector3) * wind + (mvp["tp"] as Vector3) * slash
-		melee_r = (mvp["wr"] as Vector3) * wind + (mvp["tr"] as Vector3) * slash
-	elif _melee_charge_pose > 0.01 and current_weapon == 3:
+	# Swing layer: drawn 1:1 (unfiltered) on top of the smoothed base. Wind-up eases back, the strike snaps through,
+	# the follow-through hangs for a beat, then recovers. The hit test sweeps through this exact pose
+	# (_melee_swing_pose), so the frame that freezes on contact shows the edge on the body.
+	var sw_tp := Vector3.ZERO
+	var sw_tr := Vector3.ZERO
+	var swinging := _melee_timer > 0.0
+	if swinging:
+		var sw_pose := _melee_swing_pose(clampf(1.0 - _melee_timer / maxf(_melee_dur, 0.01), 0.0, 1.0))
+		sw_tp = sw_pose[0]
+		sw_tr = sw_pose[1]
+		if not _vm_sw_live:
+			# Swing start: the held pose (a charged heavy is already drawn back) becomes the swing layer's start, so
+			# nothing doubles up or jumps on release
+			_vm_sw_p = sw_tp
+			_vm_sw_r = sw_tr
+	_vm_sw_live = swinging
+	if not swinging and _melee_charge_pose > 0.01 and current_weapon == 3:
 		# Held heavy attack: the weapon draws back into its wound-up pose and trembles at full charge
 		var mh: Dictionary = MELEE_CATALOG.get(equipped_melee_id, MELEE_CATALOG["knife"])
 		var mvh: Dictionary = MELEE_MOVES.get(str(mh.get("heavy", "overhead")), MELEE_MOVES["overhead"])
@@ -6257,8 +6422,15 @@ func _process(delta: float) -> void:
 	var rl_tp := Vector3.ZERO if (_quick_melee_active and _melee_timer > 0.0) else reload_pos_off
 	var rl_tr := Vector3.ZERO if (_quick_melee_active and _melee_timer > 0.0) else reload_rot_off
 	var rl_crisp := is_reloading and current_weapon != 0 and current_weapon != 2
-	var base_vp := (weapon_pivot.position - _vm_rl_p - _vm_fx_p).lerp(target_pos + melee_p - rl_tp, 1.0 - exp(-delta * vm_rate_p))
-	var base_vr := (weapon_pivot.rotation - _vm_rl_r - _vm_fx_r).lerp(target_rot + melee_r - rl_tr, 1.0 - exp(-delta * vm_rate_r))
+	var base_vp := (weapon_pivot.position - _vm_rl_p - _vm_fx_p - _vm_sw_p).lerp(target_pos + melee_p - rl_tp, 1.0 - exp(-delta * vm_rate_p))
+	var base_vr := (weapon_pivot.rotation - _vm_rl_r - _vm_fx_r - _vm_sw_r).lerp(target_rot + melee_r - rl_tr, 1.0 - exp(-delta * vm_rate_r))
+	if swinging:
+		_vm_sw_p = sw_tp
+		_vm_sw_r = sw_tr
+	else:
+		# A cancelled swing (block, grenade, stomp) eases its leftover offset out instead of snapping
+		_vm_sw_p = _vm_sw_p.lerp(Vector3.ZERO, 1.0 - exp(-delta * 26.0))
+		_vm_sw_r = _vm_sw_r.lerp(Vector3.ZERO, 1.0 - exp(-delta * 24.0))
 	_vm_rl_p = _vm_rl_p.lerp(rl_tp, 1.0 - exp(-delta * (52.0 if rl_crisp else vm_rate_p)))
 	_vm_rl_r = _vm_rl_r.lerp(rl_tr, 1.0 - exp(-delta * (50.0 if rl_crisp else vm_rate_r)))
 	# Post-filter spring layer: recoil, draw weight, wall tuck, free-aim wrists, lean cant, harness inertia, heartbeat.
@@ -6313,8 +6485,8 @@ func _process(delta: float) -> void:
 			+ fa_r + Vector3(hb_tremor * 1.5, 0.0, -lean_c * cant_k * lean_w)
 	_vm_fx_p = fx_p
 	_vm_fx_r = fx_r
-	weapon_pivot.position = base_vp + _vm_rl_p + fx_p
-	weapon_pivot.rotation = base_vr + _vm_rl_r + fx_r
+	weapon_pivot.position = base_vp + _vm_rl_p + fx_p + _vm_sw_p
+	weapon_pivot.rotation = base_vr + _vm_rl_r + fx_r + _vm_sw_r
 	_sync_melee_left_grip()
 	var mount_tgt := 0.0 if (current_weapon == 3 or _quick_melee_active) else 1.0 - clampf(absf(g_stow), 0.0, 1.0)
 	_rb_mount_w = lerpf(_rb_mount_w, mount_tgt, 1.0 - exp(-delta * 10.0))
@@ -8909,7 +9081,7 @@ func _detonate_explosive_bolt(pos: Vector3) -> void:
 	else:
 		trauma = minf(1.0, trauma + 0.06)
 	if _sfx_frag_explode:
-		_play_world_oneshot(_sfx_frag_explode, pos + Vector3(0.0, 0.2, 0.0), 2.5, randf_range(1.04, 1.12), 12.0, 140.0)
+		_play_world_oneshot(_sfx_frag_explode, pos + Vector3(0.0, 0.2, 0.0), 2.5 - BLAST_TRIM_DB, randf_range(1.04, 1.12), 12.0, 140.0, DETONATION_MAX_DB)
 	var R := EXPLOSIVE_BOLT_RADIUS
 	for z_raw in ZombieAI._all_zombies.duplicate():
 		if not is_instance_valid(z_raw):
@@ -8961,7 +9133,7 @@ func _detonate_explosive_bolt(pos: Vector3) -> void:
 	# Self-damage at close range (Blast Shield soaks 65%)
 	if dist_p <= EXPLOSIVE_BOLT_SELF_RADIUS and absf(global_position.y - pos.y) <= 3.0 and _has_aoe_los(pos, global_position + Vector3(0.0, 0.9, 0.0)):
 		var sk := 1.0 - dist_p / EXPLOSIVE_BOLT_SELF_RADIUS
-		take_blast_damage(clampf(EXPLOSIVE_BOLT_SELF_MAX * pow(sk, 1.2), 6.0, EXPLOSIVE_BOLT_SELF_MAX), pos)
+		take_blast_damage(clampf(EXPLOSIVE_BOLT_SELF_MAX * pow(sk, 1.2), 6.0, EXPLOSIVE_BOLT_SELF_MAX), pos, "YOUR OWN EXPLOSIVE BOLT")
 	_spawn_frag_blast(pos, floor_p, grounded)
 	if grounded:
 		_spawn_crater(floor_p, 2.8)
@@ -8987,7 +9159,7 @@ func set_flashlight_silent(on: bool) -> void:
 			flashlight.light_energy = _flashlight_off_energy()
 	else:
 		flashlight.visible = on
-	flashlight_spill.visible = false
+	flashlight_spill.visible = _is_compat_renderer # Compat spill stays in the light set at zero energy
 	flashlight_cone.visible = _should_show_flashlight_cone()
 	if flashlight_bounce and not on:
 		flashlight_bounce.visible = false
@@ -9005,7 +9177,7 @@ func toggle_flashlight() -> void:
 			flashlight.light_energy = _flashlight_off_energy()
 	else:
 		flashlight.visible = flashlight_on
-	flashlight_spill.visible = false
+	flashlight_spill.visible = _is_compat_renderer # Compat spill stays in the light set at zero energy
 	flashlight_cone.visible = _should_show_flashlight_cone()
 	if flashlight_bounce and not flashlight_on:
 		flashlight_bounce.visible = false
@@ -9053,6 +9225,79 @@ func _eject_brass_casing(w: Dictionary, is_hull := false, override_world_pos := 
 
 func _melee_profile() -> Dictionary:
 	return MELEE_CATALOG.get(equipped_melee_id, MELEE_CATALOG["knife"])
+
+
+## Swing offsets of the viewmodel at swing progress `mu` (0..1 of _melee_dur): [pos offset, rot offset, strike 0..1].
+## The ONE curve shared by the drawn viewmodel and the hit sweep. Asymmetric weight: a deliberate wind-up that loads a
+## touch past the pose just before release (anticipation), then an explosive snap through the impact zone that brakes
+## into the follow-through.
+func _melee_swing_pose(mu: float) -> Array:
+	var wu_f := clampf(_melee_win0 / maxf(_melee_dur, 0.01), 0.05, 0.6)
+	var wl := clampf(mu / maxf(wu_f * 0.92, 0.01), 0.0, 1.0)
+	var load_k := wl * wl * (3.0 - 2.0 * wl) + 0.10 * smoothstep(0.55, 1.0, wl) * (1.0 - smoothstep(wu_f, wu_f + 0.05, mu))
+	var wind := load_k * (1.0 - smoothstep(wu_f, wu_f + 0.08, mu))
+	var sx := clampf((mu - wu_f) / 0.14, 0.0, 1.0)
+	var strike := 1.0 - pow(1.0 - sx, 3.0)
+	var slash := strike * (1.0 - smoothstep(0.62, 1.0, mu))
+	if _melee_is_heavy:
+		wind = 1.0 - smoothstep(wu_f * 0.5, wu_f + 0.10, mu)
+		slash *= 1.08
+	var mvp: Dictionary = MELEE_MOVES.get(_melee_move, MELEE_MOVES["slash_rl"])
+	return [(mvp["wp"] as Vector3) * wind + (mvp["tp"] as Vector3) * slash, (mvp["wr"] as Vector3) * wind + (mvp["tr"] as Vector3) * slash, strike]
+
+
+## True when this swing's hit test follows the drawn melee weapon (every swing of a held or quick-drawn melee tool).
+## Kicks, shoves, stomps, counters and gun-butt bashes keep the angular sweep.
+func _melee_blade_swing() -> bool:
+	if _melee_is_gun_bash or _melee_is_counter or _melee_kick_kind != "" or camera == null or weapon_pivot == null:
+		return false
+	if _melee_move == "shove" or _melee_move == "kick" or _melee_move == "stomp":
+		return false
+	if current_weapon != 3 and not _quick_melee_active:
+		return false
+	var root_n := _melee_nodes.get(equipped_melee_id) as Node3D
+	return root_n != null and is_instance_valid(root_n) and root_n.is_inside_tree()
+
+
+## World-space points along the striking end of the melee weapon at swing progress `mu`, posed by the same curve the
+## viewmodel draws (hip pose + _melee_swing_pose + the live post-filter springs), so a ray from the lens through them
+## lands exactly where the edge is on screen.
+func _melee_blade_points(mu: float) -> Array[Vector3]:
+	var out: Array[Vector3] = []
+	var root_n := _melee_nodes.get(equipped_melee_id) as Node3D
+	if root_n == null or not is_instance_valid(root_n):
+		return out
+	var info := _compute_melee_tip_info(equipped_melee_id)
+	var sw := _melee_swing_pose(mu)
+	var w3: Dictionary = WEAPONS[3]
+	var pv := Transform3D(Basis.from_euler((w3["hip_rot"] as Vector3) + (sw[1] as Vector3) + _vm_fx_r), (w3["hip_pos"] as Vector3) + (sw[0] as Vector3) + _vm_fx_p)
+	var below := weapon_pivot.global_transform.affine_inverse() * root_n.global_transform
+	var xf := camera.global_transform * weapon_clearance.transform * pv * below
+	var d: Vector3 = info["dir"]
+	var c: Vector3 = info["center"]
+	var tmin := float(info["tmin"])
+	var tmax := float(info["tmax"])
+	var hs := float(MELEE_HEAD_START.get(equipped_melee_id, 0.5))
+	for f: float in [lerpf(hs, 1.0, 0.15), lerpf(hs, 1.0, 0.55), 0.97]:
+		var lp := c + d * (lerpf(tmin, tmax, f) - c.dot(d))
+		out.append(xf * lp)
+	if info.has("bit"):
+		out.append(xf * (info["bit"] as Vector3))
+	return out
+
+
+## Edge sweep between swing progress mu0 and mu1: rays from the lens through the drawn striking end, sub-stepped so a
+## fast snap never tunnels through a body between two physics ticks.
+func _sweep_melee_blade(mu0: float, mu1: float) -> void:
+	var steps := clampi(int(ceil((mu1 - mu0) / 0.012)), 1, 8)
+	var cam_p := camera.global_position
+	var dirs: Array[Vector3] = []
+	for k in range(1, steps + 1):
+		for bp in _melee_blade_points(lerpf(mu0, mu1, float(k) / float(steps))):
+			var v := bp - cam_p
+			if v.length_squared() > 1e-6:
+				dirs.append(v.normalized())
+	_sweep_melee_dirs(dirs)
 
 
 func trigger_melee(heavy: bool = false) -> bool:
@@ -9157,7 +9402,7 @@ func trigger_melee(heavy: bool = false) -> bool:
 		sfx_misc.stream = _sfx_melee_swing
 		var base_pitch := lerpf(1.22, 0.78, clampf((weight - 0.6) / 0.7, 0.0, 1.0))
 		sfx_misc.pitch_scale = base_pitch * (0.86 if _melee_is_heavy else 1.0) * randf_range(0.95, 1.06)
-		sfx_misc.volume_db = -3.5 if _melee_is_heavy else -5.5
+		sfx_misc.volume_db = -7.0 if _melee_is_heavy else -9.0
 		sfx_misc.play()
 	return true
 
@@ -9269,6 +9514,20 @@ func _update_melee_swing(delta: float) -> void:
 	if _melee_is_counter and not _melee_hit_done and elapsed >= _melee_win0:
 		_melee_hit_done = true
 		_apply_counter_hit()
+	elif not _melee_hit_done and _melee_blade_swing():
+		# The edge is live from the moment it leaves the wind-up until it has braked into the follow-through, and it
+		# only meets what the drawn weapon actually passes over on screen
+		var dur := maxf(_melee_dur, 0.01)
+		var wu_f := clampf(_melee_win0 / dur, 0.05, 0.6)
+		# The sweep trails the drawn edge by MELEE_BURY of the swing: contact resolves (and hitstop freezes) once the
+		# edge has carried a few centimetres INTO the silhouette, so the frozen frame shows it buried, not grazing
+		var mu1 := clampf(elapsed / dur, 0.0, 1.0) - MELEE_BURY
+		var mu0 := maxf(_melee_prev_u, wu_f - 0.004)
+		if mu1 > mu0:
+			_sweep_melee_blade(mu0, mu1)
+			_melee_prev_u = mu1
+		if mu1 >= wu_f + 0.22:
+			_melee_hit_done = true
 	elif elapsed >= _melee_win0 and not _melee_hit_done:
 		var span_t := maxf(_melee_win1 - _melee_win0, 0.01)
 		var u1 := clampf((elapsed - _melee_win0) / span_t, 0.0, 1.0)
@@ -9341,6 +9600,12 @@ func _melee_swing_dir() -> Vector3:
 
 
 func _sweep_melee(u0: float, u1: float) -> void:
+	if camera == null:
+		return
+	_sweep_melee_dirs(_melee_ray_dirs(u0, u1))
+
+
+func _sweep_melee_dirs(dirs: Array[Vector3]) -> void:
 	var space := get_world_3d().direct_space_state
 	if space == null or camera == null:
 		return
@@ -9350,7 +9615,7 @@ func _sweep_melee(u0: float, u1: float) -> void:
 	var origin := camera.global_position
 	var swing_dir := _melee_swing_dir()
 	var fwd := -camera.global_transform.basis.z
-	for dir: Vector3 in _melee_ray_dirs(u0, u1):
+	for dir: Vector3 in dirs:
 		if _melee_hits_left <= 0:
 			break
 		var wq := PhysicsRayQueryParameters3D.create(origin, origin + dir * reach, 1)
@@ -9482,6 +9747,8 @@ func _apply_melee_to_zombie(z: ZombieAI, zh: Dictionary, swing_dir: Vector3, m: 
 		if st:
 			sfx_hit.stream = st
 			sfx_hit.pitch_scale = (randf_range(0.80, 0.90) if _melee_is_heavy else randf_range(0.94, 1.08)) * (1.25 if blocked else 1.0)
+			# explicit level: sfx_hit is shared with kicks / parries / counters, which leave it at 0..+2 dB
+			sfx_hit.volume_db = -5.0 - (HEAVY_MELEE_TRIM_DB if (_melee_is_heavy or _melee_is_finisher) else 0.0)
 			sfx_hit.play()
 	# Third layer: blunt crits / heads add the bone snap, heavy cleaves add the wet tear (unless the reaction already did)
 	if not blocked and is_tool:
@@ -9594,7 +9861,9 @@ func _play_on(pl: AudioStreamPlayer, st: AudioStream, pitch := 1.0, vol_db := 0.
 		return
 	pl.stream = st
 	pl.pitch_scale = pitch
-	pl.volume_db = vol_db
+	# melee impact layers share the -3.5 dB combat headroom trim
+	var layer := pl == sfx_melee_aux or pl == sfx_melee_layer
+	pl.volume_db = vol_db - ((MELEE_LAYER_TRIM_DB + (HEAVY_MELEE_TRIM_DB if _melee_is_heavy else 0.0)) if layer else 0.0)
 	pl.play()
 
 
@@ -10748,7 +11017,10 @@ func get_blast_self_mult() -> float:
 
 
 ## Explosive self-damage entry point (frag, molotov, explosive bolts, RPG, bloaters): Blast Shield soaks 65%.
-func take_blast_damage(amount: float, from_pos: Vector3 = Vector3.ZERO) -> void:
+## `source` names a self-inflicted blast on the debrief screen (it must never read KILLED BY THE INFECTED).
+func take_blast_damage(amount: float, from_pos: Vector3 = Vector3.ZERO, source: String = "") -> void:
+	if source != "" and not dead and damage_invuln <= 0.0 and not god_mode:
+		last_hit_by = source
 	take_damage(amount * get_blast_self_mult(), from_pos)
 
 
@@ -11975,15 +12247,24 @@ func _detonate_frag(pos: Vector3) -> void:
 		_cam_spring_rot_vel += Vector3(1.02, -local.x * 0.62, -local.x * 0.9) * kick
 		hit_glitch = maxf(hit_glitch, 0.20 * kick)
 		hit_ca_boost = maxf(hit_ca_boost, 0.014 * kick)
-	if dist_p < 9.0:
-		_start_concussion(1.0 - smoothstep(0.0, 9.0, dist_p))
+	if dist_p < 10.5:
+		# Concussion: ~0.43 at 7 m (low-pass sweeps to ~1.35 kHz, ringing ears, a hard shove of the lens), full inside 2 m
+		var conc := clampf(1.0 - pow(dist_p / 10.5, 1.4), 0.0, 1.0)
+		_start_concussion(conc)
+		trauma = minf(1.0, trauma + 0.55 * conc)
+		_cam_spring_rot_vel += Vector3(0.55, randf_range(-0.3, 0.3), randf_range(-0.45, 0.45)) * conc
 	if _sfx_frag_explode:
-		_play_world_oneshot(_sfx_frag_explode, pos + Vector3(0.0, 0.3, 0.0), 4.0, randf_range(0.95, 1.04), 14.0, 160.0)
+		_play_world_oneshot(_sfx_frag_explode, pos + Vector3(0.0, 0.3, 0.0), 4.0 - BLAST_TRIM_DB, randf_range(0.95, 1.04), 14.0, 160.0, DETONATION_MAX_DB)
 	elif sfx_gun and _weapon_audio.size() > 2 and _weapon_audio[2]:
 		_play_gun_sfx(_weapon_audio[2], 0.56)
 	if _sfx_frag_debris and grounded:
 		# Falling dirt, gravel and shrapnel pattering back down a beat after the crack
-		_delayed_sfx.append({"t": 0.22, "st": _sfx_frag_debris, "pos": floor_p + Vector3(0.0, 0.4, 0.0), "vol": 0.0, "pitch": randf_range(0.95, 1.05), "unit": 9.0, "max": 70.0})
+		# (clustered frags: each debris patter still pending ducks this one 3.5 dB, like the cracks themselves)
+		var deb_live := 0
+		for ds_p: Dictionary in _delayed_sfx:
+			if ds_p.get("st") == _sfx_frag_debris and float(ds_p["t"]) > 0.22 - BLAST_DUCK_WINDOW:
+				deb_live += 1
+		_delayed_sfx.append({"t": 0.22, "st": _sfx_frag_debris, "pos": floor_p + Vector3(0.0, 0.4, 0.0), "vol": -BLAST_TRIM_DB - BLAST_DUCK_DB * float(deb_live), "pitch": randf_range(0.95, 1.05), "unit": 9.0, "max": 70.0})
 	for z_raw in ZombieAI._all_zombies.duplicate():
 		if not is_instance_valid(z_raw):
 			continue
@@ -12024,8 +12305,11 @@ func _detonate_frag(pos: Vector3) -> void:
 				z.apply_blast_stagger(0.45, flat)
 	# Self-damage only from your own grenade at close range (take_damage respects god_mode)
 	if dist_p <= FRAG_SELF_RADIUS and absf(global_position.y - pos.y) <= 3.0 and _has_aoe_los(pos, global_position):
-		var sk := 1.0 - dist_p / FRAG_SELF_RADIUS
-		take_blast_damage(clampf(FRAG_SELF_MAX * pow(sk, 1.25), 8.0, FRAG_SELF_MAX), pos)
+		# Measured from the torso, with a lethal core: a frag going off within 0.6 m of the chest (cooked to zero in
+		# the hand) deals the full FRAG_SELF_MAX, i.e. kills an unarmoured player; one at your feet nearly does
+		var d_chest := (global_position + Vector3(0.0, 1.1, 0.0)).distance_to(pos)
+		var sk := 1.0 - clampf((d_chest - 0.6) / (FRAG_SELF_RADIUS - 0.6), 0.0, 1.0)
+		take_blast_damage(clampf(FRAG_SELF_MAX * pow(sk, 1.25), 8.0, FRAG_SELF_MAX), pos, "YOUR OWN FRAG GRENADE")
 	_spawn_frag_blast(pos, floor_p, grounded)
 	if grounded:
 		_spawn_crater(floor_p, 3.8)
@@ -12038,7 +12322,7 @@ func _detonate_molotov(pos: Vector3, throw_vel: Vector3) -> void:
 	var dist_p := global_position.distance_to(fp)
 	trauma = minf(1.0, trauma + clampf(1.0 - dist_p / 14.0, 0.08, 0.45))
 	if _sfx_molotov_shatter:
-		_play_world_oneshot(_sfx_molotov_shatter, fp + Vector3(0.0, 0.2, 0.0), 2.0, randf_range(0.95, 1.05), 8.0, 70.0)
+		_play_world_oneshot(_sfx_molotov_shatter, fp + Vector3(0.0, 0.2, 0.0), 2.0 - BLAST_TRIM_DB, randf_range(0.95, 1.05), 8.0, 70.0, BLAST_MAX_DB)
 	elif sfx_gun and _weapon_audio.size() > 2 and _weapon_audio[2]:
 		_play_gun_sfx(_weapon_audio[2], 0.78)
 	# 0.22 s ignition flash, flying glass and burning fuel droplets
@@ -12107,7 +12391,7 @@ func _detonate_shock(pos: Vector3) -> void:
 		trauma = minf(1.0, trauma + lerpf(0.15, 0.6, k))
 		hit_ca_boost = maxf(hit_ca_boost, 0.012 * k)
 	if _sfx_shock_detonate:
-		_play_world_oneshot(_sfx_shock_detonate, fp + Vector3(0.0, 0.3, 0.0), 3.0, randf_range(0.97, 1.03), 10.0, 90.0)
+		_play_world_oneshot(_sfx_shock_detonate, fp + Vector3(0.0, 0.3, 0.0), 3.0 - BLAST_TRIM_DB, randf_range(0.97, 1.03), 10.0, 90.0, DETONATION_MAX_DB)
 	elif sfx_gun and _weapon_audio.size() > 2 and _weapon_audio[2]:
 		_play_gun_sfx(_weapon_audio[2], 1.35)
 	_spawn_shock_field(fp)
@@ -12183,6 +12467,10 @@ func clear_grenade_fx_warmup() -> void:
 	if is_instance_valid(_fx_flash_light):
 		_fx_flash_light.light_energy = 0.0
 		_fx_flash_dur = 0.0
+	# The warm-up frag also lit the pooled room spot (energy 46): leave it dark, or the lobby is floodlit until the first live blast
+	if is_instance_valid(_fx_flash_spot):
+		_fx_flash_spot.light_energy = 0.0
+	_fx_flash_spot_peak = 0.0
 	if is_instance_valid(_pool_fire_light):
 		_pool_fire_light.light_energy = 0.0
 		_pool_fire_e = 0.0
@@ -12291,7 +12579,7 @@ static func _min_of(arr: PackedFloat32Array, fallback: float) -> float:
 	return m
 
 
-func _play_world_oneshot(st: AudioStream, at: Vector3, vol_db := 0.0, pitch := 1.0, unit := 6.0, max_d := 60.0) -> void:
+func _play_world_oneshot(st: AudioStream, at: Vector3, vol_db := 0.0, pitch := 1.0, unit := 6.0, max_d := 60.0, max_db := 6.0) -> void:
 	if st == null or not is_inside_tree():
 		return
 	var cap := 6 if OS.has_feature("web") else 12
@@ -12314,14 +12602,46 @@ func _play_world_oneshot(st: AudioStream, at: Vector3, vol_db := 0.0, pitch := 1
 	pl.stream = st
 	pl.unit_size = unit
 	pl.max_distance = max_d
+	var start_delay := 0.0
+	if max_db <= BLAST_MAX_DB + 0.01:
+		# a detonation (they ride the trimmed blast clamps): duck it against blasts still ringing, and duck those
+		var now_ms := Time.get_ticks_msec()
+		var k := _blast_recent.size() - 1
+		while k >= 0:
+			var ent: Array = _blast_recent[k]
+			if now_ms - int(ent[0]) > int(BLAST_DUCK_WINDOW * 1000.0) or not is_instance_valid(ent[1]):
+				_blast_recent.remove_at(k)
+			k -= 1
+		var n_live := _blast_recent.size()
+		if n_live > 0:
+			vol_db -= BLAST_DUCK_DB * float(n_live)
+			max_db -= BLAST_DUCK_DB * float(n_live)
+			for ent: Array in _blast_recent:
+				var op := ent[1] as AudioStreamPlayer3D
+				op.max_db -= BLAST_DUCK_DB
+				if now_ms - int(ent[0]) < 60:
+					# still in its attack (same-frame / cluster detonations): duck at once, the onsets are what sum
+					op.volume_db -= BLAST_DUCK_DB
+					# and never start sample-locked to it: identical cracks begun in the same frame added almost
+					# coherently (+9.5 dB) whenever their random pitches landed close together
+					start_delay += randf_range(0.006, 0.020)
+				else:
+					var tw := op.create_tween()
+					tw.tween_property(op, "volume_db", op.volume_db - BLAST_DUCK_DB, 0.04)
+		_blast_recent.append([now_ms, pl])
 	pl.volume_db = vol_db
-	pl.max_db = 6.0
+	pl.max_db = max_db
 	pl.pitch_scale = pitch
 	pl.attenuation_filter_cutoff_hz = 12000.0
 	_fx_parent().add_child(pl)
 	pl.global_position = at
 	pl.finished.connect(pl.queue_free)
-	pl.play()
+	if start_delay > 0.0:
+		get_tree().create_timer(start_delay).timeout.connect(func() -> void:
+			if is_instance_valid(pl):
+				pl.play())
+	else:
+		pl.play()
 	_grenade_sfx_nodes.append(pl)
 
 
@@ -12661,7 +12981,7 @@ func _update_gfx_parts(delta: float) -> void:
 		i -= 1
 
 
-func _pulse_fx_flash_light(pos: Vector3, col: Color, peak: float, dur: float, rng: float) -> void:
+func _pulse_fx_flash_light(pos: Vector3, col: Color, peak: float, dur: float, rng: float, room_spot: float = 0.0) -> void:
 	if not is_instance_valid(_fx_flash_light):
 		return
 	_fx_flash_light.global_position = pos
@@ -12671,6 +12991,23 @@ func _pulse_fx_flash_light(pos: Vector3, col: Color, peak: float, dur: float, rn
 	_fx_flash_peak = peak
 	_fx_flash_dur = maxf(dur, 0.08)
 	_fx_flash_age = 0.0
+	_fx_flash_spot_peak = 0.0
+	if room_spot <= 0.0 and is_instance_valid(_fx_flash_spot):
+		_fx_flash_spot.light_energy = 0.0
+	if room_spot > 0.0 and is_instance_valid(_fx_flash_spot):
+		# hung under the ceiling over the blast, shining down and out over the whole room
+		var lift := 3.2
+		var space := get_world_3d().direct_space_state
+		if space:
+			var cq := PhysicsRayQueryParameters3D.create(pos, pos + Vector3(0.0, 3.5, 0.0), 1)
+			cq.exclude = [get_rid()]
+			var ch := space.intersect_ray(cq)
+			if not ch.is_empty():
+				lift = maxf(0.6, (ch["position"] as Vector3).y - pos.y - 0.2)
+		_fx_flash_spot.global_position = pos + Vector3(0.0, lift, 0.0)
+		_fx_flash_spot.light_color = col
+		_fx_flash_spot_peak = room_spot
+		_fx_flash_spot.light_energy = room_spot
 
 
 ## Generic short light-only flash hazard (Molotov ignition, etc.). Uses pooled flash light on gl_compatibility (zero shader compile!).
@@ -12694,6 +13031,9 @@ func _spawn_flash(pos: Vector3, col: Color, peak: float, dur: float, rng: float)
 
 
 ## Organic scorched blast crater: slow 18 s fade, no hard circle edge, shrunk near walls so it never shows through them.
+const CRATER_DUR := 180.0
+const CRATER_CAP := 8
+
 func _spawn_crater(fp: Vector3, size: float) -> void:
 	if _blast_scorch_shader == null:
 		_blast_scorch_shader = load("res://shaders/blast_scorch.gdshader") as Shader
@@ -12722,8 +13062,94 @@ func _spawn_crater(fp: Vector3, size: float) -> void:
 	mi.rotation.y = yaw_c
 	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	root_n.add_child(mi)
+	_add_crater_debris(root_n, fp, normal, support.get("collider"), sz)
 	_fx_parent().add_child(root_n)
-	_hazards.append({"node": root_n, "light": null, "kind": "crater", "pos": fp, "radius": 0.0, "age": 0.0, "dur": 18.0, "tick": 0.0, "char_mat": mat})
+	# Blast scars and their debris stay for the whole wave (CRATER_DUR, fading over the last 10 %); only the newest
+	# CRATER_CAP are kept, the oldest one is retired when another lands
+	var live: Array[int] = []
+	for hi in range(_hazards.size()):
+		if str(_hazards[hi].get("kind", "")) == "crater":
+			live.append(hi)
+	while live.size() >= CRATER_CAP:
+		var oi: int = live.pop_front()
+		var old: Dictionary = _hazards[oi]
+		if is_instance_valid(old.get("node")):
+			(old["node"] as Node).queue_free()
+		_hazards.remove_at(oi)
+		for k in range(live.size()):
+			live[k] -= 1
+	_hazards.append({"node": root_n, "light": null, "kind": "crater", "pos": fp, "radius": 0.0, "age": 0.0, "dur": CRATER_DUR, "tick": 0.0, "char_mat": mat})
+
+
+## 10-14 blast-torn fragments resting round the scar for its whole life: purpose-built PBR chips
+## (tools/build_blast_debris.py -> debris_blast_chips.glb): jagged plaster / screed / concrete chunks with flat
+## fracture facets, and splintered, charred floorboard pieces. One MultiMesh per chip shape.
+const BLAST_DEBRIS_GLB := "res://assets/models/debris_blast_chips.glb"
+static var _crater_debris_meshes: Dictionary = {}
+
+func _crater_debris_mesh_set(kind: String) -> Array:
+	if _crater_debris_meshes.is_empty():
+		var stone: Array = []
+		var wood: Array = []
+		if ResourceLoader.exists(BLAST_DEBRIS_GLB):
+			var ps := load(BLAST_DEBRIS_GLB) as PackedScene
+			if ps:
+				var inst := ps.instantiate()
+				for mn in inst.find_children("*", "MeshInstance3D", true, false):
+					var mi := mn as MeshInstance3D
+					var nm := str(mi.name) + str(mi.get_parent().name)
+					if "Wood" in nm:
+						wood.append(mi.mesh)
+					else:
+						stone.append(mi.mesh)
+				inst.free()
+		_crater_debris_meshes["stone"] = stone
+		_crater_debris_meshes["wood"] = wood
+	return _crater_debris_meshes.get(kind, [])
+
+
+func _add_crater_debris(root_n: Node3D, fp: Vector3, normal: Vector3, collider: Object, sz: float) -> void:
+	if _is_snow_floor(fp):
+		return
+	var surf := _contact_surface(collider, fp, normal)
+	var main_set := _crater_debris_mesh_set("wood" if surf == "wood" else "stone")
+	var other_set := _crater_debris_mesh_set("stone" if surf == "wood" else "wood")
+	if main_set.is_empty():
+		return
+	var lite := OS.has_feature("web") or _is_compat_renderer
+	var count := randi_range(9, 11) if lite else randi_range(12, 14)
+	# per shape: the transforms of its pieces (mostly the floor's own material, a few from the walls / the other one)
+	var per: Dictionary = {}
+	for i in range(count):
+		var from_other := not other_set.is_empty() and randf() < 0.22
+		var m: Mesh = (other_set if from_other else main_set)[randi() % (other_set.size() if from_other else main_set.size())]
+		var ab := m.get_aabb()
+		var ang := TAU * (float(i) + randf_range(-0.4, 0.4)) / float(count)
+		# heavier chunks stop near the seat, small chips are flung out to the scar's edge
+		var sc := randf_range(0.85, 1.45)
+		var r := sz * 0.5 * clampf(randf_range(0.28, 1.0) * (1.40 - 0.45 * sc), 0.22, 1.05)
+		# lying on a broad face: random yaw, a small rock / pitch so no two rest the same way
+		var b := Basis(Vector3.UP, randf() * TAU) * Basis(Vector3.RIGHT, randf_range(-0.22, 0.22)) * Basis(Vector3.FORWARD, randf_range(-0.22, 0.22))
+		b = b.scaled(Vector3.ONE * sc)
+		# seated on the floor: the root sits 42 mm above the boards, the piece's lowest point touches them
+		var y := -0.040 - ab.position.y * sc * 0.82
+		if not per.has(m):
+			per[m] = []
+		(per[m] as Array).append(Transform3D(b, Vector3(cos(ang) * r, y, sin(ang) * r)))
+	for m: Mesh in per.keys():
+		var xs: Array = per[m]
+		var mm := MultiMesh.new()
+		mm.transform_format = MultiMesh.TRANSFORM_3D
+		mm.mesh = m
+		mm.instance_count = xs.size()
+		for k in range(xs.size()):
+			mm.set_instance_transform(k, xs[k])
+		var mmi := MultiMeshInstance3D.new()
+		mmi.name = "BlastDebris"
+		mmi.multimesh = mm
+		mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		mmi.layers = 1
+		root_n.add_child(mmi)
 
 
 ## A floor-level dust skirt expands first. Slower eddies carry the charcoal column upward.
@@ -12736,7 +13162,8 @@ func _spawn_frag_blast(pos: Vector3, floor_p: Vector3, grounded: bool) -> void:
 	root_n.global_position = pos
 	var light: OmniLight3D
 	if lite:
-		_pulse_fx_flash_light(pos + Vector3.UP * 0.30, Color(1.0, 0.91, 0.75), 21.0, 0.10, 14.0)
+		# (0.16 s so a 30 fps WebGL2 frame always catches the room lit; the spot is what reaches the whole lobby)
+		_pulse_fx_flash_light(pos + Vector3.UP * 0.30, Color(1.0, 0.91, 0.75), 21.0, 0.16, 14.0, 46.0)
 	else:
 		light = OmniLight3D.new()
 		light.position.y = 0.30
@@ -12826,7 +13253,7 @@ func _update_frag_blast(h: Dictionary, age: float) -> void:
 		var alpha := (0.65 if low else 0.79) * (1.0 - smoothstep(0.36 if low else 0.56, 1.0, u))
 		alpha *= smoothstep(-0.06, 0.06, age - float(l.delay))
 		batch.set_instance_transform(i, Transform3D(Basis.from_scale(scale3), center))
-		batch.set_instance_custom_data(i, Color(float(l.seed), u, alpha, maxf(0.0, 1.0 - age * 4.2)))
+		batch.set_instance_custom_data(i, Color(float(l.seed), u, alpha, maxf(0.0, 1.0 - age / 0.11)))
 
 
 func _build_shock_canister() -> Node3D:
@@ -12964,7 +13391,7 @@ func _spawn_shock_field(fp: Vector3, warmup := false) -> void:
 			arc.stream = _sfx_shock_arc_loop
 			arc.unit_size = 4.5
 			arc.max_distance = 30.0
-			arc.volume_db = -5.0
+			arc.volume_db = -5.0 - BLAST_TRIM_DB
 			arc.pitch_scale = randf_range(0.96, 1.04)
 			arc.position = Vector3(0.0, tip_h, 0.0)
 			root_n.add_child(arc)
@@ -13043,7 +13470,7 @@ func _update_shock_field(h: Dictionary, delta: float, age: float, fade: float) -
 		bm.set_shader_parameter("t_anim", age)
 	var arc := h.get("arc") as AudioStreamPlayer3D
 	if arc != null:
-		arc.volume_db = lerpf(-32.0, -5.0, fade)
+		arc.volume_db = lerpf(-32.0, -5.0 - BLAST_TRIM_DB, fade)
 	h["bolt_t"] = float(h.get("bolt_t", 0.0)) - delta
 	if float(h["bolt_t"]) <= 0.0:
 		h["bolt_t"] = randf_range(0.06, 0.09)
@@ -13374,6 +13801,7 @@ uniform float ember_flicker = 0.0;
 uniform float ember_specks = 0.0;
 uniform float size_m = 3.0;
 uniform float char_alpha = 0.80;
+uniform float wall_soot = 0.0; // clinging wall fire: a blotchy, noise-eroded soot plume instead of a uniform oval
 #include "res://shaders/snow_height.gdshaderinc"
 void vertex(){
 	if (snow_conform > 0.5) {
@@ -13388,6 +13816,18 @@ void fragment(){
 	float r=length(p);
 	float n=vn(p*3.5+seed)*0.6+vn(p*7.5-seed*1.7)*0.4;
 	float mask=1.0-smoothstep(0.22,0.96,r+(n-0.5)*0.55);
+	if(wall_soot>0.5){
+		// soot climbing a wall: densest just above the seat of the fire, rising in ragged licks, eaten away into
+		// blotches by low-frequency noise, so it never reads as a dark slab with a clean outline (WebGL2)
+		float fb=vn(p*2.2+seed*1.3)*0.55+vn(p*5.1-seed)*0.30+vn(p*11.0+seed*0.4)*0.15;
+		float lick=vn(vec2(p.x*3.4+seed*2.0,p.y*0.75-seed*0.3));
+		float sr=length(vec2(p.x*1.08,(p.y+0.22)*mix(0.78,1.05,step(0.0,p.y+0.22))));
+		mask=(1.0-smoothstep(0.12,0.86,sr+(fb-0.5)*0.80+(0.5-lick)*0.28*smoothstep(-0.2,0.6,p.y)));
+		mask*=smoothstep(0.26,0.62,fb*0.62+lick*0.38+0.08*(1.0-r));
+	}
+	// the noise above can pull the outline out to the quad's border (alpha ~0.3 there): fade to zero before the edge,
+	// or the quad shows as a dark rectangle with straight sides
+	mask*=1.0-smoothstep(0.80,0.98,max(abs(p.x),abs(p.y)));
 	float ember=smoothstep(0.52,0.85,mask*n)*ember_glow;
 	// Burnt-out fire: crisp pin-point embers scattered through the char, each winking on its own phase
 	// (world-sized: ~1.5 cm sparks gathered in loose clusters, whatever the size of the decal)
@@ -13519,8 +13959,12 @@ func _update_flamethrower_audio_and_pilot(delta: float) -> void:
 			var sc := lerpf(1.0, 1.45, _flamer_flare) * flick
 			_flamer_pilot_node.scale = Vector3(sc * lerpf(1.0, 0.85, _flamer_flare), sc, sc)
 			if _flamer_pilot_mat:
-				_flamer_pilot_mat.set_shader_parameter("intensity", lerpf(1.35, 2.0, _flamer_flare) * flick)
-				_flamer_pilot_mat.set_shader_parameter("blue_core", lerpf(1.0, 0.93, _flamer_flare))
+				# Forward+ (AgX): the flared blue igniter over the white-gold stream root read white-lavender at the
+				# muzzle; there the burning stream swamps the pilot's blue while the trigger is held
+				var fl_hot := 1.6 if not _is_compat_renderer else 2.0
+				var fl_blue := 0.40 if not _is_compat_renderer else 0.93
+				_flamer_pilot_mat.set_shader_parameter("intensity", lerpf(1.35, fl_hot, _flamer_flare) * flick)
+				_flamer_pilot_mat.set_shader_parameter("blue_core", lerpf(1.0, fl_blue, _flamer_flare))
 
 
 var _flame_wall_d: float = 11.5
@@ -13761,6 +14205,7 @@ func _spawn_wall_napalm(pos: Vector3, n: Vector3) -> void:
 		char_mat.set_shader_parameter("snow_conform", 0.0)
 		# (lighter on Compatibility: its crushed blacks turned the same decal into a hard dark hole in a lit wall)
 		char_mat.set_shader_parameter("char_alpha", 0.50 if _is_compat_renderer else 0.74)
+		char_mat.set_shader_parameter("wall_soot", 1.0)
 		char_mat.set_shader_parameter("size_m", 1.8)
 		var cq := QuadMesh.new()
 		cq.size = Vector2(randf_range(1.45, 1.75), randf_range(1.75, 2.10))
@@ -13796,7 +14241,9 @@ func _spawn_wall_napalm(pos: Vector3, n: Vector3) -> void:
 		sm.set_shader_parameter("low_lick", float(c[5]))
 		sm.set_shader_parameter("fade_alpha", 1.0)
 		sm.set_shader_parameter("billboard_y", 0.0) # world-anchored on the wall
-		sm.set_shader_parameter("view_fade", 0.0)
+		# canted sheets fade out at grazing angles; every sheet has all four edges eaten by turbulence
+		sm.set_shader_parameter("view_fade", 1.0 if absf(float(c[0])) > 0.05 else 0.0)
+		sm.set_shader_parameter("edge_erode", 1.0)
 		sm.set_shader_parameter("jet_mode", 0.0)
 		sm.set_shader_parameter("blue_core", 0.0)
 		var pw: float = float(c[3]) * (1.2 if lite else 1.0)
@@ -13809,8 +14256,11 @@ func _spawn_wall_napalm(pos: Vector3, n: Vector3) -> void:
 		var fmi := MeshInstance3D.new()
 		fmi.mesh = qm
 		var seat_y := -0.30 - float(fi) * 0.045
+		# A sheet yawed off the wall would push one side into the plaster and show a hard straight intersection
+		# line: it stands off by its own half-width x sin(yaw), so only its eroded edge comes near the surface
+		var stand_off := 0.012 * float(fi) + pw * 0.5 * absf(sin(float(c[0]))) + (0.01 if absf(float(c[0])) > 0.05 else 0.0)
 		fmi.transform = Transform3D(Basis(Vector3.UP, float(c[0])) * Basis(Vector3.RIGHT, float(c[1])),
-				Vector3(float(c[2]), seat_y, 0.012 * float(fi)))
+				Vector3(float(c[2]), seat_y, stand_off))
 		fmi.layers = 1
 		fmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		root_n.add_child(fmi)
@@ -13984,7 +14434,9 @@ func _update_pool_fire_light(delta: float, target: Vector3, energy: float) -> vo
 			if not ch.is_empty():
 				lift = maxf(0.5, (ch["position"] as Vector3).y - target.y - 0.25)
 		target += Vector3(0.0, lift, 0.0)
-		energy *= 1.45
+		# (Compatibility crushes the toe: at 1.45x the room round a burning pool stayed near black; the fire must
+		# visibly light floor, walls and props out to several metres)
+		energy *= 2.5
 		var cur := _pool_fire_light.global_position
 		if _pool_fire_e < 0.08 or cur.distance_to(target) < 2.2:
 			_pool_fire_light.global_position = target if _pool_fire_e < 0.08 else cur.lerp(target, 1.0 - exp(-delta * 6.0))
@@ -14434,16 +14886,32 @@ func _update_hazards(delta: float) -> void:
 		if _fx_flash_age >= _fx_flash_dur:
 			_fx_flash_light.light_energy = 0.0
 			_fx_flash_dur = 0.0
+			if is_instance_valid(_fx_flash_spot):
+				_fx_flash_spot.light_energy = 0.0
+			_fx_flash_spot_peak = 0.0
 		else:
 			var uf := clampf(_fx_flash_age / _fx_flash_dur, 0.0, 1.0)
 			var flick := 0.88 + 0.12 * sin(_fx_flash_age * 29.0)
 			_fx_flash_light.light_energy = _fx_flash_peak * (1.0 - uf) * (1.0 - uf) * flick
+			if is_instance_valid(_fx_flash_spot) and _fx_flash_spot_peak > 0.0:
+				_fx_flash_spot.light_energy = _fx_flash_spot_peak * (1.0 - uf) * (1.0 - uf) * flick
+	elif is_instance_valid(_fx_flash_spot) and _fx_flash_spot.light_energy != 0.0:
+		# idle guard: the room spot only ever lives inside a flash pulse
+		_fx_flash_spot.light_energy = 0.0
+		_fx_flash_spot_peak = 0.0
 	_update_scorches(delta)
-	if _hazards.is_empty():
+	# Wave-persistent blast scars are static decals: they never count as live FX for the light idle guards
+	var live_fx := false
+	for hz: Dictionary in _hazards:
+		if str(hz.get("kind", "")) != "crater":
+			live_fx = true
+			break
+	if not live_fx:
 		if (_is_compat_renderer or OS.has_feature("web")) and is_instance_valid(_fx_flash_light) and _fx_flash_dur <= 0.0 and not _flame_light_owns_flash:
 			_fx_flash_light.light_energy = 0.0
-		_update_pool_fire_light(delta, Vector3.INF, 0.0)
-		return
+		if _hazards.is_empty():
+			_update_pool_fire_light(delta, Vector3.INF, 0.0)
+			return
 	var best_fire_d := 18.0
 	var best_fire_pos := Vector3.INF
 	var best_fire_src := Vector3.INF
@@ -14474,7 +14942,7 @@ func _update_hazards(delta: float) -> void:
 		elif kind == "crater":
 			var cm := h.get("char_mat") as ShaderMaterial
 			if cm:
-				cm.set_shader_parameter("fade_alpha", 1.0 - smoothstep(dur * 0.45, dur, age_f))
+				cm.set_shader_parameter("fade_alpha", 1.0 - smoothstep(dur * 0.90, dur, age_f))
 		elif kind == "flash":
 			if light != null:
 				var uf := clampf(age_f / dur, 0.0, 1.0)
@@ -14521,7 +14989,7 @@ func _update_hazards(delta: float) -> void:
 				gmat.set_shader_parameter("fade_alpha", fade)
 			var crk := h.get("crackle") as AudioStreamPlayer3D
 			if is_instance_valid(crk):
-				crk.volume_db = lerpf(-30.0, -4.0, clampf(fade * rise_in, 0.0, 1.0))
+				crk.volume_db = lerpf(-30.0, -4.0 - BLAST_TRIM_DB, clampf(fade * rise_in, 0.0, 1.0))
 			# Dynamic creeping fire spread: burning napalm / gasoline ignites adjacent floor patches organically
 			var sp_left := int(h.get("spread_left", 0))
 			if sp_left > 0 and fade > 0.55:
@@ -14625,7 +15093,7 @@ func _update_hazards(delta: float) -> void:
 					if z.global_position.distance_to(pos) <= rad and absf(z.global_position.y - pos.y) <= 2.4 and _has_aoe_los(pos, z.global_position):
 						z.apply_burn(3.5, 32.0)
 				if not dead and global_position.distance_to(pos) <= rad * 0.82 and absf(global_position.y - pos.y) <= 1.8:
-					take_blast_damage(10.0, pos)
+					take_blast_damage(10.0, pos, "FIRE")
 		i -= 1
 	# Compatibility / WebGL2: the nearest live fire (pool or wall) keeps bathing the surrounding walls / floor in
 	# flickering firelight for its ENTIRE life through the dedicated pooled _pool_fire_light. Blast flashes and the
@@ -15209,6 +15677,8 @@ func _update_napalm_ribbon(delta: float) -> void:
 		# The long burn-away fade belongs to the detached tail only; a held trigger keeps the jet on the nozzle
 		mat.set_shader_parameter("tail_cut", 0.06 if _rib_release_t > 0.0 else 0.0)
 		mat.set_shader_parameter("stream_len", _rib_len)
+	# pressurised liquid-fuel core only while fuel is being forced out of the wand
+	_rib_mat.set_shader_parameter("fuel_core", 1.0 if _rib_release_t < 0.0 else 0.0)
 	_rib_mat.set_shader_parameter("w_tail_s", tail_s)
 	_rib_mat.set_shader_parameter("w_head_s", head_s)
 	_rib_mat.set_shader_parameter("w_far", far_w * RIB_W1K)
@@ -15239,6 +15709,12 @@ func _update_ribbon_cards(cam_p: Vector3) -> void:
 		var axial := absf(tng.dot(to_cam.normalized())) if to_cam.length_squared() > 1e-6 else 1.0
 		var wgt := smoothstep(0.55, 0.92, axial) * lerpf(0.75, 0.92, u)
 		var size := lerpf(_rib_width[i0], _rib_width[i0 + 1], f) * lerpf(1.18, 1.48, u)
+		# The young jet (u < 0.45) is a narrow pressurised rope, not a cloud: seen from behind the nozzle its cards are
+		# small and thin, so they string along the bright core instead of stacking into a soft orange ball 2 m out.
+		# The billow belongs to the far flame front only.
+		var young := 1.0 - smoothstep(0.18, 0.52, u)
+		size *= lerpf(1.0, 0.36, young)
+		wgt *= lerpf(1.0, 0.30, young)
 		if _rib_bloom_k > 0.01 and u > 0.68:
 			# Splash billow: the fuel piles up and rolls out into a fireball where it strikes. Right against a wall the
 			# stream is only a metre or two long: the billow stays small there so the cards never fan out as a starburst.
@@ -15600,7 +16076,7 @@ func _detonate_rpg(pos: Vector3, base_dmg: float, blast_normal: Vector3 = Vector
 			if not z.dead and z.has_method("apply_knockback"):
 				z.apply_knockback(dir * (10.0 * falloff))
 	if dist_p <= 5.0 and absf(global_position.y - pos.y) <= 3.0 and _has_aoe_los(pos, global_position, blast_normal):
-		take_blast_damage(clampf(55.0 * (1.0 - dist_p / 5.0), 14.0, 55.0), pos)
+		take_blast_damage(clampf(55.0 * (1.0 - dist_p / 5.0), 14.0, 55.0), pos, "YOUR OWN ROCKET")
 	_spawn_hazard_pool("frag_flash", pos, 0.45, 4.2)
 	_spawn_hazard_pool("fire", _project_to_floor(pos), 4.5, 2.8)
 	_broadcast_blast(pos, radius)

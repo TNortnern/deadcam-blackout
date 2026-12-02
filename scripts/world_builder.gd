@@ -11,6 +11,9 @@ var world_env: WorldEnvironment
 var moon_light: DirectionalLight3D
 var lightning_light: DirectionalLight3D
 var _is_compat_cached: bool = false
+# WebGL2 / Compatibility: lobby parquet material lift (salvaged_parquet.gdshader compat_lift), fitted on frame-mean luma
+# against Forward+ at 1.0 / 1.5 / 2.5 m with the weapon light (wave E; replaces the old per-ray beam gain on floors)
+var PARQUET_COMPAT_LIFT: float = 2.1
 var _foliage_mat_cache: Dictionary = {}
 var _foliage_mesh_cache: Dictionary = {}
 var snow_particles: GPUParticles3D
@@ -757,6 +760,9 @@ func _build_materials() -> void:
 	mats["concrete"] = _make_weathered("concrete_rubble", Color(0.94, 0.93, 0.90), 0.40, 0.98, 2.25, 0.68, 0.36, 0.65, 0.52, 0.014, false)
 	mats["timber"] = _make_weathered("timber_weathered", Color(0.80, 0.77, 0.72), 0.40, 0.95, 2.05, 0.88, 0.42, 1.10, 0.32)
 	mats["wood_carved"] = _make_pbr("wood_carved", 0.58, 0.0, Color(0.78, 0.75, 0.70), Vector3(1.0, 1.0, 1.0), 1.55, false)
+	# Long lobby dado runs (up to 19.8 m x 1.44 m): box UVs stretched the panel texture 14:1 along the wall; world
+	# triplanar keeps the carved oak at its real ~1.1 m repeat on every face
+	mats["wood_dado"] = _make_pbr("wood_carved", 0.58, 0.0, Color(0.78, 0.75, 0.70), Vector3(0.9, 0.9, 0.9), 1.55, true)
 	mats["tile"] = _make_pbr("tile_asylum", 0.66, 0.0, Color(0.55, 0.55, 0.52), Vector3(0.55, 0.55, 0.55), 1.5, true)
 	mats["metal"] = _make_pbr("metal_tactical", 0.48, 0.78, Color(0.56, 0.58, 0.60), Vector3(1.0, 1.0, 1.0), 1.25, false)
 	mats["bark"] = _make_pbr("bark_pine", 0.95, 0.0, Color(0.68, 0.65, 0.60), Vector3(1.0, 2.5, 1.0), 1.8, false)
@@ -823,6 +829,7 @@ float graded_snow(vec2 p) {
 	mats["concrete"].set_meta(&"surface", "stone")
 	mats["timber"].set_meta(&"surface", "wood")
 	mats["wood_carved"].set_meta(&"surface", "wood")
+	mats["wood_dado"].set_meta(&"surface", "wood")
 	mats["tile"].set_meta(&"surface", "tile")
 	mats["metal"].set_meta(&"surface", "metal")
 	mats["bark"].set_meta(&"surface", "wood")
@@ -1517,6 +1524,8 @@ func _build_asylum_lobby() -> void:
 	parquet.set_shader_parameter("oak", preload("res://assets/models/herringbone_blocks_SalvagedOakalbedo.jpg"))
 	parquet.set_shader_parameter("grain", preload("res://assets/models/herringbone_blocks_SalvagedOaknormal.jpg"))
 	parquet.set_shader_parameter("silt", preload("res://assets/textures/mud_rocks_albedo.jpg"))
+	if _is_compat_renderer():
+		parquet.set_shader_parameter("compat_lift", PARQUET_COMPAT_LIFT)
 	_add_glb(g, "herringbone_blocks", Vector3.ZERO, Vector3.ZERO, Vector3.ONE, Vector3.ZERO, parquet)
 	var lobby_fl := _add_box(g, Vector3(0, -0.15, 0), Vector3(20.4, 0.3, 16.4), mats["parquet"])
 	if lobby_fl:
@@ -1560,11 +1569,11 @@ func _build_asylum_lobby() -> void:
 	_add_box(g, Vector3(2.15, 1.8, -7.95), Vector3(0.26, 3.6, 0.28), mats["wood_carved"])
 	_add_box(g, Vector3(0.0, 3.62, -7.95), Vector3(4.6, 0.28, 0.30), mats["wood_carved"])
 
-	_add_box(g, Vector3(9.88, 0.72, -3.05), Vector3(0.14, 1.44, 9.7), mats["wood_carved"], Vector3.ZERO, false)
-	_add_box(g, Vector3(9.82, 1.46, -3.05), Vector3(0.22, 0.11, 9.7), mats["wood_carved"], Vector3.ZERO, false)
-	_add_box(g, Vector3(9.88, 0.72, 6.28), Vector3(0.14, 1.44, 3.24), mats["wood_carved"], Vector3.ZERO, false)
-	_add_box(g, Vector3(9.82, 1.46, 6.28), Vector3(0.22, 0.11, 3.24), mats["wood_carved"], Vector3.ZERO, false)
-	_add_box(g, Vector3(0.0, 0.72, 7.88), Vector3(19.8, 1.44, 0.14), mats["wood_carved"], Vector3.ZERO, false)
+	_add_box(g, Vector3(9.88, 0.72, -3.05), Vector3(0.14, 1.44, 9.7), mats["wood_dado"], Vector3.ZERO, false)
+	_add_box(g, Vector3(9.82, 1.46, -3.05), Vector3(0.22, 0.11, 9.7), mats["wood_dado"], Vector3.ZERO, false)
+	_add_box(g, Vector3(9.88, 0.72, 6.28), Vector3(0.14, 1.44, 3.24), mats["wood_dado"], Vector3.ZERO, false)
+	_add_box(g, Vector3(9.82, 1.46, 6.28), Vector3(0.22, 0.11, 3.24), mats["wood_dado"], Vector3.ZERO, false)
+	_add_box(g, Vector3(0.0, 0.72, 7.88), Vector3(19.8, 1.44, 0.14), mats["wood_dado"], Vector3.ZERO, false)
 	for pz in [-7.2, -5.2, -1.6, 1.9, 5.5, 7.5]:
 		_add_box(g, Vector3(9.82, 3.5, pz), Vector3(0.26, 7.0, 0.34), mats["wood_carved"], Vector3.ZERO, false)
 	for cz in [-4.5, 0.0, 4.5]:
@@ -4259,16 +4268,21 @@ func _spawn_trap(parent_grp: Node3D, node_name: String, t_type: String, t_label:
 				sm.set_shader_parameter("root_pivot", 1.0)
 				sm.set_shader_parameter("jet_mode", 0.0)
 				sm.set_shader_parameter("blue_core", frng.randf_range(0.28, 0.46))
+				# no card ever leans back into a flat tilted sheet, and its four edges are torn (no ruled base line)
+				sm.set_shader_parameter("cam_tilt", 0.22)
+				sm.set_shader_parameter("edge_erode", 1.0)
 				var qm := QuadMesh.new()
-				var fh: float = heights[f_idx % heights.size()] * frng.randf_range(0.92, 1.08)
-				var fw: float = widths[f_idx % widths.size()] * frng.randf_range(0.92, 1.10)
+				var fh: float = heights[f_idx % heights.size()] * frng.randf_range(0.80, 1.18)
+				var fw: float = widths[f_idx % widths.size()] * frng.randf_range(0.78, 1.22)
 				qm.size = Vector2(fw, fh)
 				qm.center_offset = Vector3(0.0, fh * 0.5, 0.0) # pivot on the nozzle mouth: the flow animation scales it up from there
 				qm.material = sm
 				var flame_q := MeshInstance3D.new()
 				flame_q.mesh = qm
 				# The card's clear lower 9 % sits inside the venturi, so the ragged flame root starts at the mouth
-				flame_q.position = Vector3(fx_o + frng.randf_range(-0.05, 0.05), flame_base - 0.02 - fh * 0.085, fz_o + frng.randf_range(-0.14, 0.14))
+				# staggered burners: x / depth jitter and an uneven seat height per jet, so the headers never read as a picket
+				# row with a straight base
+				flame_q.position = Vector3(fx_o + frng.randf_range(-0.20, 0.20), flame_base - 0.02 - fh * 0.085 + frng.randf_range(-0.07, 0.11), fz_o + frng.randf_range(-0.32, 0.32))
 				flame_q.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 				# (phase, flow rate rad/s, ignition delay s, flow depth)
 				flame_q.set_meta(&"burner", Vector4(frng.randf_range(0.0, TAU), frng.randf_range(2.4, 5.2), frng.randf_range(0.0, 0.55), frng.randf_range(0.10, 0.22)))
@@ -4294,14 +4308,16 @@ func _spawn_trap(parent_grp: Node3D, node_name: String, t_type: String, t_label:
 				bsm.set_shader_parameter("root_pivot", 1.0)
 				bsm.set_shader_parameter("jet_mode", 0.0)
 				bsm.set_shader_parameter("blue_core", 0.45)
-				var bh := frng.randf_range(0.78, 1.16)
+				bsm.set_shader_parameter("cam_tilt", 0.22)
+				bsm.set_shader_parameter("edge_erode", 1.0)
+				var bh := frng.randf_range(0.64, 1.22)
 				var bqm := QuadMesh.new()
 				bqm.size = Vector2(frng.randf_range(1.02, 1.42), bh)
 				bqm.center_offset = Vector3(0.0, bh * 0.5, 0.0)
 				bqm.material = bsm
 				var bq := MeshInstance3D.new()
 				bq.mesh = bqm
-				bq.position = Vector3(bx_o + frng.randf_range(-0.10, 0.10), flame_base - 0.10 - bh * 0.085, fz_o + frng.randf_range(-0.10, 0.10))
+				bq.position = Vector3(bx_o + frng.randf_range(-0.24, 0.24), flame_base - 0.10 - bh * 0.085 + frng.randf_range(-0.05, 0.08), fz_o + frng.randf_range(-0.26, 0.26))
 				bq.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 				bq.set_meta(&"burner", Vector4(frng.randf_range(0.0, TAU), frng.randf_range(1.8, 3.4), frng.randf_range(0.0, 0.30), frng.randf_range(0.08, 0.16)))
 				fx_root.add_child(bq)

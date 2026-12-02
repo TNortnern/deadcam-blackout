@@ -133,6 +133,14 @@ var _burn_crackle: AudioStreamPlayer3D = null
 var _burn_soot_t: float = 0.0
 var _burn_live: float = 0.0 # 0..1 smoothed "actively on fire" weight (skin ember / char boost, firelight, crackle)
 var _burn_base_sizes: Array[Vector2] = []
+# Body-hugging fire shell: one ShaderMaterial per burning body, set as next_pass of every (duplicated) body surface
+static var _burn_shell_shader: Shader = null
+static var _burn_shell_live: int = 0 # bodies currently wearing the shell (bounded: 10 desktop / 5 web & Compat)
+var _burn_shell_mat: ShaderMaterial = null
+var _burn_shell_on: bool = false
+var _burn_body_mats: Array[BaseMaterial3D] = [] # duplicated clothing / gear surfaces that char with the skin
+var _burn_body_orig: Array[Array] = [] # [albedo Color, roughness] of each, before charring
+var _burn_all_dups: Array[Material] = [] # every duplicated body surface (skin + clothing): carriers of the shell pass
 
 
 ## Web and the native Compatibility renderer share the compact burn rig (5 emitters, no per-body light).
@@ -158,33 +166,24 @@ func _ensure_burn_fx() -> void:
 	# Many small staggered tongues from the shins to the scalp (never one rectangular block on the chest over a pair of
 	# unlit legs): each slot is a compact card whose size, playback rate and plate framing differ from its neighbours.
 	# Leg bones run hip -> knee -> ankle along their local +Y, so those offsets slide the card down the limb.
+	# The body itself burns through the fire shell pass (_attach_burn_shell). These cards are only the larger leaping
+	# plumes that rise above the silhouette: over the head, off both shoulders, up the back and out of the waist.
 	var slots: Array[Dictionary] = [
-		{"bone": spine2_bone, "pos": Vector3(0.0, 0.02, 0.13), "size": Vector2(0.40, 0.58), "fps": 18.0, "flip": 1.0},
-		{"bone": spine2_bone, "pos": Vector3(0.03, 0.08, -0.13), "size": Vector2(0.38, 0.54), "fps": 16.0, "flip": -1.0},
-		{"bone": head_bone, "pos": Vector3(0.0, 0.12, 0.03), "size": Vector2(0.30, 0.46), "fps": 21.0, "flip": 1.0},
-		{"bone": l_arm_bone, "pos": Vector3(0.0, 0.10, 0.03), "size": Vector2(0.26, 0.40), "fps": 19.5, "flip": -1.0},
-		{"bone": r_arm_bone, "pos": Vector3(0.0, 0.10, 0.03), "size": Vector2(0.26, 0.40), "fps": 20.5, "flip": 1.0},
-		{"bone": l_forearm_bone, "pos": Vector3(0.0, 0.10, 0.02), "size": Vector2(0.20, 0.32), "fps": 22.0, "flip": 1.0},
-		{"bone": r_forearm_bone, "pos": Vector3(0.0, 0.10, 0.02), "size": Vector2(0.20, 0.32), "fps": 17.5, "flip": -1.0},
-		{"bone": spine2_bone, "pos": Vector3(0.18, 0.15, 0.0), "size": Vector2(0.30, 0.46), "fps": 17.0, "flip": -1.0},
-		{"bone": spine2_bone, "pos": Vector3(-0.18, 0.13, 0.0), "size": Vector2(0.28, 0.50), "fps": 19.0, "flip": 1.0},
-		{"bone": hips_bone, "pos": Vector3(0.0, 0.04, 0.10), "size": Vector2(0.38, 0.48), "fps": 18.5, "flip": 1.0},
-		{"bone": hips_bone, "pos": Vector3(0.02, 0.02, -0.10), "size": Vector2(0.34, 0.42), "fps": 20.0, "flip": -1.0},
-		{"bone": l_upleg_bone, "pos": Vector3(0.0, 0.24, 0.04), "size": Vector2(0.32, 0.54), "fps": 19.0, "flip": 1.0},
-		{"bone": r_upleg_bone, "pos": Vector3(0.0, 0.20, 0.04), "size": Vector2(0.30, 0.58), "fps": 21.5, "flip": -1.0},
-		{"bone": l_leg_bone, "pos": Vector3(0.0, 0.16, 0.03), "size": Vector2(0.22, 0.38), "fps": 23.0, "flip": -1.0},
-		{"bone": r_leg_bone, "pos": Vector3(0.0, 0.20, 0.03), "size": Vector2(0.24, 0.34), "fps": 18.0, "flip": 1.0},
+		{"bone": head_bone, "pos": Vector3(0.0, 0.24, 0.0), "size": Vector2(0.44, 0.72), "fps": 21.0, "flip": 1.0},
+		{"bone": l_arm_bone, "pos": Vector3(0.0, 0.06, 0.0), "size": Vector2(0.36, 0.62), "fps": 19.5, "flip": -1.0},
+		{"bone": r_arm_bone, "pos": Vector3(0.0, 0.06, 0.0), "size": Vector2(0.36, 0.62), "fps": 20.5, "flip": 1.0},
+		{"bone": spine2_bone, "pos": Vector3(0.02, 0.22, -0.10), "size": Vector2(0.50, 0.78), "fps": 17.0, "flip": -1.0},
+		{"bone": spine2_bone, "pos": Vector3(0.0, 0.12, 0.10), "size": Vector2(0.46, 0.66), "fps": 18.0, "flip": 1.0},
+		{"bone": hips_bone, "pos": Vector3(0.0, 0.10, 0.06), "size": Vector2(0.44, 0.60), "fps": 18.5, "flip": -1.0},
 	]
 	if _burn_lite():
-		# WebGL2 / Compatibility: 5 compact varied emitters covering hip / leg + torso + arm + head (it used to be 3
-		# fixed upper-body cards). Which leg and which arm burn alternates per body.
+		# WebGL2 / Compatibility: 4 plumes (head, one shoulder alternating per body, back, waist)
 		var odd := (get_instance_id() & 1) == 1
 		slots = [
-			{"bone": spine2_bone, "pos": Vector3(0.0, 0.03, 0.13), "size": Vector2(0.44, 0.62), "fps": 18.0, "flip": 1.0},
-			{"bone": head_bone, "pos": Vector3(0.0, 0.12, 0.03), "size": Vector2(0.30, 0.46), "fps": 21.0, "flip": -1.0},
-			{"bone": hips_bone, "pos": Vector3(0.0, 0.03, 0.10), "size": Vector2(0.40, 0.50), "fps": 18.5, "flip": 1.0},
-			{"bone": l_upleg_bone if odd else r_upleg_bone, "pos": Vector3(0.0, 0.26, 0.04), "size": Vector2(0.30, 0.56), "fps": 20.0, "flip": -1.0},
-			{"bone": r_arm_bone if odd else l_arm_bone, "pos": Vector3(0.0, 0.12, 0.03), "size": Vector2(0.28, 0.44), "fps": 19.5, "flip": 1.0},
+			{"bone": head_bone, "pos": Vector3(0.0, 0.24, 0.0), "size": Vector2(0.44, 0.72), "fps": 21.0, "flip": -1.0},
+			{"bone": r_arm_bone if odd else l_arm_bone, "pos": Vector3(0.0, 0.06, 0.0), "size": Vector2(0.38, 0.64), "fps": 19.5, "flip": 1.0},
+			{"bone": spine2_bone, "pos": Vector3(0.02, 0.20, -0.08), "size": Vector2(0.52, 0.80), "fps": 18.0, "flip": 1.0},
+			{"bone": hips_bone, "pos": Vector3(0.0, 0.10, 0.06), "size": Vector2(0.46, 0.62), "fps": 18.5, "flip": -1.0},
 		]
 
 	for si in range(slots.size()):
@@ -258,6 +257,41 @@ func _set_burn_fx_visible(vis: bool) -> void:
 			h.visible = vis
 	if _burn_fx_root and is_instance_valid(_burn_fx_root):
 		_burn_fx_root.visible = vis
+	_attach_burn_shell(vis)
+
+
+## Puts the body-hugging fire shell on (or takes it off) every body surface. It is a next_pass of the per-body
+## duplicated materials, so only a burning body pays for it, and the count of shelled bodies is bounded.
+func _attach_burn_shell(on: bool) -> void:
+	if on == _burn_shell_on:
+		return
+	if on:
+		if DisplayServer.get_name() == "headless" or _burn_shell_live >= (5 if _burn_lite() else 10):
+			return
+		if _burn_shell_shader == null:
+			if not ResourceLoader.exists("res://shaders/zombie_fire_shell.gdshader"):
+				return
+			_burn_shell_shader = load("res://shaders/zombie_fire_shell.gdshader") as Shader
+			if ResourceLoader.exists("res://assets/textures/fire_noise_256.png"):
+				_burn_shell_shader.set_default_texture_parameter(&"noise_tex", load("res://assets/textures/fire_noise_256.png") as Texture2D)
+		if _burn_shell_mat == null:
+			_burn_shell_mat = ShaderMaterial.new()
+			_burn_shell_mat.shader = _burn_shell_shader
+			_burn_shell_mat.set_shader_parameter("seed", randf_range(0.0, 40.0))
+			_burn_shell_mat.set_shader_parameter("burn", 0.0)
+			_burn_shell_mat.render_priority = 2
+		_apply_burn_char(_burn_char) # makes sure every body surface has its own duplicate to carry the pass
+		for m in _burn_all_dups:
+			if m:
+				m.next_pass = _burn_shell_mat
+		_burn_shell_live += 1
+		_burn_shell_on = true
+	else:
+		for m in _burn_all_dups:
+			if m and m.next_pass == _burn_shell_mat:
+				m.next_pass = null
+		_burn_shell_live = maxi(0, _burn_shell_live - 1)
+		_burn_shell_on = false
 
 
 func _update_burn_fx_visuals(delta: float, strength: float) -> void:
@@ -277,6 +311,10 @@ func _update_burn_fx_visuals(delta: float, strength: float) -> void:
 			var sc := lerpf(0.45, 1.18, clampf(s, 0.0, 1.25)) * br
 			fn.scale = Vector3(lerpf(0.70, 1.08, clampf(s, 0.0, 1.2)), sc, 1.0)
 	_burn_live = lerpf(_burn_live, clampf(s, 0.0, 1.0), 1.0 - exp(-maxf(delta, 0.016) * 6.0))
+	if _burn_shell_mat:
+		var flick := 0.92 + 0.08 * sin(t_now * 9.0 + float(get_instance_id() % 31))
+		_burn_shell_mat.set_shader_parameter("burn", clampf(s * 0.92, 0.0, 1.0) * flick)
+		_burn_shell_mat.set_shader_parameter("intensity", lerpf(0.75, 1.15, clampf(s, 0.0, 1.0)))
 	for cm in _burn_char_mats:
 		if cm:
 			cm.set_shader_parameter("burn_live", _burn_live)
@@ -362,6 +400,9 @@ func _apply_burn_char(target_char: float) -> void:
 	if not _burn_char_inited:
 		_burn_char_inited = true
 		_burn_char_mats.clear()
+		_burn_body_mats.clear()
+		_burn_body_orig.clear()
+		_burn_all_dups.clear()
 		for bmi in _body_meshes:
 			if not is_instance_valid(bmi) or bmi.mesh == null:
 				continue
@@ -371,10 +412,89 @@ func _apply_burn_char(target_char: float) -> void:
 					var dup := (mat as ShaderMaterial).duplicate() as ShaderMaterial
 					bmi.set_surface_override_material(s, dup)
 					_burn_char_mats.append(dup)
+					_burn_all_dups.append(dup)
+				elif mat is BaseMaterial3D:
+					var bm := mat as BaseMaterial3D
+					var rid := bm.resource_name.to_lower()
+					if ("eye" in rid and not "brow" in rid) or bm.transparency == BaseMaterial3D.TRANSPARENCY_ALPHA or bm.transparency == BaseMaterial3D.TRANSPARENCY_ALPHA_DEPTH_PRE_PASS:
+						continue # eyes / lashes / glass keep their own look
+					# Trousers, shirts, boots and gear char with the skin (they used to stay pale grey on a black body)
+					var bd := bm.duplicate() as BaseMaterial3D
+					bmi.set_surface_override_material(s, bd)
+					_burn_body_mats.append(bd)
+					_burn_body_orig.append([bd.albedo_color, bd.roughness])
+					_burn_all_dups.append(bd)
 	for cm in _burn_char_mats:
 		if cm:
 			cm.set_shader_parameter("burn_char", _burn_char)
+	# Cloth chars faster than skin and goes almost black (scorched fibre), via a warm brown sear on the way
+	var ck := clampf(_burn_char * 1.15, 0.0, 1.0)
+	for i in range(_burn_body_mats.size()):
+		var bd := _burn_body_mats[i]
+		if bd == null:
+			continue
+		var oc: Color = _burn_body_orig[i][0]
+		var sear := oc.lerp(Color(0.16, 0.085, 0.05, oc.a), 0.75)
+		bd.albedo_color = oc.lerp(sear, smoothstep(0.0, 0.35, ck)).lerp(Color(0.035, 0.028, 0.025, oc.a), smoothstep(0.25, 0.95, ck))
+		bd.roughness = lerpf(float(_burn_body_orig[i][1]), 0.96, ck)
 var _body_col: CollisionShape3D = null
+var _death_pool_pending: bool = false
+var _death_smear_t: float = 0.0
+
+
+## A small blood smear where a falling / tumbling corpse touches down (the resting pool comes once it settles).
+func _death_smear(at: Vector3, floor_y: float, n: Vector3) -> void:
+	if VFXManager.instance == null:
+		return
+	var hv := Vector3(velocity.x, 0.0, velocity.z)
+	if hv.length_squared() < 0.0004 and _pb_hips and is_instance_valid(_pb_hips):
+		var lv := _pb_hips.linear_velocity
+		hv = Vector3(lv.x, 0.0, lv.z)
+	var s := randf_range(0.22, 0.36)
+	_tread_bound_splat(at, floor_y, n, hv, Vector3(s, 0.30, s * randf_range(1.2, 1.8)))
+
+
+## Blood where a body slaps / crashes down. On a staircase a long smear projected over the step nose onto the riser
+## and the next tread (a flat shield cut by the step edge, washed-out pink on the riser): there it is a compact ragged
+## streak that stays on its own tread, its long axis across the step, its depth <= 0.21 m, pulled back from the nose
+## and its projection box too shallow to reach the tread below. Off the stairs: `flat_size` along `dir`.
+func _tread_bound_splat(at: Vector3, floor_y: float, n: Vector3, dir: Vector3, flat_size: Vector3) -> void:
+	if VFXManager.instance == null:
+		return
+	var c := Vector3(at.x, floor_y, at.z)
+	var hd := Vector3(dir.x, 0.0, dir.z)
+	var step_dir := hd.normalized() if hd.length_squared() > 0.0004 else Vector3.ZERO
+	var on_stairs := false
+	# probe along the travel direction and both horizontal axes (a body sliding ALONG a step never crosses its edge)
+	var probes: Array[Vector3] = []
+	if step_dir != Vector3.ZERO:
+		probes.append(step_dir)
+	probes.append(Vector3.RIGHT)
+	probes.append(Vector3.BACK)
+	var edge_axis := Vector3.ZERO
+	for pd: Vector3 in probes:
+		for sgn: float in [-1.0, 1.0]:
+			var q := c + pd * (0.24 * sgn)
+			var fl := _sample_walkable_floor(q, floor_y + 0.45)
+			if fl["hit"] and absf(float(fl["y"]) - floor_y) > 0.07:
+				if edge_axis == Vector3.ZERO:
+					# the flight runs along this axis: the streak's long side goes across it
+					edge_axis = pd
+				on_stairs = true
+				if float(fl["y"]) < floor_y - 0.07:
+					# the nose is on this side: pull the streak back onto the tread
+					c -= pd * (0.07 * sgn)
+		if on_stairs:
+			break
+	if on_stairs:
+		step_dir = edge_axis
+	if on_stairs:
+		# tangent hint = travel direction: the decal's x axis (= hint x normal) then runs across the step
+		var w := randf_range(0.26, 0.40)
+		var d := randf_range(0.13, 0.21)
+		VFXManager.instance.spawn_blood_decal(c, n, Vector3(w, 0.09, d), step_dir.rotated(Vector3.UP, randf_range(-0.25, 0.25)))
+		return
+	VFXManager.instance.spawn_blood_decal(c, n, flat_size, hd if hd.length_squared() > 0.01 else Vector3.ZERO)
 var _exploder_light: OmniLight3D = null
 var _exploder_sac: Node3D = null
 var _exploder_attach: BoneAttachment3D = null
@@ -639,8 +759,8 @@ static var _audio_loaded: bool = false
 static var _all_zombies: Array[ZombieAI] = []
 static var _corpses: Array[ZombieAI] = []
 static var _active_ragdolls: Array[ZombieAI] = []
-static var _stump_flesh_mat: ShaderMaterial
-static var _stump_bone_mat: StandardMaterial3D = null
+const STUMP_GLB := "res://assets/models/wound_neck_stump.glb"
+static var _stump_scene: PackedScene = null
 
 
 class ZombieSkeletonModifier extends SkeletonModifier3D:
@@ -2025,6 +2145,8 @@ func _build_body() -> void:
 			if not used_baked:
 				_apply_unit_meter_rig()
 			_resolve_bones()
+			if _is_tactical and skin_repair_enabled:
+				_repair_stray_limb_weights(model_inst)
 			_collect_shadow_meshes()
 			var mod := ZombieSkeletonModifier.new()
 			mod.name = "LocationalReactionMod"
@@ -2168,6 +2290,8 @@ func _set_shadow_casting(enabled: bool) -> void:
 
 
 func _exit_tree() -> void:
+	if _burn_shell_on:
+		_attach_burn_shell(false)
 	_all_zombies.erase(self)
 	_active_ragdolls.erase(self)
 	_corpses.erase(self)
@@ -2342,6 +2466,221 @@ func _apply_unit_meter_rig() -> void:
 		for lib_name in anim_player.get_animation_library_list():
 			anim_player.remove_animation_library(lib_name)
 		anim_player.add_animation_library("", cached_lib)
+
+
+## The tactical body (zombie_tactical.scn "Object_9", shared by the tactical / bruiser / shield / butcher / siege bodies)
+## splits its vest panels, straps, torn sleeves and the rag strips hanging ~30 cm under each T-posed arm between torso
+## and arm bones (Spine / Hips 35-100 % on rags that hang off the forearm): they tore apart as the arm swung and
+## stretched a fan of shards off the forearm (converging on the stump once the arm was severed). Repaired once per mesh
+## resource, in place in its skin buffer (LODs and vertex compression untouched), per connected gear island (welded by
+## position) that mixes torso and arm influences:
+##  * the rag strips (out along the arm, hanging well below it) cannot deform without cloth simulation: they collapse
+##    onto the forearm joint through an extra zero-scale skin bind (degenerate triangles draw nothing);
+##  * every other mixed island goes whole to one side - the torso when it lies within the torso width, else whichever
+##    side carries more of its weight - so no island can stretch between the two.
+## The body skin itself (large islands) keeps its shoulder blend.
+static var _skin_repaired := {}
+static var skin_repair_enabled := true # review harnesses compare against the shipped weights
+const SKIN_ISLAND_MAX := 1500
+
+func _repair_stray_limb_weights(root: Node) -> void:
+	for mn in root.find_children("*", "MeshInstance3D", true, false):
+		var mi := mn as MeshInstance3D
+		if mi.skin == null or not (mi.mesh is ArrayMesh):
+			continue
+		var key := mi.mesh.get_rid().get_id()
+		if _skin_repaired.has(key):
+			continue
+		var t_us := Time.get_ticks_usec()
+		_skin_repaired[key] = 0
+		var skin := mi.skin
+		var nb := skin.get_bind_count()
+		# bind class: 0 other (head, legs, shoulders), 1 torso (spine / hips), 2 / 3 left / right arm chain
+		var cls := PackedInt32Array()
+		cls.resize(nb)
+		var upper := [-1, -1, -1, -1]
+		var hand := [-1, -1, -1, -1]
+		var org := PackedVector3Array()
+		org.resize(nb)
+		for bi in nb:
+			var bn := str(skin.get_bind_name(bi)).to_lower()
+			if bn == "" and skeleton and skin.get_bind_bone(bi) >= 0:
+				bn = skeleton.get_bone_name(skin.get_bind_bone(bi)).to_lower()
+			org[bi] = skin.get_bind_pose(bi).affine_inverse().origin # bone origin in mesh (bind) space
+			var side := 2 if "left" in bn else (3 if "right" in bn else 0)
+			if "spine" in bn or "hips" in bn:
+				cls[bi] = 1
+			elif side > 0 and ("arm" in bn or "hand" in bn) and not ("shoulder" in bn):
+				cls[bi] = side
+				if "forearm" not in bn and "arm" in bn:
+					upper[side] = bi
+				elif "hand" in bn and not ("thumb" in bn or "index" in bn or "middle" in bn or "ring" in bn or "pinky" in bn):
+					hand[side] = bi
+		var mesh := mi.mesh as ArrayMesh
+		if mesh.get_aabb().size.x < 1.0 or upper[2] < 0 or upper[3] < 0 or hand[2] < 0 or hand[3] < 0:
+			continue # head, goggles, helmet: no arm span, nothing to repair
+		var fixed := 0
+		var hidden := 0
+		var collapse := [-1, -1, -1, -1] # extra zero-scale bind per side (added on first use)
+		for s in mesh.get_surface_count():
+			var arr := mesh.surface_get_arrays(s)
+			var V: PackedVector3Array = arr[Mesh.ARRAY_VERTEX]
+			if arr[Mesh.ARRAY_BONES] == null or arr[Mesh.ARRAY_WEIGHTS] == null or arr[Mesh.ARRAY_INDEX] == null:
+				continue
+			var BO: PackedInt32Array = arr[Mesh.ARRAY_BONES]
+			var WE: PackedFloat32Array = arr[Mesh.ARRAY_WEIGHTS]
+			var IDX: PackedInt32Array = arr[Mesh.ARRAY_INDEX]
+			var nv := V.size()
+			if BO.size() != nv * 4:
+				continue
+			var sd: PackedByteArray = RenderingServer.mesh_get_surface(mesh.get_rid(), s).get("skin_data", PackedByteArray())
+			if sd.size() != nv * 16:
+				continue # only the 4-influence u16 bone + unorm16 weight layout is handled
+			# connected islands, welded by position (UV seams split vertices)
+			var weld_of := {}
+			var root_of := PackedInt32Array()
+			root_of.resize(nv)
+			for vi in nv:
+				var q := Vector3i(roundi(V[vi].x * 20000.0), roundi(V[vi].y * 20000.0), roundi(V[vi].z * 20000.0))
+				var w0: int = weld_of.get(q, -1)
+				if w0 < 0:
+					weld_of[q] = vi
+					w0 = vi
+				root_of[vi] = w0
+			var par := root_of.duplicate()
+			var t := 0
+			while t + 2 < IDX.size():
+				for e in 2:
+					var ra: int = root_of[IDX[t + e]]
+					while par[ra] != ra:
+						par[ra] = par[par[ra]]
+						ra = par[ra]
+					var rb: int = root_of[IDX[t + e + 1]]
+					while par[rb] != rb:
+						par[rb] = par[par[rb]]
+						rb = par[rb]
+					if ra != rb:
+						par[maxi(ra, rb)] = mini(ra, rb)
+				t += 3
+			var isl := PackedInt32Array()
+			isl.resize(nv)
+			# per island: [n, torso_w, left_w, right_w, max_l_left, max_l_right, best torso bone/w, best arm bone/w x2]
+			var st := {}
+			for vi in nv:
+				var r: int = root_of[vi]
+				while par[r] != r:
+					r = par[r]
+				isl[vi] = r
+				var a: Array = st.get(r, [])
+				if a.is_empty():
+					a = [0, 0.0, 0.0, 0.0, -INF, -INF, {}, {}, {}, Vector3.ZERO]
+					st[r] = a
+				a[0] += 1
+				a[9] += V[vi]
+				for k in 4:
+					var w: float = WE[vi * 4 + k]
+					if w <= 0.0:
+						continue
+					var b: int = BO[vi * 4 + k]
+					var c := cls[b]
+					if c == 1:
+						a[1] += w
+						a[6][b] = float(a[6].get(b, 0.0)) + w
+					elif c >= 2:
+						a[c] += w
+						a[c + 5][b] = float(a[c + 5].get(b, 0.0)) + w
+				for sd_i in [2, 3]:
+					if upper[sd_i] >= 0 and hand[sd_i] >= 0:
+						var ax: Vector3 = org[hand[sd_i]] - org[upper[sd_i]]
+						var l := (V[vi] - org[upper[sd_i]]).dot(ax) / maxf(ax.length_squared(), 1e-8)
+						a[sd_i + 2] = maxf(a[sd_i + 2], l)
+			# decide each small gear island
+			var mode := {} # island -> [-1 collapse | 1 torso | side, bind]
+			for r in st.keys():
+				var a: Array = st[r]
+				var n: int = a[0]
+				if n > SKIN_ISLAND_MAX:
+					continue
+				var tw: float = a[1]
+				var cen: Vector3 = a[9] / float(n)
+				# rag strip: its centre lies out along an arm (past the torso) and hangs clearly below the arm line
+				var rag_side := 0
+				for sd_i in [2, 3]:
+					var ax: Vector3 = org[hand[sd_i]] - org[upper[sd_i]]
+					var lc := (cen - org[upper[sd_i]]).dot(ax) / ax.length_squared()
+					if lc > 0.25 and lc < 1.05:
+						var below := (org[upper[sd_i]] + ax * lc).y - cen.y
+						if below > 0.22 * ax.length() and tw > 0.05 * n:
+							rag_side = sd_i
+				if rag_side > 0:
+					if collapse[rag_side] < 0:
+						var fb := -1
+						for b in nb:
+							if cls[b] == rag_side and str(skin.get_bind_name(b)).to_lower().contains("forearm"):
+								fb = b
+						if fb < 0:
+							fb = upper[rag_side]
+						var zero_pose := Transform3D(Basis().scaled(Vector3.ONE * 1e-4), Vector3.ZERO)
+						if str(skin.get_bind_name(fb)) != "":
+							skin.add_named_bind(skin.get_bind_name(fb), zero_pose)
+						else:
+							skin.add_bind(skin.get_bind_bone(fb), zero_pose)
+						collapse[rag_side] = skin.get_bind_count() - 1
+					mode[r] = [-1, collapse[rag_side]]
+					hidden += n
+					continue
+				var side := 2 if float(a[2]) >= float(a[3]) else 3
+				var aw: float = a[side]
+				if tw < 0.05 * n or aw < 0.05 * n:
+					continue
+				var to_torso := float(a[side + 2]) < 0.15 or tw >= aw
+				var pool: Dictionary = a[6] if to_torso else a[side + 5]
+				var best := -1
+				var bw := -1.0
+				for b in pool.keys():
+					if float(pool[b]) > bw:
+						bw = float(pool[b])
+						best = int(b)
+				mode[r] = [1 if to_torso else side, best]
+			if mode.is_empty():
+				continue
+			for vi in nv:
+				var m: Array = mode.get(isl[vi], [])
+				if m.is_empty():
+					continue
+				var keep: int = m[0]
+				if keep < 0:
+					for k in 4:
+						sd.encode_u16(vi * 16 + k * 2, int(m[1]) if k == 0 else 0)
+						sd.encode_u16(vi * 16 + 8 + k * 2, 65535 if k == 0 else 0)
+					fixed += 1
+					continue
+				var w := [WE[vi * 4], WE[vi * 4 + 1], WE[vi * 4 + 2], WE[vi * 4 + 3]]
+				var bo := [BO[vi * 4], BO[vi * 4 + 1], BO[vi * 4 + 2], BO[vi * 4 + 3]]
+				var changed := false
+				for k in 4:
+					var c := cls[bo[k]]
+					if w[k] > 0.0 and ((keep == 1 and c >= 2) or (keep >= 2 and c == 1)):
+						w[k] = 0.0
+						changed = true
+				if not changed:
+					continue
+				var tot: float = w[0] + w[1] + w[2] + w[3]
+				if tot <= 1e-4:
+					w = [1.0, 0.0, 0.0, 0.0]
+					bo = [m[1], 0, 0, 0]
+					tot = 1.0
+				for k in 4:
+					var wn: float = w[k] / tot
+					sd.encode_u16(vi * 16 + k * 2, int(bo[k]) if wn > 0.0 else 0)
+					sd.encode_u16(vi * 16 + 8 + k * 2, int(round(clampf(wn, 0.0, 1.0) * 65535.0)))
+				fixed += 1
+			RenderingServer.mesh_surface_update_skin_region(mesh.get_rid(), s, 0, sd)
+		if collapse[2] >= 0 or collapse[3] >= 0:
+			# the skeleton re-registers the skin with its new bind count
+			mi.skin = null
+			mi.skin = skin
+		_skin_repaired[key] = [fixed, hidden, (Time.get_ticks_usec() - t_us) / 1000.0]
 
 
 func _resolve_bones() -> void:
@@ -2601,6 +2940,31 @@ func _dismember_bone_for_zone(zone: String) -> int:
 	return -1
 
 
+## Severed arm / leg / head: the collapsed child bone is also pulled ~9 cm back into the parent limb (the head down
+## into the neck), so the sleeve / trouser / neck-skin vertices it drags along fold INTO the limb (an open cuff around a
+## pocket) instead of closing into a rounded cap or a hollow funnel over the stump flesh mesh (which is seated at the
+## outer rim, face out: cut flesh, clots and bone show).
+var stump_retract_m: float = 0.09
+var limb_stump_k: float = 1.25 # LimbStump radius as a share of the limb radius at the cut (its torn collar covers the cuff)
+var limb_stump_at: float = 0.97 # seated at the outer cut rim, just short of the old joint
+var neck_stump_at: float = 1.04 # NeckStump proud of the outer neck rim (muscle, vertebra and trachea stand clear of the edge)
+var neck_stump_at_tac: float = 0.84 # tactical-base bodies: their head joint sits higher above the collar (1.04 bared the drum)
+
+func _limb_retract_pos(b: int) -> Vector3:
+	var rest := skeleton.get_bone_rest(b).origin
+	var l := rest.length()
+	if l < 1e-5:
+		return rest
+	var sk_s := skeleton.global_basis.get_scale().x
+	var r := stump_retract_m / maxf(sk_s, 1e-4)
+	var pb := skeleton.get_bone_parent(b)
+	if pb >= 0:
+		# rest offsets live in the parent's frame: undo any parent rest scale so the pull is ~9 cm in the world
+		var ps := skeleton.get_bone_global_rest(pb).basis.get_scale().x
+		r /= maxf(ps, 1e-4)
+	return rest * maxf(0.15, 1.0 - r / l)
+
+
 func _apply_dismembered_local_scales() -> void:
 	if skeleton == null or dismembered.is_empty():
 		return
@@ -2608,64 +2972,71 @@ func _apply_dismembered_local_scales() -> void:
 		var b := _dismember_bone_for_zone(str(z_key))
 		if b >= 0:
 			skeleton.set_bone_pose_scale(b, Vector3(0.001, 0.001, 0.001))
+			skeleton.set_bone_pose_position(b, _limb_retract_pos(b))
 
 
-func _attach_stump_cap(parent_bone: int, child_bone: int, radius: float) -> void:
+func _attach_stump_cap(parent_bone: int, child_bone: int, radius: float, is_neck: bool = false) -> void:
+	# Sculpted PBR wound stump (tools/build_wound_stumps.py -> assets/models/wound_neck_stump.glb): node "Body" is the
+	# decapitation stump (torn skin collar, striated muscle, off-centre cervical vertebra + spinal canal, trachea,
+	# oesophagus), "LimbStump" the arm / leg stump (splintered cortical bone ring around marrow). Stump space: +Y out of
+	# the body along the severed bone, cut face at y ~ 0, +Z toward the character's front.
 	if skeleton == null or parent_bone < 0:
 		return
-	if _stump_flesh_mat == null:
-		_stump_flesh_mat = ShaderMaterial.new()
-		_stump_flesh_mat.shader = load("res://shaders/wound_collar.gdshader")
-	if _stump_bone_mat == null:
-		_stump_bone_mat = StandardMaterial3D.new()
-		_stump_bone_mat.albedo_color = Color(0.58, 0.47, 0.38)
-		_stump_bone_mat.roughness = 0.36
-		_stump_bone_mat.metallic_specular = 0.35
-
+	if _stump_scene == null and ResourceLoader.exists(STUMP_GLB):
+		_stump_scene = load(STUMP_GLB) as PackedScene
+	if _stump_scene == null:
+		return
 	var ba := BoneAttachment3D.new()
 	ba.name = "Stump_%d" % parent_bone
 	ba.bone_name = skeleton.get_bone_name(parent_bone)
 	skeleton.add_child(ba)
 	ba.bone_idx = parent_bone
 
-	var stump := Node3D.new()
-	var flesh := MeshInstance3D.new()
-	var fmesh := SphereMesh.new()
-	fmesh.radius = 1.0
-	fmesh.height = 2.0
-	fmesh.radial_segments = 28
-	fmesh.rings = 9
-	fmesh.material = _stump_flesh_mat
-	flesh.mesh = fmesh
-	flesh.scale = Vector3(radius, radius * 0.45, radius * 0.91)
-	flesh.layers = 8
-	flesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	stump.add_child(flesh)
-
-	var bone_core := MeshInstance3D.new()
-	var bmesh := SphereMesh.new()
-	bmesh.radius = radius * 0.26
-	bmesh.height = radius * 0.73
-	bmesh.radial_segments = 12
-	bmesh.rings = 5
-	bmesh.material = _stump_bone_mat
-	bone_core.mesh = bmesh
-	bone_core.rotation.z = 0.28
-	bone_core.position = Vector3(radius * 0.06, radius * 0.18, 0.0)
-	bone_core.layers = 8
-	bone_core.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	stump.add_child(bone_core)
+	var inst := _stump_scene.instantiate() as Node3D
+	# two sculpted limb variants (different tear angle, bone, splinters, clots), alternating per limb and per zombie
+	var keep_name := "Body"
+	if not is_neck:
+		keep_name = "LimbStump" if (parent_bone + int(get_instance_id() % 7)) % 2 == 0 else "LimbStumpB"
+	var keep := inst.find_child(keep_name, true, false) as Node3D
+	for nm in ["Body", "LimbStump", "LimbStumpB"]:
+		if nm == keep_name:
+			continue
+		var drop := inst.find_child(nm, true, false)
+		if drop:
+			drop.get_parent().remove_child(drop)
+			drop.free()
+	if keep:
+		keep.position = Vector3.ZERO # the limb stump is modelled beside the neck one in the source file
+	for mn in inst.find_children("*", "MeshInstance3D", true, false):
+		var mi := mn as MeshInstance3D
+		mi.layers = 8
+		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		mi.extra_cull_margin = 0.2
+	# model radius: neck 58 mm, limb 45 mm; `radius` is the old cap's (deliberately generous) radius
+	var sc := (radius * 0.82 / 0.058) if is_neck else (radius * 0.78 * limb_stump_k / 0.045)
+	inst.scale = Vector3.ONE * sc
 
 	if child_bone >= 0:
 		var p_g := skeleton.get_bone_global_pose(parent_bone)
 		var c_g := skeleton.get_bone_global_pose(child_bone)
 		var local_c := p_g.affine_inverse() * c_g.origin
+		# measure the cut from the un-retracted joint (the collapsed child is pulled back into the limb / neck)
+		if skeleton.get_bone_parent(child_bone) == parent_bone:
+			local_c = skeleton.get_bone_rest(child_bone).origin
+		else:
+			local_c = (skeleton.get_bone_global_rest(parent_bone).affine_inverse() * skeleton.get_bone_global_rest(child_bone)).origin
 		var dir := local_c.normalized() if local_c.length_squared() > 1e-5 else Vector3.UP
-		var ref_v := Vector3.FORWARD if absf(dir.y) > 0.92 else Vector3.UP
-		var right_v := dir.cross(ref_v).normalized()
-		var fwd_v := right_v.cross(dir).normalized()
-		stump.transform = Transform3D(Basis(right_v, dir, fwd_v), local_c * 0.92)
-	ba.add_child(stump)
+		# +Z of the stump toward the character's front (trachea forward, spine back), in the parent bone's frame
+		var front := (p_g.basis.inverse() * Vector3(0.0, 0.0, 1.0)).normalized()
+		front = front - dir * front.dot(dir)
+		if front.length_squared() < 1e-4:
+			front = Vector3.FORWARD if absf(dir.y) > 0.92 else Vector3.UP
+			front = front - dir * front.dot(dir)
+		front = front.normalized()
+		var right_v := dir.cross(front).normalized()
+		var at := local_c * ((neck_stump_at_tac if _is_tactical else neck_stump_at) if is_neck else limb_stump_at)
+		inst.transform = Transform3D(Basis(right_v, dir, front).scaled_local(Vector3.ONE * sc), at)
+	ba.add_child(inst)
 
 
 func _dismember_zone(zone: String, hit_pos: Vector3, shot_dir: Vector3) -> bool:
@@ -2679,6 +3050,8 @@ func _dismember_zone(zone: String, hit_pos: Vector3, shot_dir: Vector3) -> bool:
 		parent_b = neck_bone
 	dismembered[zone] = true
 	skeleton.set_bone_pose_scale(child_b, Vector3(0.001, 0.001, 0.001))
+	# the head too: left at the old joint, the collapsed head / neck skin closed into a hollow funnel over NeckStump
+	skeleton.set_bone_pose_position(child_b, _limb_retract_pos(child_b))
 
 	if zone == "HEAD":
 		for bmi in _body_meshes:
@@ -2707,7 +3080,7 @@ func _dismember_zone(zone: String, hit_pos: Vector3, shot_dir: Vector3) -> bool:
 			_pb_head = null
 
 	var rad := 0.075 * _model_scale_val if zone == "HEAD" else (0.055 * _model_scale_val if zone.begins_with("ARM") else 0.072 * _model_scale_val)
-	_attach_stump_cap(parent_b, child_b, rad)
+	_attach_stump_cap(parent_b, child_b, rad, zone == "HEAD")
 
 	if VFXManager.instance:
 		VFXManager.instance.spawn_dismember_burst(hit_pos, shot_dir, zone == "HEAD")
@@ -3996,7 +4369,8 @@ func _tick_status_effects(delta: float) -> void:
 		_burn_heat_level = maxf(0.75, _burn_heat_level - delta * 0.25)
 		var fade_b := clampf(burn_timer / 0.85, 0.25, 1.0)
 		_update_burn_fx_visuals(delta, _burn_heat_level * fade_b)
-		_apply_burn_char(_burn_char + delta * 0.24)
+		# Charring starts the moment the body catches: a fast sear over the first ~1.5 s, then a slow deepening
+		_apply_burn_char(_burn_char + delta * (0.52 if _burn_char < 0.72 else 0.14))
 		burn_timer = maxf(0.0, burn_timer - delta)
 		_burn_tick += delta
 		if _burn_tick >= 0.22:
@@ -4396,6 +4770,13 @@ func _freeze_ragdoll_to_static() -> void:
 		return
 	_ragdoll_active = false
 	_active_ragdolls.erase(self)
+	if _death_pool_pending and is_instance_valid(_pb_hips):
+		# frozen early (ragdoll budget): the pool still spreads under where the body came to rest
+		_death_pool_pending = false
+		var rp := _pb_hips.global_position
+		var rfl := _sample_walkable_floor(rp, rp.y + 0.35)
+		if VFXManager.instance:
+			VFXManager.instance.spawn_blood_pool(Vector3(rp.x, float(rfl["y"]) if rfl["hit"] else death_floor_y, rp.z), rfl["normal"] if rfl["hit"] else death_floor_normal)
 	if skeleton:
 		_sync_bones_from_jolt()
 		# Bake final global poses into local poses cleanly so freeing PhysicalBoneSimulator3D keeps exact corpse pose!
@@ -4795,7 +5176,8 @@ func _ragdoll_stair_thud(at: Vector3, dv: float) -> void:
 			var h := space.intersect_ray(PhysicsRayQueryParameters3D.create(at + Vector3(0.0, 0.3, 0.0), at - Vector3(0.0, 1.0, 0.0), 1))
 			if not h.is_empty():
 				var s := randf_range(0.35, 0.6)
-				VFXManager.instance.spawn_blood_decal(h["position"] as Vector3, h["normal"] as Vector3, Vector3(s, 0.4, s * 1.4))
+				var hp := h["position"] as Vector3
+				_tread_bound_splat(hp, hp.y, h["normal"] as Vector3, _pb_hips.linear_velocity if is_instance_valid(_pb_hips) else Vector3.ZERO, Vector3(s, 0.4, s * 1.4))
 
 
 func _undamp_ragdoll() -> void:
@@ -4931,8 +5313,11 @@ func _physics_process(delta: float) -> void:
 						impact_audio.stream = _body_fall_stream
 						impact_audio.pitch_scale = randf_range(0.88, 1.08)
 						impact_audio.play()
-					if VFXManager.instance:
-						VFXManager.instance.spawn_blood_pool(Vector3(hp.x, death_floor_y, hp.z), death_floor_normal)
+					# First contact only smears the floor: the resting pool waits until the body has stopped
+					# (a pool spreading on the first stair tread while the corpse tumbles on to the landing read wrong)
+					_death_pool_pending = true
+					_death_smear_t = 0.0
+					_death_smear(hp, death_floor_y, death_floor_normal)
 				elif not _ragdoll_unstuck_done and _ragdoll_age > 1.8:
 					_ragdoll_unstuck_done = true
 					_pb_hips.apply_central_impulse(Vector3(0.0, -14.0, 3.5))
@@ -4945,6 +5330,25 @@ func _physics_process(delta: float) -> void:
 				_ragdoll_settle_timer += delta
 			else:
 				_ragdoll_settle_timer = 0.0
+			if _death_pool_pending and is_instance_valid(_pb_hips):
+				if tumbling or max_vel > 0.9:
+					# small tread smears where the tumbling body slaps down on the way
+					_death_smear_t -= delta
+					if _death_smear_t <= 0.0:
+						var sp := _pb_hips.global_position
+						var sfl := _sample_walkable_floor(sp, sp.y + 0.35)
+						if sfl["hit"] and (sp.y - float(sfl["y"])) <= 0.40:
+							_death_smear_t = 0.30
+							_death_smear(sp, float(sfl["y"]), sfl["normal"])
+				if (_ragdoll_settle_timer >= 0.30 and death_landed) or _ragdoll_age > 7.0:
+					# the body has come to rest: the pool spreads beneath it
+					_death_pool_pending = false
+					var rp := _pb_hips.global_position
+					var rfl := _sample_walkable_floor(rp, rp.y + 0.35)
+					var ry := float(rfl["y"]) if rfl["hit"] else death_floor_y
+					var rn: Vector3 = rfl["normal"] if rfl["hit"] else death_floor_normal
+					if VFXManager.instance:
+						VFXManager.instance.spawn_blood_pool(Vector3(rp.x, ry, rp.z), rn)
 
 			if _ragdoll_settle_timer >= 0.38 and _can_settle_ragdoll():
 				_freeze_ragdoll_to_static()
@@ -6776,7 +7180,8 @@ func _tick_knockdown_fall_damage() -> void:
 		impact_audio.volume_db = 2.0
 		impact_audio.play()
 	if VFXManager.instance:
-		VFXManager.instance.spawn_blood_decal(global_position + Vector3(0.0, 0.02, 0.0), get_floor_normal() if is_on_floor() else Vector3.UP, Vector3(0.5, 0.4, 0.8), down)
+		# (tread-bound on the stairs: the old 0.5 x 0.8 m splat draped over the step noses onto the risers)
+		_tread_bound_splat(global_position, global_position.y + 0.02, get_floor_normal() if is_on_floor() else Vector3.UP, down, Vector3(0.5, 0.4, 0.8))
 	# Prime a down-slope head-over-heels hurl in case this crash is the one that kills it
 	_death_hurl_kind = "stair_tumble"
 	_death_hurl = down * clampf(_kd_slide.length() + 2.0, 3.0, 8.0)

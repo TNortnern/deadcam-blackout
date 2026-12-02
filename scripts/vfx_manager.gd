@@ -188,8 +188,8 @@ func _allocate_pools() -> void:
 	var n_mist := 4 if is_web else POOL_BLOOD_MIST
 	for i in n_mist:
 		_mist_pool.append(_make_soft_lit_emitter(
-			"BloodMist_%d" % i, _tex_blood_mist, Color(0.84, 0.015, 0.018, 0.76),
-			16, 0.41, Vector2(0.33, 0.28), 2.2, 4.8, 30.0, -1.9, 0.20, 0.45, 0.95
+			"BloodMist_%d" % i, _tex_blood_mist, Color(0.34, 0.012, 0.016, 0.76),
+			16, 0.41, Vector2(0.33, 0.28), 2.2, 4.8, 30.0, -1.9, 0.20, 0.45, 0.62
 		))
 
 	var n_streak := 4 if is_web else POOL_BLOOD_STREAKS
@@ -202,11 +202,13 @@ func _allocate_pools() -> void:
 	streak_mat.albedo_texture = _tex_gore_drop
 	streak_mat.billboard_mode = BaseMaterial3D.BILLBOARD_PARTICLES
 	# Compatibility has no auto-exposure under the hot flashlight: a deeper base keeps drops crimson, not candy red
-	streak_mat.albedo_color = Color(0.25, 0.010, 0.014, 0.95) if is_compat else Color(0.40, 0.020, 0.024, 0.95)
-	# A faint crimson self-glow keeps back-lit drops reading as blood, never as black slivers
+	# Deep wet dark crimson (venous blood is nearly black-red; the wet highlight in the drop texture carries the life).
+	# The old 0.40 base + 0.35 self-glow read as glowing red blobs on Forward+ and candy-red confetti on WebGL2.
+	streak_mat.albedo_color = Color(0.150, 0.006, 0.009, 0.95) if is_compat else Color(0.200, 0.008, 0.011, 0.95)
+	# only a trace of self-glow, so back-lit drops never read as black slivers
 	streak_mat.emission_enabled = true
 	streak_mat.emission = Color(0.20, 0.006, 0.008)
-	streak_mat.emission_energy_multiplier = 0.18 if is_compat else 0.35
+	streak_mat.emission_energy_multiplier = 0.05 if is_compat else 0.08
 	streak_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	streak_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
 	streak_mat.roughness = 0.12
@@ -251,10 +253,10 @@ func _allocate_pools() -> void:
 	chunk_box.size = Vector2(0.030, 0.030)
 	var chunk_mat := StandardMaterial3D.new()
 	chunk_mat.albedo_texture = _tex_gore_drop
-	chunk_mat.albedo_color = Color(0.42, 0.020, 0.024, 1.0)
+	chunk_mat.albedo_color = Color(0.16, 0.007, 0.010, 1.0) if is_compat else Color(0.21, 0.009, 0.012, 1.0)
 	chunk_mat.emission_enabled = true
 	chunk_mat.emission = Color(0.20, 0.006, 0.008)
-	chunk_mat.emission_energy_multiplier = 0.30
+	chunk_mat.emission_energy_multiplier = 0.06
 	chunk_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	chunk_mat.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
 	chunk_mat.billboard_mode = BaseMaterial3D.BILLBOARD_PARTICLES
@@ -390,8 +392,12 @@ static func _make_gore_texture(w: int, h: int, streak: bool) -> ImageTexture:
 			else:
 				var ang := atan2(v, u)
 				var rr := sqrt(u * u + v * v)
-				var edge := 0.74 + 0.08 * sin(ang * 3.0 + 0.7) + 0.05 * sin(ang * 5.0 + 2.1) + 0.03 * sin(ang * 9.0)
-				a = clampf((edge - rr) * 9.0, 0.0, 1.0)
+				var edge := 0.62 + 0.09 * sin(ang * 3.0 + 0.7) + 0.06 * sin(ang * 5.0 + 2.1) + 0.04 * sin(ang * 9.0) + 0.025 * sin(ang * 17.0 + 1.1)
+				a = clampf((edge - rr) * 7.0, 0.0, 1.0)
+				# satellite droplets flung off the splash (rounded, wet, never square confetti)
+				for sd: Vector3 in [Vector3(0.70, -0.38, 0.13), Vector3(-0.58, 0.62, 0.09), Vector3(0.20, 0.82, 0.07)]:
+					var dd := Vector2(u - sd.x, v - sd.y).length()
+					a = maxf(a, clampf((sd.z - dd) * 14.0, 0.0, 1.0))
 				# domed liquid body: darker rim, glossy highlight up-left, faint caustic down-right
 				shade = 0.62 + 0.38 * sqrt(clampf(1.0 - rr / edge, 0.0, 1.0))
 				shade += exp(-pow((u + 0.26) / 0.16, 2.0) - pow((v + 0.28) / 0.13, 2.0)) * 1.1
@@ -444,7 +450,7 @@ func _make_soft_lit_emitter(
 	sm.set_shader_parameter("wrap_lighting", wrap_l)
 	sm.set_shader_parameter("max_lit", max_lit)
 	if ename.begins_with("BloodMist"):
-		sm.set_shader_parameter("self_ambient", 0.17)
+		sm.set_shader_parameter("self_ambient", 0.05)
 	q.material = sm
 	p.draw_pass_1 = q
 	add_child(p)
@@ -561,7 +567,7 @@ func spawn_blood_impact(pos: Vector3, shot_dir: Vector3, intensity: float = 1.0,
 	em_pm.scale_max = 1.05 * clampf(intensity, 0.7, 1.40)
 	var em_mat := entry_mist.draw_pass_1.material as ShaderMaterial
 	if em_mat:
-		em_mat.set_shader_parameter("tint_color", Color(0.64, 0.018, 0.040, 0.92))
+		em_mat.set_shader_parameter("tint_color", Color(0.30, 0.010, 0.016, 0.92))
 	entry_mist.restart()
 	entry_mist.emitting = true
 
@@ -577,7 +583,7 @@ func spawn_blood_impact(pos: Vector3, shot_dir: Vector3, intensity: float = 1.0,
 	m_pm.scale_max = 1.25 * clampf(intensity, 0.7, 1.55)
 	var m_mat := mist.draw_pass_1.material as ShaderMaterial
 	if m_mat:
-		m_mat.set_shader_parameter("tint_color", Color(0.54, 0.012, 0.026, 0.89 if is_headshot else 0.76))
+		m_mat.set_shader_parameter("tint_color", Color(0.26, 0.008, 0.013, 0.89 if is_headshot else 0.76))
 	mist.restart()
 	mist.emitting = true
 
@@ -634,7 +640,23 @@ func spawn_blood_impact(pos: Vector3, shot_dir: Vector3, intensity: float = 1.0,
 		var f_hit := space.intersect_ray(down_q)
 		if not f_hit.is_empty():
 			var fs := randf_range(0.45, 0.85) * clampf(intensity, 0.8, 1.35)
-			spawn_blood_decal(f_hit["position"], f_hit["normal"], Vector3(fs, 0.35, fs))
+			var f_pos: Vector3 = f_hit["position"]
+			var f_size := Vector3(fs, 0.35, fs)
+			# On a staircase the square drip draped over the step nose onto the riser: there it is a compact streak
+			# bound to its own tread (same rule as ZombieAI._tread_bound_splat), pulled back from the nose
+			var f_tan := Vector3.ZERO
+			for ax: Vector3 in [Vector3.RIGHT, Vector3.BACK]:
+				for sg: float in [-1.0, 1.0]:
+					var sp := f_pos + ax * (0.24 * sg)
+					var sh := space.intersect_ray(PhysicsRayQueryParameters3D.create(sp + Vector3(0.0, 0.45, 0.0), sp - Vector3(0.0, 0.6, 0.0), 1))
+					if not sh.is_empty() and absf((sh["position"] as Vector3).y - f_pos.y) > 0.07:
+						if f_tan == Vector3.ZERO:
+							f_tan = ax
+						if (sh["position"] as Vector3).y < f_pos.y - 0.07:
+							f_pos -= ax * (0.07 * sg)
+			if f_tan != Vector3.ZERO:
+				f_size = Vector3(randf_range(0.26, 0.38), 0.09, randf_range(0.14, 0.21))
+			spawn_blood_decal(f_pos, f_hit["normal"], f_size, f_tan)
 
 func spawn_dismember_burst(pos: Vector3, shot_dir: Vector3, is_head: bool = false) -> void:
 	var dir := shot_dir.normalized()

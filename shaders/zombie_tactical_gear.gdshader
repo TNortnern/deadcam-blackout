@@ -18,6 +18,9 @@ uniform float blood_stain_strength = 0.70;
 uniform float mud_strength = 0.62;
 uniform float wet_rain_strength = 0.45;
 uniform float seed_offset = 0.0;
+// Fire (ZombieAI._apply_burn_char): the garment scorches with the skin, a little ahead of it (cloth catches first)
+uniform float burn_char : hint_range(0.0, 1.0) = 0.0;
+uniform float burn_live : hint_range(0.0, 1.0) = 0.0;
 
 // Locked bind-pose coordinates so garment mud/blood/moisture NEVER swim during walking or ragdoll!
 varying vec3 rest_pos;
@@ -81,6 +84,18 @@ void fragment() {
 	rough = mix(rough, 0.76, mud_mask);
 	rough = mix(rough, 0.18, fresh_blood);
 
+	if (burn_char > 0.001) {
+		// Scorched fibre: a warm brown sear front breaking into near-black char, with a few smouldering threads
+		float cn = vnoise3(gp * 4.0) * 0.6 + n_fine * 0.4;
+		float ck = clamp(burn_char * 1.2 * (1.0 + 0.3 * burn_live), 0.0, 1.0);
+		float charp = smoothstep(0.0, 0.30, ck * 1.35 - (1.0 - cn) * 0.75 + 0.10) * smoothstep(0.0, 0.12, ck);
+		col = mix(col, col * 0.45 + vec3(0.15, 0.07, 0.04) * 0.55, smoothstep(0.0, 0.40, ck) * (1.0 - charp));
+		col = mix(col, vec3(0.030, 0.024, 0.022), charp * 0.96);
+		rough = mix(rough, 0.95, charp);
+		fresh_blood *= 1.0 - charp;
+		float thread = smoothstep(0.80, 0.95, vnoise3(gp * 9.0 + 3.1)) * charp;
+		EMISSION = vec3(0.90, 0.15, 0.012) * thread * (0.18 + 0.82 * burn_live) * 0.55;
+	}
 	ALBEDO = col;
 	ROUGHNESS = rough;
 	SPECULAR = mix(0.07, 0.34, max(damp_shoulders * 0.4, fresh_blood));
