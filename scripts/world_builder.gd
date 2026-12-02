@@ -1163,7 +1163,7 @@ func set_daylight_mode(enabled: bool) -> void:
 		env.background_energy_multiplier = 0.14 if is_compat else 0.10
 		env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
 		env.ambient_light_color = Color(0.018, 0.022, 0.030) if is_compat else Color(0.008, 0.010, 0.014)
-		env.ambient_light_energy = (0.055 if is_compat else 0.002) * _rb_ambient_k()
+		env.ambient_light_energy = _night_ambient_energy()
 		env.ambient_light_sky_contribution = 0.0
 		env.tonemap_exposure = 1.24 if is_compat else 1.06
 		if is_compat:
@@ -1206,6 +1206,18 @@ func set_real_bodycam_lighting(enabled: bool) -> void:
 
 func _rb_ambient_k() -> float:
 	return RB_AMBIENT_K if (real_bodycam_lighting and not daylight_mode) else 1.0
+
+
+## Night ambient energy. CLASSIC keeps 0.002 / 0.055 (Forward+ / Compatibility). REAL BODYCAM used to scale that by
+## RB_AMBIENT_K (0.0008 on Forward+): every surface a stop outside the beam was exactly black. Its floor is now a faint
+## cold fill, enough for stair treads and a body at arm's length to keep midtone separation, still far below any lamp.
+const RB_NIGHT_AMBIENT := 0.014
+const RB_NIGHT_AMBIENT_COMPAT := 0.030
+func _night_ambient_energy() -> float:
+	var compat := _is_compat_renderer()
+	if real_bodycam_lighting and not daylight_mode:
+		return RB_NIGHT_AMBIENT_COMPAT if compat else RB_NIGHT_AMBIENT
+	return 0.055 if compat else 0.002
 
 
 func _rb_dimmable(c: Color) -> bool:
@@ -1254,7 +1266,7 @@ func _apply_real_bodycam_lighting() -> void:
 					d.energy = float(pair[1])
 			_rb_gi.clear()
 	if world_env and world_env.environment and not daylight_mode and blackout_k <= 0.0:
-		world_env.environment.ambient_light_energy = (0.055 if _is_compat_renderer() else 0.002) * _rb_ambient_k()
+		world_env.environment.ambient_light_energy = _night_ambient_energy()
 		_mall_ambient_weight = -1.0
 
 
@@ -4219,9 +4231,15 @@ func _spawn_trap(parent_grp: Node3D, node_name: String, t_type: String, t_label:
 		if fire_sh and ResourceLoader.exists("res://assets/textures/fire_plume_sheet_64.png"):
 			fire_sh.set_default_texture_parameter(&"plume_tex", load("res://assets/textures/fire_plume_sheet_64.png") as Texture2D)
 		var fire_tex: Texture2D = load("res://assets/textures/fire_plume_sheet.png") as Texture2D if ResourceLoader.exists("res://assets/textures/fire_plume_sheet.png") else null
+		# One jet per brass venturi, rooted in its nozzle mouth: every burner has its own height, width, depth offset,
+		# plate framing, flow rhythm and ignition delay (meta "burner", animated by InteractableObject._update_trap), so
+		# the two headers never read as a picket fence of identical plates with a ruled base line. A low ragged flame
+		# bed along each header ties the jets together where real plumes would merge.
 		var f_idx := 0
-		var heights := [1.65, 2.18, 1.92, 2.30, 1.80, 2.20, 1.72, 2.05]
-		var widths := [1.05, 1.25, 1.12, 1.28, 1.06, 1.22, 1.08, 1.24]
+		var frng := RandomNumberGenerator.new()
+		frng.seed = hash(Vector3i(roundi(zone_center.x * 10.0), roundi(zone_center.y * 10.0), roundi(zone_center.z * 10.0)))
+		var heights := [1.30, 2.30, 1.72, 2.48, 1.52, 2.12, 1.38, 1.96]
+		var widths := [0.74, 1.04, 0.88, 1.12, 0.80, 0.98, 0.76, 0.94]
 		for fz_o: float in [-1.25, 1.25]:
 			for fx_o: float in [-1.45, -0.50, 0.50, 1.45]:
 				var sm := ShaderMaterial.new()
@@ -4231,27 +4249,33 @@ func _spawn_trap(parent_grp: Node3D, node_name: String, t_type: String, t_label:
 					sm.set_shader_parameter("has_fire_tex", 0.0)
 				sm.set_shader_parameter("use_plume", 1.0)
 				sm.set_shader_parameter("atlas_fps", 16.0 + float(f_idx % 3) * 3.0)
-				sm.set_shader_parameter("flip_x", -1.0 if (f_idx % 2 == 1) else 1.0)
-				sm.set_shader_parameter("flame_speed", 3.1 + float(f_idx % 3) * 0.55)
-				sm.set_shader_parameter("phase_seed", float(f_idx) * 2.91 + 1.3)
-				sm.set_shader_parameter("intensity", 1.32 + float(f_idx % 3) * 0.12)
-				sm.set_shader_parameter("smoke_mix", 0.58)
+				sm.set_shader_parameter("plume_fps", frng.randf_range(21.0, 29.0))
+				sm.set_shader_parameter("flip_x", -1.0 if frng.randf() < 0.5 else 1.0)
+				sm.set_shader_parameter("flame_speed", frng.randf_range(2.9, 4.4))
+				sm.set_shader_parameter("phase_seed", frng.randf_range(0.0, 40.0))
+				sm.set_shader_parameter("intensity", frng.randf_range(1.22, 1.52))
+				sm.set_shader_parameter("smoke_mix", frng.randf_range(0.46, 0.66))
 				sm.set_shader_parameter("billboard_y", 1.0)
+				sm.set_shader_parameter("root_pivot", 1.0)
 				sm.set_shader_parameter("jet_mode", 0.0)
-				sm.set_shader_parameter("blue_core", 0.35)
+				sm.set_shader_parameter("blue_core", frng.randf_range(0.28, 0.46))
 				var qm := QuadMesh.new()
-				var fh: float = heights[f_idx % heights.size()]
-				var fw: float = widths[f_idx % widths.size()]
+				var fh: float = heights[f_idx % heights.size()] * frng.randf_range(0.92, 1.08)
+				var fw: float = widths[f_idx % widths.size()] * frng.randf_range(0.92, 1.10)
 				qm.size = Vector2(fw, fh)
+				qm.center_offset = Vector3(0.0, fh * 0.5, 0.0) # pivot on the nozzle mouth: the flow animation scales it up from there
 				qm.material = sm
 				var flame_q := MeshInstance3D.new()
 				flame_q.mesh = qm
-				flame_q.position = Vector3(fx_o + (0.06 if (f_idx % 2 == 0) else -0.06), flame_base + fh * 0.46, fz_o)
+				# The card's clear lower 9 % sits inside the venturi, so the ragged flame root starts at the mouth
+				flame_q.position = Vector3(fx_o + frng.randf_range(-0.05, 0.05), flame_base - 0.02 - fh * 0.085, fz_o + frng.randf_range(-0.14, 0.14))
 				flame_q.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+				# (phase, flow rate rad/s, ignition delay s, flow depth)
+				flame_q.set_meta(&"burner", Vector4(frng.randf_range(0.0, TAU), frng.randf_range(2.4, 5.2), frng.randf_range(0.0, 0.55), frng.randf_range(0.10, 0.22)))
 				fx_root.add_child(flame_q)
 				f_idx += 1
-			# Overlapping low roaring manifold base flames anchored directly into the floor burner pipe (no floating cutoff!)
-			for bx_o: float in [-0.95, 0.0, 0.95]:
+			# Low roaring flame bed along the header (staggered depth, width and height: no straight row)
+			for bx_o: float in [-0.98, 0.04, 0.94]:
 				var bsm := ShaderMaterial.new()
 				bsm.shader = fire_sh
 				if fire_tex:
@@ -4260,23 +4284,61 @@ func _spawn_trap(parent_grp: Node3D, node_name: String, t_type: String, t_label:
 				bsm.set_shader_parameter("use_plume", 1.0)
 				bsm.set_shader_parameter("low_lick", 1.0)
 				bsm.set_shader_parameter("atlas_fps", 18.0 + absf(bx_o) * 2.5)
-				bsm.set_shader_parameter("flip_x", -1.0 if bx_o < 0.0 else 1.0)
-				bsm.set_shader_parameter("flame_speed", 2.8 + absf(bx_o) * 0.4)
-				bsm.set_shader_parameter("phase_seed", float(f_idx) * 4.13)
-				bsm.set_shader_parameter("intensity", 1.28)
+				bsm.set_shader_parameter("plume_fps", frng.randf_range(22.0, 30.0))
+				bsm.set_shader_parameter("flip_x", -1.0 if frng.randf() < 0.5 else 1.0)
+				bsm.set_shader_parameter("flame_speed", frng.randf_range(2.6, 3.6))
+				bsm.set_shader_parameter("phase_seed", frng.randf_range(0.0, 40.0))
+				bsm.set_shader_parameter("intensity", frng.randf_range(1.14, 1.34))
 				bsm.set_shader_parameter("smoke_mix", 0.45)
 				bsm.set_shader_parameter("billboard_y", 1.0)
+				bsm.set_shader_parameter("root_pivot", 1.0)
 				bsm.set_shader_parameter("jet_mode", 0.0)
 				bsm.set_shader_parameter("blue_core", 0.45)
+				var bh := frng.randf_range(0.78, 1.16)
 				var bqm := QuadMesh.new()
-				bqm.size = Vector2(1.38, 1.15)
+				bqm.size = Vector2(frng.randf_range(1.02, 1.42), bh)
+				bqm.center_offset = Vector3(0.0, bh * 0.5, 0.0)
 				bqm.material = bsm
 				var bq := MeshInstance3D.new()
 				bq.mesh = bqm
-				bq.position = Vector3(bx_o, -0.44 + (flame_base + 0.86), fz_o)
+				bq.position = Vector3(bx_o + frng.randf_range(-0.10, 0.10), flame_base - 0.10 - bh * 0.085, fz_o + frng.randf_range(-0.10, 0.10))
 				bq.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+				bq.set_meta(&"burner", Vector4(frng.randf_range(0.0, TAU), frng.randf_range(1.8, 3.4), frng.randf_range(0.0, 0.30), frng.randf_range(0.08, 0.16)))
 				fx_root.add_child(bq)
 				f_idx += 1
+		# Hot air over the burner bed makes the boiler-room brickwork waver (desktop Forward+ only)
+		if not _is_compat_renderer() and not OS.has_feature("web") and ResourceLoader.exists("res://shaders/heat_shimmer.gdshader"):
+			var hsm := ShaderMaterial.new()
+			hsm.shader = load("res://shaders/heat_shimmer.gdshader") as Shader
+			hsm.render_priority = -3
+			if ResourceLoader.exists("res://assets/textures/fire_noise_256.png"):
+				hsm.set_shader_parameter("noise_tex", load("res://assets/textures/fire_noise_256.png") as Texture2D)
+			hsm.set_shader_parameter("fade_alpha", 1.0)
+			var hq := QuadMesh.new()
+			hq.size = Vector2(4.6, 3.4)
+			var hmi := MeshInstance3D.new()
+			hmi.name = "HeatShimmer"
+			hmi.mesh = hq
+			hmi.material_override = hsm
+			hmi.position = Vector3(0.0, flame_base + 2.6, 0.0)
+			hmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			hmi.gi_mode = GeometryInstance3D.GI_MODE_DISABLED
+			fx_root.add_child(hmi)
+		# Roaring burner bed for as long as the trap is lit (looped napalm roar pitched down into a furnace rumble).
+		# InteractableObject starts / stops trap_motor with the trap and no longer plays a reload click on its ticks.
+		for bpath: String in ["res://assets/audio/flamethrower_napalm_roar.wav", "res://assets/audio/flamethrower_jet.wav"]:
+			if ResourceLoader.exists(bpath):
+				var burner := AudioStreamPlayer3D.new()
+				burner.name = "BurnerBed"
+				burner.stream = PlayerBodycam._make_loop_stream(load(bpath) as AudioStream)
+				burner.pitch_scale = 0.74
+				burner.volume_db = -3.0
+				burner.max_distance = 32.0
+				burner.unit_size = 6.5
+				burner.position = Vector3(0.0, flame_base + 0.5, 0.0)
+				frame_root.add_child(burner)
+				tr.trap_motor = burner
+				break
 	elif t_type == "electric":
 		# Twin high-voltage stand-off pylons (electrodes facing each other) + animated plasma arcs between the balls
 		var arc_len := zone_he.z * 1.64
@@ -9116,7 +9178,7 @@ func _update_plaza_ambient(cam_pos: Vector3) -> void:
 	_mall_ambient_weight = weight
 	var env := world_env.environment
 	var night := Color(0.018, 0.022, 0.030) if _is_compat_renderer() else Color(0.008, 0.010, 0.014)
-	var base_energy := 0.78 if daylight_mode else (0.055 if _is_compat_renderer() else 0.002) * _rb_ambient_k()
+	var base_energy := 0.78 if daylight_mode else _night_ambient_energy()
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY if daylight_mode and weight == 0.0 else Environment.AMBIENT_SOURCE_COLOR
 	env.ambient_light_sky_contribution = (1.0-weight)*0.78 if daylight_mode else 0.0
 	env.ambient_light_color = night.lerp(Color(0.88,0.91,1.0), weight)

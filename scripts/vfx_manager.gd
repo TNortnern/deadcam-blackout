@@ -36,6 +36,7 @@ var _blood_pool_shader: Shader
 
 var _blood_decals: Array[Decal] = []
 var _blood_decal_idx := 0
+var _blood_splats: Array[MeshInstance3D] = []
 
 var _impact_decals: Array[Decal] = []
 var _impact_decal_idx := 0
@@ -147,6 +148,23 @@ func _allocate_pools() -> void:
 			kd.visible = true
 			add_child(kd)
 
+	if is_compat:
+		var sheet := QuadMesh.new()
+		var wet := ShaderMaterial.new()
+		wet.shader = preload("res://shaders/splatter_projection.gdshader")
+		wet.set_shader_parameter("stain", _tex_blood_decal)
+		wet.set_shader_parameter("bloody_normal", _tex_blood_decal_n)
+		sheet.material = wet
+		for i in 24:
+			var splat := MeshInstance3D.new()
+			splat.name = "BloodSplat_%d" % i
+			splat.mesh = sheet
+			splat.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			splat.gi_mode = GeometryInstance3D.GI_MODE_DISABLED
+			splat.visible = false
+			add_child(splat)
+			_blood_splats.append(splat)
+
 	var pool_mesh := QuadMesh.new()
 	pool_mesh.size = Vector2(1.0, 1.0)
 	pool_mesh.orientation = PlaneMesh.FACE_Z
@@ -171,20 +189,24 @@ func _allocate_pools() -> void:
 	for i in n_mist:
 		_mist_pool.append(_make_soft_lit_emitter(
 			"BloodMist_%d" % i, _tex_blood_mist, Color(0.84, 0.015, 0.018, 0.76),
-			14, 0.28, Vector2(0.22, 0.22), 2.4, 5.4, 20.0, -1.5, 0.20, 0.45, 0.95
+			16, 0.41, Vector2(0.33, 0.28), 2.2, 4.8, 30.0, -1.9, 0.20, 0.45, 0.95
 		))
 
 	var n_streak := 4 if is_web else POOL_BLOOD_STREAKS
 	# Arterial splash streaks: soft stretched wet teardrops (round head, thinning tail) in glossy crimson
 	var streak_quad := QuadMesh.new()
-	streak_quad.size = Vector2(0.026, 0.15)
+	# Camera-facing, randomly rolled wet drops: the round irregular drop texture keeps its shape on a square
+	# billboard (the 1:4 teardrop squashed onto it read as angular red flakes).
+	streak_quad.size = Vector2(0.062, 0.062)
 	var streak_mat := StandardMaterial3D.new()
-	streak_mat.albedo_texture = _tex_gore_streak
-	streak_mat.albedo_color = Color(0.40, 0.020, 0.024, 0.95)
+	streak_mat.albedo_texture = _tex_gore_drop
+	streak_mat.billboard_mode = BaseMaterial3D.BILLBOARD_PARTICLES
+	# Compatibility has no auto-exposure under the hot flashlight: a deeper base keeps drops crimson, not candy red
+	streak_mat.albedo_color = Color(0.25, 0.010, 0.014, 0.95) if is_compat else Color(0.40, 0.020, 0.024, 0.95)
 	# A faint crimson self-glow keeps back-lit drops reading as blood, never as black slivers
 	streak_mat.emission_enabled = true
 	streak_mat.emission = Color(0.20, 0.006, 0.008)
-	streak_mat.emission_energy_multiplier = 0.35
+	streak_mat.emission_energy_multiplier = 0.18 if is_compat else 0.35
 	streak_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	streak_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
 	streak_mat.roughness = 0.12
@@ -204,7 +226,10 @@ func _allocate_pools() -> void:
 		p.lifetime = 0.44
 		p.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		var pm := ParticleProcessMaterial.new()
-		pm.particle_flag_align_y = true
+		pm.angle_min = -180.0
+		pm.angle_max = 180.0
+		pm.angular_velocity_min = -85.0
+		pm.angular_velocity_max = 75.0
 		pm.direction = Vector3(0, 0, 1)
 		pm.spread = 22.0
 		pm.initial_velocity_min = 3.5
@@ -212,8 +237,8 @@ func _allocate_pools() -> void:
 		pm.gravity = Vector3(0, -11.8, 0)
 		pm.damping_min = 1.6
 		pm.damping_max = 3.4
-		pm.scale_min = 0.70
-		pm.scale_max = 1.45
+		pm.scale_min = 0.35
+		pm.scale_max = 1.80
 		p.process_material = pm
 		p.draw_pass_1 = streak_quad
 		add_child(p)
@@ -356,8 +381,8 @@ static func _make_gore_texture(w: int, h: int, streak: bool) -> ImageTexture:
 				# head near the top (v = -0.62), tapering tail toward the bottom
 				var t := clampf((v + 0.62) / 1.55, 0.0, 1.0)
 				var rad := lerpf(0.95, 0.10, pow(t, 0.75)) if v > -0.62 else sqrt(maxf(0.0, 1.0 - pow((v + 0.62) / 0.36, 2.0))) * 0.95
-				var wob := 1.0 + 0.10 * sin(v * 11.0 + 1.3)
-				var d := absf(u) / maxf(rad * wob, 0.001)
+				var wob := 1.0 + 0.20 * sin(v * 11.0 + 1.3) + 0.09 * sin(v * 18.0)
+				var d := absf(u + 0.19 * t * sin(v * 5.0)) / maxf(rad * wob, 0.001)
 				a = clampf((1.0 - d) * 3.2, 0.0, 1.0) * (1.0 - smoothstep(0.88, 1.0, v))
 				shade = 0.78 + 0.22 * (1.0 - absf(u))
 				var hl := exp(-pow((u + 0.28) / 0.18, 2.0) - pow((v + 0.66) / 0.14, 2.0))
@@ -419,7 +444,7 @@ func _make_soft_lit_emitter(
 	sm.set_shader_parameter("wrap_lighting", wrap_l)
 	sm.set_shader_parameter("max_lit", max_lit)
 	if ename.begins_with("BloodMist"):
-		sm.set_shader_parameter("self_ambient", 0.09)
+		sm.set_shader_parameter("self_ambient", 0.17)
 	q.material = sm
 	p.draw_pass_1 = q
 	add_child(p)
@@ -536,7 +561,7 @@ func spawn_blood_impact(pos: Vector3, shot_dir: Vector3, intensity: float = 1.0,
 	em_pm.scale_max = 1.05 * clampf(intensity, 0.7, 1.40)
 	var em_mat := entry_mist.draw_pass_1.material as ShaderMaterial
 	if em_mat:
-		em_mat.set_shader_parameter("tint_color", Color(0.86, 0.015, 0.018, 0.78))
+		em_mat.set_shader_parameter("tint_color", Color(0.64, 0.018, 0.040, 0.92))
 	entry_mist.restart()
 	entry_mist.emitting = true
 
@@ -545,14 +570,14 @@ func spawn_blood_impact(pos: Vector3, shot_dir: Vector3, intensity: float = 1.0,
 	_mist_idx += 1
 	mist.global_transform = Transform3D(_orient_along_dir(dir), pos + dir * 0.14)
 	var m_pm := mist.process_material as ParticleProcessMaterial
-	m_pm.spread = 24.0
+	m_pm.spread = 34.0
 	m_pm.initial_velocity_min = 1.6 * intensity
 	m_pm.initial_velocity_max = (4.2 if not is_headshot else 6.0) * intensity
 	m_pm.scale_min = 0.55 * clampf(intensity, 0.7, 1.35)
 	m_pm.scale_max = 1.25 * clampf(intensity, 0.7, 1.55)
 	var m_mat := mist.draw_pass_1.material as ShaderMaterial
 	if m_mat:
-		m_mat.set_shader_parameter("tint_color", Color(0.82, 0.015, 0.018, 0.72 if is_headshot else 0.58))
+		m_mat.set_shader_parameter("tint_color", Color(0.54, 0.012, 0.026, 0.89 if is_headshot else 0.76))
 	mist.restart()
 	mist.emitting = true
 
@@ -561,7 +586,7 @@ func spawn_blood_impact(pos: Vector3, shot_dir: Vector3, intensity: float = 1.0,
 	_streak_idx += 1
 	st.global_transform = Transform3D(_orient_along_dir(dir), pos)
 	var s_pm := st.process_material as ParticleProcessMaterial
-	s_pm.spread = 28.0 if is_headshot else 18.0
+	s_pm.spread = 43.0 if is_headshot else 30.0
 	s_pm.initial_velocity_min = 3.2 * intensity
 	s_pm.initial_velocity_max = (10.5 if is_headshot else 8.2) * intensity
 	st.restart()
@@ -641,15 +666,25 @@ func spawn_dismember_burst(pos: Vector3, shot_dir: Vector3, is_head: bool = fals
 		if not f_hit.is_empty():
 			spawn_blood_pool(f_hit["position"], f_hit["normal"], 1.85 if is_head else 1.45, 0.42)
 
-func spawn_blood_decal(pos: Vector3, normal: Vector3, size_vec: Vector3, tangent_hint: Vector3 = Vector3.ZERO) -> Decal:
+func spawn_blood_decal(pos: Vector3, normal: Vector3, size_vec: Vector3, tangent_hint: Vector3 = Vector3.ZERO) -> Node3D:
+	if not _blood_splats.is_empty():
+		var splat := _blood_splats[_blood_decal_idx % _blood_splats.size()]
+		_blood_decal_idx += 1
+		var xf := _orient_decal_onto_surface(pos, normal, tangent_hint)
+		var layer := float(_blood_decal_idx % 5) * 0.0006
+		splat.global_transform = Transform3D(Basis(xf.basis.x * size_vec.x, -xf.basis.z * size_vec.z, xf.basis.y), xf.origin + xf.basis.y * layer)
+		splat.visible = true
+		return splat
 	if _blood_decals.is_empty():
 		return null
 	var d := _blood_decals[_blood_decal_idx % _blood_decals.size()]
 	_blood_decal_idx += 1
 	d.global_transform = _orient_decal_onto_surface(pos, normal, tangent_hint)
 	d.size = size_vec
-	var tone := randf_range(0.28, 0.44)
-	d.modulate = Color(tone, tone * 0.05, tone * 0.06, 0.94)
+	# Deep fresh crimson that still reads under the glossy wainscot sheen in the flashlight hotspot
+	# (0.28-0.44 left a murky brown smudge; >1.4 turns into orange paint).
+	var tone := randf_range(0.70, 0.92)
+	d.modulate = Color(tone, tone * 0.032, tone * 0.04, 0.97)
 	d.visible = true
 	return d
 
@@ -856,6 +891,8 @@ func run_pipeline_warmup(cam_pos: Vector3, cam_fwd: Vector3) -> void:
 	spawn_blood_pool(Vector3(target_pos.x, 0.01, target_pos.z), Vector3.UP, 1.1, 1.5)
 
 func clear_warmup_effects() -> void:
+	for splat in _blood_splats:
+		splat.visible = false
 	for d in _blood_decals:
 		d.visible = false
 	for d in _impact_decals:

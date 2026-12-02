@@ -14,6 +14,10 @@ uniform float damage_vignette : hint_range(0.0, 1.0) = 0.0;
 uniform float glitch_amount : hint_range(0.0, 1.0) = 0.0;
 uniform float fixed_time : hint_range(-1.0, 10000.0) = -1.0;
 uniform float yaw_vel : hint_range(-10.0, 10.0) = 0.0;
+// Lens pitch / roll rates (rad/s): the rolling shutter reads rows top to bottom, so a pitching lens stretches or
+// squeezes the frame and a rolling one shears it further the later the row
+uniform float pitch_vel : hint_range(-12.0, 12.0) = 0.0;
+uniform float roll_vel : hint_range(-12.0, 12.0) = 0.0;
 uniform vec2 hit_dir_screen = vec2(0.0);
 uniform float hit_ca_boost : hint_range(0.0, 0.025) = 0.0;
 // Dynamic bodycam CMOS auto-exposure / highlight bloom kick (muzzle flash, explosions, rapid iris shifts)
@@ -43,7 +47,12 @@ void fragment() {
 	vec2 uv = UV;
 
 	if (fixed_time < 0.0) {
-		uv.x += clamp(yaw_vel, -4.0, 4.0) * 0.0020 * (uv.y - 0.5);
+		float row = uv.y - 0.5;
+		uv.x += clamp(yaw_vel, -4.0, 4.0) * 0.0020 * row;
+		// Subtle: +-0.4 % vertical stretch at a hard nod, +-0.4 deg of row-dependent twist at a hard roll
+		uv.y += clamp(pitch_vel, -4.0, 4.0) * 0.0018 * row;
+		float twist = clamp(roll_vel, -4.0, 4.0) * 0.0034 * row;
+		uv += vec2(-row * 0.5625, (uv.x - 0.5) * 1.7778) * twist;
 	}
 
 	if (glitch_amount > 0.001) {
@@ -189,7 +198,9 @@ void fragment() {
 		graded = mix(graded, src * vec3(1.10, 0.90, 0.90), blood_only * 0.85);
 		// Keep fire & amber bounce saturated and golden-rich instead of muddy peach-grey
 		graded = mix(graded, src * vec3(1.06, 1.01, 0.92), warm_fire_keep * 0.65);
-		graded = graded * graded / (graded + vec3(0.055)) * 1.055;
+		// Toe: still a crushed night-CMOS black, but the knee sits lower so stair treads, arms and gun-metal a stop
+		// under the hot spot keep a readable step instead of all landing on 0
+		graded = graded * graded / (graded + vec3(0.034)) * 1.034;
 		float hot = smoothstep(0.58, 0.96, lr);
 		graded *= 1.0 + 0.24 * hot;
 		// Clip neutral/cold flashlight hotspots to white, but preserve warm white-gold inside fire cores

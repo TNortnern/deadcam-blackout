@@ -283,6 +283,9 @@ var _scope: float = 0.0
 var _dmg_arcs: Array[Dictionary] = [] # {"pos": Vector3, "t": float}
 var _last_dmg_time: float = -99.0
 var _cam_xf: Transform3D = Transform3D.IDENTITY
+# Reticle-layer pixel the rounds actually go to: the aimed barrel (PlayerBodycam._aim_basis) projected through the
+# camera and the post shader's barrel distortion. Vector2.INF = use the layer centre.
+var _aim_px: Vector2 = Vector2.INF
 var _popups: Array[Dictionary] = [] # {"text", "col", "age"}
 var _banner_title: String = ""
 var _banner_sub: String = ""
@@ -2205,6 +2208,8 @@ func set_capture_mode(clean: bool) -> void:
 	post_mat.set_shader_parameter("fixed_time", 42.0 if clean else -1.0)
 	post_mat.set_shader_parameter("glitch_amount", 0.0)
 	post_mat.set_shader_parameter("yaw_vel", 0.0)
+	post_mat.set_shader_parameter("pitch_vel", 0.0)
+	post_mat.set_shader_parameter("roll_vel", 0.0)
 	post_mat.set_shader_parameter("hit_ca_boost", 0.0)
 	post_mat.set_shader_parameter("exposure_kick", 0.0)
 
@@ -2283,6 +2288,8 @@ func update_hud(delta: float, player: PlayerBodycam, wave: int, points: int, zom
 		glitch = maxf(glitch, 0.6 * (1.0 - _boot_t / 0.5))
 	post_mat.set_shader_parameter("glitch_amount", glitch)
 	post_mat.set_shader_parameter("yaw_vel", player.yaw_vel)
+	post_mat.set_shader_parameter("pitch_vel", 0.0 if is_paused_now else player.pitch_vel)
+	post_mat.set_shader_parameter("roll_vel", 0.0 if is_paused_now else player.roll_vel)
 	post_mat.set_shader_parameter("hit_ca_boost", player.hit_ca_boost)
 	post_mat.set_shader_parameter("hit_dir_screen", player.hit_dir_screen)
 	post_mat.set_shader_parameter("exposure_kick", 0.0 if (is_paused_now or _clean_capture) else player.exposure_kick)
@@ -2405,6 +2412,7 @@ func update_hud(delta: float, player: PlayerBodycam, wave: int, points: int, zom
 	_melee_charge = player._melee_charge if player._melee_charging else 0.0
 	_grab = player.grab_struggle if player.grabbed_by != null else -1.0
 	_cam_xf = player.camera.global_transform
+	_aim_px = _project_aim_px(player, float(ctx.get("fisheye", 0.212)))
 	_heading = fposmod(-rad_to_deg(player.yaw), 360.0)
 	if ctx.has("objective_pos"):
 		var op: Vector3 = ctx["objective_pos"]
@@ -3092,17 +3100,47 @@ func _queue_reticle_redraw_if_dirty(delta: float) -> void:
 	var rs := hash([_reticle.size, snappedf(_ads, 0.01), snappedf(_sprint, 0.02), snappedf(_scope, 0.01), _reloading,
 		snappedf(_reload_frac, 0.005), snappedf(_spread_px, 0.25), _is_melee, _melee_focus, _melee_zone, _shotgun,
 		_blocking, _mag, _reserve, _mag_size, _prompt, _prompt_detail, show_crosshair, immersive_hud, show_ads_reticle, raw_footage_hud,
-		snappedf(_lean, 0.05), _points])
+		snappedf(_lean, 0.05), _points, (_aim_px * 2.0).round() if _aim_px.is_finite() else Vector2.ZERO])
 	if animated or rs != _reticle_sig or _reticle_safety <= 0.0:
 		_reticle_sig = rs
 		_reticle_safety = 0.25
 		_reticle.queue_redraw()
 
 
+## Where the aimed barrel lands on the reticle layer. The 3D frame is drawn through bodycam_post.gdshader, which samples
+## the scene at barrel_distort(screen uv): the on-screen position of a scene point is the inverse of that mapping
+## (solved by fixed-point iteration, exact to < 0.01 px in 6 steps for the lens strengths in use).
+func _project_aim_px(player: PlayerBodycam, fisheye: float) -> Vector2:
+	if player == null or player.camera == null or _reticle == null:
+		return Vector2.INF
+	var d := player.camera.global_transform.basis.inverse() * (-player._aim_basis().z)
+	if d.z > -0.05:
+		return Vector2.INF
+	var sz := _reticle.size
+	var th := tan(deg_to_rad(player.camera.fov) * 0.5)
+	# Scene-texture position in the shader's p = uv * 2 - 1 space (y down)
+	var ps := Vector2((d.x / -d.z) / (th * sz.x / maxf(sz.y, 1.0)), -(d.y / -d.z) / th)
+	if ps.length_squared() < 1e-10:
+		return sz * 0.5
+	var raw_mix := 1.0 if real_bodycam_hud else 0.0
+	if post_mat:
+		var rm = post_mat.get_shader_parameter("raw_bodycam_mix")
+		if rm != null:
+			raw_mix = float(rm)
+	var kf := fisheye * (1.0 + 0.18 * raw_mix)
+	var zoom := 1.0 / (1.0 + kf * 1.98)
+	var q := ps / zoom
+	for _i in range(6):
+		q = ps / (zoom * (1.0 + kf * q.length_squared()))
+	return (q * 0.5 + Vector2(0.5, 0.5)) * sz
+
+
 func _draw_reticle(ci: CanvasItem) -> void:
 	var sz := _reticle.size
 	var c := sz * 0.5
 	var t_now := Time.get_ticks_msec() * 0.001
+	# Crosshair and ADS dot sit on the aimed barrel (free aim, recoil jump, lean), never the bare viewport centre
+	var ac := _aim_px if _aim_px.is_finite() else c
 
 	# ---- Crosshair ----
 	if show_crosshair and not immersive_hud and _scope < 0.05:
@@ -3119,36 +3157,37 @@ func _draw_reticle(ci: CanvasItem) -> void:
 					for sgn: float in [-1.0, 1.0]:
 						ci.draw_arc(c, 13.0, (PI if sgn < 0.0 else 0.0) - 0.62, (PI if sgn < 0.0 else 0.0) + 0.62, 10, fc, 1.6, true)
 			elif _shotgun:
-				ci.draw_arc(c, _spread_px, 0.0, TAU, 40, sh, 2.6, true)
-				ci.draw_arc(c, _spread_px, 0.0, TAU, 40, Color(wc, alpha * 0.7), 1.2, true)
-				ci.draw_circle(c, 1.4, wc)
+				ci.draw_arc(ac, _spread_px, 0.0, TAU, 40, sh, 2.6, true)
+				ci.draw_arc(ac, _spread_px, 0.0, TAU, 40, Color(wc, alpha * 0.7), 1.2, true)
+				ci.draw_circle(ac, 1.4, wc)
 			else:
 				var g := _spread_px
 				for dir: Vector2 in [Vector2(1, 0), Vector2(-1, 0), Vector2(0, 1), Vector2(0, -1)]:
-					ci.draw_line(c + dir * g, c + dir * (g + 7.0), sh, 3.2)
-					ci.draw_line(c + dir * g, c + dir * (g + 7.0), wc, 1.4)
-				ci.draw_circle(c, 1.2, wc)
-		# ---- Optional ADS precision dot: OFF by default for authentic bodycam iron-sight realism;
-		# toggleable in Settings > Game ("ADS AIMING DOT"). Always hidden for melee and under the sniper scope.
-		if show_ads_reticle and not _is_melee and _ads > 0.05:
-			var k := smoothstep(0.05, 1.0, _ads)
-			var ads_a := smoothstep(0.05, 0.55, _ads) * lerpf(1.0, 0.35, _sprint) * (0.35 if _reloading else 1.0)
-			if ads_a > 0.02:
-				# Snap to the pixel grid so the 1 px ticks and the dot edge stay razor sharp at any resolution
-				var pc := c.floor() + Vector2(0.5, 0.5)
-				# Red-orange illuminated dot: a dark ring keeps it legible on white snow, the hot core on black interiors
-				ci.draw_circle(pc, 4.4, Color(1.0, 0.30, 0.16, 0.16 * ads_a), true, -1.0, true)
-				ci.draw_circle(pc, 3.0, Color(0.0, 0.0, 0.0, 0.72 * ads_a), true, -1.0, true)
-				ci.draw_circle(pc, 1.75, Color(1.0, 0.36, 0.20, ads_a), true, -1.0, true)
-				ci.draw_circle(pc, 0.8, Color(1.0, 0.88, 0.78, ads_a), true, -1.0, true)
-				# Four micro ticks that close in from a loose bracket to a 3.5 px gap off the ring as ADS completes
-				var gap := 3.0 + lerpf(9.0, 3.5, k)
-				var tick_a := 0.45 * ads_a
-				for dir: Vector2 in [Vector2(1, 0), Vector2(-1, 0), Vector2(0, 1), Vector2(0, -1)]:
-					var p0 := pc + dir * gap
-					var p1 := pc + dir * (gap + 3.5)
-					ci.draw_line(p0, p1, Color(0.0, 0.0, 0.0, tick_a * 0.8), 2.4)
-					ci.draw_line(p0, p1, Color(1.0, 0.94, 0.86, tick_a), 1.0)
+					ci.draw_line(ac + dir * g, ac + dir * (g + 7.0), sh, 3.2)
+					ci.draw_line(ac + dir * g, ac + dir * (g + 7.0), wc, 1.4)
+				ci.draw_circle(ac, 1.2, wc)
+	# ---- Optional ADS precision dot: OFF by default for authentic bodycam iron-sight realism;
+	# toggleable in Settings > Game ("ADS AIMING DOT"). Its own switch: it no longer depends on the hip CROSSHAIR
+	# option or the HUD style. Always hidden for melee and under the sniper scope.
+	if show_ads_reticle and not _is_melee and _ads > 0.05 and _scope < 0.05:
+		var k := smoothstep(0.05, 1.0, _ads)
+		var ads_a := smoothstep(0.05, 0.55, _ads) * lerpf(1.0, 0.35, _sprint) * (0.35 if _reloading else 1.0)
+		if ads_a > 0.02:
+			# Snap to the pixel grid so the 1 px ticks and the dot edge stay razor sharp at any resolution
+			var pc := ac.floor() + Vector2(0.5, 0.5)
+			# Red-orange illuminated dot: a dark ring keeps it legible on white snow, the hot core on black interiors
+			ci.draw_circle(pc, 4.4, Color(1.0, 0.30, 0.16, 0.16 * ads_a), true, -1.0, true)
+			ci.draw_circle(pc, 3.0, Color(0.0, 0.0, 0.0, 0.72 * ads_a), true, -1.0, true)
+			ci.draw_circle(pc, 1.75, Color(1.0, 0.36, 0.20, ads_a), true, -1.0, true)
+			ci.draw_circle(pc, 0.8, Color(1.0, 0.88, 0.78, ads_a), true, -1.0, true)
+			# Four micro ticks that close in from a loose bracket to a 3.5 px gap off the ring as ADS completes
+			var gap := 3.0 + lerpf(9.0, 3.5, k)
+			var tick_a := 0.45 * ads_a
+			for dir: Vector2 in [Vector2(1, 0), Vector2(-1, 0), Vector2(0, 1), Vector2(0, -1)]:
+				var p0 := pc + dir * gap
+				var p1 := pc + dir * (gap + 3.5)
+				ci.draw_line(p0, p1, Color(0.0, 0.0, 0.0, tick_a * 0.8), 2.4)
+				ci.draw_line(p0, p1, Color(1.0, 0.94, 0.86, tick_a), 1.0)
 
 	# ---- Reload progress ring (raw footage: the hands tell you) ----
 	if _reloading and not raw_footage_hud:

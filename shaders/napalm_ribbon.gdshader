@@ -29,15 +29,53 @@ uniform float tail_cut : hint_range(0.0, 1.0) = 0.0;
 uniform float stream_len = 8.0; // drawn length in metres: keeps the flowing detail world-sized
 uniform float seed = 0.0;
 uniform float card_mode : hint_range(0.0, 1.0) = 0.0;
+// Ribbon width curve (PlayerBodycam RIB_W0 / RIB_W_FALL, w_far = far_w * RIB_W1K, w_bloom = splash flare). The ribbon
+// tapers 8x from the splash to the nozzle. Plain per-triangle (affine) UV interpolation bends every straight line of
+// the plate at each quad's diagonal on such a taper, which drew a white saw-tooth down the length of the stream from
+// the side. The vertex stage multiplies the UV by the local width and the fragment stage divides it back out, i.e.
+// the UVs are interpolated projectively across each trapezoid: continuous across the diagonal and across segments.
+uniform float w_tail_s = 0.0;
+uniform float w_head_s = 8.0;
+uniform float w_far = 1.2;
+uniform float w_bloom = 0.0;
 
 #include "res://shaders/fire_ramp.gdshaderinc"
 
+// Combined premultiplied density of the three planes + up to 16 cross-section cards, calibrated per renderer on the
+// end-on, side-on and close-wall views. Forward+ (AgX + auto exposure) bleached the stacked nozzle core to a white
+// blob: it runs a cooler heat scale, a thinner white core and lower layer gains, so the jet keeps its gold / orange
+// structure. Compatibility clips later but flattens mid-tones into an even amber disc: it keeps the hotter scale and
+// gets its structure from a deeper heat falloff toward the edge of each layer.
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+const float RIB_GAIN = 0.94;
+const float CARD_GAIN = 0.76;
+const float CORE_MIX = 0.86;
+const float HEAT_NEAR = 1.20;
+const float HEAT_FAR = 0.84;
+const float EDGE_COOL = 0.24;
+const float HEAT_CONTRAST = 1.75; // stretch the heat about mid-orange: hot gold tongues over deep red folds
+const float OCC_BOOST = 0.14;
+#else
+const float HEAT_CONTRAST = 1.0;
+const float OCC_BOOST = 0.0;
+const float RIB_GAIN = 0.46;
+const float CARD_GAIN = 0.34;
+const float CORE_MIX = 0.50;
+const float HEAT_NEAR = 1.02;
+const float HEAT_FAR = 0.82;
+const float EDGE_COOL = 0.16;
+#endif
+
 varying float v_plane;
 varying vec4 v_card;
+varying vec3 v_uvq;
 
 void vertex() {
 	v_plane = COLOR.r * 2.0;
 	v_card = vec4(0.0);
+	float rib_s = mix(w_tail_s, w_head_s, UV.x);
+	float rib_w = mix(0.15, w_far, 1.0 - exp(-rib_s / 3.0)) * (1.0 + w_bloom * smoothstep(0.62, 1.0, UV.x));
+	v_uvq = vec3(UV * rib_w, rib_w);
 	if (card_mode > 0.5) {
 		v_card = INSTANCE_CUSTOM;
 		float sc = length(MODEL_MATRIX[0].xyz);
@@ -79,10 +117,11 @@ void fragment() {
 		float r = length(q) + (nzc.r - 0.5) * 0.55;
 		shape = (1.0 - smoothstep(0.10, 0.98, r)) * 0.80;
 	} else {
-		u = UV.x;
+		vec2 ruv = v_uvq.xy / max(v_uvq.z, 1e-4);
+		u = ruv.x;
 		plane = floor(v_plane + 0.5);
-		across = UV.y - 0.5;
-		nuv = vec2(u * stream_len * 0.42 - t * 2.6 + plane * 0.37 + seed, UV.y * 0.9 + plane * 0.29);
+		across = ruv.y - 0.5;
+		nuv = vec2(u * stream_len * 0.42 - t * 2.6 + plane * 0.37 + seed, ruv.y * 0.9 + plane * 0.29);
 		shape = 1.0;
 	}
 	float tu = u * tex_reach; // position along the jet image
@@ -110,18 +149,27 @@ void fragment() {
 	if (card_mode > 0.5) {
 		// The cross-section is the dense body of the jet: never let a dark gap of the plate punch a hole in it
 		lum = max(lum, shape * (0.16 + 0.22 * nz.g) * smoothstep(0.15, 0.45, tu));
+		// Pressurised fuel rod down the middle of the young jet: seen from behind the nozzle the overlapping cards
+		// string these gold centres into one continuous bright rope from the shroud out into the billow, so the
+		// first-person stream reads as a jet crossing the frame, not as haze in front of the splash
+		float rod = (1.0 - smoothstep(0.0, 0.50, length(UV * 2.0 - 1.0))) * (1.0 - smoothstep(0.30, 0.78, tu));
+		lum = max(lum, rod * (0.62 + 0.30 * nz2.b));
 	}
 
 	// Heat cools down the stream: incandescent white-gold at the nozzle, blazing gold mid-stream, fiery amber-red rolling tip
 	float cool = smoothstep(0.14, 1.0, tu);
-	float T = lum * mix(1.24, 0.86, cool) + (nz2.r - 0.5) * 0.10;
-	T = clamp(T, 0.0, 1.0);
+	float T = lum * mix(HEAT_NEAR, HEAT_FAR, cool) + (nz2.r - 0.5) * 0.10;
+	// Each layer cools toward its own rim: stacked layers keep a hot heart inside darker rolling edges
+	float rim_d = (card_mode > 0.5) ? length(UV * 2.0 - 1.0) : abs(across) * 2.0;
+	T -= EDGE_COOL * smoothstep(0.25, 0.95, rim_d + (nz.b - 0.5) * 0.3);
+	T = clamp((T - 0.44) * HEAT_CONTRAST + 0.44, 0.0, 1.0);
 	vec3 col = fire_blackbody(T);
 
-	// White-hot pressurised core leaving the nozzle (u < ~0.24) with an electric-cyan outer lip
-	float core_zone = 1.0 - smoothstep(0.08, 0.26, tu);
+	// White-hot pressurised core leaving the nozzle with an electric-cyan outer lip: the first ~1.1 m of the jet in
+	// world space (it used to be the first quarter of the drawn length, i.e. almost 3 m of a full stream)
+	float core_zone = (1.0 - smoothstep(0.08, 0.26, tu)) * (1.0 - smoothstep(0.35, 1.15, u * stream_len));
 	float core = core_zone * smoothstep(0.36, 0.82, lum);
-	col = mix(col, FIRE_CORE_WHITE, core * 0.92);
+	col = mix(col, FIRE_CORE_WHITE, core * CORE_MIX);
 	float lip = core_zone * smoothstep(0.10, 0.28, abs(across)) * (1.0 - smoothstep(0.28, 0.46, abs(across)));
 	col = mix(col, FIRE_CYAN_LIP, lip * smoothstep(0.08, 0.38, lum) * 0.34);
 
@@ -130,11 +178,21 @@ void fragment() {
 	if (card_mode < 0.5) {
 		a *= 1.0 - smoothstep(0.72 - 0.20 * nz.g, 1.0, abs(across) * 2.0);
 	}
-	// The flame front / impact tip fades out cleanly, the nozzle end grows in over the first few centimetres
+	// The flame front / impact tip fades out cleanly
 	a *= 1.0 - smoothstep(0.84 - 0.10 * nz2.b, 1.0, u);
-	a *= smoothstep(0.0, 0.015, u);
-	// Released trigger: the detached tail burns away from the nozzle end first
-	a *= smoothstep(tail_cut, tail_cut + 0.18, u + (nz.g - 0.5) * 0.12 * step(0.001, tail_cut));
+	if (tail_cut > 0.001) {
+		// Released trigger: the detached tail burns away from the nozzle end first (long ragged fade)
+		a *= smoothstep(tail_cut, tail_cut + 0.18, u + (nz.g - 0.5) * 0.12);
+	} else {
+		// Held trigger: the jet is seated on the nozzle. It grows in over the first 7 cm of world space (not a share
+		// of its length: 18 % of a full 11 m stream was a 2 m gap between the blue pilot and the flame).
+		a *= smoothstep(0.0, 0.07 / max(stream_len, 0.3), u);
+	}
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+	// With the heat stretched for contrast, the cold folds of a layer must thin out instead of stacking into a dark
+	// occluding shell around the jet (it read as a black halo when the stream was seen from behind the nozzle)
+	a *= smoothstep(0.02, 0.24, T);
+#endif
 	a *= stream_alpha;
 
 	// Subtle optical bloom halo on WebGL2 (calibrated so stacked cross-section cards keep crisp fiery contrast!)
@@ -153,9 +211,9 @@ void fragment() {
 	}
 	// Energy-conserving premultiplied stacking: converged brightness stays rich golden-orange -> crimson tongues
 	// with a blinding white-hot nozzle core instead of blowing out to featureless white mist when 16 cards align!
-	vec3 rgb = col * intensity * (card_mode > 0.5 ? 0.44 : 0.56);
+	vec3 rgb = col * intensity * (card_mode > 0.5 ? CARD_GAIN : RIB_GAIN);
 	ALBEDO = rgb * a + halo_rgb;
-	float occ_lo = (card_mode > 0.5) ? 0.48 : 0.56;
-	float occ_hi = (card_mode > 0.5) ? 0.84 : 0.92;
+	float occ_lo = ((card_mode > 0.5) ? 0.48 : 0.56) + OCC_BOOST;
+	float occ_hi = min(((card_mode > 0.5) ? 0.84 : 0.92) + OCC_BOOST * 0.5, 0.97);
 	ALPHA = a * mix(occ_lo, occ_hi, smoothstep(0.28, 0.82, lum));
 }

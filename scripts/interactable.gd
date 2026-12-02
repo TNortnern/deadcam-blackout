@@ -89,6 +89,8 @@ var _rolled_owner_player: Node = null
 var _box_audio: AudioStreamPlayer3D = null
 
 static var _sfx_latch: AudioStream = null
+static var _sfx_trap_ignite: AudioStream = null # boiler flame trap: gas ignition whoomph / valve shut-off
+static var _sfx_trap_shutoff: AudioStream = null
 static var _sfx_cycle: AudioStream = null
 static var _sfx_reveal: AudioStream = null
 static var _preview_scene_cache: Dictionary = {}
@@ -249,6 +251,19 @@ func _update_trap(delta: float) -> void:
 				lamp.visible = fmod(msec, 0.42) < 0.26
 		if trap_fx_node and is_instance_valid(trap_fx_node):
 			trap_fx_node.visible = true
+			if trap_type == "flame":
+				# Every burner lights on its own delay, breathes on its own rhythm and sags as the gas is cut:
+				# meta "burner" = (phase, flow rate rad/s, ignition delay s, flow depth), set by WorldBuilder
+				var el := trap_duration - trap_timer
+				var gas := 1.0 - smoothstep(trap_duration - 0.7, trap_duration, el)
+				for ch in trap_fx_node.get_children():
+					if not ch.has_meta(&"burner"):
+						continue
+					var b: Vector4 = ch.get_meta(&"burner")
+					var ign := smoothstep(b.z, b.z + 0.32, el)
+					var flow := 1.0 + b.w * (0.62 * sin(msec * b.y + b.x) + 0.38 * sin(msec * b.y * 2.37 + b.x * 1.7))
+					(ch as Node3D).visible = ign > 0.02
+					(ch as Node3D).scale = Vector3(lerpf(0.72, 1.0, ign) * lerpf(0.9, 1.0, gas), maxf(0.04, ign * flow * lerpf(0.25, 1.0, gas)), 1.0)
 			if trap_type == "electric":
 				# High-voltage plasma arc jitter
 				for ci in range(trap_fx_node.get_child_count()):
@@ -273,7 +288,12 @@ func _update_trap(delta: float) -> void:
 			if glow_light and is_instance_valid(glow_light):
 				glow_light.light_color = Color(1.0, 0.62, 0.12)
 				glow_light.light_energy = 0.45
-			_play_spatial(_sfx_latch, 0.72)
+			if trap_type == "flame":
+				if _sfx_trap_shutoff == null and ResourceLoader.exists("res://assets/audio/flamethrower_stop.wav"):
+					_sfx_trap_shutoff = load("res://assets/audio/flamethrower_stop.wav")
+				_play_spatial(_sfx_trap_shutoff if _sfx_trap_shutoff else _sfx_latch, 0.78)
+			else:
+				_play_spatial(_sfx_latch, 0.72)
 	elif trap_state == TrapState.COOLDOWN:
 		trap_timer -= delta
 		if glow_light and is_instance_valid(glow_light):
@@ -391,7 +411,8 @@ func _apply_trap_damage_tick() -> void:
 				var res := z.apply_shot([{"zone": hit_zone, "pos": impact, "dir": spray, "dmg": 92.0, "dist": 1.2}], 3)
 				if _trap_owner_player and is_instance_valid(_trap_owner_player) and not bool(res.get("corpse_hit", false)):
 					_trap_owner_player.emit_signal("hit_confirmed", bool(res.get("headshot", false)), bool(res.get("killed", false)))
-	if any_hit and _box_audio and _sfx_cycle and trap_motor == null:
+	# (the flame trap is carried by its roaring burner bed and the victims' own burn crackle: no per-tick click)
+	if any_hit and _box_audio and _sfx_cycle and trap_motor == null and trap_type != "flame":
 		_box_audio.global_position = c
 		_play_spatial(_sfx_cycle, 1.45 if trap_type == "electric" else (0.72 if trap_type == "flame" else 1.18))
 	# Reckless player hazard check (respects god_mode inside take_damage!)
@@ -1167,7 +1188,13 @@ func interact(game_manager: Node, player: Node) -> String:
 			if glow_light and is_instance_valid(glow_light):
 				glow_light.light_color = Color(1.0, 0.25, 0.14)
 				glow_light.light_energy = 2.0
-			if trap_motor == null:
+			if trap_type == "flame":
+				if _sfx_trap_ignite == null and ResourceLoader.exists("res://assets/audio/flamethrower_ignite.wav"):
+					_sfx_trap_ignite = load("res://assets/audio/flamethrower_ignite.wav")
+				if trap_fx_node and is_instance_valid(trap_fx_node) and _box_audio:
+					_box_audio.global_position = trap_fx_node.global_position
+				_play_spatial(_sfx_trap_ignite if _sfx_trap_ignite else _sfx_latch, 0.82)
+			elif trap_motor == null:
 				_play_spatial(_sfx_latch, 1.25)
 			return "ACTIVATED %s (%ds) — CLEAR THE KILL ZONE!" % [trap_label, int(trap_duration)]
 		Kind.EXFIL_RADIO:

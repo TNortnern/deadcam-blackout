@@ -126,7 +126,18 @@ var _kd_stair_hits: int = 0
 var _corpse_smolder_timer: float = 0.0
 static var _burn_fire_shader: Shader = null
 static var _burn_fire_tex: Texture2D = null
-static var _burn_smoke_tex: Texture2D = null
+static var _burn_crackle_stream: AudioStream = null
+static var _burn_crackle_voices: int = 0 # live burn-crackle emitters (bounded: 3 desktop / 2 web)
+static var _burn_soot_last_ms: int = 0 # shared rate limit, so a burning horde cannot starve the soot pool
+var _burn_crackle: AudioStreamPlayer3D = null
+var _burn_soot_t: float = 0.0
+var _burn_live: float = 0.0 # 0..1 smoothed "actively on fire" weight (skin ember / char boost, firelight, crackle)
+var _burn_base_sizes: Array[Vector2] = []
+
+
+## Web and the native Compatibility renderer share the compact burn rig (5 emitters, no per-body light).
+static func _burn_lite() -> bool:
+	return OS.has_feature("web") or RenderingServer.get_current_rendering_method() == "gl_compatibility"
 
 
 func _ensure_burn_fx() -> void:
@@ -140,25 +151,41 @@ func _ensure_burn_fx() -> void:
 			_burn_fire_shader.set_default_texture_parameter(&"plume_tex", load("res://assets/textures/fire_plume_sheet_64.png") as Texture2D)
 	if _burn_fire_tex == null and ResourceLoader.exists("res://assets/textures/fire_plume_sheet.png"):
 		_burn_fire_tex = load("res://assets/textures/fire_plume_sheet.png") as Texture2D
-	if _burn_smoke_tex == null and ResourceLoader.exists("res://assets/textures/gunsmoke_wisp.png"):
-		_burn_smoke_tex = load("res://assets/textures/gunsmoke_wisp.png") as Texture2D
 	if _burn_fire_shader == null:
 		return
 
-	# Anchor photoreal video-plume flames directly to skeleton bones so fire moves 1:1 with torso, head, arms & ragdoll!
+	# Anchor photoreal video-plume flames directly to skeleton bones so fire moves 1:1 with torso, head, limbs & ragdoll.
+	# Many small staggered tongues from the shins to the scalp (never one rectangular block on the chest over a pair of
+	# unlit legs): each slot is a compact card whose size, playback rate and plate framing differ from its neighbours.
+	# Leg bones run hip -> knee -> ankle along their local +Y, so those offsets slide the card down the limb.
 	var slots: Array[Dictionary] = [
-		{"bone": spine2_bone, "pos": Vector3(0.0, 0.06, 0.14), "size": Vector2(0.58, 0.86), "fps": 18.0, "flip": 1.0},
-		{"bone": spine2_bone, "pos": Vector3(0.02, 0.10, -0.14), "size": Vector2(0.54, 0.82), "fps": 16.0, "flip": -1.0},
-		{"bone": head_bone, "pos": Vector3(0.0, 0.14, 0.04), "size": Vector2(0.44, 0.68), "fps": 21.0, "flip": 1.0},
-		{"bone": l_arm_bone, "pos": Vector3(0.0, 0.08, 0.04), "size": Vector2(0.40, 0.62), "fps": 19.5, "flip": -1.0},
-		{"bone": r_arm_bone, "pos": Vector3(0.0, 0.08, 0.04), "size": Vector2(0.40, 0.62), "fps": 20.5, "flip": 1.0},
-		# Engulfing shoulder / flank sheets so the whole upper body reads as on fire, not a few floating cards
-		{"bone": spine2_bone, "pos": Vector3(0.20, 0.16, 0.0), "size": Vector2(0.46, 0.74), "fps": 17.0, "flip": -1.0},
-		{"bone": spine2_bone, "pos": Vector3(-0.20, 0.16, 0.0), "size": Vector2(0.46, 0.74), "fps": 19.0, "flip": 1.0},
-		{"bone": hips_bone, "pos": Vector3(0.0, 0.10, 0.10), "size": Vector2(0.50, 0.66), "fps": 18.5, "flip": 1.0},
+		{"bone": spine2_bone, "pos": Vector3(0.0, 0.02, 0.13), "size": Vector2(0.40, 0.58), "fps": 18.0, "flip": 1.0},
+		{"bone": spine2_bone, "pos": Vector3(0.03, 0.08, -0.13), "size": Vector2(0.38, 0.54), "fps": 16.0, "flip": -1.0},
+		{"bone": head_bone, "pos": Vector3(0.0, 0.12, 0.03), "size": Vector2(0.30, 0.46), "fps": 21.0, "flip": 1.0},
+		{"bone": l_arm_bone, "pos": Vector3(0.0, 0.10, 0.03), "size": Vector2(0.26, 0.40), "fps": 19.5, "flip": -1.0},
+		{"bone": r_arm_bone, "pos": Vector3(0.0, 0.10, 0.03), "size": Vector2(0.26, 0.40), "fps": 20.5, "flip": 1.0},
+		{"bone": l_forearm_bone, "pos": Vector3(0.0, 0.10, 0.02), "size": Vector2(0.20, 0.32), "fps": 22.0, "flip": 1.0},
+		{"bone": r_forearm_bone, "pos": Vector3(0.0, 0.10, 0.02), "size": Vector2(0.20, 0.32), "fps": 17.5, "flip": -1.0},
+		{"bone": spine2_bone, "pos": Vector3(0.18, 0.15, 0.0), "size": Vector2(0.30, 0.46), "fps": 17.0, "flip": -1.0},
+		{"bone": spine2_bone, "pos": Vector3(-0.18, 0.13, 0.0), "size": Vector2(0.28, 0.50), "fps": 19.0, "flip": 1.0},
+		{"bone": hips_bone, "pos": Vector3(0.0, 0.04, 0.10), "size": Vector2(0.38, 0.48), "fps": 18.5, "flip": 1.0},
+		{"bone": hips_bone, "pos": Vector3(0.02, 0.02, -0.10), "size": Vector2(0.34, 0.42), "fps": 20.0, "flip": -1.0},
+		{"bone": l_upleg_bone, "pos": Vector3(0.0, 0.24, 0.04), "size": Vector2(0.32, 0.54), "fps": 19.0, "flip": 1.0},
+		{"bone": r_upleg_bone, "pos": Vector3(0.0, 0.20, 0.04), "size": Vector2(0.30, 0.58), "fps": 21.5, "flip": -1.0},
+		{"bone": l_leg_bone, "pos": Vector3(0.0, 0.16, 0.03), "size": Vector2(0.22, 0.38), "fps": 23.0, "flip": -1.0},
+		{"bone": r_leg_bone, "pos": Vector3(0.0, 0.20, 0.03), "size": Vector2(0.24, 0.34), "fps": 18.0, "flip": 1.0},
 	]
-	if OS.has_feature("web"):
-		slots = [slots[0], slots[2], slots[3]]
+	if _burn_lite():
+		# WebGL2 / Compatibility: 5 compact varied emitters covering hip / leg + torso + arm + head (it used to be 3
+		# fixed upper-body cards). Which leg and which arm burn alternates per body.
+		var odd := (get_instance_id() & 1) == 1
+		slots = [
+			{"bone": spine2_bone, "pos": Vector3(0.0, 0.03, 0.13), "size": Vector2(0.44, 0.62), "fps": 18.0, "flip": 1.0},
+			{"bone": head_bone, "pos": Vector3(0.0, 0.12, 0.03), "size": Vector2(0.30, 0.46), "fps": 21.0, "flip": -1.0},
+			{"bone": hips_bone, "pos": Vector3(0.0, 0.03, 0.10), "size": Vector2(0.40, 0.50), "fps": 18.5, "flip": 1.0},
+			{"bone": l_upleg_bone if odd else r_upleg_bone, "pos": Vector3(0.0, 0.26, 0.04), "size": Vector2(0.30, 0.56), "fps": 20.0, "flip": -1.0},
+			{"bone": r_arm_bone if odd else l_arm_bone, "pos": Vector3(0.0, 0.12, 0.03), "size": Vector2(0.28, 0.44), "fps": 19.5, "flip": 1.0},
+		]
 
 	for si in range(slots.size()):
 		var cfg: Dictionary = slots[si]
@@ -184,56 +211,36 @@ func _ensure_burn_fx() -> void:
 			sm.set_shader_parameter("fire_tex", _burn_fire_tex)
 			sm.set_shader_parameter("has_fire_tex", 1.0)
 		sm.set_shader_parameter("atlas_fps", float(cfg["fps"]))
-		# Engulfing flames play the 64-frame video plume (smooth cross-blended frames, calibrated heat colours)
+		# Engulfing flames play the 32-frame video plume (smooth cross-blended frames, calibrated heat colours)
 		sm.set_shader_parameter("use_plume", 1.0)
 		sm.set_shader_parameter("plume_fps", float(cfg["fps"]) + 4.0)
 		sm.set_shader_parameter("flip_x", float(cfg["flip"]))
-		sm.set_shader_parameter("flame_speed", 3.2 + float(si) * 0.42)
+		sm.set_shader_parameter("flame_speed", 3.0 + fposmod(float(si) * 0.37, 1.6))
 		sm.set_shader_parameter("phase_seed", float(si) * 3.17 + randf() * 6.0)
 		sm.set_shader_parameter("intensity", 1.38)
 		sm.set_shader_parameter("smoke_mix", 0.58)
 		sm.set_shader_parameter("fade_alpha", 1.0)
 		sm.set_shader_parameter("billboard_y", 1.0)
 		sm.set_shader_parameter("jet_mode", 0.0)
+		# Out to the surface of the limb it burns on (trunk ~0.22 m deep, limbs ~0.11 m), toward whoever is looking
+		var trunk: bool = b_idx == spine2_bone or b_idx == hips_bone or b_idx == spine_bone or b_idx == l_upleg_bone or b_idx == r_upleg_bone
+		sm.set_shader_parameter("view_push", (0.22 if trunk else (0.15 if b_idx == head_bone else 0.14)) * randf_range(0.9, 1.15))
+		var sz := (cfg["size"] as Vector2) * Vector2(randf_range(0.88, 1.14), randf_range(0.86, 1.16))
 		var qm := QuadMesh.new()
-		qm.size = cfg["size"] as Vector2
+		qm.size = sz
 		qm.material = sm
 		var mi := MeshInstance3D.new()
 		mi.mesh = qm
-		mi.position = (cfg["pos"] as Vector3) if holder is BoneAttachment3D else Vector3(0.0, 1.32, 0.16)
+		mi.position = (cfg["pos"] as Vector3) if holder is BoneAttachment3D else Vector3(0.0, 0.55 + 0.11 * float(si % 8), 0.16)
 		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		holder.add_child(mi)
 		if not _burn_attachments.has(holder):
 			_burn_attachments.append(holder)
 		_burn_flame_mats.append(sm)
 		_burn_flame_nodes.append(mi)
-
-	# Rising dark oily smoke wisps anchored to upper spine so burning zombies trail black soot
-	if _burn_smoke_tex != null and not _burn_attachments.is_empty():
-		var smoke_host: Node3D = _burn_attachments[0]
-		var sm_cnt := 1 if OS.has_feature("web") else 3
-		for ki in range(sm_cnt):
-			var smat := StandardMaterial3D.new()
-			smat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-			smat.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
-			smat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-			smat.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
-			smat.albedo_texture = _burn_smoke_tex
-			smat.albedo_color = Color(0.03, 0.027, 0.025, 0.58)
-			var sqm := QuadMesh.new()
-			sqm.size = Vector2(0.86, 0.86)
-			sqm.material = smat
-			var smi := MeshInstance3D.new()
-			smi.mesh = sqm
-			smi.position = Vector3(0.0, 0.45 + float(ki) * 0.35, 0.0)
-			smi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-			smoke_host.add_child(smi)
-			_burn_smoke_entries.append({
-				"node": smi,
-				"mat": smat,
-				"phase": float(ki) / float(sm_cnt),
-				"speed": randf_range(0.65, 0.95),
-			})
+		_burn_base_sizes.append(sz)
+	# Smoke is no longer parented to the body: _emit_burn_soot() releases it into world space, so a running burning
+	# zombie leaves its soot rising behind it.
 
 
 ## Seconds a fire-killed corpse keeps smouldering (shorter on the web build)
@@ -255,26 +262,99 @@ func _set_burn_fx_visible(vis: bool) -> void:
 
 func _update_burn_fx_visuals(delta: float, strength: float) -> void:
 	var s := clampf(strength, 0.0, 1.45)
+	var t_now := Time.get_ticks_msec() * 0.001
 	for fi in range(_burn_flame_mats.size()):
 		var sm := _burn_flame_mats[fi]
 		if sm:
 			sm.set_shader_parameter("intensity", lerpf(0.55, 1.52, clampf(s, 0.0, 1.25)))
 			sm.set_shader_parameter("fade_alpha", clampf(s * 1.15, 0.0, 1.0))
 			sm.set_shader_parameter("smoke_mix", lerpf(0.85, 0.48, clampf(s, 0.0, 1.0)))
-	for fn in _burn_flame_nodes:
+	for fi in range(_burn_flame_nodes.size()):
+		var fn := _burn_flame_nodes[fi]
 		if is_instance_valid(fn):
-			var sc := lerpf(0.45, 1.18, clampf(s, 0.0, 1.25))
+			# Each tongue breathes on its own slow phase, so the body never burns as one synchronised block
+			var br := 1.0 + 0.13 * sin(t_now * (2.1 + 0.37 * float(fi % 5)) + float(fi) * 1.9)
+			var sc := lerpf(0.45, 1.18, clampf(s, 0.0, 1.25)) * br
 			fn.scale = Vector3(lerpf(0.70, 1.08, clampf(s, 0.0, 1.2)), sc, 1.0)
-	for se: Dictionary in _burn_smoke_entries:
-		var snode := se.get("node") as MeshInstance3D
-		var smat := se.get("mat") as StandardMaterial3D
-		if is_instance_valid(snode) and smat:
-			se["phase"] = fmod(float(se["phase"]) + delta * float(se["speed"]), 1.0)
-			var cyc: float = float(se["phase"])
-			snode.position = Vector3(sin(cyc * TAU) * 0.14, 0.34 + cyc * 1.15, cos(cyc * TAU) * 0.12)
-			var sc_s := lerpf(0.55, 1.45, cyc)
-			snode.scale = Vector3(sc_s, sc_s, 1.0)
-			smat.albedo_color.a = sin(cyc * PI) * 0.58 * clampf(s * 1.25, 0.0, 1.0)
+	_burn_live = lerpf(_burn_live, clampf(s, 0.0, 1.0), 1.0 - exp(-maxf(delta, 0.016) * 6.0))
+	for cm in _burn_char_mats:
+		if cm:
+			cm.set_shader_parameter("burn_live", _burn_live)
+	_update_burn_light_and_audio(delta, s, t_now)
+	_emit_burn_soot(delta, s)
+
+
+## Desktop: the body's own flickering firelight (burning zombies light themselves and the floor around them with the
+## flashlight off). Every renderer: a bounded spatial burn crackle.
+func _update_burn_light_and_audio(_delta: float, s: float, t_now: float) -> void:
+	if _status_light and is_instance_valid(_status_light) and (burn_timer > 0.0 or _corpse_smolder_timer > 0.0) and shock_timer <= 0.0:
+		var flick := 0.80 + 0.14 * sin(t_now * 27.0 + float(get_instance_id() % 97)) + 0.08 * sin(t_now * 43.0 + 1.3)
+		_status_light.visible = s > 0.03
+		_status_light.light_color = Color(1.0, 0.44, 0.09)
+		_status_light.light_energy = 2.5 * clampf(s, 0.0, 1.1) * flick
+		if _status_light.omni_range < 3.5:
+			_status_light.omni_range = 3.6
+			_status_light.omni_attenuation = 1.25
+			_status_light.position = Vector3(0.0, 0.95, 0.0)
+	if s > 0.25 and burn_timer > 0.0 and not dead:
+		if not is_instance_valid(_burn_crackle) and _burn_crackle_voices < (2 if OS.has_feature("web") else 3):
+			if _burn_crackle_stream == null and ResourceLoader.exists("res://assets/audio/fire_crackle.wav"):
+				var wav := load("res://assets/audio/fire_crackle.wav") as AudioStreamWAV
+				if wav:
+					var dup := wav.duplicate() as AudioStreamWAV
+					dup.loop_mode = AudioStreamWAV.LOOP_FORWARD
+					dup.loop_begin = 0
+					dup.loop_end = maxi(1, int(wav.get_length() * float(wav.mix_rate)) - 1)
+					_burn_crackle_stream = dup
+			if _burn_crackle_stream:
+				_burn_crackle = AudioStreamPlayer3D.new()
+				_burn_crackle.stream = _burn_crackle_stream
+				_burn_crackle.unit_size = 2.4
+				_burn_crackle.max_distance = 16.0
+				_burn_crackle.volume_db = -24.0
+				_burn_crackle.pitch_scale = randf_range(1.10, 1.32)
+				_burn_crackle.position = Vector3(0.0, 1.1, 0.0)
+				add_child(_burn_crackle)
+				_burn_crackle.tree_exiting.connect(_on_burn_crackle_gone, CONNECT_ONE_SHOT)
+				_burn_crackle_voices += 1
+				_burn_crackle.play(randf_range(0.0, 2.0))
+		if is_instance_valid(_burn_crackle):
+			_burn_crackle.volume_db = lerpf(-26.0, -7.0, clampf(s, 0.0, 1.0))
+	elif is_instance_valid(_burn_crackle):
+		_burn_crackle.queue_free()
+		_burn_crackle = null
+
+
+func _on_burn_crackle_gone() -> void:
+	_burn_crackle_voices = maxi(0, _burn_crackle_voices - 1)
+
+
+## Releases the body's smoke into WORLD space (the player's pooled soot billows), so it stays where it was shed and
+## rises there: a running burning zombie trails soot behind it instead of wearing a smoke hat.
+func _emit_burn_soot(delta: float, s: float) -> void:
+	if s < 0.15 or death_settled:
+		return
+	_burn_soot_t -= delta
+	if _burn_soot_t > 0.0:
+		return
+	var lite := _burn_lite()
+	_burn_soot_t = (randf_range(0.34, 0.50) if lite else randf_range(0.12, 0.19)) / clampf(s, 0.35, 1.0)
+	var now := Time.get_ticks_msec()
+	if now - _burn_soot_last_ms < (130 if lite else 40):
+		return
+	var pl: Node = target
+	if pl == null or not is_instance_valid(pl) or not pl.has_method("spawn_world_soot"):
+		var gm := _get_game_manager()
+		pl = gm.get("player") if gm else null
+	if pl == null or not is_instance_valid(pl) or not pl.has_method("spawn_world_soot"):
+		return
+	_burn_soot_last_ms = now
+	var at := global_position + Vector3(randf_range(-0.16, 0.16), randf_range(0.95, 1.65), randf_range(-0.16, 0.16))
+	if skeleton and spine2_bone >= 0 and randf() < 0.7:
+		at = (skeleton.global_transform * skeleton.get_bone_global_pose(spine2_bone)).origin + Vector3(randf_range(-0.14, 0.14), randf_range(0.10, 0.45), randf_range(-0.14, 0.14))
+	# A little of the body's own motion, then it hangs and rises on its own heat
+	var v := velocity * 0.12 + Vector3(randf_range(-0.14, 0.14), randf_range(0.55, 0.95), randf_range(-0.14, 0.14))
+	pl.call("spawn_world_soot", at, v, randf_range(1.9, 2.9), randf_range(0.55, 0.92) * lerpf(0.75, 1.0, clampf(s, 0.0, 1.0)), 0.85)
 
 
 func _apply_burn_char(target_char: float) -> void:
@@ -439,6 +519,8 @@ var death_landed: bool = false
 var death_settled: bool = false
 var dead_age: float = 0.0
 var _ragdoll_active: bool = false
+var _rag_floor_gap := INF
+var _last_step_thud_y := INF
 var _ragdoll_age: float = 0.0
 var _ragdoll_settle_timer: float = 0.0
 var _ragdoll_sim: PhysicalBoneSimulator3D = null
@@ -508,7 +590,8 @@ var _pellet_impulse_accum: float = 0.0
 signal died(zombie: ZombieAI, was_headshot: bool)
 
 const MAX_CORPSES := 10
-const MAX_ACTIVE_RAGDOLLS := 4
+const MAX_ACTIVE_RAGDOLLS := 10
+const MAX_COMPAT_RAGDOLLS := 6
 # Pale cloth (ex 0.58/0.56/0.52, 0.52/0.50/0.46, 0.62/0.66/0.58) scaled ~0.68x (coat ~0.85x) toward
 # grimy grey-khaki; the low wet term keeps the gear shader's cloth roughness >= 0.81 / specular <= 0.12.
 const PALE_CLOTH_TINT_PATIENT := Color(0.40, 0.38, 0.335)
@@ -556,7 +639,7 @@ static var _audio_loaded: bool = false
 static var _all_zombies: Array[ZombieAI] = []
 static var _corpses: Array[ZombieAI] = []
 static var _active_ragdolls: Array[ZombieAI] = []
-static var _stump_flesh_mat: StandardMaterial3D = null
+static var _stump_flesh_mat: ShaderMaterial
 static var _stump_bone_mat: StandardMaterial3D = null
 
 
@@ -2531,10 +2614,8 @@ func _attach_stump_cap(parent_bone: int, child_bone: int, radius: float) -> void
 	if skeleton == null or parent_bone < 0:
 		return
 	if _stump_flesh_mat == null:
-		_stump_flesh_mat = StandardMaterial3D.new()
-		_stump_flesh_mat.albedo_color = Color(0.24, 0.014, 0.016)
-		_stump_flesh_mat.roughness = 0.16
-		_stump_flesh_mat.metallic_specular = 0.72
+		_stump_flesh_mat = ShaderMaterial.new()
+		_stump_flesh_mat.shader = load("res://shaders/wound_collar.gdshader")
 	if _stump_bone_mat == null:
 		_stump_bone_mat = StandardMaterial3D.new()
 		_stump_bone_mat.albedo_color = Color(0.58, 0.47, 0.38)
@@ -2549,26 +2630,28 @@ func _attach_stump_cap(parent_bone: int, child_bone: int, radius: float) -> void
 
 	var stump := Node3D.new()
 	var flesh := MeshInstance3D.new()
-	var fmesh := CylinderMesh.new()
-	fmesh.top_radius = radius * 0.85
-	fmesh.bottom_radius = radius
-	fmesh.height = radius * 0.55
-	fmesh.radial_segments = 10
+	var fmesh := SphereMesh.new()
+	fmesh.radius = 1.0
+	fmesh.height = 2.0
+	fmesh.radial_segments = 28
+	fmesh.rings = 9
 	fmesh.material = _stump_flesh_mat
 	flesh.mesh = fmesh
+	flesh.scale = Vector3(radius, radius * 0.45, radius * 0.91)
 	flesh.layers = 8
 	flesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	stump.add_child(flesh)
 
 	var bone_core := MeshInstance3D.new()
-	var bmesh := CylinderMesh.new()
-	bmesh.top_radius = radius * 0.24
-	bmesh.bottom_radius = radius * 0.30
-	bmesh.height = radius * 0.55
-	bmesh.radial_segments = 8
+	var bmesh := SphereMesh.new()
+	bmesh.radius = radius * 0.26
+	bmesh.height = radius * 0.73
+	bmesh.radial_segments = 12
+	bmesh.rings = 5
 	bmesh.material = _stump_bone_mat
 	bone_core.mesh = bmesh
-	bone_core.position = Vector3(0.0, radius * 0.12, 0.0)
+	bone_core.rotation.z = 0.28
+	bone_core.position = Vector3(radius * 0.06, radius * 0.18, 0.0)
 	bone_core.layers = 8
 	bone_core.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	stump.add_child(bone_core)
@@ -3908,6 +3991,8 @@ func _tick_status_effects(delta: float) -> void:
 		any_fx = true
 		_ensure_burn_fx()
 		_set_burn_fx_visible(true)
+		if _status_light == null or not is_instance_valid(_status_light):
+			_ensure_status_light()
 		_burn_heat_level = maxf(0.75, _burn_heat_level - delta * 0.25)
 		var fade_b := clampf(burn_timer / 0.85, 0.25, 1.0)
 		_update_burn_fx_visuals(delta, _burn_heat_level * fade_b)
@@ -3924,6 +4009,14 @@ func _tick_status_effects(delta: float) -> void:
 	else:
 		_burn_heat_level = 0.0
 		_set_burn_fx_visible(false)
+		if _burn_live > 0.0:
+			_burn_live = maxf(0.0, _burn_live - delta * 1.5)
+			for cm in _burn_char_mats:
+				if cm:
+					cm.set_shader_parameter("burn_live", _burn_live)
+		if is_instance_valid(_burn_crackle):
+			_burn_crackle.queue_free()
+			_burn_crackle = null
 	if shock_timer > 0.0:
 		any_fx = true
 		shock_timer = maxf(0.0, shock_timer - delta)
@@ -4270,6 +4363,34 @@ func _sync_bones_from_jolt() -> void:
 				skeleton.set_bone_global_pose(b, Transform3D(joint_basis.scaled(Vector3(0.001, 0.001, 0.001)), joint_pos))
 
 
+func _can_settle_ragdoll() -> bool:
+	if _ragdoll_age < 1.5 or not death_landed or _rag_on_slope or _rag_floor_gap > 0.46 or _ragdoll_settle_timer < 0.10:
+		return false
+	for entry in _pb_entries:
+		var bone := entry.pb as PhysicalBone3D
+		if is_instance_valid(bone) and bone.linear_velocity.length_squared() > 0.35 * 0.35:
+			return false
+	return true
+
+
+func _trim_ragdoll_budget() -> void:
+	var cap := MAX_COMPAT_RAGDOLLS if OS.has_feature("web") or RenderingServer.get_current_rendering_method() == "gl_compatibility" else MAX_ACTIVE_RAGDOLLS
+	var cam := get_viewport().get_camera_3d()
+	while _active_ragdolls.size() > cap:
+		var best: ZombieAI
+		var best_offscreen := false
+		for candidate in _active_ragdolls:
+			if not candidate._can_settle_ragdoll():
+				continue
+			var offscreen := cam != null and not cam.is_position_in_frustum(candidate._pb_hips.global_position)
+			if best == null or (offscreen and not best_offscreen) or (offscreen == best_offscreen and candidate._ragdoll_age > best._ragdoll_age):
+				best = candidate
+				best_offscreen = offscreen
+		if best == null:
+			break
+		best._freeze_ragdoll_to_static()
+
+
 func _freeze_ragdoll_to_static() -> void:
 	if not _ragdoll_active:
 		return
@@ -4296,6 +4417,11 @@ func _freeze_ragdoll_to_static() -> void:
 		_apply_dismembered_local_scales()
 		if hips_bone >= 0 and hips_bone < bc:
 			var hips_l := globals[hips_bone].origin
+			# Rebase the logical corpse without translating its already-baked pose a second time.
+			var rig_pose := rig_root.global_transform
+			global_position = skeleton.to_global(hips_l)
+			rig_root.global_transform = rig_pose
+			reset_physics_interpolation()
 			var rag_box := AABB(hips_l - Vector3(1.6, 0.9, 1.6), Vector3(3.2, 2.0, 3.2))
 			for bmi in _body_meshes:
 				if is_instance_valid(bmi):
@@ -4329,10 +4455,6 @@ func _freeze_ragdoll_to_static() -> void:
 		# Frozen charred corpse keeps smouldering (static bones; the flame / smoke shaders still animate) and goes out later
 		_set_burn_fx_visible(true)
 		_update_burn_fx_visuals(0.0, 0.24)
-		for se: Dictionary in _burn_smoke_entries:
-			# The wisps only drift while the body is processed: hide them rather than leave smoke frozen in the air
-			if is_instance_valid(se.get("node")):
-				(se["node"] as Node3D).visible = false
 		if is_inside_tree():
 			get_tree().create_timer(maxf(_corpse_smolder_timer, 2.5)).timeout.connect(_end_corpse_smolder)
 	else:
@@ -4351,6 +4473,7 @@ func _freeze_ragdoll_to_static() -> void:
 	death_settled = true
 	set_physics_process(false)
 	set_process(false)
+	_trim_corpse_budget()
 
 
 ## Web only: at most 2 ragdolls are built per physics frame (each adds ~11 PhysicalBone3D bodies + joints).
@@ -4364,12 +4487,15 @@ func _should_defer_ragdoll() -> bool:
 	return _ragdolls_this_frame >= 2
 
 
-func _enter_ragdoll_deferred(shot_dir: Vector3, total_dmg: float, primary_zone: String, hit_dist: float, weapon_idx: int) -> void:
+func _enter_ragdoll_deferred(shot_dir: Vector3, total_dmg: float, primary_zone: String, hit_dist: float, weapon_idx: int, cause: String, hurl: Vector3) -> void:
 	if not is_inside_tree() or _ragdoll_active:
 		return
 	if _should_defer_ragdoll():
-		get_tree().physics_frame.connect(_enter_ragdoll_deferred.bind(shot_dir, total_dmg, primary_zone, hit_dist, weapon_idx), CONNECT_ONE_SHOT)
+		get_tree().physics_frame.connect(_enter_ragdoll_deferred.bind(shot_dir, total_dmg, primary_zone, hit_dist, weapon_idx, cause, hurl), CONNECT_ONE_SHOT)
 		return
+	_death_hurl_kind = cause
+	_death_hurl = hurl
+	_death_hurl_msec = Time.get_ticks_msec()
 	_enter_ragdoll(shot_dir, total_dmg, primary_zone, hit_dist, weapon_idx)
 
 
@@ -4401,12 +4527,8 @@ func _enter_ragdoll(shot_dir: Vector3, _total_dmg: float, primary_zone: String, 
 		anim_player.queue_free()
 	anim_player = null
 
-	# Enforce active ragdoll cap (4) -> freeze oldest settled/tumbling corpse cleanly
 	_active_ragdolls.append(self)
-	while _active_ragdolls.size() > MAX_ACTIVE_RAGDOLLS:
-		var oldest := _active_ragdolls.pop_front() as ZombieAI
-		if is_instance_valid(oldest) and oldest != self:
-			oldest._freeze_ragdoll_to_static()
+	_trim_ragdoll_budget()
 
 	_pb_entries.clear()
 	var sim := PhysicalBoneSimulator3D.new()
@@ -4498,6 +4620,10 @@ func _enter_ragdoll(shot_dir: Vector3, _total_dmg: float, primary_zone: String, 
 	# Cause-specific hurls stack on top of the locational reaction
 	var hurl_h := Vector3(hurl.x, 0.0, hurl.z)
 	var hurl_dir := hurl_h.normalized() if hurl_h.length_squared() > 0.0001 else sd_horiz
+	if hurl_kind == "dropkick" or hurl_kind == "heavy_melee":
+		var ahead := _sample_walkable_floor(global_position + hurl_dir * 0.7, global_position.y + 0.2)
+		if ahead.hit and (ahead.normal as Vector3).y < 0.94 and (ahead.normal as Vector3).dot(hurl_dir) > 0.22:
+			hurl_kind = "stair_tumble"
 	match hurl_kind:
 		"blast":
 			# Grenade / RPG / exploder: whole body thrown away from the blast and off its feet
@@ -4526,17 +4652,12 @@ func _enter_ragdoll(shot_dir: Vector3, _total_dmg: float, primary_zone: String, 
 			_add_pending(_pb_head, sd * (6.0 * imp_k))
 			_ragdoll_vel_cap = 8.0
 		"stair_tumble":
-			# Killed mid-tumble down a flight: the upper body pitches forward and down the steps while the legs kick up
-			# and back, starting a head-over-heels roll that the slope torque keeps going to the bottom landing
 			_slump_t = 0.0
-			var tk := clampf(hurl.length() / 6.0, 0.5, 1.3)
-			_add_pending(_pb_spine2, hurl_dir * (34.0 * tk) + Vector3(0.0, -8.0, 0.0))
-			_add_pending(_pb_head, hurl_dir * (6.0 * tk) + Vector3(0.0, -2.0, 0.0))
-			_add_pending(_pb_hips, hurl_dir * (20.0 * tk) + Vector3(0.0, 3.0, 0.0))
-			_add_pending(_pb_l_leg, -hurl_dir * (4.0 * tk) + Vector3(0.0, 9.0 * tk, 0.0))
-			_add_pending(_pb_r_leg, -hurl_dir * (4.0 * tk) + Vector3(0.0, 9.0 * tk, 0.0))
-			_ragdoll_vel_cap = 8.0
-			_rag_tumble_kick = hurl_dir * tk
+			_pending_impulses.clear()
+			_add_pending(_pb_spine2, hurl_dir * 20.0 + Vector3.DOWN * 12.0)
+			_add_pending(_pb_hips, hurl_dir * 9.0 + Vector3.DOWN * 16.0)
+			_ragdoll_vel_cap = 8.5
+			_rag_tumble_kick = hurl_dir
 	_pending_impulse_frames = 1
 
 
@@ -4589,37 +4710,40 @@ func _tick_ragdoll_tumble(delta: float) -> bool:
 	if _rag_probe_tick == 0:
 		var space := get_world_3d().direct_space_state
 		_rag_on_slope = false
+		_rag_floor_gap = INF
 		if space:
-			var q := PhysicsRayQueryParameters3D.create(hp + Vector3(0.0, 0.2, 0.0), hp - Vector3(0.0, 1.1, 0.0), 1)
+			var q := PhysicsRayQueryParameters3D.create(hp + Vector3(0.0, 0.2, 0.0), hp - Vector3(0.0, 1.85, 0.0), 1)
 			var h := space.intersect_ray(q)
 			if not h.is_empty():
+				_rag_floor_gap = hp.y - (h.position as Vector3).y
 				_rag_slope_n = (h["normal"] as Vector3).normalized()
 				_rag_on_slope = _rag_slope_n.y < 0.94 and _rag_slope_n.y > 0.35
-	if _rag_tumble_kick.length_squared() > 0.0001 and _pending_impulse_frames == 0:
-		var kd := Vector3(_rag_tumble_kick.x, 0.0, _rag_tumble_kick.z).normalized()
-		var kax := Vector3.UP.cross(kd).normalized()
-		var kk := clampf(_rag_tumble_kick.length(), 0.5, 1.3)
-		for pb in [_pb_hips, _pb_spine2, _pb_head]:
-			if is_instance_valid(pb):
-				(pb as PhysicalBone3D).angular_velocity += kax * 6.5 * kk
-		_rag_tumble_kick = Vector3.ZERO
 	var lin := _pb_hips.linear_velocity
-	var ang := _pb_hips.angular_velocity
-	var moving := lin.length() > 0.85 or ang.length() > 1.6
+	var moving := lin.length() > 0.35 or _pb_hips.angular_velocity.length() > 1.6
 	if _rag_on_slope and _ragdoll_age < 5.5 and _pending_impulse_frames == 0:
-		var down := Vector3(_rag_slope_n.x, 0.0, _rag_slope_n.z)
-		if down.length_squared() > 0.0004:
-			down = down.normalized()
-			var axis := Vector3.UP.cross(down).normalized()
-			# Head-over-heels: spin the torso about the slope's roll axis (capped so it never turns into a wheel)
-			for pb in [_pb_hips, _pb_spine2]:
-				if is_instance_valid(pb):
-					var b := pb as PhysicalBone3D
-					var along := b.angular_velocity.dot(axis)
-					if along < 7.0:
-						b.angular_velocity += axis * minf(15.0 * delta, 7.0 - along)
-					# Gravity's along-slope pull past the reduced friction: the body keeps going instead of parking
-					b.linear_velocity += down * (2.2 * (1.0 - _rag_slope_n.y) * 9.8 * delta)
+		var down := Vector3.DOWN.slide(_rag_slope_n).normalized()
+		var axis := Vector3.UP.cross(down).normalized()
+		# Drive the whole articulated body about its centre of mass. Spinning only the
+		# torso fights the joints and lifts the pelvis away from the staircase.
+		var center := Vector3.ZERO
+		var total_mass := 0.0
+		for entry in _pb_entries:
+			var b := entry.pb as PhysicalBone3D
+			center += b.global_position * b.mass
+			total_mass += b.mass
+		center /= maxf(total_mass, 0.01)
+		var kicked := _rag_tumble_kick.length_squared() > 0.01
+		var spin := axis * (18.8 if kicked else 9.0)
+		var descending := down * (1.55 if kicked else 2.4)
+		descending -= _rag_slope_n * clampf((_rag_floor_gap - 0.26) * 11.0, 0.55, 5.0)
+		var follow := 1.0 - exp(-delta * (37.0 if kicked else 12.0))
+		for entry in _pb_entries:
+			var b := entry.pb as PhysicalBone3D
+			var orbit := spin.cross(b.global_position - center)
+			b.linear_velocity = b.linear_velocity.lerp(descending + orbit, follow)
+			b.angular_velocity = b.angular_velocity.lerp(spin, follow)
+		if _rag_floor_gap < 0.55 and _rag_thud_cd <= 0.0 and hp.y < _last_step_thud_y - 0.22:
+			_ragdoll_stair_thud(hp - _rag_slope_n * 0.12, maxf(2.5, lin.length()))
 	# Hard impacts: sudden velocity change on the pelvis / chest / head (one thud per 0.24 s)
 	if _ragdoll_age > 0.30 and _pending_impulse_frames == 0:
 		for pb in [_pb_hips, _pb_spine2, _pb_head]:
@@ -4650,7 +4774,8 @@ static var _sfx_stair_thuds: Array[AudioStream] = []
 
 
 func _ragdoll_stair_thud(at: Vector3, dv: float) -> void:
-	_rag_thud_cd = 0.24
+	_rag_thud_cd = 0.14
+	_last_step_thud_y = _pb_hips.global_position.y
 	stair_thud_count += 1
 	if _sfx_stair_thuds.is_empty():
 		for pth in ["res://assets/audio/ragdoll_stair_thud_a.wav", "res://assets/audio/ragdoll_stair_thud_b.wav"]:
@@ -4816,14 +4941,18 @@ func _physics_process(delta: float) -> void:
 			for check_pb in [_pb_hips, _pb_spine2, _pb_head, _pb_l_leg, _pb_r_leg]:
 				if is_instance_valid(check_pb):
 					max_vel = maxf(max_vel, (check_pb as PhysicalBone3D).linear_velocity.length())
-			if max_vel < 0.22 and death_landed and _ragdoll_age > 0.85:
+			if max_vel < 0.35 and death_landed and not tumbling and _rag_floor_gap <= 0.46:
 				_ragdoll_settle_timer += delta
 			else:
 				_ragdoll_settle_timer = 0.0
 
-			var landed_cap := 5.5 if (tumbling or _rag_on_slope) else 2.8
-			if _ragdoll_settle_timer >= 0.38 or (death_landed and _ragdoll_age >= landed_cap) or _ragdoll_age >= 6.5:
+			if _ragdoll_settle_timer >= 0.38 and _can_settle_ragdoll():
 				_freeze_ragdoll_to_static()
+			elif (_ragdoll_age >= 9.0 and max_vel < 1.2) or _ragdoll_age >= 14.0:
+				# Safety net: a body jittering on clutter or resting out of reach of the floor probe still settles.
+				_freeze_ragdoll_to_static()
+			elif _ragdoll_settle_timer >= 0.10 and _active_ragdolls.size() > MAX_COMPAT_RAGDOLLS:
+				_trim_ragdoll_budget()
 		return
 
 	if variant == Variant.HELLHOUND:
@@ -5709,7 +5838,8 @@ func apply_shot(hits: Array, weapon_idx: int) -> Dictionary:
 			growl_player.play()
 		if not was_shocked and _should_defer_ragdoll():
 			# WebGL2 crowd kill: a third+ ragdoll in one frame waits for the next physics frame
-			get_tree().physics_frame.connect(_enter_ragdoll_deferred.bind(hd_world, total_dmg, primary_zone, min_dist, weapon_idx), CONNECT_ONE_SHOT)
+			var cause := _death_hurl_kind if Time.get_ticks_msec() - _death_hurl_msec <= 80 else ""
+			get_tree().physics_frame.connect(_enter_ragdoll_deferred.bind(hd_world, total_dmg, primary_zone, min_dist, weapon_idx, cause, _death_hurl), CONNECT_ONE_SHOT)
 		else:
 			_enter_ragdoll(hd_world, total_dmg, primary_zone, min_dist, weapon_idx)
 		if was_shocked:
@@ -5777,11 +5907,20 @@ func take_damage(amount: float, hit_pos: Vector3, hit_dir: Vector3, hit_info = "
 
 static func _register_corpse(z: ZombieAI) -> void:
 	_corpses.append(z)
+	_trim_corpse_budget()
+
+
+static func _trim_corpse_budget() -> void:
 	while _corpses.size() > MAX_CORPSES:
-		var old := _corpses.pop_front() as ZombieAI
-		if is_instance_valid(old):
-			_active_ragdolls.erase(old)
-			old.queue_free()
+		var oldest: ZombieAI
+		for corpse in _corpses:
+			if corpse.death_settled:
+				oldest = corpse
+				break
+		if oldest == null:
+			break
+		_corpses.erase(oldest)
+		oldest.queue_free()
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -6837,6 +6976,34 @@ func _melee_body_whip(kb: Vector3, heavy_blow: bool, charged: bool) -> void:
 		sm.add_spring_impulse(arm, Vector3(-2.0, loc.x * 5.0, -loc.x * 6.0) * k)
 
 
+## A boot, a falling body and a stomp all stop at solid world geometry.
+func contact_is_clear(origin: Vector3, point: Vector3) -> bool:
+	var query := PhysicsRayQueryParameters3D.create(origin, point, 1)
+	query.hit_from_inside = true
+	return get_world_3d().direct_space_state.intersect_ray(query).is_empty()
+
+
+func stomp_point() -> Vector3:
+	return _bone_world_pos(head_bone, face_focus_position()) + Vector3.UP * 0.035
+
+
+func can_receive_stomp() -> bool:
+	if dead:
+		return death_settled and skeleton != null and not dismembered.has("HEAD") and not is_boss
+	return state == State.KNOCKDOWN or is_crawler
+
+
+func apply_blast_stagger(duration: float, direction: Vector3) -> void:
+	if dead or _is_heavy() or state in [State.SPAWNING, State.KNOCKDOWN]:
+		return
+	_drop_grab()
+	_release_token()
+	strike_hit_done = true
+	_react_local = global_basis.orthonormalized().inverse() * direction
+	state_timer = maxf(state_timer, duration) if state == State.STAGGER else duration
+	state = State.STAGGER
+
+
 ## Dropkick launch: the body is driven back into whoever stands behind it, staggering or bowling them over.
 func _dropkick_domino(kb: Vector3) -> void:
 	var dir := Vector3(kb.x, 0.0, kb.z)
@@ -6851,6 +7018,8 @@ func _dropkick_domino(kb: Vector3) -> void:
 		to.y = 0.0
 		var along := to.dot(dir)
 		if along < 0.2 or along > 2.6 or (to - dir * along).length() > 0.85 or absf(oz.global_position.y - global_position.y) > 1.2:
+			continue
+		if not oz.contact_is_clear(global_position + Vector3.UP * 0.92, oz.global_position + Vector3.UP * 0.92):
 			continue
 		var k := 1.0 - along / 2.6
 		oz.apply_knockback(dir * lerpf(3.0, 6.5, k))
@@ -6990,8 +7159,11 @@ func apply_parry_stun(dur: float = 1.90) -> void:
 
 
 func apply_head_stomp(attacker: Node3D = null) -> Dictionary:
-	# Boot-to-skull execution on a downed body or crawler: the head is obliterated, arterial spray, instant kill
+	if attacker and not contact_is_clear(attacker.global_position + Vector3.UP * 0.62, stomp_point()):
+		return {"killed": false, "blocked": true}
 	if dead:
+		if can_receive_stomp():
+			return apply_shot([{"zone": "HEAD", "pos": stomp_point(), "dir": Vector3.DOWN, "dmg": 320.0, "dist": 0.8, "sever": 8.0}], 3)
 		return {"killed": false, "corpse_hit": true}
 	var hpos := _bone_world_pos(head_bone, face_focus_position())
 	var down := Vector3(0.0, -1.0, 0.0)

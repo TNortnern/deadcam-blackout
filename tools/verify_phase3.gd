@@ -159,10 +159,29 @@ func _run() -> void:
 	_assert(p.special_slot == 16, "Flamethrower did not occupy Special Slot!")
 	p.fire_cd = 0.0
 	p._flame_pool_cd = 0.0
+	# The stream is aimed like a real one now (it only burns what it reaches): settle the wand on a level, slightly
+	# downward aim with no left-over free-aim / recoil offset, and stand the target on that exact line
+	p._reset_bodycam_layers()
+	p.pitch = -0.10
+	await process_frame
+	await process_frame
 	var haz0 := p._hazards.size()
-	var z_burn := gm.spawn_zombie_at(p.camera.global_position - p.camera.global_transform.basis.z * 4.5, ZombieAI.Variant.ASYLUM_PATIENT, 0.0, false)
+	var aim_fwd := -p._projectile_basis().z
+	aim_fwd = Vector3(aim_fwd.x, 0.0, aim_fwd.z).normalized()
+	var z_burn := gm.spawn_zombie_at(p.global_position + aim_fwd * 4.5, ZombieAI.Variant.ASYLUM_PATIENT, 0.0, false)
 	z_burn.global_position.y = p.global_position.y
+	z_burn.move_speed = 0.0
 	_assert(p.fire_weapon(), "Flamethrower fire failed")
+	# Damage, burn and fuel deposition follow the visible stream: on the tick the trigger is pulled the fuel front is
+	# still at the nozzle, so a target 4.5 m out is untouched and nothing has landed on the floor yet
+	_assert(p._hazards.size() == haz0 and z_burn.burn_timer <= 0.0 and not z_burn.dead,
+			"Flamethrower burned a 4.5 m target / laid a pool before its stream had left the nozzle!")
+	# Hold the trigger: the front covers 4.5 m in ~0.3 s, then the zombie ignites and burning fuel pools at its feet
+	var hold_t0 := Time.get_ticks_msec()
+	while Time.get_ticks_msec() - hold_t0 < 4000 and (p._hazards.size() <= haz0 or (z_burn.burn_timer <= 0.0 and not z_burn.dead)):
+		if p.fire_cd <= 0.0:
+			p.fire_weapon()
+		await process_frame
 	_assert(p._hazards.size() > haz0, "Flamethrower did not spawn burning floor pool!")
 	_assert(z_burn.burn_timer > 0.0 or z_burn.dead, "Flamethrower did not ignite zombie!")
 	z_burn.queue_free()

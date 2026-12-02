@@ -38,11 +38,22 @@ uniform float low_lick : hint_range(0.0, 1.0) = 0.0;
 uniform float view_fade : hint_range(0.0, 1.0) = 0.0;
 // Dedicated billowing fire-underlit smoke plume rising above burning pools
 uniform float smoke_plume_mode : hint_range(0.0, 1.0) = 0.0;
-// Rising flames from the 64-frame video plume (fire_plume_sheet_64.png: 8 x 8 cells of a real rising liquid-fuel fire
-// on black) instead of the procedural tongue field. Neighbouring frames cross-blend so it plays like continuous video.
+// Rising flames from the 32-frame video plume (fire_plume_sheet_64.png, which keeps its historical name: 4 x 8 cells,
+// 256 x 128 px each, of a real rising liquid-fuel fire on black) instead of the procedural tongue field. Neighbouring
+// frames cross-blend so it plays like continuous video.
 uniform sampler2D plume_tex : source_color, filter_linear_mipmap, repeat_disable;
 uniform float use_plume : hint_range(0.0, 1.0) = 0.0;
 uniform float plume_fps : hint_range(4.0, 60.0) = 24.0;
+// Upright (Y-billboard) flames lean back toward a camera that looks down on them, pivoting on their root: from a
+// balcony the cards still present their face instead of collapsing into a ring of edge-on lines. 0 = always vertical.
+uniform float cam_tilt : hint_range(0.0, 1.0) = 0.62;
+// 1 = the quad's origin already sits on its root (QuadMesh.center_offset = half its height): burner jets and clinging
+// sheets that are scaled / canted from the root. 0 = centred quad.
+uniform float root_pivot : hint_range(0.0, 1.0) = 0.0;
+// Metres an upright flame card is moved toward the viewer before it is drawn. A card anchored on a bone sits on the
+// limb's axis, i.e. inside the body mesh: without this the body depth-hides everything but the tips that poke past the
+// silhouette. Pushed out by the limb's radius, the flames wrap the surface facing the camera from every side.
+uniform float view_push : hint_range(0.0, 0.5) = 0.0;
 
 // Ground-hugging burning fuel bed (Molotov / napalm pools)
 uniform float ground_fire_mode : hint_range(0.0, 1.0) = 0.0;
@@ -228,6 +239,11 @@ void vertex() {
 				world_pos.y += clamp(snow_height_fast(world_pos.xz) - 0.02 - root_y, -0.7, 0.7);
 			}
 			vec3 to_cam = INV_VIEW_MATRIX[3].xyz - world_pos;
+			if (view_push > 0.0) {
+				world_pos += normalize(to_cam) * min(view_push, length(to_cam) * 0.5);
+				to_cam = INV_VIEW_MATRIX[3].xyz - world_pos;
+			}
+			float cam_dy = to_cam.y;
 			to_cam.y = 0.0;
 			float raw_len = length(to_cam);
 			vec3 fwd = raw_len > 0.001 ? (to_cam / raw_len) : vec3(0.0, 0.0, 1.0);
@@ -235,10 +251,16 @@ void vertex() {
 			float sx = length(MODEL_MATRIX[0].xyz);
 			float sy = length(MODEL_MATRIX[1].xyz);
 			float sz = length(MODEL_MATRIX[2].xyz);
+			// Lean back toward a camera above the fire (0 at eye level, up to ~44 deg from straight overhead),
+			// pivoting on the root so the base never leaves the fuel
+			float tilt = clamp(atan(cam_dy, max(raw_len, 0.05)), 0.0, 1.25) * cam_tilt;
+			vec3 up2 = vec3(0.0, cos(tilt), 0.0) - fwd * sin(tilt);
+			vec3 nrm2 = fwd * cos(tilt) + vec3(0.0, sin(tilt), 0.0);
+			world_pos += (up2 - vec3(0.0, 1.0, 0.0)) * sy * abs(VERTEX.y) * (1.0 - root_pivot);
 			mat4 bb = mat4(
 				vec4(right * sx, 0.0),
-				vec4(0.0, sy, 0.0, 0.0),
-				vec4(fwd * sz, 0.0),
+				vec4(up2 * sy, 0.0),
+				vec4(nrm2 * sz, 0.0),
 				vec4(world_pos, 1.0)
 			);
 			MODELVIEW_MATRIX = VIEW_MATRIX * bb;
@@ -355,6 +377,7 @@ vec4 flame_tongue(vec2 uv, float t) {
 
 vec3 plume_frame(float f, vec2 cuv) {
 	// 4 x 8 seamless looping wide-base practical gasoline fire atlas (32 frames, 256 x 128 px each)
+	// (the texture file is still called fire_plume_sheet_64.png; it has never held 64 frames)
 	f = mod(f, 32.0);
 	vec2 cell = vec2(mod(f, 4.0), floor(f * 0.25));
 	return texture(plume_tex, (cell + cuv) * vec2(0.25, 0.125)).rgb;
@@ -370,9 +393,15 @@ vec4 flame_plume(vec2 uv, float t, out float out_occ) {
 	if (flip_x < 0.0) {
 		cuv.x = 1.0 - cuv.x;
 	}
-	// Subtle per-card horizontal phase shift & organic heat shimmer so neighbouring flame sheets never repeat
-	float x_shift = fract(sd * 0.173) * 0.14 - 0.07;
-	cuv.x = clamp(cuv.x + x_shift * (1.0 - abs(uv.x - 0.5) * 1.4), 0.01, 0.99);
+	// Per-card framing of the plate: each card shows its own window (a different horizontal stretch and shift, a
+	// different slice of the plate's base cropped away), so neighbouring cards never repeat one silhouette and the
+	// plate's own level base line never lands on the same height twice
+	float r_shift = fract(sd * 0.173);
+	float r_str = fract(sd * 0.417 + 0.31);
+	float r_crop = fract(sd * 0.731 + 0.57);
+	cuv.x = (cuv.x - 0.5) * mix(0.80, 1.04, r_str) + 0.5;
+	cuv.x = clamp(cuv.x + (r_shift - 0.5) * 0.14 * (1.0 - abs(uv.x - 0.5) * 1.4), 0.01, 0.99);
+	cuv.y *= 1.0 - mix(0.035, 0.14, r_crop);
 	vec2 w = vec2(fire_gnoise(vec2(uv.x * 3.2 + sd, h * 2.4 - t * 1.4)), fire_gnoise(vec2(uv.x * 2.6 - sd, h * 2.1 - t * 1.2) + 5.3)) - 0.5;
 	cuv += w * vec2(0.036, 0.024) * smoothstep(0.04, 0.55, h);
 	// Ground-licking variant: focus on the roaring wide lower base of the gasoline fire wall
@@ -386,10 +415,18 @@ vec4 flame_plume(vec2 uv, float t, out float out_occ) {
 	float fine = fire_gnoise(vec2(uv.x * 8.5 - sd, h * 6.5 - t * 2.8));
 	lum *= 0.88 + 0.24 * fine;
 
-	// Organic softly-curved bottom & side window so flames on zombies, walls, and floors NEVER show a straight bottom cut!
+	// Deep turbulent base erosion. The bottom 28 % and both sides of every card are eaten away by flowing
+	// multi-octave noise that rides up with the flame, over a curved footprint (the root line bows up toward the
+	// sides: a flame stands on a round patch of fuel, never on a ruler). The lowest 9 % is always clear, so a card on
+	// a floor, a wall, a body or a burner can never show a straight horizontal bottom edge or a clipped base line.
 	float ex = abs(uv.x - 0.5) * 2.0;
-	float x_fade = 1.0 - smoothstep(0.68, 0.98, ex + (fine - 0.5) * 0.14);
-	float base_curve = smoothstep(0.0, 0.06 + 0.22 * ex * ex + (fine - 0.5) * 0.06, h);
+	float e1 = fire_fbm2(vec2(uv.x * 2.6 + sd * 1.7, h * 1.9 - t * 0.85));
+	float e2 = fire_gnoise(vec2(uv.x * 6.5 - sd * 0.9, h * 4.6 - t * 1.9));
+	float er = e1 * 0.56 + e2 * 0.30 + fine * 0.14;
+	float foot = 0.085 + 0.13 * ex * ex + 0.03 * sin(uv.x * 9.0 + sd * 5.0);
+	float base_h = clamp(foot + (er - 0.42) * 0.40, 0.075, 0.28);
+	float base_curve = smoothstep(base_h - 0.03, base_h + 0.07, h) * smoothstep(0.03, 0.08, h);
+	float x_fade = 1.0 - smoothstep(0.56, 0.97, ex + (er - 0.5) * 0.36 + (1.0 - smoothstep(0.0, 0.30, h)) * 0.10);
 	float win = x_fade * (1.0 - smoothstep(0.84, 0.995, h)) * base_curve;
 	float fire_a = smoothstep(0.05, 0.28, lum) * win;
 
@@ -464,40 +501,55 @@ vec4 fuel_sheet(vec2 uv, float t) {
 	) - 0.5;
 	float interior = 1.0 - smoothstep(edge_r * 0.12, edge_r * 0.90, r);
 
-	// Swirling ground-hugging flames licking across the fuel surface
+	// Swirling ground-hugging flames boiling over the whole fuel surface, densest in the middle: seen from above the
+	// bed itself is a solid roaring surface, so the pool never reads as a ring of cards round an empty sheet
 	float n = fire_contrast(fire_fbm(q + w * 2.6 + vec2(t * 0.18, -t * 0.56)), 2.5);
 	float flick = fire_ridged(m * 2.6 + w * 1.7 - vec2(0.0, t * 1.65));
-	float fl = (n - 0.72 + 0.24 * interior) * 2.2 + (flick - 0.45) * 0.60;
+	float fl = (n - 0.70 + 0.28 * interior) * 2.2 + (flick - 0.45) * 0.60;
 	fl -= (1.0 - pool) * 1.35 + (1.0 - fade_alpha) * 0.55;
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+	// The dark fuel film is invisible on this renderer's crushed floor, which left the low flames standing alone as
+	// flat orange lava islands: thin them out and let the standing flames carry the fire
+	fl -= 0.16;
+#endif
 	float fire_a = smoothstep(-0.10, 0.18, fl);
-	vec3 fcol = fire_blackbody(clamp(fl * 0.58 + 0.08 + (flick - 0.5) * 0.28, 0.0, 1.0)) * ik;
+	// Low flames on the fuel stay in the deep orange-red of the ramp: the hot gold belongs to the standing flames.
+	// (Up at gold / white the wide flat sheet bleached to a milky peach swirl under the tonemapper.)
+	vec3 fcol = fire_blackbody(clamp(fl * 0.46 + 0.06 + (flick - 0.5) * 0.24, 0.0, 0.52)) * ik * 0.82;
 
-	// Natural scorched soot/ash bed underlit by warm fire bounce + tiny scattered glowing ash cinders (NO magma cracks!)
+	// Wet-charred fuel surface: a near-black film (dark enough to read as burnt liquid on wood, concrete or snow) with
+	// only a little warm underlight from the flames standing on it (NO magma cracks, no orange paint)
 	float near = smoothstep(-0.65, 0.08, fl);
 	float soot_var = fire_fbm2(m * 2.2 + vec2(sd * 1.9, 3.3));
-	vec3 bed = mix(vec3(0.016, 0.013, 0.012), vec3(0.042, 0.028, 0.020), soot_var)
-		+ vec3(0.22, 0.048, 0.006) * near * pool * (0.45 + 0.55 * interior);
+	vec3 bed = mix(vec3(0.010, 0.008, 0.007), vec3(0.030, 0.021, 0.016), soot_var)
+		+ vec3(0.20, 0.045, 0.006) * near * pool * (0.16 + 0.26 * interior);
+	// Gloss: stretched amber glints of the fire above sliding over the wet film
+	float film = fire_gnoise(m * vec2(3.1, 7.4) + w * 3.0 + vec2(t * 0.22, sd));
+	float gloss = smoothstep(0.64, 0.90, film) * near * pool;
+	bed += fire_blackbody(0.50) * gloss * 0.30;
 
-	// Fine pinprick glowing ash embers scattered naturally through the char
+	// Crisp dancing embers: hard-edged pinpricks that wink on and off as the fuel film boils
 	float pulse = 0.50 + 0.50 * fire_gnoise(m * 1.8 + vec2(t * 0.45, -t * 0.30));
-	float cinder_big = smoothstep(0.79, 0.91, fire_gnoise(m * 6.8 + vec2(sd, t * 0.08))) * pool * (1.0 - fire_a);
+	float wink = smoothstep(0.30, 0.62, fire_gnoise(m * 4.2 + vec2(t * 1.7, -t * 1.2)));
+	float cinder_big = smoothstep(0.83, 0.90, fire_gnoise(m * 6.8 + vec2(sd, t * 0.08))) * pool * (1.0 - fire_a) * wink;
 #if CURRENT_RENDERER == RENDERER_COMPATIBILITY
-	vec3 ember = fire_blackbody(0.32 + 0.22 * pulse) * cinder_big * 0.85;
+	vec3 ember = fire_blackbody(0.40 + 0.25 * pulse) * cinder_big * 1.05;
 #else
-	float cinder_tiny = smoothstep(0.83, 0.93, fire_gnoise(m * 14.0 - vec2(sd * 2.1, t * 0.14))) * pool * (1.0 - fire_a);
-	vec3 ember = fire_blackbody(0.24 + 0.22 * pulse) * cinder_big * 0.65
-		+ fire_blackbody(0.45 + 0.25 * pulse) * cinder_tiny * 0.90;
+	float cinder_tiny = smoothstep(0.86, 0.92, fire_gnoise(m * 14.0 - vec2(sd * 2.1, t * 0.14))) * pool * (1.0 - fire_a) * wink;
+	vec3 ember = fire_blackbody(0.34 + 0.24 * pulse) * cinder_big * 0.85
+		+ fire_blackbody(0.55 + 0.25 * pulse) * cinder_tiny * 1.25;
 #endif
 
-	// Softly feathered soot stain so ground edges blend realistically into snow, wood, concrete or carpet
-	float bed_a = smoothstep(0.04, 0.82, pool) * (0.36 + 0.30 * soot_var) * mix(0.55, 1.0, fade_alpha);
+	// Feathered edge so the stain blends into snow, wood, concrete or carpet; dense in the body so it reads as a film
+	float bed_a = smoothstep(0.04, 0.72, pool) * (0.60 + 0.26 * soot_var) * mix(0.60, 1.0, fade_alpha);
 
-	// Warm ambient firelight spill bleeding softly onto the surrounding floor (makes ground fire feel grounded on WebGL2!)
-	float spill_r = 1.0 - smoothstep(0.15, 0.98, r);
-	vec3 floor_spill = vec3(0.52, 0.145, 0.016) * spill_r * spill_r * (0.55 + 0.45 * pool) * ik * fade_alpha;
+	// Subtle warm amber ground bounce hugging the fuel outline (it used to be a milky red-orange disc as wide as the
+	// whole sheet). The surrounding floor is lit by the real firelight, not by this term.
+	float spill_r = 1.0 - smoothstep(edge_r * 0.50, edge_r + 0.26, r);
+	vec3 floor_spill = vec3(0.34, 0.115, 0.016) * spill_r * spill_r * 0.20 * ik * fade_alpha;
 	vec3 flame_rgb = fcol * (fire_a * pool);
 	vec3 premul = (bed + ember * ik) * bed_a * (1.0 - fire_a * pool * 0.7) + flame_rgb + floor_spill;
-	float occ = clamp(bed_a + fire_a * pool * 0.45 * (1.0 - bed_a), 0.0, 0.90);
+	float occ = clamp(bed_a + fire_a * pool * 0.45 * (1.0 - bed_a), 0.0, 0.93);
 	// Pack premultiplied RGB with occ in alpha (fragment handles ground_fire_mode directly as premul)
 	return vec4(premul, occ);
 }

@@ -619,7 +619,7 @@ func _apply_viewport_perf() -> void:
 		if RES_SCALE_VALS[res_scale_idx] > 0.0:
 			target_scale = RES_SCALE_VALS[res_scale_idx]
 		else:
-			_drs_scale = clampf(_drs_scale, 0.64, target_scale) if _warmup_done else target_scale
+			_drs_scale = clampf(_drs_scale, DRS_MIN_SCALE, target_scale) if _warmup_done else target_scale
 			target_scale = _drs_scale
 		render_vp.scaling_3d_mode = target_mode
 		render_vp.scaling_3d_scale = target_scale
@@ -646,7 +646,7 @@ func _apply_viewport_perf() -> void:
 				if RES_SCALE_VALS[res_scale_idx] < 0.0:
 					if not _warmup_done:
 						_drs_scale = def_sc
-					render_vp.scaling_3d_scale = clampf(_drs_scale, 0.62, def_sc)
+					render_vp.scaling_3d_scale = clampf(_drs_scale, DRS_MIN_SCALE, def_sc)
 				else:
 					render_vp.scaling_3d_scale = RES_SCALE_VALS[res_scale_idx]
 		else:
@@ -655,7 +655,24 @@ func _apply_viewport_perf() -> void:
 			render_vp.scaling_3d_scale = 1.0 if RES_SCALE_VALS[res_scale_idx] < 0.0 else RES_SCALE_VALS[res_scale_idx]
 	if world:
 		world.set_quality_preset(quality_preset)
+	_sync_post_sharpen()
 	_sync_hud_graphics_state()
+
+
+## Dynamic-resolution floor for the desktop temporal upscalers. 0.62 left FSR 2 reconstructing a 1600 px frame from
+## under 1000 px: brick courses and floorboards broke into blocks that the lens sharpen then outlined.
+const DRS_MIN_SCALE := 0.70
+
+
+## The post pass micro-sharpens the lens centre. On an upscaled frame that amplifies the reconstruction blocks, so the
+## sharpen eases off below 0.85 render scale (full at >= 0.85, 45 % at the 0.70 floor). Desktop Forward+ only.
+func _sync_post_sharpen() -> void:
+	if hud == null or hud.post_mat == null or render_vp == null:
+		return
+	if OS.has_feature("web") or RenderingServer.get_current_rendering_method() == "gl_compatibility":
+		return
+	var sc := render_vp.scaling_3d_scale
+	hud.post_mat.set_shader_parameter("sharpen_strength", 0.36 * lerpf(0.45, 1.0, smoothstep(DRS_MIN_SCALE, 0.85, sc)))
 
 
 func _update_dynamic_resolution(delta: float) -> void:
@@ -682,7 +699,7 @@ func _update_dynamic_resolution(delta: float) -> void:
 			_apply_viewport_perf()
 		return
 	var max_sc := 0.82 if quality_preset <= 1 else 0.90
-	var min_sc := 0.62
+	var min_sc := DRS_MIN_SCALE
 	var want_sc := _drs_scale
 	if _drs_ms_ema > 19.5 and want_sc > min_sc:
 		want_sc = maxf(min_sc, want_sc - 0.04)
@@ -691,6 +708,7 @@ func _update_dynamic_resolution(delta: float) -> void:
 	if absf(want_sc - _drs_scale) >= 0.025:
 		_drs_scale = want_sc
 		render_vp.scaling_3d_scale = _drs_scale
+		_sync_post_sharpen()
 
 
 ## Compatibility / WebGL2 post pass: FXAA only when no hardware MSAA resolved the frame, otherwise RCAS sharpening

@@ -18,6 +18,9 @@ uniform float detail_strength = 0.72;
 uniform float blood_wetness = 0.90;
 uniform float gore_seed = 0.0;
 uniform float burn_char : hint_range(0.0, 1.0) = 0.0;
+// 0..1 while the body is actively on fire: the char front runs down the legs as well and the smouldering seams glow
+// hot under the flames, then cool back to the settled char once the fire is out
+uniform float burn_live : hint_range(0.0, 1.0) = 0.0;
 // Per-variant necrotic veining (strength + darkening tint) and sunken eye-socket / mouth hollows (darkens the deep
 // crevices of the source albedo on the head): defaults reproduce the original look exactly
 uniform float vein_strength = 0.34;
@@ -104,7 +107,8 @@ void fragment() {
 	// Flames climb, so torso/arms/head char first; legs catch up only at high burn_char.
 	float char_w = clamp(burn_char, 0.0, 1.0);
 	float upper_bias = smoothstep(0.45, 1.25, rest_pos.y);
-	float char_local = char_w * mix(0.30 + 0.55 * smoothstep(0.45, 1.0, char_w), 1.0, upper_bias);
+	float char_local = char_w * mix(0.30 + 0.55 * smoothstep(0.45, 1.0, char_w), 1.0, max(upper_bias, burn_live * 0.85));
+	char_local = min(1.0, char_local * (1.0 + 0.45 * burn_live));
 	// Unburnt bodies (almost every zombie, almost always) skip the 8 noise octaves below entirely: at burn_char 0
 	// char_pat, the sear mix and the ember emission are all exactly 0, so the result is identical.
 	float char_pat = 0.0;
@@ -123,9 +127,14 @@ void fragment() {
 		float seam = ridge_a * 0.78 + ridge_b * 0.22;
 		// Seams smoulder in scattered patches of the crust, not as an even net over the whole body
 		float seam_patch = smoothstep(0.36, 0.68, vnoise3(gp * 0.75 + vec3(11.0, gore_seed * 2.3, 4.0)));
-		float ember_crack = smoothstep(0.84, 0.965, pow(seam, 1.4)) * seam_patch * smoothstep(0.55, 0.95, char_pat);
-		float ember_pulse = 0.72 + 0.28 * sin(TIME * 4.5 + gore_seed * 6.0 + rest_pos.y * 3.0);
-		EMISSION = vec3(0.95, 0.16, 0.015) * ember_crack * ember_pulse * (0.30 + 0.55 * char_w);
+		// While burning the seams open wider (lower ridge threshold), over more of the crust
+		// (a restrained boost: wide-open seams over the whole crust read as a lava skin, not as burning flesh)
+		float ember_crack = smoothstep(0.84 - 0.03 * burn_live, 0.965, pow(seam, 1.4)) * max(seam_patch, burn_live * 0.22)
+			* smoothstep(0.55 - 0.10 * burn_live, 0.95, char_pat);
+		float ember_pulse = 0.72 + 0.28 * sin(TIME * (4.5 + 4.0 * burn_live) + gore_seed * 6.0 + rest_pos.y * 3.0);
+		EMISSION = vec3(0.95, 0.16, 0.015) * ember_crack * ember_pulse * (0.30 + 0.55 * char_w) * (1.0 + 0.8 * burn_live);
+		// The flames wrapping the body throw a little of their own warm light back onto the charring skin
+		EMISSION += vec3(0.085, 0.020, 0.003) * burn_live * (0.35 + 0.65 * char_pat) * (0.55 + 0.45 * cn);
 	}
 
 	ALBEDO = col;

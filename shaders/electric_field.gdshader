@@ -94,7 +94,7 @@ void fragment() {
 	float haze = (exp(-r * 4.2) * 0.30 + exp(-r * 9.0) * 0.25) * (0.25 + 0.75 * haze_n);
 
 	// Hot core around the canister base
-	float core = exp(-r * r * 140.0) * 2.4 + exp(-r * 11.0) * 0.55;
+	float core = exp(-r * r * 220.0) * 1.15 + exp(-r * 14.0) * 0.34;
 
 	// Jagged radial lightning tendrils + forked branches
 	float bolt_core = 0.0;
@@ -139,7 +139,7 @@ void fragment() {
 	float ring_w = mix(0.025, 0.09, impact_ring);
 	float ring_x = (r - ring_r) / ring_w;
 	float ring = exp(-ring_x * ring_x) * (1.0 - impact_ring) * step(0.001, 1.0 - impact_ring);
-	ring *= 0.75 + 0.25 * vnoise(vec2(ang * 6.0, t * 20.0) + seed);
+	ring *= smoothstep(0.30, 0.78, vnoise(vec2(ang * 8.0, t * 8.0) + seed));
 	// Ring flash floods the inside briefly
 	float flood = (1.0 - impact_ring) * (1.0 - smoothstep(0.0, ring_r + 0.05, r)) * 0.35;
 
@@ -148,7 +148,7 @@ void fragment() {
 	col += mix(arc_color, deep_color, smoothstep(0.2, 0.8, r)) * bolt_glow * 0.42 * ac * pulse;
 	col += mix(core_color, arc_color, smoothstep(0.05, 0.6, r)) * bolt_core * 1.6 * ac * pulse;
 	col += mix(core_color, arc_color, smoothstep(0.0, 0.12, r)) * core * (0.8 + 0.2 * ac) * pulse;
-	col += mix(core_color, arc_color, 0.35) * ring * 2.2;
+	col += mix(core_color, arc_color, 0.35) * ring * 0.78;
 	col += arc_color * flood;
 
 	col *= feather * clamp(fade_alpha, 0.0, 1.0);
