@@ -260,18 +260,20 @@ def build():
         # Hard-anodised 7075: near-black satin with faint blasted grain, honed bright on worn convex edges
         metal_m = (tx.surf == STEEL)
         if metal_m.any():
-            base = np.array([0.040, 0.041, 0.044], np.float32)
+            # (wave F: ~22 % darker than wave E's 0.040 / bare 0.56 so the housing matches the parkerised M16 receiver
+            # under a bright lamp instead of reading pale grey)
+            base = np.array([0.031, 0.032, 0.034], np.float32)
             a_ = base[None, :] * (0.86 + 0.22 * n_lo[metal_m, None] + 0.10 * n_hi[metal_m, None])
             wear = np.clip(tx.conv[metal_m] * 1.6, 0, 1) * ss(0.42, 0.70, n_lo[metal_m] + 0.25 * n_hi[metal_m])
             # holster / hand wear concentrates on the hood top and the front corners
             hood = ss(0.004, 0.011, Pp[metal_m, 1]) * 0.6 + ss(-0.016, -0.023, Pp[metal_m, 2]) * 0.4
             wear = np.clip(wear * (0.55 + 0.9 * hood), 0, 1)
-            bare = np.array([0.56, 0.56, 0.58], np.float32)
+            bare = np.array([0.43, 0.43, 0.45], np.float32)
             a_ = a_ * (1.0 - wear[:, None]) + bare[None, :] * wear[:, None]
             # cavity grime (old lube + dust) darkens the corners a touch further
             a_ = a_ * (1.0 - 0.35 * np.clip(tx.cav[metal_m] * 1.2, 0, 1))[:, None]
             alb[metal_m] = a_
-            rough[metal_m] = np.clip(0.56 + 0.10 * n_lo[metal_m] - 0.28 * wear, 0.18, 0.9)
+            rough[metal_m] = np.clip(0.62 + 0.10 * n_lo[metal_m] - 0.28 * wear, 0.18, 0.92)
             metal[metal_m] = np.clip(0.06 + 0.85 * wear, 0, 1)
             hgt[metal_m] = hgt[metal_m] * 0.0 + n_hi[metal_m] * 0.000012
         # knurled screw rims + driver slots

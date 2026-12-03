@@ -157,6 +157,14 @@ def collar_and_face(part_skin, part_face, cx, rx, rz, seed, n_th=96, key="neck")
         ytop = 0.0042 + 0.0070 * jag + tilt_y(R0 * c, R0 * s, key, seed)
         flap = max(0.0, math.cos(th - 2.1)) ** 6        # hangs on the front-left
         ytop -= flap * 0.012
+        if key == "neck":
+            # (wave F) a torn neck, not a puck: in profile the collar rim rises in 6-7 ragged tongues of skin of
+            # uneven height, split by deep V tears, so the side silhouette reads scalloped and torn instead of a level
+            # round rim. The tongues are pointed (|sin|^2.4) and their spacing wanders (phase noise).
+            ph = th * 3.25 + 1.9 * noise.noise(Vector((c * 1.3, s * 1.3, seed + 29.0)))
+            lobe = abs(math.sin(ph)) ** 2.4
+            tongue_h = 0.0105 + 0.0060 * noise.noise(Vector((c * 2.7, s * 2.7, seed + 31.0)))
+            ytop += tongue_h * (lobe - 0.42) + 0.0030 * noise.noise(Vector((c * 11.0, s * 11.0, seed + 37.0)))
         flare = 0.0016 + 0.0042 * max(0.0, jag) + flap * 0.010
         rin = R0 - 0.0032
         xin, zin = cx + rin * c, rin * s
@@ -256,7 +264,7 @@ def splinter(part, base, ang, length, w, t, lean, twist, y0=0.0):
 def build():
     P = K.Prop("wound_neck_stump", ["wound"], edge_r=0.0008, ao_dist=0.03, cav_dist=0.004, voxel=0.001, streak_len=0.01,
                dust=0.0, seed=23, normal_strength=3.4, jpeg_q=95, samples=24, uv_angle=60.0, uv_margin=0.006,
-               max_mb=1.10, min_q=80)
+               max_mb=0.98, min_q=80)
     P.node("LimbStump", T(LIMB_X, 0.0, 0.0))
 
     # ------------------------------------------------------------------ neck

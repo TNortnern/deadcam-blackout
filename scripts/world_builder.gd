@@ -1749,6 +1749,149 @@ func _build_asylum_lobby() -> void:
 	spawn_points.append(Vector3(5.6, 0.1, -6.8))
 
 
+## ---- Exact visible staircase treads -----------------------------------------------------------------------------
+## The flights COLLIDE as smooth 0.77-slope ramps (walking and the navmesh stay smooth), but the visible worn_oak_flight
+## steps are 0.219 m rise x 0.284 m run. Anything seated at a physics-ray hit therefore floats 3-21 cm above the tread it
+## appears to lie on. These numbers are measured from the GLB's own triangles (flight space): tread k's top is
+## STAIR_TREAD0_Y + k * STAIR_RISE at the centre line and dishes up ~1 cm toward the stringers; its nose is at
+## z = STAIR_NOSE0_Z - k * STAIR_RUN and the tread runs STAIR_RUN back (-z) to the riser of step k + 1.
+const STAIR_STEPS := 16
+const STAIR_RISE := 0.219
+const STAIR_RUN := 0.284
+const STAIR_TREAD0_Y := 0.207
+const STAIR_NOSE0_Z := 0.027
+const STAIR_HALF_W := 1.37
+const STAIR_DISH := 0.0105
+static var _stair_flights: Array[Node3D] = []
+
+
+static func register_stair_flight(flight: Node3D) -> void:
+	for i in range(_stair_flights.size() - 1, -1, -1):
+		if not is_instance_valid(_stair_flights[i]):
+			_stair_flights.remove_at(i)
+	if not _stair_flights.has(flight):
+		_stair_flights.append(flight)
+
+
+## Tread top height in flight space for step `k` at lateral `x_local`.
+static func stair_tread_top_local(k: int, x_local: float) -> float:
+	return STAIR_TREAD0_Y + STAIR_RISE * float(k) + STAIR_DISH * clampf((absf(x_local) - 0.25) / 1.05, 0.0, 1.0)
+
+
+## Which visible step of which flight lies under `world_pos` ({} when none). `world_pos` may sit anywhere from 12 cm below
+## to `max_above` above the visible tread (a hit on the ramp collider qualifies). Returned (world space):
+## step, top_y (tread top under the point), point (world_pos dropped onto the tread), center (tread centre at that
+## lateral position), up_dir (horizontal unit vector up the flight), across (unit vector along the tread), run_world /
+## width_world (tread depth / usable half-width in metres), nose_dist (metres from the point to the nose, along
+## -up_dir), riser_dist (metres from the point to the riser face of the next step), riser_normal (faces down the
+## flight), riser_point (foot of that riser below the point), riser_height (visible riser height in metres), flight.
+## `any_height` skips the height window (the tread under a point's x / z, wherever the point is vertically).
+static func stair_tread_at(world_pos: Vector3, max_above: float = 0.45, any_height: bool = false) -> Dictionary:
+	for f in _stair_flights:
+		if not is_instance_valid(f) or not f.is_inside_tree():
+			continue
+		var xf := f.global_transform
+		var lp := xf.affine_inverse() * world_pos
+		if absf(lp.x) > STAIR_HALF_W + 0.02:
+			continue
+		var kf := (STAIR_NOSE0_Z - lp.z) / STAIR_RUN
+		if kf < 0.0 or kf >= float(STAIR_STEPS):
+			continue
+		var k := int(floor(kf))
+		var top_l := stair_tread_top_local(k, lp.x)
+		if not any_height and (lp.y < top_l - 0.12 or lp.y > top_l + max_above):
+			continue
+		var bx := xf.basis
+		var sy := bx.y.length()
+		var up_dir := -bx.z
+		up_dir.y = 0.0
+		up_dir = up_dir.normalized()
+		var across := bx.x
+		across.y = 0.0
+		across = across.normalized()
+		var run_w := STAIR_RUN * bx.z.length()
+		var nose_l := STAIR_NOSE0_Z - float(k) * STAIR_RUN
+		var riser_l := -float(k + 1) * STAIR_RUN
+		var pt := xf * Vector3(lp.x, top_l, lp.z)
+		var ctr := xf * Vector3(lp.x, top_l, nose_l - STAIR_RUN * 0.5)
+		return {
+			"step": k, "flight": f, "top_y": pt.y, "point": pt, "center": ctr, "up_dir": up_dir, "across": across,
+			"run_world": run_w, "width_world": (STAIR_HALF_W - 0.07) * bx.x.length(),
+			"lateral": lp.x * bx.x.length(), "nose_dist": (nose_l - lp.z) * bx.z.length(),
+			"riser_dist": (lp.z - riser_l) * bx.z.length(), "riser_normal": -up_dir,
+			"riser_point": xf * Vector3(lp.x, top_l, riser_l), "riser_height": (STAIR_RISE - 0.03) * sy,
+			"last": k == STAIR_STEPS - 1,
+		}
+	return {}
+
+
+## In front of a flight the ramp collider still slopes down over the floor for ~10 cm (a hit there floats over the
+## floor at the ramp's tilt). Returns {point (dropped onto the floor), away (horizontal unit vector away from the steps),
+## room (metres from the point to the first riser)} when `world_pos` lies on that apron, else {}.
+static func stair_apron_at(world_pos: Vector3) -> Dictionary:
+	for f in _stair_flights:
+		if not is_instance_valid(f) or not f.is_inside_tree():
+			continue
+		var xf := f.global_transform
+		var lp := xf.affine_inverse() * world_pos
+		if absf(lp.x) > STAIR_HALF_W + 0.02 or lp.z < STAIR_NOSE0_Z or lp.z > STAIR_NOSE0_Z + 0.45 or lp.y < -0.05 or lp.y > 0.40:
+			continue
+		var away := xf.basis.z
+		away.y = 0.0
+		away = away.normalized()
+		return {"point": xf * Vector3(lp.x, 0.0, lp.z), "away": away, "room": (lp.z - STAIR_NOSE0_Z) * xf.basis.z.length()}
+	return {}
+
+
+## First point where the segment from `from` along `dir` (length `max_len`) strikes the VISIBLE steps of a flight:
+## {pos, normal, step, riser (bool)} in world space, or {} when it misses every flight.
+static func stair_ray_hit(from: Vector3, dir: Vector3, max_len: float) -> Dictionary:
+	var best := {}
+	var best_t := max_len
+	for f in _stair_flights:
+		if not is_instance_valid(f) or not f.is_inside_tree():
+			continue
+		var xf := f.global_transform
+		var inv := xf.affine_inverse()
+		var a := inv * from
+		var b := inv * (from + dir * max_len)
+		var d := b - a
+		var prev := a
+		var n_steps := int(ceil(max_len / 0.012))
+		var prev_solid := false
+		for i in range(1, n_steps + 1):
+			var t := float(i) / float(n_steps)
+			var q := a + d * t
+			var solid := false
+			var kq := -1
+			if absf(q.x) <= STAIR_HALF_W:
+				var kf := (STAIR_NOSE0_Z - q.z) / STAIR_RUN
+				if kf >= 0.0 and kf < float(STAIR_STEPS):
+					kq = int(floor(kf))
+					solid = q.y < stair_tread_top_local(kq, q.x) and q.y > stair_tread_top_local(kq, q.x) - STAIR_RISE * 1.6
+			if solid and not prev_solid:
+				var tw := t * max_len
+				if tw < best_t:
+					# entered through the tread top unless the previous sample was in front of this step's riser
+					var kp := int(floor((STAIR_NOSE0_Z - prev.z) / STAIR_RUN))
+					var through_riser := kp < kq and prev.y < stair_tread_top_local(kq, prev.x) and prev.y > stair_tread_top_local(kq, prev.x) - STAIR_RISE - 0.05
+					var lp: Vector3
+					var ln: Vector3
+					if through_riser:
+						lp = Vector3(q.x, q.y, -float(kq) * STAIR_RUN)
+						ln = Vector3(0, 0, 1)
+						kq -= 1
+					else:
+						lp = Vector3(q.x, stair_tread_top_local(kq, q.x), q.z)
+						ln = Vector3.UP
+					best_t = tw
+					best = {"pos": xf * lp, "normal": (xf.basis * ln).normalized(), "step": kq, "riser": through_riser, "flight": f}
+				break
+			prev_solid = solid
+			prev = q
+	return best
+
+
 func _build_grand_staircase() -> void:
 	"""Sculpted 3-story weathered-oak Victorian staircase + PALE peeling plaster + BOLD layered graffiti (Ref #3!)."""
 	var g := Node3D.new()
@@ -1778,6 +1921,7 @@ func _build_grand_staircase() -> void:
 	flight.scale.x = 1.04
 	g.add_child(flight)
 	_add_glb(flight, "worn_oak_flight", Vector3.ZERO)
+	register_stair_flight(flight)
 	# The landing returns above the service passage, exposing the plaster soffit below its rail.
 	var upper_flight := Node3D.new()
 	upper_flight.position = Vector3(-4.81,3.50,-1.50)
@@ -1785,6 +1929,7 @@ func _build_grand_staircase() -> void:
 	upper_flight.scale = Vector3(0.78,0.95,1.03)
 	g.add_child(upper_flight)
 	_add_glb(upper_flight, "worn_oak_flight", Vector3.ZERO)
+	register_stair_flight(upper_flight)
 	_add_box(upper_flight, Vector3(0,1.06,-2.12), Vector3(2.82,1.15,5.66), mats["plaster"], Vector3(atan2(0.219,0.284),0,0)).visible = false
 	_build_stair_barricades(g, upper_flight)
 	_add_box(g, Vector3(-5.92,3.37,-1.95), Vector3(4.91,0.25,1.32), mats["wood_carved"])

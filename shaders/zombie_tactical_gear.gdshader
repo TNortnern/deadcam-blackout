@@ -90,7 +90,11 @@ void fragment() {
 		float ck = clamp(burn_char * 1.2 * (1.0 + 0.3 * burn_live), 0.0, 1.0);
 		float charp = smoothstep(0.0, 0.30, ck * 1.35 - (1.0 - cn) * 0.75 + 0.10) * smoothstep(0.0, 0.12, ck);
 		col = mix(col, col * 0.45 + vec3(0.15, 0.07, 0.04) * 0.55, smoothstep(0.0, 0.40, ck) * (1.0 - charp));
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+		col = mix(col, vec3(0.080, 0.064, 0.055), charp * 0.92); // lifted: scorched fabric keeps its creases (no auto-exposure)
+#else
 		col = mix(col, vec3(0.030, 0.024, 0.022), charp * 0.96);
+#endif
 		rough = mix(rough, 0.95, charp);
 		fresh_blood *= 1.0 - charp;
 		float thread = smoothstep(0.80, 0.95, vnoise3(gp * 9.0 + 3.1)) * charp;

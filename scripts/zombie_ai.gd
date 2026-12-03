@@ -249,6 +249,8 @@ static func _smolder_len() -> float:
 
 func _end_corpse_smolder() -> void:
 	_set_burn_fx_visible(false)
+	if VFXManager.instance:
+		VFXManager.instance.clear_burning(get_instance_id())
 
 
 func _set_burn_fx_visible(vis: bool) -> void:
@@ -325,6 +327,12 @@ func _update_burn_fx_visuals(delta: float, strength: float) -> void:
 ## Desktop: the body's own flickering firelight (burning zombies light themselves and the floor around them with the
 ## flashlight off). Every renderer: a bounded spatial burn crackle.
 func _update_burn_light_and_audio(_delta: float, s: float, t_now: float) -> void:
+	if _burn_lite() and VFXManager.instance and (burn_timer > 0.0 or _corpse_smolder_timer > 0.0) and shock_timer <= 0.0 and s > 0.03:
+		# WebGL2 / Compatibility: the pooled burn spots (VFXManager) light the nearest burning bodies and their floor
+		var bc := global_position + Vector3(0.0, 0.95, 0.0)
+		if _pb_hips and is_instance_valid(_pb_hips) and (dead or _ragdoll_active):
+			bc = _pb_hips.global_position + Vector3(0.0, 0.25, 0.0)
+		VFXManager.instance.report_burning(get_instance_id(), bc, s)
 	if _status_light and is_instance_valid(_status_light) and (burn_timer > 0.0 or _corpse_smolder_timer > 0.0) and shock_timer <= 0.0:
 		var flick := 0.80 + 0.14 * sin(t_now * 27.0 + float(get_instance_id() % 97)) + 0.08 * sin(t_now * 43.0 + 1.3)
 		_status_light.visible = s > 0.03
@@ -435,7 +443,9 @@ func _apply_burn_char(target_char: float) -> void:
 			continue
 		var oc: Color = _burn_body_orig[i][0]
 		var sear := oc.lerp(Color(0.16, 0.085, 0.05, oc.a), 0.75)
-		bd.albedo_color = oc.lerp(sear, smoothstep(0.0, 0.35, ck)).lerp(Color(0.035, 0.028, 0.025, oc.a), smoothstep(0.25, 0.95, ck))
+		# (Compatibility: no auto-exposure, so the char floor is lifted: dark scorched fabric with readable folds, not #000)
+		var char_c := Color(0.085, 0.068, 0.058, oc.a) if _burn_lite() else Color(0.035, 0.028, 0.025, oc.a)
+		bd.albedo_color = oc.lerp(sear, smoothstep(0.0, 0.35, ck)).lerp(char_c, smoothstep(0.25, 0.95, ck))
 		bd.roughness = lerpf(float(_burn_body_orig[i][1]), 0.96, ck)
 var _body_col: CollisionShape3D = null
 var _death_pool_pending: bool = false
@@ -463,6 +473,11 @@ func _tread_bound_splat(at: Vector3, floor_y: float, n: Vector3, dir: Vector3, f
 		return
 	var c := Vector3(at.x, floor_y, at.z)
 	var hd := Vector3(dir.x, 0.0, dir.z)
+	if not WorldBuilder.stair_tread_at(c).is_empty():
+		# The grand staircase collides as a ramp: VFXManager seats the streak flush on the exact visible tread
+		# (WorldBuilder.stair_tread_at), across the step, inside the tread's depth.
+		VFXManager.instance.spawn_blood_decal(c, Vector3.UP, Vector3(randf_range(0.26, 0.40), 0.09, randf_range(0.13, 0.21)), hd)
+		return
 	var step_dir := hd.normalized() if hd.length_squared() > 0.0004 else Vector3.ZERO
 	var on_stairs := false
 	# probe along the travel direction and both horizontal axes (a body sliding ALONG a step never crosses its edge)
@@ -2290,8 +2305,17 @@ func _set_shadow_casting(enabled: bool) -> void:
 
 
 func _exit_tree() -> void:
+	if is_queued_for_deletion():
+		# Cleaned up with a thrown melee weapon still buried in it: hand the weapon back NOW, before the bone
+		# attachment holding it is freed with this body
+		var gmn := _get_game_manager()
+		var pl = gmn.get("player") if gmn else null
+		if pl != null and is_instance_valid(pl) and (pl as Object).has_method("release_thrown_from_host"):
+			pl.release_thrown_from_host(self)
 	if _burn_shell_on:
 		_attach_burn_shell(false)
+	if VFXManager.instance:
+		VFXManager.instance.clear_burning(get_instance_id())
 	_all_zombies.erase(self)
 	_active_ragdolls.erase(self)
 	_corpses.erase(self)
@@ -4834,10 +4858,15 @@ func _freeze_ragdoll_to_static() -> void:
 		_boss_strobe_mat.emission_energy_multiplier = 0.12
 	if _corpse_smolder_timer > 0.15 and not _burn_attachments.is_empty():
 		# Frozen charred corpse keeps smouldering (static bones; the flame / smoke shaders still animate) and goes out later
+		var smolder_rem := maxf(_corpse_smolder_timer, 2.5)
 		_set_burn_fx_visible(true)
 		_update_burn_fx_visuals(0.0, 0.24)
 		if is_inside_tree():
-			get_tree().create_timer(maxf(_corpse_smolder_timer, 2.5)).timeout.connect(_end_corpse_smolder)
+			var lifetime := get_tree().create_timer(smolder_rem)
+			lifetime.timeout.connect(_end_corpse_smolder)
+			if _burn_lite() and VFXManager.instance:
+				var bc := global_position + Vector3(0.0, 0.25, 0.0)
+				VFXManager.instance.report_burning(get_instance_id(), bc, 0.58, lifetime)
 	else:
 		_set_burn_fx_visible(false)
 	burn_timer = 0.0

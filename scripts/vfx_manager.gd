@@ -64,6 +64,14 @@ var _muzzle_spark_pool: Array[GPUParticles3D] = []
 var _muzzle_spark_idx := 0
 var _audio_pool: Array[AudioStreamPlayer3D] = []
 var _audio_idx := 0
+# WebGL2 / Compatibility burning-body firelight: no light per burning zombie there (cost, and the 8-lights-per-mesh cap),
+# so the two burning bodies nearest the camera share two pooled unshadowed spots (see report_burning)
+const COMPAT_BURN_LIGHTS := 2
+var _burn_lights: Array[SpotLight3D] = []
+var _burn_light_owners := PackedInt64Array()
+var _burners: Dictionary = {} # instance id -> [world centre of the flames, strength 0..1.1, ticks_msec reported]
+var burn_light_energy := 22.0 # fitted at 2.4 m in the lobby against the Forward+ per-body omni (frame / floor means)
+var burn_light_range := 7.0
 
 func _enter_tree() -> void:
 	instance = self
@@ -149,9 +157,30 @@ func _allocate_pools() -> void:
 			add_child(kd)
 
 	if is_compat:
+		for bi in COMPAT_BURN_LIGHTS:
+			var bl := SpotLight3D.new()
+			bl.name = "CompatBurnLight_%d" % bi
+			bl.shadow_enabled = false
+			bl.light_color = Color(1.0, 0.44, 0.09)
+			bl.light_energy = 0.0
+			bl.spot_range = burn_light_range
+			bl.spot_attenuation = 1.15
+			bl.spot_angle = 80.0
+			bl.spot_angle_attenuation = 1.6
+			bl.light_specular = 0.25
+			bl.light_cull_mask = 0xFFFFD # never the viewmodel
+			bl.light_bake_mode = Light3D.BAKE_DISABLED
+			bl.position = Vector3(0.0, -60.0 - 4.0 * float(bi), 0.0)
+			# stays in the light set at zero energy (no light-count change when a body catches fire)
+			add_child(bl)
+			_burn_lights.append(bl)
+			_burn_light_owners.append(0)
 		var sheet := QuadMesh.new()
 		var wet := ShaderMaterial.new()
 		wet.shader = preload("res://shaders/splatter_projection.gdshader")
+		# Floor blood draws before the burning fuel sheet (-1) and its char (-2): drawn after them (depth test is off
+		# for the projected splat) it showed through an active Molotov pool as pale cut-outs
+		wet.render_priority = -3
 		wet.set_shader_parameter("stain", _tex_blood_decal)
 		wet.set_shader_parameter("bloody_normal", _tex_blood_decal_n)
 		sheet.material = wet
@@ -177,6 +206,7 @@ func _allocate_pools() -> void:
 		mi.layers = 1
 		var sm := ShaderMaterial.new()
 		sm.shader = _blood_pool_shader
+		sm.render_priority = -3 # under fire sheets / char standing on the same floor
 		sm.set_shader_parameter("noise_tex", _tex_blood_arrival)
 		sm.set_shader_parameter("growth", 0.0)
 		sm.set_shader_parameter("seed", float(i) * 1.73)
@@ -503,6 +533,8 @@ func prewarm() -> void:
 		p.emitting = true
 
 func _process(delta: float) -> void:
+	if not _burn_lights.is_empty():
+		_update_compat_burn_lights(delta)
 	var i := _active_pool_growths.size() - 1
 	while i >= 0:
 		var entry: Dictionary = _active_pool_growths[i]
@@ -628,6 +660,11 @@ func spawn_blood_impact(pos: Vector3, shot_dir: Vector3, intensity: float = 1.0,
 		if not hit.is_empty():
 			var h_pos: Vector3 = hit["position"]
 			var h_norm: Vector3 = hit["normal"]
+			if h_norm.y > 0.3 and not WorldBuilder.stair_tread_at(h_pos).is_empty():
+				# The flight collides as a ramp: one big sheet seated on it floated over 4-5 steps. Deposit compact
+				# droplets on the real treads / risers along the spray instead.
+				_spawn_stair_spray(pos, spread_dir, h_pos, randf_range(0.58, 1.05) * (1.25 if is_headshot else 1.0))
+				continue
 			var angle_cosine := absf(spread_dir.dot(h_norm))
 			var stretch := clampf(1.0 / maxf(angle_cosine, 0.34), 1.0, 2.35)
 			var tangent := spread_dir - h_norm * spread_dir.dot(h_norm)
@@ -689,6 +726,17 @@ func spawn_dismember_burst(pos: Vector3, shot_dir: Vector3, is_head: bool = fals
 			spawn_blood_pool(f_hit["position"], f_hit["normal"], 1.85 if is_head else 1.45, 0.42)
 
 func spawn_blood_decal(pos: Vector3, normal: Vector3, size_vec: Vector3, tangent_hint: Vector3 = Vector3.ZERO) -> Node3D:
+	if normal.y > 0.45:
+		var st := WorldBuilder.stair_tread_at(pos)
+		if not st.is_empty():
+			return _spawn_tread_mark(st, size_vec.x, size_vec.z, tangent_hint)
+		var ap := WorldBuilder.stair_apron_at(pos)
+		if not ap.is_empty():
+			# flat on the floor in front of the first step, pushed clear of its riser
+			var half := maxf(size_vec.x, size_vec.z) * 0.71 # a randomly turned footprint reaches its half-diagonal
+			var fp: Vector3 = (ap["point"] as Vector3) + (ap["away"] as Vector3) * maxf(0.0, half + 0.02 - float(ap["room"]))
+			pos = fp
+			normal = Vector3.UP
 	if not _blood_splats.is_empty():
 		var splat := _blood_splats[_blood_decal_idx % _blood_splats.size()]
 		_blood_decal_idx += 1
@@ -703,6 +751,7 @@ func spawn_blood_decal(pos: Vector3, normal: Vector3, size_vec: Vector3, tangent
 	_blood_decal_idx += 1
 	d.global_transform = _orient_decal_onto_surface(pos, normal, tangent_hint)
 	d.size = size_vec
+	d.normal_fade = 0.0
 	# Deep fresh crimson that still reads under the glossy wainscot sheen in the flashlight hotspot
 	# (0.28-0.44 left a murky brown smudge; >1.4 turns into orange paint).
 	var tone := randf_range(0.70, 0.92)
@@ -717,8 +766,16 @@ func spawn_blood_pool(floor_pos: Vector3, normal: Vector3 = Vector3.UP, target_s
 	_blood_pool_idx += 1
 	var mi: MeshInstance3D = entry["mesh"]
 	var sm: ShaderMaterial = entry["mat"]
-	mi.global_transform = _orient_quad_normal(floor_pos, normal, randf() * TAU)
-	mi.scale = Vector3(target_size, target_size, 1.0)
+	var st := WorldBuilder.stair_tread_at(floor_pos) if normal.y > 0.3 else {}
+	if not st.is_empty():
+		# On a staircase the pool is a flat quad on ONE tread (never a ramp-tilted sheet over several steps)
+		var pl := _tread_mark_layout(st, minf(target_size * 0.8, 1.3), target_size, Vector3.ZERO, 0.0)
+		var ax: Vector3 = pl["x"]
+		var az: Vector3 = pl["z"]
+		mi.global_transform = Transform3D(Basis(ax * float(pl["w"]), -az * float(pl["d"]), Vector3.UP), (pl["pos"] as Vector3) + Vector3(0.0, float(pl["lift"]) + 0.0045, 0.0))
+	else:
+		mi.global_transform = _orient_quad_normal(floor_pos, normal, randf() * TAU)
+		mi.scale = Vector3(target_size, target_size, 1.0)
 	entry["growth"] = 0.14
 	entry["speed"] = speed
 	sm.set_shader_parameter("growth", 0.14)
@@ -727,6 +784,215 @@ func spawn_blood_pool(floor_pos: Vector3, normal: Vector3 = Vector3.UP, target_s
 	if not _active_pool_growths.has(entry):
 		_active_pool_growths.append(entry)
 	return mi
+
+## Footprint of a blood mark seated on ONE visible stair tread (info from WorldBuilder.stair_tread_at): `across` along
+## the step, `run` up the flight. Run is clamped inside the tread (<= tread depth - 2 x 2.2 cm, so nothing overhangs the
+## nose or climbs the riser), the width inside the stringers, with a little yaw toward `along` when it still fits.
+## Returns {pos (on the tread top at the centre line height), x (across axis), z (run axis), w, d, lift (extra height
+## that clears the dished tread under the whole footprint)}.
+func _tread_mark_layout(st: Dictionary, across: float, run: float, along: Vector3, yaw_max: float = 0.14) -> Dictionary:
+	var up_dir: Vector3 = st["up_dir"]
+	var acr: Vector3 = st["across"]
+	var run_max := float(st["run_world"]) - 0.044
+	var w := clampf(absf(across), 0.06, float(st["width_world"]) * 2.0)
+	var d := clampf(absf(run), 0.05, run_max)
+	var yaw := randf_range(-yaw_max, yaw_max)
+	var ah := Vector3(along.x, 0.0, along.z)
+	if ah.length_squared() > 0.0004 and yaw_max > 0.0:
+		# lean the long axis toward the travel direction (sign only; the footprint must stay inside the tread)
+		yaw = absf(yaw) * signf(ah.normalized().dot(acr) * ah.normalized().dot(up_dir))
+	# footprint extent along the run with this yaw must fit the tread
+	while absf(sin(yaw)) * w + absf(cos(yaw)) * d > run_max and absf(yaw) > 0.005:
+		yaw *= 0.5
+	if absf(sin(yaw)) * w + absf(cos(yaw)) * d > run_max:
+		yaw = 0.0
+	var ext_run := absf(sin(yaw)) * w + absf(cos(yaw)) * d
+	var ext_acr := absf(cos(yaw)) * w + absf(sin(yaw)) * d
+	var nd := float(st["nose_dist"])
+	var nd_c := clampf(nd, 0.022 + ext_run * 0.5, float(st["run_world"]) - 0.022 - ext_run * 0.5)
+	var half_w := float(st["width_world"])
+	var lat := float(st["lateral"])
+	var lat_c := clampf(lat, -half_w + ext_acr * 0.5, half_w - ext_acr * 0.5) if ext_acr < half_w * 2.0 else 0.0
+	var p: Vector3 = (st["point"] as Vector3) + up_dir * (nd_c - nd) + acr * (lat_c - lat)
+	# tread height at the centre and at both lateral ends (the oak treads dish ~1 cm toward the stringers)
+	var c_info := WorldBuilder.stair_tread_at(p, 0.45, true)
+	var top_c := float(c_info["top_y"]) if not c_info.is_empty() else p.y
+	var top_max := top_c
+	for sg: float in [-1.0, 1.0]:
+		var e_info := WorldBuilder.stair_tread_at(p + acr * (sg * ext_acr * 0.5), 0.45, true)
+		if not e_info.is_empty():
+			top_max = maxf(top_max, float(e_info["top_y"]))
+	var xa := acr.rotated(Vector3.UP, yaw)
+	var za := xa.cross(Vector3.UP).normalized()
+	return {"pos": Vector3(p.x, top_c, p.z), "x": xa, "z": za, "w": w, "d": d, "lift": top_max - top_c}
+
+
+## A blood mark lying flush on a visible stair tread. Forward+: a Decal centred ON the tread top (box >= 0.08 m deep,
+## normal straight up, normal fade so it never paints the risers). Compatibility: the projected splat quad 4 mm above
+## the highest point of the tread under it, flat (0 deg), with a +-4 cm receiver slab so it cannot reach the tread below.
+func _spawn_tread_mark(st: Dictionary, across: float, run: float, along: Vector3 = Vector3.ZERO) -> Node3D:
+	var lay := _tread_mark_layout(st, across, run, along)
+	var xa: Vector3 = lay["x"]
+	var za: Vector3 = lay["z"]
+	var c: Vector3 = lay["pos"]
+	if not _blood_splats.is_empty():
+		var splat := _blood_splats[_blood_decal_idx % _blood_splats.size()]
+		_blood_decal_idx += 1
+		var layer := float(_blood_decal_idx % 4) * 0.0003
+		splat.global_transform = Transform3D(Basis(xa * float(lay["w"]), -za * float(lay["d"]), Vector3.UP * 0.143), c + Vector3(0.0, float(lay["lift"]) + 0.004 + layer, 0.0))
+		splat.visible = true
+		return splat
+	if _blood_decals.is_empty():
+		return null
+	var d := _blood_decals[_blood_decal_idx % _blood_decals.size()]
+	_blood_decal_idx += 1
+	d.global_transform = Transform3D(Basis(xa, Vector3.UP, za), c + Vector3(0.0, float(lay["lift"]) * 0.5, 0.0))
+	d.size = Vector3(float(lay["w"]), 0.08 + float(lay["lift"]), float(lay["d"]))
+	d.normal_fade = 0.5
+	var tone := randf_range(0.70, 0.92)
+	d.modulate = Color(tone, tone * 0.032, tone * 0.04, 0.97)
+	d.visible = true
+	return d
+
+
+## A small splash on the riser that rises behind tread `st` (facing down the flight), at most `height` (<= 0.17 m) tall
+## and kept between the tread below and the nosing above.
+func _spawn_riser_mark(st: Dictionary, across: float, height: float) -> Node3D:
+	if bool(st.get("last", false)):
+		return null
+	var n: Vector3 = st["riser_normal"]
+	var acr: Vector3 = st["across"]
+	var rh := float(st["riser_height"])
+	var h := clampf(height, 0.05, minf(0.17, rh - 0.02))
+	var w := clampf(across, 0.06, 0.34)
+	var half_w := float(st["width_world"])
+	var lat := float(st["lateral"])
+	var lat_c := clampf(lat, -half_w + w * 0.5, half_w - w * 0.5)
+	var base: Vector3 = (st["riser_point"] as Vector3) + acr * (lat_c - lat)
+	var c := base + Vector3.UP * (0.012 + h * 0.5)
+	var za := acr.cross(n).normalized() # vertical
+	if not _blood_splats.is_empty():
+		var splat := _blood_splats[_blood_decal_idx % _blood_splats.size()]
+		_blood_decal_idx += 1
+		splat.global_transform = Transform3D(Basis(acr * w, -za * h, n * 0.143), c + n * 0.004)
+		splat.visible = true
+		return splat
+	if _blood_decals.is_empty():
+		return null
+	var d := _blood_decals[_blood_decal_idx % _blood_decals.size()]
+	_blood_decal_idx += 1
+	d.global_transform = Transform3D(Basis(acr, n, za), c)
+	d.size = Vector3(w, 0.06, h)
+	d.normal_fade = 0.5
+	var tone := randf_range(0.70, 0.92)
+	d.modulate = Color(tone, tone * 0.032, tone * 0.04, 0.97)
+	d.visible = true
+	return d
+
+
+## An arterial shot spray that reaches a staircase: the exact strike point on the VISIBLE steps (tread top or riser face)
+## gets the main splash, then 1-3 smaller droplets run on along the spray direction onto the next treads (with a small
+## riser splash where the spray climbs a step). Every piece is seated on a real step surface.
+func _spawn_stair_spray(origin: Vector3, dir: Vector3, ramp_hit: Vector3, sz: float) -> void:
+	var ex := WorldBuilder.stair_ray_hit(origin, dir, origin.distance_to(ramp_hit) + 0.8)
+	var start: Vector3
+	var first_riser := false
+	if ex.is_empty():
+		var st0 := WorldBuilder.stair_tread_at(ramp_hit)
+		if st0.is_empty():
+			return
+		start = st0["point"]
+	else:
+		start = ex["pos"]
+		first_riser = bool(ex["riser"])
+	var dh := Vector3(dir.x, 0.0, dir.z)
+	var st_s := WorldBuilder.stair_tread_at(start + Vector3.UP * 0.02, 0.45, true)
+	if st_s.is_empty():
+		return
+	if dh.length_squared() < 0.0025:
+		dh = (st_s["across"] as Vector3) * (1.0 if randf() < 0.5 else -1.0)
+	dh = dh.normalized()
+	var climbing := dh.dot(st_s["up_dir"] as Vector3) > 0.3
+	var pieces := clampi(2 + int(round((sz - 0.5) * 2.4)), 2, 3 if not _blood_splats.is_empty() else 4)
+	if first_riser:
+		_spawn_riser_mark(st_s, 0.20 + 0.12 * sz, 0.10 + 0.06 * sz)
+	else:
+		_spawn_tread_mark(st_s, 0.20 + 0.14 * sz, 0.13 + 0.09 * sz, dh)
+	var prev_step := int(st_s["step"])
+	var prev_info := st_s
+	for i in range(1, pieces):
+		var fall := pow(0.72, float(i))
+		var q := start + dh * (0.10 + 0.24 * float(i)) + (st_s["across"] as Vector3) * randf_range(-0.06, 0.06)
+		var st := WorldBuilder.stair_tread_at(q, 0.45, true)
+		if st.is_empty():
+			break
+		if climbing and int(st["step"]) > prev_step and randf() < 0.8:
+			_spawn_riser_mark(prev_info, (0.12 + 0.10 * sz) * fall, (0.06 + 0.06 * sz) * fall)
+		_spawn_tread_mark(st, (0.12 + 0.14 * sz) * fall, (0.08 + 0.08 * sz) * fall, dh)
+		prev_step = int(st["step"])
+		prev_info = st
+
+
+## A frozen corpse shares its flame lifetime with the light, including pauses and slow frames.
+func report_burning(id: int, centre: Vector3, strength: float, smolder: SceneTreeTimer = null) -> void:
+	if _burn_lights.is_empty():
+		return
+	_burners[id] = [centre, strength, Time.get_ticks_msec() + 160, smolder]
+
+
+func clear_burning(id: int) -> void:
+	_burners.erase(id)
+	var slot := _burn_light_owners.find(id)
+	if slot >= 0:
+		_burn_lights[slot].light_energy = 0.0
+		_burn_light_owners[slot] = 0
+
+
+## The nearest 1-2 burning bodies each get a pooled spot held a little in front of the flames (toward the camera) and
+## above them, aimed down past the body at the floor round its feet: the body's front and a warm flickering pool on the
+## floor are lit the way the desktop per-body omni lights them. Fades out when nothing burns any more.
+func _update_compat_burn_lights(delta: float) -> void:
+	var now := Time.get_ticks_msec()
+	var cam := get_viewport().get_camera_3d() if get_viewport() else null
+	var cam_p := cam.global_position if cam else Vector3.ZERO
+	var live := []
+	for id in _burners.keys():
+		var e: Array = _burners[id]
+		var smolder := e[3] as SceneTreeTimer
+		if smolder == null and int(e[2]) <= now:
+			_burners.erase(id)
+			continue
+		var st := float(e[1])
+		if smolder:
+			st *= clampf(smolder.time_left / 0.5, 0.0, 1.0)
+		live.append([(e[0] as Vector3).distance_squared_to(cam_p), e[0], st, int(id)])
+	live.sort_custom(func(a: Array, b: Array) -> bool: return float(a[0]) < float(b[0]))
+	var k := 1.0 - exp(-delta * 12.0)
+	var t := float(now) * 0.001
+	for i in _burn_lights.size():
+		var bl := _burn_lights[i]
+		if i < live.size():
+			_burn_light_owners[i] = int(live[i][3])
+			var c: Vector3 = live[i][1]
+			var st: float = live[i][2]
+			var to_cam := cam_p - c
+			to_cam.y = 0.0
+			to_cam = to_cam.normalized() if to_cam.length_squared() > 0.01 else Vector3.BACK
+			var lp := c + to_cam * 0.85 + Vector3.UP * 0.60
+			var aim := c - to_cam * 0.35 - Vector3.UP * 0.95
+			if bl.global_position.distance_squared_to(lp) > 0.0001:
+				bl.global_transform = Transform3D(Basis.looking_at(aim - lp, Vector3.UP if absf((aim - lp).normalized().y) < 0.98 else Vector3.BACK), lp)
+			var seed := float(int(live[i][3]) % 97)
+			var flick := 0.80 + 0.12 * sin(t * 27.0 + seed) + 0.08 * sin(t * 43.0 + 1.3 + seed) + 0.05 * sin(t * 11.0 + seed * 0.5)
+			bl.light_energy = lerpf(bl.light_energy, burn_light_energy * clampf(st, 0.0, 1.1) * flick, k)
+			if absf(bl.spot_range - burn_light_range) > 0.01:
+				bl.spot_range = burn_light_range
+		else:
+			_burn_light_owners[i] = 0
+			bl.light_energy = lerpf(bl.light_energy, 0.0, k)
+			if bl.light_energy < 0.01 and bl.light_energy != 0.0:
+				bl.light_energy = 0.0
+
 
 func spawn_muzzle_sparks(pos: Vector3, fwd_dir: Vector3, is_shotgun: bool = false) -> void:
 	if _muzzle_spark_pool.is_empty():

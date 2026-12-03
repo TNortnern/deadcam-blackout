@@ -116,7 +116,12 @@ void fragment() {
 		float cn = vnoise3(gp * 6.0) * 0.50 + vnoise3(gp * 15.0 + 3.7) * 0.32 + mottle * 0.18;
 		char_pat = smoothstep(0.0, 0.30, char_local * 1.30 - (1.0 - cn) * 0.80 + 0.12) * smoothstep(0.0, 0.10, char_local);
 		vec3 seared_col = vec3(0.17, 0.065, 0.040);
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+		// no auto-exposure here: char lifted so the crust keeps its folds instead of a #000 silhouette
+		vec3 char_col = vec3(0.078, 0.060, 0.052);
+#else
 		vec3 char_col = vec3(0.032, 0.024, 0.022);
+#endif
 		col = mix(col, col * 0.55 + seared_col * 0.45, smoothstep(0.0, 0.45, char_local) * (1.0 - char_pat));
 		col = mix(col, char_col, char_pat * 0.95);
 		// Smouldering seams: low-frequency, domain-warped ridge lines read as long organic fissures in the

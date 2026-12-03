@@ -1,5 +1,5 @@
 shader_type spatial;
-render_mode blend_mix, depth_draw_never, cull_back, shadows_disabled;
+render_mode blend_mix, depth_draw_never, cull_back, shadows_disabled, specular_disabled;
 
 // Frag / explosive-bolt ground scar, lit so the flashlight reads it: a fused carbon core, radial soot
 // rays thrown by the blast, a pale ash and dust halo, and shrapnel pitting scattered across the radius.
@@ -17,11 +17,7 @@ void vertex() {
 	}
 }
 
-float h21(vec2 p) { p = fract(p * vec2(127.1, 311.7)); p += dot(p, p + 34.5); return fract(p.x * p.y); }
-float vn(vec2 p) {
-	vec2 i = floor(p); vec2 f = fract(p); vec2 u = f * f * (3.0 - 2.0 * f);
-	return mix(mix(h21(i), h21(i + vec2(1, 0)), u.x), mix(h21(i + vec2(0, 1)), h21(i + vec2(1, 1)), u.x), u.y);
-}
+#include "res://shaders/scorch_noise.gdshaderinc"
 
 void fragment() {
 	vec2 p = (UV - 0.5) * 2.0;
@@ -85,14 +81,16 @@ void fragment() {
 	float soot = clamp(max(max(core, rays * 0.96), haze) + pits * 0.80, 0.0, 1.0);
 	// Charred finish browns toward burnt umber away from the fused black seat
 	// deeper soot (rays almost as black as the seat) against a paler pressure-scoured ash ring: real contrast
-	vec3 carbon = mix(vec3(0.030, 0.017, 0.009) * (0.8 + 0.4 * n), vec3(0.004, 0.0035, 0.0035), max(core, rays * 0.7));
+	vec3 carbon = mix(vec3(0.030, 0.017, 0.009) * (0.8 + 0.4 * n), vec3(0.001, 0.0008, 0.0008), max(core, rays * 0.7));
 	vec3 ash_col = vec3(0.26, 0.245, 0.22) * (0.75 + 0.5 * n);
 	float ash_a = ash * 0.55 * (1.0 - soot);
 	ALBEDO = mix(ash_col, carbon, soot / max(soot + ash_a, 0.0001));
-	// Carbon is matte: it kills the floor varnish highlight, which is what makes the scar read
-	ROUGHNESS = mix(0.86, 0.97, soot);
-	SPECULAR = mix(0.28, 0.12, soot);
+	// Carbon is matte: specular_disabled + full opacity in the fused seat kills the Forward+ parquet varnish highlight
+	ROUGHNESS = mix(0.95, 1.0, soot);
+	SPECULAR = 0.0;
+	AO = 1.0 - soot;
+	AO_LIGHT_AFFECT = 1.0;
 	float edge = 1.0 - smoothstep(0.86, 1.0, r);
-	ALPHA = clamp(soot * 0.97 + ash_a, 0.0, 1.0) * edge * fade_alpha;
+	ALPHA = clamp(max(soot * 1.06, 1.0 - smoothstep(0.14, 0.28, r + (n - 0.5) * 0.12)) + ash_a, 0.0, 1.0) * edge * fade_alpha;
 	if (ALPHA < 0.01) { discard; }
 }

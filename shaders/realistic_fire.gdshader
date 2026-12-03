@@ -449,6 +449,7 @@ vec4 flame_plume(vec2 uv, float t, out float out_occ) {
 	float base_curve = smoothstep(base_h - 0.03, base_h + 0.07, h) * smoothstep(0.03, 0.08, h);
 	float x_fade = 1.0 - smoothstep(0.56, 0.97, ex + (er - 0.5) * 0.36 + (1.0 - smoothstep(0.0, 0.30, h)) * 0.10);
 	float win = x_fade * (1.0 - smoothstep(0.84, 0.995, h)) * base_curve;
+	float edge_env = 1.0;
 	if (edge_erode > 0.001) {
 		// Smooth elliptical envelope (wider at the root, tapering up), eaten by flowing turbulence and broken by an
 		// angular noise around it: no straight card edge and no diagonal min() seam can survive on any of the 4 sides
@@ -457,9 +458,16 @@ vec4 flame_plume(vec2 uv, float t, out float out_occ) {
 		float ea = atan(eq.y, eq.x);
 		float en = e1 * 0.55 + e2 * 0.30 + micro2 * 0.15;
 		float ang_n = fire_gnoise(vec2(cos(ea) * 1.9 + sd, sin(ea) * 1.9 - t * 0.6));
-		float env = 1.0 - smoothstep(0.52, 0.96, er_r + (en - 0.5) * 0.42 + (ang_n - 0.5) * 0.30);
-		win *= mix(1.0, env, edge_erode);
+		float env = 1.0 - smoothstep(0.46, 0.90, er_r + (en - 0.5) * 0.36 + (ang_n - 0.5) * 0.24);
+		edge_env = mix(1.0, env, edge_erode);
+		win *= edge_env;
 	}
+	// Guaranteed noise-free border taper on all 4 quad sides so negative noise offsets can never touch a card edge
+	float safe_x = 1.0 - smoothstep(0.68, 0.94, ex);
+	float safe_top = 1.0 - smoothstep(0.76, 0.95, h);
+	float safe_bot = smoothstep(0.03, 0.10, h);
+	float safe_box = safe_x * safe_top * safe_bot;
+	win *= safe_box;
 	// alpha edge follows the micro field: crisp torn flame outlines, no soft texel ramp
 	float fire_a = smoothstep(0.05, 0.28, lum + (micro2 - 0.5) * 0.08) * win;
 
@@ -473,7 +481,7 @@ vec4 flame_plume(vec2 uv, float t, out float out_occ) {
 	// Subtle optical lens halo (keeps WebGL2 fire glowing warmly without washing out high-contrast tongue detail!)
 	vec2 hq = vec2((uv.x - 0.5) * 2.0, (h - 0.34) * 1.45);
 	float halo_r = length(hq);
-	float halo_shape = (1.0 - smoothstep(0.12, 1.0, halo_r)) * smoothstep(0.0, 0.16, h);
+	float halo_shape = (1.0 - smoothstep(0.12, 1.0, halo_r)) * smoothstep(0.0, 0.16, h) * edge_env * safe_box;
 #if CURRENT_RENDERER == RENDERER_COMPATIBILITY
 	float halo_k = 0.095 * clamp(intensity, 0.0, 1.4);
 #else
@@ -481,12 +489,16 @@ vec4 flame_plume(vec2 uv, float t, out float out_occ) {
 #endif
 	vec3 halo_rgb = vec3(1.0, 0.30, 0.03) * halo_shape * halo_shape * halo_k * (0.85 + 0.15 * fine);
 
-	// Rising dark charcoal soot smoke curling off the upper flame tips, underlit orange from below
-	float sh = smoothstep(0.36, 0.72, h) * (1.0 - smoothstep(0.88, 0.995, h));
+	// Smoke has its own narrowing cross-section, even on cards without flame edge erosion.
 	float smoke_n = fire_contrast(fire_fbm2(vec2(uv.x * 2.2 + sd * 0.5, h * 1.7 - t * 0.55)), 2.1);
-	float smoke_a = sh * smoothstep(0.32, 0.66, smoke_n) * smoke_mix * x_fade * (1.0 - fire_a * 0.85) * 0.68;
+	vec2 sq = vec2((uv.x - 0.5) * 2.25 / mix(1.0, 0.62, smoothstep(0.35, 0.90, h)), (h - 0.60) * 3.1);
+	float smoke_r = length(sq) + (smoke_n - 0.5) * 0.42 + (e1 - 0.5) * 0.30;
+	float smoke_env = (1.0 - smoothstep(0.28, 0.85, smoke_r)) * smoothstep(0.32, 0.58, h) * safe_x * safe_top * edge_env;
+	float smoke_a = smoothstep(0.34, 0.68, smoke_n) * smoke_mix * smoke_env * (1.0 - fire_a * 0.85);
 #if CURRENT_RENDERER == RENDERER_COMPATIBILITY
-	smoke_a *= 1.0 - smoothstep(0.45, 1.0, v_elev);
+	smoke_a *= 0.18 * (1.0 - smoothstep(0.45, 1.0, v_elev));
+#else
+	smoke_a *= 0.68;
 #endif
 	vec3 soot = mix(vec3(0.020, 0.018, 0.018), vec3(0.24, 0.068, 0.012), (1.0 - smoothstep(0.38, 0.82, h)) * 0.75);
 
@@ -556,6 +568,10 @@ vec4 fuel_sheet(vec2 uv, float t, float top_k) {
 	// boiling flame surface instead: scattered licks over a black film read from above as a patchwork with voids
 	fl -= 0.34 * (1.0 - top_k);
 	fl += (flick - 0.5) * 0.35 * (1.0 - top_k);
+	// Straight down (75-90 deg) the gaps between the boiling flames still left ~44 % black voids: lift the whole
+	// burning core so the low flames close up into one continuous blaze over the fuel
+	float core_k = top_k * smoothstep(0.12, 0.62, pool);
+	fl += 0.30 * core_k;
 	float fire_a = mix(smoothstep(-0.16, 0.30, fl) * smoothstep(0.30, 0.62, fire_gnoise(m * 3.4 + vec2(t * 1.9, -t * 2.6))),
 			smoothstep(-0.10, 0.18, fl), top_k);
 #else
@@ -574,6 +590,10 @@ vec4 fuel_sheet(vec2 uv, float t, float top_k) {
 	float flake = smoothstep(0.55, 0.75, fire_gnoise(m * 9.0 + vec2(sd * 3.1, 1.7)));
 	vec3 bed = mix(vec3(0.030, 0.024, 0.020), vec3(0.060, 0.044, 0.034), soot_var) * (1.0 - 0.45 * flake)
 		+ vec3(0.20, 0.050, 0.008) * near * pool * (0.10 + 0.16 * interior + 0.55 * top_k);
+	// ...and between them the fuel itself glows: from above a burning napalm bed is a sheet of deep crimson to amber
+	// heat (marbled by the same turbulence), never a black film with holes
+	vec3 hot_bed = fire_blackbody(clamp(0.08 + 0.20 * n + 0.10 * flick + 0.06 * interior, 0.0, 0.40)) * ik * 0.78;
+	bed = mix(bed, hot_bed, core_k);
 #else
 	vec3 bed = mix(vec3(0.010, 0.008, 0.007), vec3(0.030, 0.021, 0.016), soot_var)
 		+ vec3(0.20, 0.045, 0.006) * near * pool * (0.16 + 0.26 * interior);
@@ -607,6 +627,8 @@ vec4 fuel_sheet(vec2 uv, float t, float top_k) {
 	// Feathered edge so the stain blends into snow, wood, concrete or carpet; dense in the body so it reads as a film
 #if CURRENT_RENDERER == RENDERER_COMPATIBILITY
 	float bed_a = smoothstep(0.02, 0.85, pool) * (0.66 + 0.24 * soot_var) * mix(0.60, 1.0, fade_alpha);
+	// the burning core covers the floor (and any blood on it) completely when seen from above
+	bed_a = mix(bed_a, smoothstep(0.04, 0.50, pool) * 0.97 * mix(0.60, 1.0, fade_alpha), core_k);
 #else
 	float bed_a = smoothstep(0.04, 0.72, pool) * (0.60 + 0.26 * soot_var) * mix(0.60, 1.0, fade_alpha);
 #endif
