@@ -78,6 +78,7 @@ func _render_studio_glb(glb_path: String, out_name: String) -> void:
 func _run() -> void:
 	DirAccess.make_dir_recursive_absolute(OUT_DIR)
 	var is_compat := RenderingServer.get_current_rendering_method() == "gl_compatibility"
+	GameManager.boot_mode = "horde"
 	var scene := load("res://scenes/main.tscn")
 	_assert(scene != null, "main.tscn load failed")
 	var gm: GameManager = scene.instantiate()

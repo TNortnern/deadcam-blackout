@@ -58,6 +58,7 @@ func _place_player(pos: Vector3, yaw: float) -> void:
 	p.dead = false
 
 func _run() -> void:
+	GameManager.boot_mode = "horde"
 	gm = (load("res://scenes/main.tscn") as PackedScene).instantiate()
 	gm.deterministic_mode = true
 	root.add_child(gm)

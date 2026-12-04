@@ -10,9 +10,9 @@ const RES_SCALE_NAMES := ["AUTO", "70%", "78%", "85%", "92%", "100%"]
 const FeedbackManagerScript := preload("res://scripts/feedback_manager.gd")
 const BOOT_MODES := ["horde", "campaign"]
 
-## Which game the next GameManager builds: "horde" (the shipped default) or "campaign". Static so that it survives
+## Which game the next GameManager builds: "campaign" (the shipped default) or "horde". Static so that it survives
 ## get_tree().reload_current_scene(), which is how the title menu changes mode.
-static var boot_mode: String = "horde"
+static var boot_mode: String = "campaign"
 
 ## Non-null only in campaign mode. Everywhere Horde mode would run waves, GameManager hands over to it. The whole
 ## core -> campaign interface: setup, player_start, title_yaw, show_title, begin_chapter, reset_chapter, run_warmup,
@@ -91,8 +91,8 @@ static var _spawn_cue_streams: Array[AudioStream] = []
 func _ready() -> void:
 	process_mode = Node.PROCESS_MODE_ALWAYS
 	if not BOOT_MODES.has(boot_mode):
-		push_warning("Unknown boot mode '%s', using horde" % boot_mode)
-		boot_mode = "horde"
+		push_warning("Unknown boot mode '%s', using campaign" % boot_mode)
+		boot_mode = "campaign"
 	AutoGraphics.reset()
 	render_vp = SubViewport.new()
 	render_vp.name = "WorldViewport"

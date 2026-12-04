@@ -26,6 +26,29 @@
 		}
 		return getContext.apply(this, arguments);
 	};
+	// Ensure WebAudio AudioContext reliably unlocks on first user gesture across Chrome/Safari/Firefox
+	var OrigAC = window.AudioContext || window.webkitAudioContext;
+	if (OrigAC) {
+		var ctxs = [];
+		var WrapAC = function () {
+			var c = new (Function.prototype.bind.apply(OrigAC, [null].concat(Array.prototype.slice.call(arguments))))();
+			ctxs.push(c);
+			return c;
+		};
+		WrapAC.prototype = OrigAC.prototype;
+		window.AudioContext = WrapAC;
+		if (window.webkitAudioContext) { window.webkitAudioContext = WrapAC; }
+		var unlock = function () {
+			for (var i = 0; i < ctxs.length; i++) {
+				if (ctxs[i] && ctxs[i].state === 'suspended') {
+					try { ctxs[i].resume(); } catch (e) {}
+				}
+			}
+		};
+		['pointerdown', 'keydown', 'touchstart'].forEach(function (ev) {
+			window.addEventListener(ev, unlock, { capture: true, passive: true });
+		});
+	}
 }());
 </script>
 <script>

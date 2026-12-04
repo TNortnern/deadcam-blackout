@@ -809,8 +809,8 @@ func _build_title_overlay() -> void:
 	# Mode selector: the lit chip is the mode this feed is on, the other one switches
 	var modes := HBoxContainer.new()
 	modes.add_theme_constant_override("separation", 6)
-	modes.add_child(_mode_chip("horde", "HORDE MODE", 124.0))
 	modes.add_child(_mode_chip("campaign", "STORY CAMPAIGN: SUB-LEVEL ZERO", 270.0))
+	modes.add_child(_mode_chip("horde", "HORDE MODE", 124.0))
 	vb.add_child(modes)
 	var gap4 := Control.new()
 	gap4.custom_minimum_size = Vector2(0, 10)
@@ -1057,7 +1057,7 @@ func _controls_grid() -> GridContainer:
 
 func set_best_record(best_wave: int, best_kills: int) -> void:
 	if _title_best_lbl and GameManager.boot_mode == "campaign":
-		_title_best_lbl.text = "STORY CAMPAIGN  ·  CHAPTER 0 PREVIEW"
+		_title_best_lbl.text = "STORY CAMPAIGN  ·  5 CHAPTERS  ·  SUB-LEVEL ZERO"
 	elif _title_best_lbl:
 		_title_best_lbl.text = ("BEST RECORD  ·  WAVE %02d  ·  %d KILLS" % [best_wave, best_kills]) if best_wave > 0 else "BEST RECORD  ·  NO FOOTAGE ON FILE"
 

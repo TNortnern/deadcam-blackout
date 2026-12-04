@@ -2064,30 +2064,34 @@ func _build_rig() -> void:
 
 
 func _setup_room_audio() -> void:
-	var room := AudioServer.get_bus_index(ROOM_BUS)
-	if room < 0:
-		AudioServer.add_bus()
-		room = AudioServer.bus_count - 1
-		AudioServer.set_bus_name(room, ROOM_BUS)
-		var reverb := AudioEffectReverb.new()
-		reverb.room_size = 0.46
-		reverb.damping = 0.72
-		reverb.predelay_msec = 18.0
-		reverb.wet = 0.085
-		reverb.dry = 0.98
-		AudioServer.add_bus_effect(room, reverb)
-	if AudioServer.get_bus_index(OCCLUDED_BUS) < 0:
-		AudioServer.add_bus()
-		var occluded := AudioServer.bus_count - 1
-		AudioServer.set_bus_name(occluded, OCCLUDED_BUS)
-		AudioServer.set_bus_send(occluded, ROOM_BUS)
-		var wall_filter := AudioEffectLowPassFilter.new()
-		wall_filter.cutoff_hz = 2450.0
-		wall_filter.resonance = 0.5
-		AudioServer.add_bus_effect(occluded, wall_filter)
-	for voice in get_children():
-		if voice is AudioStreamPlayer and voice != sfx_heart and voice != sfx_hit_tick:
-			voice.bus = ROOM_BUS
+	# WebGL2 single-threaded Sample playback ignores bus effects AND Godot 4.7's JS Bus.addAt(-1) shifts Master off
+	# index 0 so a subsequent set_bus_send() disconnects Master from AudioContext.destination (silencing all audio).
+	# Keep every Web voice directly on Master; Desktop retains full room reverb and wall-occlusion buses untouched.
+	if not OS.has_feature("web"):
+		var room := AudioServer.get_bus_index(ROOM_BUS)
+		if room < 0:
+			AudioServer.add_bus()
+			room = AudioServer.bus_count - 1
+			AudioServer.set_bus_name(room, ROOM_BUS)
+			var reverb := AudioEffectReverb.new()
+			reverb.room_size = 0.46
+			reverb.damping = 0.72
+			reverb.predelay_msec = 18.0
+			reverb.wet = 0.085
+			reverb.dry = 0.98
+			AudioServer.add_bus_effect(room, reverb)
+		if AudioServer.get_bus_index(OCCLUDED_BUS) < 0:
+			AudioServer.add_bus()
+			var occluded := AudioServer.bus_count - 1
+			AudioServer.set_bus_name(occluded, OCCLUDED_BUS)
+			AudioServer.set_bus_send(occluded, ROOM_BUS)
+			var wall_filter := AudioEffectLowPassFilter.new()
+			wall_filter.cutoff_hz = 2450.0
+			wall_filter.resonance = 0.5
+			AudioServer.add_bus_effect(occluded, wall_filter)
+		for voice in get_children():
+			if voice is AudioStreamPlayer and voice != sfx_heart and voice != sfx_hit_tick:
+				voice.bus = ROOM_BUS
 	_tinnitus = AudioStreamPlayer.new()
 	_tinnitus.name = "PostBlastRing"
 	add_child(_tinnitus)
@@ -12763,12 +12767,13 @@ func _play_world_oneshot(st: AudioStream, at: Vector3, vol_db := 0.0, pitch := 1
 		if is_instance_valid(old):
 			old.queue_free()
 	var pl := AudioStreamPlayer3D.new()
-	pl.bus = ROOM_BUS
-	if is_instance_valid(camera) and camera.global_position.distance_squared_to(at) > 0.16:
-		var start := at.move_toward(camera.global_position, 0.08)
-		var ray := PhysicsRayQueryParameters3D.create(start, camera.global_position, 1, [get_rid()])
-		if not get_world_3d().direct_space_state.intersect_ray(ray).is_empty():
-			pl.bus = OCCLUDED_BUS
+	if not OS.has_feature("web"):
+		pl.bus = ROOM_BUS
+		if is_instance_valid(camera) and camera.global_position.distance_squared_to(at) > 0.16:
+			var start := at.move_toward(camera.global_position, 0.08)
+			var ray := PhysicsRayQueryParameters3D.create(start, camera.global_position, 1, [get_rid()])
+			if not get_world_3d().direct_space_state.intersect_ray(ray).is_empty():
+				pl.bus = OCCLUDED_BUS
 	pl.stream = st
 	pl.unit_size = unit
 	pl.max_distance = max_d
