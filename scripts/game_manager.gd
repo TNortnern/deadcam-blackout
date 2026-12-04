@@ -8,6 +8,17 @@ const UPSCALER_NAMES := ["AUTO", "METALFX TEMPORAL", "METALFX SPATIAL", "NATIVE 
 const RES_SCALE_VALS := [-1.0, 0.70, 0.78, 0.85, 0.92, 1.00]
 const RES_SCALE_NAMES := ["AUTO", "70%", "78%", "85%", "92%", "100%"]
 const FeedbackManagerScript := preload("res://scripts/feedback_manager.gd")
+const BOOT_MODES := ["horde", "campaign"]
+
+## Which game the next GameManager builds: "horde" (the shipped default) or "campaign". Static so that it survives
+## get_tree().reload_current_scene(), which is how the title menu changes mode.
+static var boot_mode: String = "horde"
+
+## Non-null only in campaign mode. Everywhere Horde mode would run waves, GameManager hands over to it. The whole
+## core -> campaign interface: setup, player_start, title_yaw, show_title, begin_chapter, reset_chapter, run_warmup,
+## tick, objective, fill_hud_context, on_zombie_died, on_player_died, on_extraction_complete, on_prop_broken.
+var campaign: CampaignDirector = null
+var _switching_mode: bool = false
 
 var render_vp: SubViewport
 var world: WorldBuilder
@@ -64,6 +75,13 @@ var _drs_web_bucket: int = 0
 var _drs_web_over_s: float = 0.0
 var _drs_web_cooldown: float = 0.0
 var _gpu_adapter_cache: String = ""
+# Auto performance governor (see auto_graphics.gd). On by default for the story campaign only (Horde ships unchanged on
+# desktop and web); once the player flips it in Settings the saved choice wins.
+var auto_gfx := AutoGraphics.new()
+var opt_auto_graphics: bool = false
+var _auto_graphics_chosen: bool = false
+var _auto_graphics_saved: bool = false # what the settings file holds (a test toggle does not change it)
+var assume_web_for_tests: bool = false # lets a desktop harness exercise the web resize rules
 # Wave intermission: special-zombie kits for the coming waves load here, one per tick, instead of on first spawn
 var _kit_prewarm_queue: Array[String] = []
 var _kit_prewarm_t: float = 0.0
@@ -72,6 +90,10 @@ static var _spawn_cue_streams: Array[AudioStream] = []
 
 func _ready() -> void:
 	process_mode = Node.PROCESS_MODE_ALWAYS
+	if not BOOT_MODES.has(boot_mode):
+		push_warning("Unknown boot mode '%s', using horde" % boot_mode)
+		boot_mode = "horde"
+	AutoGraphics.reset()
 	render_vp = SubViewport.new()
 	render_vp.name = "WorldViewport"
 	render_vp.process_mode = Node.PROCESS_MODE_PAUSABLE
@@ -105,8 +127,7 @@ func _ready() -> void:
 		call_deferred("_run_web_async_boot")
 		return
 
-	world = WorldBuilder.new()
-	world.name = "World"
+	world = _create_world()
 	render_vp.add_child(world)
 	world.build_world()
 	_enable_web_material_canon() # no-op on desktop unless run with the --web-canon test flag
@@ -125,8 +146,7 @@ func _ready() -> void:
 	player.name = "Player"
 	player.game_manager = self
 	render_vp.add_child(player)
-	player.global_position = Vector3(-1.2, 0.05, 3.6)
-	player.yaw = -0.35
+	_place_at_start()
 	player.input_enabled = false
 
 	hud = BodycamHUD.new()
@@ -137,9 +157,7 @@ func _ready() -> void:
 
 	_post_player_setup()
 
-	for p in ["res://assets/audio/zombie_growl_a.wav", "res://assets/audio/zombie_growl_b.wav"]:
-		if ResourceLoader.exists(p):
-			_spawn_cue_streams.append(load(p))
+	_load_spawn_cues()
 
 	ambient_audio = AudioStreamPlayer.new()
 	var amb := load("res://assets/audio/ambient_horror.wav")
@@ -153,11 +171,12 @@ func _ready() -> void:
 		add_child(ambient_audio)
 		ambient_audio.play()
 
+	_start_auto_graphics()
 	_apply_viewport_perf()
 	get_viewport().size_changed.connect(_apply_viewport_perf)
 	world.update_zone_culling(player.camera)
 
-	if OS.get_cmdline_user_args().has("--bench"):
+	if OS.get_cmdline_user_args().has("--bench") and campaign == null:
 		bench_mode = true
 		call_deferred("_run_cli_bench")
 	elif not deterministic_mode:
@@ -166,6 +185,102 @@ func _ready() -> void:
 		call_deferred("_run_startup_warmup")
 	elif not OS.has_feature("web"):
 		call_deferred("_refresh_probes_all_zones")
+
+
+## The ONE place the boot mode picks the world. Everything campaign-specific afterwards goes through `campaign`.
+func _create_world() -> WorldBuilder:
+	var w: WorldBuilder
+	if boot_mode == "campaign":
+		w = CampaignWorld.new()
+		campaign = CampaignDirector.new()
+		campaign.name = "CampaignDirector"
+		campaign.setup(self)
+		add_child(campaign)
+	else:
+		w = WorldBuilder.new()
+	w.name = "World"
+	return w
+
+
+func _place_at_start() -> void:
+	var start: Array = campaign.player_start() if campaign else [Vector3(-1.2, 0.05, 3.6), -0.35]
+	player.global_position = start[0]
+	player.yaw = start[1]
+
+
+func _load_spawn_cues() -> void:
+	_spawn_cue_streams.clear()
+	for p in ["res://assets/audio/zombie_growl_a.wav", "res://assets/audio/zombie_growl_b.wav"]:
+		if ResourceLoader.exists(p):
+			_spawn_cue_streams.append(load(p))
+
+
+## Rebuilds the scene in the other game mode (the title lands on that mode's feed). Shows the loading card first, as
+## the desktop build blocks while the new world is built.
+func switch_boot_mode(mode: String) -> bool:
+	if _switching_mode or not BOOT_MODES.has(mode) or mode == boot_mode or not is_inside_tree():
+		return false
+	_switching_mode = true
+	var previous := boot_mode
+	boot_mode = mode
+	game_active = false
+	get_tree().paused = false
+	Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
+	if player:
+		player.input_enabled = false
+	if feedback and feedback.is_recording():
+		_fb_open_on_finish = false
+		feedback.stop_live_recording(false)
+	_reload_for_boot_mode.call_deferred(previous)
+	return true
+
+
+func _reload_for_boot_mode(previous: String) -> void:
+	var tree := get_tree()
+	if hud and hud.loading_overlay and DisplayServer.get_name() != "headless":
+		hud.reset_loading_progress("LOADING SUB-LEVEL ZERO..." if boot_mode == "campaign" else "LOADING HORDE SECTOR...", 0.04, 0, "SWITCHING FEED")
+		await tree.process_frame
+		await tree.process_frame
+	if not is_inside_tree():
+		return
+	var err := tree.reload_current_scene()
+	if err != OK:
+		push_error("Mode switch failed to reload the scene (%s)" % error_string(err))
+		boot_mode = previous # this scene stays: it is still the old mode
+		_switching_mode = false
+		if hud and hud.loading_overlay:
+			hud.loading_overlay.visible = false
+
+
+## Campaign loading-screen warmup (the Horde warmups aim at Horde rooms), then hand the title screen over.
+func _run_campaign_warmup() -> void:
+	_warmup_done = true
+	if hud == null:
+		return
+	_warmup_view_lock = true
+	render_vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	if hud.loading_overlay and hud.loading_overlay.visible:
+		await campaign.run_warmup()
+		_warmup_view_lock = false
+		_apply_viewport_perf()
+		campaign.show_title()
+		await hud.finish_loading_overlay()
+	else:
+		_warmup_view_lock = false
+		campaign.show_title()
+
+
+## Static state outlives reload_current_scene(): drop everything that points into this scene as it leaves.
+func _exit_tree() -> void:
+	DestructibleProp.release_scene_state(self)
+	WebMaterialCanon.release_scene_state()
+	for i in range(WorldBuilder._stair_flights.size() - 1, -1, -1):
+		var flight: Variant = WorldBuilder._stair_flights[i]
+		if not is_instance_valid(flight) or is_ancestor_of(flight):
+			WorldBuilder._stair_flights.remove_at(i)
+	var tree := get_tree()
+	if tree and tree.node_added.is_connected(_on_canon_node_added):
+		tree.node_added.disconnect(_on_canon_node_added)
 
 
 func get_renderer_label() -> String:
@@ -210,11 +325,14 @@ func _sync_hud_graphics_state() -> void:
 		"voxel_gi": world.user_voxel_gi_enabled,
 		"pom": "HIGH" if world.user_pom_level >= 0.8 else ("LOW" if world.user_pom_level >= 0.3 else "OFF"),
 		"telemetry": hud.perf_label.visible if hud.perf_label else false,
+		"auto_perf": ("ON  (%s)" % AutoGraphics.TIER_NAMES[AutoGraphics.tier]) if opt_auto_graphics else "OFF",
 	})
 
 
 func _on_hud_graphics_action(key: String) -> void:
 	match key:
+		"auto_perf":
+			set_auto_graphics(not opt_auto_graphics)
 		"preset":
 			quality_preset = (quality_preset + 1) % QUALITY_NAMES.size()
 			upscaler_mode_idx = 0
@@ -533,12 +651,70 @@ func gpu_adapter_name() -> String:
 		return _gpu_adapter_cache
 	var adapter := RenderingServer.get_video_adapter_name()
 	if OS.has_feature("web") and ClassDB.class_exists("JavaScriptBridge"):
-		var js := "(function(){try{var c=document.createElement('canvas');var g=c.getContext('webgl2');if(!g){return '';}" 			+ "var e=g.getExtension('WEBGL_debug_renderer_info');var r=e?g.getParameter(e.UNMASKED_RENDERER_WEBGL):'';" 			+ "var l=g.getExtension('WEBGL_lose_context');if(l){l.loseContext();}return String(r||'');}catch(x){return '';}})()"
+		var js := ("(function(){try{var c=document.createElement('canvas');var g=c.getContext('webgl2');if(!g){return '';}"
+				+ "var e=g.getExtension('WEBGL_debug_renderer_info');var r=e?g.getParameter(e.UNMASKED_RENDERER_WEBGL):'';"
+				+ "var l=g.getExtension('WEBGL_lose_context');if(l){l.loseContext();}return String(r||'');}catch(x){return '';}})()")
 		var r: Variant = JavaScriptBridge.eval(js, true)
 		if typeof(r) == TYPE_STRING and not (r as String).is_empty():
 			adapter = r
 	_gpu_adapter_cache = adapter
 	return adapter
+
+
+## Picks the starting tier: the browser's real GPU string on the web, FULL (the shipped look) on desktop. Runs behind a
+## loading screen, so the render-target knobs apply at once.
+func _start_auto_graphics() -> void:
+	AutoGraphics.reset()
+	if not opt_auto_graphics or deterministic_mode or OS.get_cmdline_user_args().has("--bench"):
+		return
+	var start := AutoGraphics.tier_for_adapter(gpu_adapter_name()) if OS.has_feature("web") else AutoGraphics.FULL
+	auto_gfx.begin(start)
+	AutoGraphics.commit_transition()
+	_apply_auto_knobs()
+
+
+## The live (mid-fight safe) knobs that need pushing; the rest are read where they are used.
+func _apply_auto_knobs() -> void:
+	if player and player.flashlight:
+		player.flashlight.spot_range = AutoGraphics.FLASHLIGHT_REACH * AutoGraphics.reach_scale
+	if vfx:
+		vfx.apply_auto_caps()
+
+
+## For black-screen moments only (chapter and airlock transitions): render scale and shadow atlas follow the tier.
+func apply_transition_graphics() -> void:
+	if AutoGraphics.commit_transition():
+		_apply_viewport_perf()
+
+
+func _update_auto_graphics(delta: float) -> void:
+	if not opt_auto_graphics or not game_active or not _warmup_done or bench_mode:
+		return
+	if auto_gfx.update(delta) != 0:
+		_apply_auto_knobs()
+		_sync_hud_graphics_state()
+
+
+func _on_web() -> bool:
+	return assume_web_for_tests or OS.has_feature("web")
+
+
+## `persist` false toggles the governor for this session only (test harnesses), leaving the settings file alone.
+func set_auto_graphics(on: bool, persist: bool = true) -> void:
+	opt_auto_graphics = on
+	if on:
+		auto_gfx.begin(AutoGraphics.tier_for_adapter(gpu_adapter_name()) if _on_web() else AutoGraphics.FULL)
+	else:
+		AutoGraphics.set_tier(AutoGraphics.FULL) # live knobs only
+	_apply_auto_knobs()
+	# The render-target knobs (render scale, shadow atlas) wait for a black screen on the web: a WebGL2 framebuffer
+	# resize mid-play hitches. Desktop buffers can follow at once.
+	if not _on_web():
+		apply_transition_graphics()
+	if persist:
+		_auto_graphics_chosen = true
+		_auto_graphics_saved = on
+		_save_settings()
 
 
 func _apply_viewport_perf() -> void:
@@ -575,13 +751,15 @@ func _apply_viewport_perf() -> void:
 		_sync_hud_graphics_state()
 		return
 
-	render_vp.positional_shadow_atlas_size = 768 if (OS.has_feature("web") and low_gpu) else (2048 if (is_web_or_compat or quality_preset < 2 or low_gpu) else 4096)
+	var atlas := 768 if (OS.has_feature("web") and low_gpu) else (2048 if (is_web_or_compat or quality_preset < 2 or low_gpu) else 4096)
+	render_vp.positional_shadow_atlas_size = mini(atlas, AutoGraphics.atlas_cap)
 	if is_web_or_compat:
 		# Cap internal height cleanly so HiDPI/4K & budget laptops (Asus VivoBook / Intel UHD) stay smooth & low-VRAM;
 		# RCAS keeps the lens center razor-sharp!
 		var base_cap := (720.0 if low_gpu else 960.0) if quality_preset == 0 else ((900.0 if low_gpu else 1152.0) if quality_preset == 1 else 1440.0)
 		var manual_sc: float = _drs_web_scale if RES_SCALE_VALS[res_scale_idx] < 0.0 else float(RES_SCALE_VALS[res_scale_idx])
-		var web_ratio := clampf((base_cap * manual_sc) / maxf(win_size.y, 1.0), 0.1, 1.0)
+		var tier_sc := AutoGraphics.render_scale if RES_SCALE_VALS[res_scale_idx] < 0.0 else 1.0
+		var web_ratio := clampf((base_cap * manual_sc * tier_sc) / maxf(win_size.y, 1.0), 0.1, 1.0)
 		render_vp.size = Vector2i(maxi(320, int(round(win_size.x * web_ratio))), maxi(180, int(round(win_size.y * web_ratio))))
 		render_vp.use_taa = false
 		render_vp.screen_space_aa = Viewport.SCREEN_SPACE_AA_DISABLED
@@ -619,6 +797,7 @@ func _apply_viewport_perf() -> void:
 		if RES_SCALE_VALS[res_scale_idx] > 0.0:
 			target_scale = RES_SCALE_VALS[res_scale_idx]
 		else:
+			target_scale = maxf(DRS_MIN_SCALE, target_scale * AutoGraphics.render_scale)
 			_drs_scale = clampf(_drs_scale, DRS_MIN_SCALE, target_scale) if _warmup_done else target_scale
 			target_scale = _drs_scale
 		render_vp.scaling_3d_mode = target_mode
@@ -643,6 +822,7 @@ func _apply_viewport_perf() -> void:
 				render_vp.scaling_3d_mode = Viewport.SCALING_3D_MODE_FSR2
 				render_vp.fsr_sharpness = 0.22
 				var def_sc := (0.72 if low_gpu else 0.80) if quality_preset == 1 else (0.80 if low_gpu else 0.88)
+				def_sc = maxf(DRS_MIN_SCALE, def_sc * AutoGraphics.render_scale)
 				if RES_SCALE_VALS[res_scale_idx] < 0.0:
 					if not _warmup_done:
 						_drs_scale = def_sc
@@ -689,6 +869,9 @@ func _update_dynamic_resolution(delta: float) -> void:
 		# Resizing render_vp reallocates its (MSAA) WebGL2 framebuffers, a 30-120 ms hitch each time, so the size is
 		# locked during play. Only a sustained overload (average > 35 ms for 4 s) steps it down one bucket, at most
 		# once every 10 s; it never climbs back mid-session.
+		# The campaign's governor owns render size on the web (it only moves behind a black screen)
+		if campaign and opt_auto_graphics and _on_web():
+			return
 		_drs_web_cooldown = maxf(0.0, _drs_web_cooldown - 0.55)
 		_drs_web_over_s = _drs_web_over_s + 0.55 if _drs_ms_ema > 35.0 else 0.0
 		if _drs_web_over_s >= 4.0 and _drs_web_cooldown <= 0.0 and _drs_web_bucket < WEB_DRS_BUCKETS.size() - 1:
@@ -698,7 +881,7 @@ func _update_dynamic_resolution(delta: float) -> void:
 			_drs_web_cooldown = 10.0
 			_apply_viewport_perf()
 		return
-	var max_sc := 0.82 if quality_preset <= 1 else 0.90
+	var max_sc := maxf(DRS_MIN_SCALE, (0.82 if quality_preset <= 1 else 0.90) * AutoGraphics.render_scale)
 	var min_sc := DRS_MIN_SCALE
 	var want_sc := _drs_scale
 	if _drs_ms_ema > 19.5 and want_sc > min_sc:
@@ -774,12 +957,18 @@ func start_game() -> void:
 	run_time = 0.0
 	points_earned = 0
 	if hud.victory_panel: hud.victory_panel.visible = false
-	_start_wave(1)
-	hud.show_toast("[I] LOADOUT    [G] GRENADE    [V] MELEE    [ESC] PAUSE", 6.0)
+	if campaign:
+		campaign.begin_chapter()
+	else:
+		_start_wave(1)
+		hud.show_toast("[I] LOADOUT    [G] GRENADE    [V] MELEE    [ESC] PAUSE", 6.0)
 	_maybe_play_boot()
 
 
 func start_game_daylight() -> void:
+	if campaign:
+		start_game() # there is no daylight under Fort Blackwood
+		return
 	get_tree().paused = false
 	game_active = true
 	if world:
@@ -867,7 +1056,7 @@ func _unhandled_input(event: InputEvent) -> void:
 			_apply_viewport_perf()
 			if hud:
 				hud.show_toast("GRAPHICS PRESET: %s" % QUALITY_NAMES[quality_preset])
-		elif event.physical_keycode == KEY_F9 and world:
+		elif event.physical_keycode == KEY_F9 and world and campaign == null:
 			world.set_daylight_mode(not world.daylight_mode)
 			if hud:
 				hud.show_toast("LIGHTING: %s [F9]" % ("WINTER DAYLIGHT" if world.daylight_mode else "BLACKOUT NIGHT"))
@@ -1082,6 +1271,8 @@ func get_living_zombies() -> int:
 
 
 func add_points(delta_pts: int) -> void:
+	if campaign and delta_pts > 0:
+		return # the story campaign keeps no score: no hit, weak-spot, salvage or boss pay-outs
 	points = max(0, points + delta_pts)
 	if delta_pts > 0:
 		points_earned += delta_pts
@@ -1195,6 +1386,12 @@ func _on_hit_confirmed(is_headshot: bool, killed: bool) -> void:
 
 func _on_zombie_died(z: ZombieAI, was_headshot: bool) -> void:
 	release_attack_token(z)
+	if campaign:
+		# No Horde pay-outs, kill chains, contracts, mastery or drops: the chapter decides what a death means
+		campaign.on_zombie_died(z, was_headshot, z.death_cause)
+		if z.is_boss and extraction_active and game_active:
+			_update_extraction(0.0)
+		return
 	if z.is_boss and z != warden and not _boss_paid.has(z.get_instance_id()):
 		_boss_paid[z.get_instance_id()] = true
 		var bonus := _boss_bonus(z.boss_archetype)
@@ -1246,6 +1443,11 @@ func _on_player_died() -> void:
 	if extraction_active:
 		extraction_active = false
 		_stop_evac_fx()
+	if campaign:
+		if player.sfx_heart and player.sfx_heart.playing:
+			player.sfx_heart.stop()
+		campaign.on_player_died() # its own debrief or checkpoint reload; Horde wave records are not touched
+		return
 	Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
 	var new_best := wave > best_wave or (wave == best_wave and kills > best_kills)
 	if new_best and not deterministic_mode:
@@ -1279,7 +1481,7 @@ func _process(delta: float) -> void:
 		_objective_cache_t -= delta
 		if _objective_cache_t <= 0.0 or _objective_cache.is_empty():
 			_objective_cache_t = 0.1
-			_objective_cache = get_objective()
+			_objective_cache = campaign.objective() if campaign else get_objective()
 		obj = _objective_cache
 		_update_sector_banner(delta)
 		hud_ctx["sector"] = _sector_last # raw zone name; the HUD camera stamp maps it to a display name
@@ -1304,6 +1506,8 @@ func _process(delta: float) -> void:
 		elif lead_boss != null:
 			_fill_boss_ctx(hud_ctx, lead_boss)
 		_fill_systems_ctx(hud_ctx)
+	if campaign:
+		campaign.fill_hud_context(hud_ctx) # camera stamp, unit stamp and anything else the chapter overrides
 	hud.update_hud(delta, player, wave, points, living_z + zombies_to_spawn, living_z, hud_ctx)
 	if feedback:
 		hud.set_feedback_recording(feedback.is_recording(), feedback.live_elapsed(), feedback.is_finishing_recording())
@@ -1322,9 +1526,12 @@ func _process(delta: float) -> void:
 	if deterministic_mode or get_tree().paused:
 		return
 	_update_dynamic_resolution(delta)
+	_update_auto_graphics(delta)
 
 	# Outdoor-gated moon & distant lightning (STRICTLY skipped during live daylight_mode so sun_energy=2.45 is never overwritten!)
-	if not world.daylight_mode:
+	if campaign:
+		pass # underground: the chapter keeps both sky lights off
+	elif not world.daylight_mode:
 		if lightning_flash > 0.0:
 			lightning_flash = maxf(0.0, lightning_flash - delta * 4.5)
 		else:
@@ -1369,7 +1576,8 @@ func _process(delta: float) -> void:
 	_update_low_health_audio()
 	if hud.title_panel.visible and not deterministic_mode and not bench_mode and not _warmup_view_lock:
 		_title_t += delta
-		player.rotation.y = -0.55 + sin(_title_t * 0.09) * 0.42
+		var title_yaw := campaign.title_yaw() if campaign else -0.55
+		player.rotation.y = title_yaw + sin(_title_t * 0.09) * (0.16 if campaign else 0.42)
 		player.head.rotation.x = 0.04 + sin(_title_t * 0.13) * 0.03
 		if player.weapon_rig_holder and player.weapon_rig_holder.visible:
 			player.weapon_rig_holder.visible = false
@@ -1378,6 +1586,11 @@ func _process(delta: float) -> void:
 	run_time += delta
 	if _kill_chain_timer > 0.0:
 		_kill_chain_timer -= delta
+	if campaign:
+		campaign.tick(delta)
+		if extraction_active and game_active:
+			_update_extraction(delta) # the chapter's evac countdown and boss telemetry
+		return
 	_update_drops(delta)
 	_tick_wave_systems(delta)
 	if extraction_active:
@@ -1444,8 +1657,7 @@ func _run_web_async_boot() -> void:
 	var tree := get_tree()
 	await tree.process_frame
 
-	world = WorldBuilder.new()
-	world.name = "World"
+	world = _create_world()
 	render_vp.add_child(world)
 	await world.build_world_web_async(hud)
 	_enable_web_material_canon()
@@ -1482,15 +1694,12 @@ func _run_web_async_boot() -> void:
 	await player.prebuild_weapon_rigs_web_async(hud)
 	if WebMaterialCanon.enabled:
 		WebMaterialCanon.apply_tree(player)
-	player.global_position = Vector3(-1.2, 0.05, 3.6)
-	player.yaw = -0.35
+	_place_at_start()
 	player.input_enabled = false
 
 	_post_player_setup()
 
-	for p in ["res://assets/audio/zombie_growl_a.wav", "res://assets/audio/zombie_growl_b.wav"]:
-		if ResourceLoader.exists(p):
-			_spawn_cue_streams.append(load(p))
+	_load_spawn_cues()
 
 	ambient_audio = AudioStreamPlayer.new()
 	var amb := load("res://assets/audio/ambient_horror.wav")
@@ -1506,11 +1715,15 @@ func _run_web_async_boot() -> void:
 
 	if OS.has_feature("web") and _is_integrated_or_low_gpu() and quality_preset > 0:
 		quality_preset = 0
+	_start_auto_graphics() # behind the loading card, so the first viewport allocation is already the right size
 	_apply_viewport_perf()
 	get_viewport().size_changed.connect(_apply_viewport_perf)
 	_web_canvas_resize_rechecks()
 	world.update_zone_culling(player.camera)
-	await _run_web_shader_warmup()
+	if campaign:
+		await _run_campaign_warmup()
+	else:
+		await _run_web_shader_warmup()
 
 
 # WebGL2: collapse inert StandardMaterial3D feature permutations into a few canonical shaders (see
@@ -1914,6 +2127,9 @@ func _run_startup_warmup() -> void:
 	if _warmup_done or _warmup_active:
 		return
 	_warmup_done = true
+	if campaign and not (deterministic_mode or bench_mode):
+		await _run_campaign_warmup()
+		return
 	if deterministic_mode or bench_mode or hud == null or not hud.title_panel.visible:
 		if not deterministic_mode and not bench_mode:
 			await _refresh_probes_all_zones()
@@ -2158,6 +2374,7 @@ func _connect_hud() -> void:
 	hud.open_feedback_requested.connect(func(): _open_overlay("feedback"))
 	hud.feedback_action.connect(_on_feedback_action)
 	hud.feedback_closed.connect(_close_all_overlays)
+	hud.boot_mode_requested.connect(switch_boot_mode)
 
 
 func _post_player_setup() -> void:
@@ -2188,10 +2405,7 @@ func _post_player_setup() -> void:
 		if not deterministic_mode and not bench_mode and DisplayServer.get_name() != "headless":
 			# Shortly after startup: send tickets that never reached the server (offline, or filed on an older
 			# desktop build that only saved locally). Automated / headless runs never touch the network.
-			get_tree().create_timer(4.0, true).timeout.connect(func() -> void:
-				if feedback:
-					feedback.sync_pending_tickets()
-					feedback.fetch_server_tickets())
+			get_tree().create_timer(4.0, true).timeout.connect(_startup_feedback_sync)
 	_setup_world_audio()
 	# AAA on-demand streaming: only load tiny extra enemy audio at boot; special zombie kit GLBs stream lazily on spawn!
 	ZombieAI._ensure_extra_audio()
@@ -2200,10 +2414,22 @@ func _post_player_setup() -> void:
 	hud.set_best_record(best_wave, best_kills)
 
 
+func _startup_feedback_sync() -> void:
+	if feedback:
+		feedback.sync_pending_tickets()
+		feedback.fetch_server_tickets()
+
+
 func _load_settings() -> void:
+	_auto_graphics_chosen = false
+	opt_auto_graphics = boot_mode == "campaign"
 	var cf := ConfigFile.new()
 	if cf.load(SETTINGS_PATH) != OK:
 		return
+	if cf.has_section_key("game", "auto_graphics"):
+		_auto_graphics_chosen = true
+		opt_auto_graphics = bool(cf.get_value("game", "auto_graphics"))
+		_auto_graphics_saved = opt_auto_graphics
 	opt_sens = clampf(float(cf.get_value("game", "sens", opt_sens)), 0.3, 3.0)
 	opt_ads_sens = clampf(float(cf.get_value("game", "ads_sens", opt_ads_sens)), 0.3, 1.0)
 	opt_fov = clampf(float(cf.get_value("game", "fov", opt_fov)), 80.0, 110.0)
@@ -2241,6 +2467,8 @@ func _save_settings() -> void:
 	cf.set_value("game", "real_bodycam", opt_real_bodycam)
 	cf.set_value("game", "real_crosshair", opt_real_crosshair)
 	cf.set_value("game", "raw_hud", opt_raw_hud)
+	if _auto_graphics_chosen:
+		cf.set_value("game", "auto_graphics", _auto_graphics_saved)
 	cf.set_value("record", "wave", best_wave)
 	cf.set_value("record", "kills", best_kills)
 	cf.save(SETTINGS_PATH)
@@ -2349,6 +2577,8 @@ func quit_to_title() -> void:
 	if hud.dev_panel: hud.dev_panel.visible = false
 	if hud.feedback_panel: hud.feedback_panel.visible = false
 	hud.title_panel.visible = true
+	if campaign:
+		campaign.show_title()
 	hud.set_best_record(best_wave, best_kills)
 	player.input_enabled = false
 	Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
@@ -2372,9 +2602,11 @@ func _reset_run_state() -> void:
 	wave_pause_timer = 0.0
 	zombies_to_spawn = 0
 	player.heal_full(true)
-	player.global_position = Vector3(-1.2, 0.05, 3.6)
-	player.yaw = -0.35
+	_place_at_start()
 	player.pitch = 0.0
+	apply_transition_graphics() # a reset is a safe moment for any pending render-target change
+	if campaign:
+		campaign.reset_chapter()
 	points = 600
 	kills = 0
 	headshots = 0
@@ -2972,6 +3204,12 @@ func _play_power_surge() -> void:
 
 
 func on_prop_broken(prop: DestructibleProp, at_pos: Vector3) -> void:
+	if game_active and prop and player and not player.dead:
+		var glassy := prop.prop_type in ["glass", "bottle", "lamp", "frame"]
+		player.emit_player_noise(at_pos, 14.0 if glassy else 9.0, "glass" if glassy else "prop_break")
+		if campaign:
+			campaign.on_prop_broken(prop, at_pos) # no Horde salvage drops in the story campaign
+			return
 	# Smashed supply crates sometimes hold something worth having
 	if not game_active or prop == null or prop.prop_type != "crate" or player == null or player.dead:
 		return
@@ -3105,6 +3343,9 @@ func _complete_extraction() -> void:
 	_next_extraction_wave = (wave / EXTRACTION_AUTO_WAVE + 1) * EXTRACTION_AUTO_WAVE
 	if feedback:
 		feedback.log_event("EXTRACTION COMPLETE")
+	if campaign:
+		campaign.on_extraction_complete() # its own ending; Horde records and victory panel stay untouched
+		return
 	add_points(EXTRACTION_BONUS)
 	if hud:
 		hud.push_points(EXTRACTION_BONUS, "EXTRACTION")

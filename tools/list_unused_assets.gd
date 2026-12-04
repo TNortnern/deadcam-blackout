@@ -25,7 +25,7 @@ func _add(path: String) -> void:
 		_add(d.substr(i + 2) if i >= 0 else d)
 
 
-func _scan_literals(dir_path: String, exts: Array) -> void:
+func _scan_literals(dir_path: String, exts: Array, recursive := false) -> void:
 	var da := DirAccess.open(dir_path)
 	if da == null:
 		return
@@ -37,13 +37,19 @@ func _scan_literals(dir_path: String, exts: Array) -> void:
 		var txt := FileAccess.get_file_as_string(dir_path + "/" + f)
 		for m in re.search_all(txt):
 			_add(m.get_string())
+	if recursive:
+		for sub in da.get_directories():
+			_scan_literals(dir_path + "/" + sub, exts, true)
 
 
 func _run() -> void:
 	_scan_literals("res://scripts", ["gd"])
+	_scan_literals("res://scripts/campaign", ["gd"], true) # chapters/ and any later subfolder
 	_scan_literals("res://shaders", ["gdshader"])
 	_scan_literals("res://scenes", ["tscn"])
 	for key in WorldBuilder.WORLD_GLB_LIST:
+		_add("res://assets/models/%s.glb" % key)
+	for key in CampaignWorld.CAMPAIGN_GLB_LIST:
 		_add("res://assets/models/%s.glb" % key)
 	for w in PlayerBodycam.WEAPONS:
 		_add(str((w as Dictionary).get("glb", "")))

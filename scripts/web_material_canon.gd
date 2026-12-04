@@ -46,6 +46,13 @@ static func setup() -> void:
 	_black = ImageTexture.create_from_image(b)
 
 
+## Forget which materials were normalised (called as a game scene leaves the tree, so a reload does not keep the old
+## scene's materials alive). The three 1 px fallback textures are reused.
+static func release_scene_state() -> void:
+	_done.clear()
+	converted = 0
+
+
 ## True when the material really emits light (an enabled emission that is black and untextured does not).
 static func emits(m: BaseMaterial3D) -> bool:
 	if m == null or not m.emission_enabled:

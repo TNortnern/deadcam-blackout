@@ -187,6 +187,8 @@ var defeat_panel: Control
 var defeat_info: Label
 var _defeat_grid: GridContainer
 var _defeat_tag: Label
+var _defeat_title: Label
+var _defeat_unit: Label
 var settings_panel: Control
 var _settings_hdr: Label
 var _settings_inv_btn: Button
@@ -315,6 +317,8 @@ signal new_run_requested
 signal open_feedback_requested
 signal feedback_action(action: String, arg: Variant)
 signal feedback_closed
+## The title's mode selector: GameManager reloads the scene into "horde" or "campaign"
+signal boot_mode_requested(mode: String)
 
 # Victory / extraction finale
 var victory_panel: Control
@@ -328,6 +332,7 @@ var _evac_msg: String = ""
 # Bodycam boot cold-open and generator surge flash
 const BOOT_DUR := 2.2
 const BOOT_LINE := "DEADCAM MK-IV // UNIT-04 · CAM 1 // SIGNAL LOCKED // BLACKWOOD ASYLUM"
+const CAMPAIGN_BOOT_LINE := "DEADCAM MK-IV // MP CAM · CPL. REYES // SIGNAL RECOVERED // SUB-LEVEL ZERO"
 var _boot_t: float = -1.0
 var _surge_t: float = -1.0
 
@@ -386,6 +391,15 @@ var _font_wide: FontVariation
 var _stamp: DrawLayer
 var _title_stamp: DrawLayer
 var _title_start_btn: Button
+## Story campaign camera stamp; non-empty replaces the wave / hostile line
+var _campaign_stamp: String = ""
+## Campaign HUD mode: hides the Horde-only widgets (wave line, points, intel, contract, mastery, blackout pay-out)
+var _campaign_hud: bool = false
+## Replaces "UNIT-04 · CAM 1" on the camera stamp when non-empty
+var _unit_stamp: String = ""
+## Empty full-screen layer for the story campaign's own UI (subtitles, comms, objective cards, fades): above the
+## gameplay HUD, below every menu. It pauses with the game and never takes input itself.
+var campaign_overlay_mount: Control
 var _title_tick_t: float = 0.0
 var _title_t0_ms: int = 0
 var _sb_pill: StyleBoxFlat
@@ -528,6 +542,13 @@ func _ready() -> void:
 	perf_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	perf_label.visible = false
 	add_child(perf_label)
+
+	campaign_overlay_mount = Control.new()
+	campaign_overlay_mount.name = "CampaignOverlayMount"
+	campaign_overlay_mount.set_anchors_preset(Control.PRESET_FULL_RECT)
+	campaign_overlay_mount.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	campaign_overlay_mount.process_mode = Node.PROCESS_MODE_PAUSABLE
+	add_child(campaign_overlay_mount)
 
 	_build_title_overlay()
 	_build_defeat_overlay()
@@ -727,17 +748,19 @@ func _build_title_overlay() -> void:
 	_title_stamp.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	title_panel.add_child(_title_stamp)
 
+	# The title shows the feed of whichever mode this scene booted
+	var story := GameManager.boot_mode == "campaign"
 	var vb := VBoxContainer.new()
 	vb.anchor_top = 0.5
 	vb.anchor_bottom = 0.5
 	vb.offset_left = 84
 	vb.offset_right = 520
-	vb.offset_top = -268
-	vb.offset_bottom = 268
+	vb.offset_top = -290
+	vb.offset_bottom = 290
 	vb.alignment = BoxContainer.ALIGNMENT_CENTER
 	vb.add_theme_constant_override("separation", 0)
 
-	var case_l := _label("UNIT-04  ·  CAM 1  ·  CASE FILE 1124", 11, Color(0.95, 0.40, 0.32, 0.92))
+	var case_l := _label("MP CAM  ·  CPL. REYES  ·  CHAPTER 0" if story else "UNIT-04  ·  CAM 1  ·  CASE FILE 1124", 11, Color(0.95, 0.40, 0.32, 0.92))
 	case_l.add_theme_font_override("font", _font_wide)
 	vb.add_child(case_l)
 	var t := _label("DEADCAM", 74, Color(0.96, 0.95, 0.91))
@@ -749,7 +772,7 @@ func _build_title_overlay() -> void:
 	t2.add_theme_font_override("font", _font_title)
 	vb.add_child(t2)
 	var gap1 := Control.new()
-	gap1.custom_minimum_size = Vector2(0, 16)
+	gap1.custom_minimum_size = Vector2(0, 12)
 	vb.add_child(gap1)
 	# Hairline amber divider: a short bright lead-in, then a long faint run
 	var div := HBoxContainer.new()
@@ -767,19 +790,31 @@ func _build_title_overlay() -> void:
 	var gap2 := Control.new()
 	gap2.custom_minimum_size = Vector2(0, 12)
 	vb.add_child(gap2)
-	var op := _label("SECTOR 04  ·  ASYLUM QUARANTINE  ·  NIGHT", 12, Color(0.80, 0.82, 0.80, 0.92))
+	var op := _label("SUB-LEVEL ZERO  ·  DETENTION ANNEX" if story else "SECTOR 04  ·  ASYLUM QUARANTINE  ·  NIGHT", 12, Color(0.80, 0.82, 0.80, 0.92))
 	op.add_theme_font_override("font", _font_wide)
 	vb.add_child(op)
 	var gap_l := Control.new()
 	gap_l.custom_minimum_size = Vector2(0, 6)
 	vb.add_child(gap_l)
-	var lore := _label("Blackwood Asylum lost power at 23:41. Nobody came back out.", 12, Color(COL_DIM, 0.85))
+	# Both lines must fit on one row: a wrapped one pushes the mode chips down, and they jump on every mode switch
+	var lore := _label("CW3 Ines Marlow wakes below Fort Blackwood. Light wakes them." if story
+			else "Blackwood Asylum lost power at 23:41. Nobody came back out.", 12, Color(COL_DIM, 0.85))
 	lore.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	lore.custom_minimum_size = Vector2(400, 0)
 	vb.add_child(lore)
 	var gap3 := Control.new()
-	gap3.custom_minimum_size = Vector2(0, 30)
+	gap3.custom_minimum_size = Vector2(0, 18)
 	vb.add_child(gap3)
+
+	# Mode selector: the lit chip is the mode this feed is on, the other one switches
+	var modes := HBoxContainer.new()
+	modes.add_theme_constant_override("separation", 6)
+	modes.add_child(_mode_chip("horde", "HORDE MODE", 124.0))
+	modes.add_child(_mode_chip("campaign", "STORY CAMPAIGN: SUB-LEVEL ZERO", 270.0))
+	vb.add_child(modes)
+	var gap4 := Control.new()
+	gap4.custom_minimum_size = Vector2(0, 10)
+	vb.add_child(gap4)
 
 	# Command rail: transparent rows; hover / keyboard focus slides the label right behind an amber leading bar
 	var rail := VBoxContainer.new()
@@ -796,7 +831,13 @@ func _build_title_overlay() -> void:
 	day_btn.pressed.connect(func():
 		if not _title_input_blocked():
 			emit_signal("start_daylight_requested"))
+	day_btn.visible = not story # there is no daylight underground
 	rail.add_child(day_btn)
+	if story:
+		# The column is centred: hold the missing row's height, so the mode chips stay under the pointer on a switch
+		var day_gap := Control.new()
+		day_gap.custom_minimum_size = Vector2(0, 33)
+		rail.add_child(day_gap)
 	var sp := Control.new()
 	sp.custom_minimum_size = Vector2(0, 8)
 	rail.add_child(sp)
@@ -850,6 +891,41 @@ func _build_title_overlay() -> void:
 	add_child(title_panel)
 	if _title_start_btn:
 		_title_start_btn.call_deferred("grab_focus")
+
+
+func _mode_chip(mode: String, text: String, width: float) -> Button:
+	var active := GameManager.boot_mode == mode
+	var b := Button.new()
+	b.name = "Mode_%s" % mode
+	b.text = text
+	b.custom_minimum_size = Vector2(width, 30)
+	var rest := _box(Color(COL_AMBER, 0.94) if active else Color(0.02, 0.024, 0.03, 0.62),
+			Color(1.0, 0.90, 0.62) if active else Color(1.0, 1.0, 1.0, 0.20), 1, 5.0)
+	var hot := _box(Color(COL_AMBER, 0.94) if active else Color(COL_AMBER, 0.16), COL_AMBER, 2, 5.0)
+	for state in ["normal", "pressed", "hover_pressed"]:
+		b.add_theme_stylebox_override(state, rest)
+	b.add_theme_stylebox_override("hover", hot)
+	# The focus box is drawn over the state box: outline only, so the lit chip stays lit
+	var ring := _box(Color(0, 0, 0, 0), Color(1.0, 0.96, 0.82), 2, 5.0)
+	ring.draw_center = false
+	b.add_theme_stylebox_override("focus", ring)
+	b.add_theme_font_override("font", _font_wide)
+	b.add_theme_font_size_override("font_size", 11)
+	var dark := Color(0.05, 0.04, 0.025)
+	b.add_theme_color_override("font_color", dark if active else Color(0.86, 0.88, 0.86, 0.86))
+	for state in ["font_hover_color", "font_focus_color", "font_pressed_color", "font_hover_pressed_color"]:
+		b.add_theme_color_override(state, dark if active else Color(1.0, 0.93, 0.76))
+	b.focus_mode = Control.FOCUS_ALL
+	b.mouse_entered.connect(func():
+		if not _title_input_blocked():
+			b.grab_focus()
+		play_ui("ui_hover"))
+	b.pressed.connect(func():
+		if active or _title_input_blocked():
+			return
+		play_ui("ui_click")
+		emit_signal("boot_mode_requested", mode))
+	return b
 
 
 ## A title button only acts while the title is the top-most screen (a focused rail row must not fire under Settings)
@@ -980,7 +1056,9 @@ func _controls_grid() -> GridContainer:
 
 
 func set_best_record(best_wave: int, best_kills: int) -> void:
-	if _title_best_lbl:
+	if _title_best_lbl and GameManager.boot_mode == "campaign":
+		_title_best_lbl.text = "STORY CAMPAIGN  ·  CHAPTER 0 PREVIEW"
+	elif _title_best_lbl:
 		_title_best_lbl.text = ("BEST RECORD  ·  WAVE %02d  ·  %d KILLS" % [best_wave, best_kills]) if best_wave > 0 else "BEST RECORD  ·  NO FOOTAGE ON FILE"
 
 
@@ -1382,12 +1460,12 @@ func _build_settings_overlay() -> void:
 	# GRAPHICS tab
 	var gfx_tab := VBoxContainer.new()
 	gfx_tab.set_anchors_preset(Control.PRESET_FULL_RECT)
-	gfx_tab.add_theme_constant_override("separation", 4)
+	gfx_tab.add_theme_constant_override("separation", 2) # 11 option rows + 2 status lines must clear the footer rule
 	_settings_renderer_lbl = _label("", 12, COL_GREEN)
 	gfx_tab.add_child(_settings_renderer_lbl)
 	_settings_res_lbl = _label("", 11, COL_DIM)
 	gfx_tab.add_child(_settings_res_lbl)
-	for k in ["preset", "upscaler", "res_scale", "vsync", "ssr", "ssao", "vol_fog", "voxel_gi", "pom", "telemetry"]:
+	for k in ["preset", "auto_perf", "upscaler", "res_scale", "vsync", "ssr", "ssao", "vol_fog", "voxel_gi", "pom", "telemetry"]:
 		var b := Button.new()
 		b.custom_minimum_size = Vector2(620, 28)
 		b.alignment = HORIZONTAL_ALIGNMENT_LEFT
@@ -1549,7 +1627,8 @@ func update_settings_labels(state: Dictionary) -> void:
 		_settings_res_lbl.text = str(state.get("res_info", ""))
 	var on_off := func(v) -> String: return "ON" if v else "OFF"
 	var rows := {
-		"preset": "QUALITY PRESET  [F8]", "upscaler": "UPSCALER / ANTI-ALIASING", "res_scale": "3D RESOLUTION SCALE",
+		"preset": "QUALITY PRESET  [F8]", "auto_perf": "AUTO PERFORMANCE GOVERNOR",
+		"upscaler": "UPSCALER / ANTI-ALIASING", "res_scale": "3D RESOLUTION SCALE",
 		"vsync": "V-SYNC", "ssr": "SCREEN-SPACE REFLECTIONS", "ssao": "AMBIENT OCCLUSION", "vol_fog": "VOLUMETRIC FOG",
 		"voxel_gi": "VOXEL GI INDIRECT BOUNCE", "pom": "PARALLAX BRICK & GROUND", "telemetry": "PERFORMANCE TELEMETRY  [F3]",
 	}
@@ -1997,12 +2076,12 @@ func _build_defeat_overlay() -> void:
 	d_cap.custom_minimum_size = Vector2(44, 2)
 	d_cap.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
 	vb.add_child(d_cap)
-	var d_tag := _label("UNIT-04 · CAM 1  //  FEED TERMINATED  //  EVIDENCE SEALED", 10, Color(0.95, 0.40, 0.32, 0.9))
-	d_tag.add_theme_font_override("font", _font_wide)
-	vb.add_child(d_tag)
-	var d_title := _label("SIGNAL LOST", 50, Color(0.96, 0.28, 0.22))
-	d_title.add_theme_font_override("font", _font_title)
-	vb.add_child(d_title)
+	_defeat_unit = _label("UNIT-04 · CAM 1  //  FEED TERMINATED  //  EVIDENCE SEALED", 10, Color(0.95, 0.40, 0.32, 0.9))
+	_defeat_unit.add_theme_font_override("font", _font_wide)
+	vb.add_child(_defeat_unit)
+	_defeat_title = _label("SIGNAL LOST", 50, Color(0.96, 0.28, 0.22))
+	_defeat_title.add_theme_font_override("font", _font_title)
+	vb.add_child(_defeat_title)
 	_defeat_tag = _label("", 14, COL_AMBER, true)
 	vb.add_child(_defeat_tag)
 	defeat_info = _label("", 13, COL_DIM)
@@ -2036,10 +2115,15 @@ func _build_defeat_overlay() -> void:
 	add_child(defeat_panel)
 
 
-func show_defeat(stats: Dictionary) -> void:
+## `title` and `rows` ([label, value] pairs) replace the Horde debrief when given; the line under the title then comes
+## from stats["info"].
+func show_defeat(stats: Dictionary, title: String = "", rows: Array = []) -> void:
 	for ch in _defeat_grid.get_children():
 		ch.queue_free()
-	var rows := [
+	var custom := title != "" or not rows.is_empty()
+	_defeat_title.text = title if title != "" else "SIGNAL LOST"
+	_defeat_unit.text = "%s  //  FEED TERMINATED  //  EVIDENCE SEALED" % (_unit_stamp if _unit_stamp != "" else "UNIT-04 · CAM 1")
+	var shown: Array = rows if not rows.is_empty() else [
 		["WAVE REACHED", "%02d" % int(stats.get("wave", 1))],
 		["TIME SURVIVED", str(stats.get("time", "0:00"))],
 		["KILLS", str(int(stats.get("kills", 0)))],
@@ -2049,7 +2133,7 @@ func show_defeat(stats: Dictionary) -> void:
 		["DAMAGE TAKEN", str(int(stats.get("damage_taken", 0)))],
 		["KILLED BY", str(stats.get("killer", "THE INFECTED"))],
 	]
-	for r in rows:
+	for r in shown:
 		var k := _label(str(r[0]), 10, COL_DIM)
 		k.add_theme_font_override("font", _font_wide)
 		k.custom_minimum_size = Vector2(120, 0)
@@ -2058,7 +2142,7 @@ func show_defeat(stats: Dictionary) -> void:
 		v.custom_minimum_size = Vector2(130, 0)
 		_defeat_grid.add_child(v)
 	_defeat_tag.text = "NEW BEST RUN" if bool(stats.get("new_best", false)) else ""
-	defeat_info.text = "SURVIVED WAVE %d  •  KILLS: %d  •  HEADSHOTS: %d" % [int(stats.get("wave", 1)), int(stats.get("kills", 0)), int(stats.get("headshots", 0))]
+	defeat_info.text = str(stats.get("info", "")) if custom else "SURVIVED WAVE %d  •  KILLS: %d  •  HEADSHOTS: %d" % [int(stats.get("wave", 1)), int(stats.get("kills", 0)), int(stats.get("headshots", 0))]
 	defeat_panel.visible = true
 	_set_gameplay_layers_visible(false)
 
@@ -2200,6 +2284,7 @@ func set_capture_mode(clean: bool) -> void:
 	if perf_label:
 		perf_label.visible = false
 	rec_label.visible = not clean
+	campaign_overlay_mount.visible = not clean
 	_set_gameplay_layers_visible(not clean)
 	if hit_marker:
 		hit_marker.visible = false
@@ -2253,8 +2338,8 @@ func show_hit(is_headshot: bool, killed: bool = false) -> void:
 
 
 func push_points(amount: int, label: String = "") -> void:
-	if amount == 0 and label == "":
-		return
+	if _campaign_hud or (amount == 0 and label == ""):
+		return # the story campaign keeps no score
 	var txt := (("+%d" % amount) if amount > 0 else str(amount)) if amount != 0 else ""
 	if label != "":
 		txt = (txt + "  " + label).strip_edges()
@@ -2379,7 +2464,7 @@ func update_hud(delta: float, player: PlayerBodycam, wave: int, points: int, zom
 	_rec_accum += delta
 	if _rec_accum >= 1.0 and rec_label.visible:
 		_rec_accum = 0.0
-		rec_label.text = "REC  %s\nUNIT-04 · CAM 1%s" % [_incident_clock(int(Time.get_ticks_msec() / 1000.0)), "  [GOD]" if player.god_mode else ""]
+		rec_label.text = "REC  %s\n%s%s" % [_incident_clock(int(Time.get_ticks_msec() / 1000.0)), _unit_stamp if _unit_stamp != "" else "UNIT-04 · CAM 1", "  [GOD]" if player.god_mode else ""]
 
 	# --- snapshot ---
 	var cw := player.current_weapon
@@ -2407,6 +2492,13 @@ func update_hud(delta: float, player: PlayerBodycam, wave: int, points: int, zom
 	_points_shown = move_toward(_points_shown, float(points), maxf(absf(float(points) - _points_shown) * delta * 6.0, delta * 120.0))
 	_hostiles = zombies_left
 	_wave_total = int(ctx.get("wave_total", 0))
+	_campaign_stamp = str(ctx.get("campaign_stamp", ""))
+	_campaign_hud = bool(ctx.get("campaign_hud", _campaign_stamp != ""))
+	_unit_stamp = str(ctx.get("unit_stamp", ""))
+	if _campaign_hud:
+		_contract = {}
+		_mastery = {}
+		_blackout_t = 0.0
 	_intermission = float(ctx.get("intermission", -1.0))
 	_objective = str(ctx.get("objective", ""))
 	_god = player.god_mode
@@ -2524,7 +2616,7 @@ func update_hud(delta: float, player: PlayerBodycam, wave: int, points: int, zom
 		sig += hash(str(_contract.get("title", ""))) % 4099 + int(float(_contract.get("progress", 0)) * 10.0) * 19 + int(float(_contract.get("time_left", 0.0))) * 29
 	sig += int(_mastery.get("tier", 0)) * 3001 + int(_mastery.get("kills", 0)) * 47
 	sig += _intel_found * 523 + (1 if _flash_on else 0) * 61 + int(_armor_frac * 20.0) * 67
-	sig += (1 if raw_footage_hud else 0) * 15013
+	sig += (1 if raw_footage_hud else 0) * 15013 + hash(_campaign_stamp) % 6007 + (3571 if _campaign_hud else 0)
 	# Health regen ticks the HP bar every frame; repaint the panels at most 20 times a second while it runs
 	_panel_redraw_cd = maxf(0.0, _panel_redraw_cd - delta)
 	if sig != _sig and (not _regen or _panel_redraw_cd <= 0.0):
@@ -2537,7 +2629,8 @@ func update_hud(delta: float, player: PlayerBodycam, wave: int, points: int, zom
 	# Camera stamp: repaints on the second / blink edge, on wave / sector changes, and at 20 Hz during a blackout pulse
 	var now_ms := Time.get_ticks_msec()
 	var ss := int(now_ms / 500.0) * 31 + wave * 1009 + zombies_left * 53 + hash(_sector) % 7919 + (1 if _god else 0)
-	ss += (int(_intermission * 10.0) if _intermission >= 0.0 else -1) * 13 + _wave_total * 11
+	ss += (int(_intermission * 10.0) if _intermission >= 0.0 else -1) * 13 + _wave_total * 11 + hash(_campaign_stamp) % 6007
+	ss += hash(_unit_stamp) % 5003 + (3571 if _campaign_hud else 0)
 	if _blackout_t > 0.0:
 		ss += int(now_ms / 50.0) * 17 + int(_blackout_t) * 3
 	if ss != _stamp_sig:
@@ -2745,8 +2838,9 @@ func _draw_panels(ci: CanvasItem) -> void:
 	# Badges row: INTEL counter, perks, god mode
 	var pkx := x0
 	var pky := by - 64.0
-	var ic := COL_AMBER if _intel_found > 0 else COL_DIM
-	pkx += _pill(ci, Vector2(pkx, pky), "INTEL %d/%d" % [_intel_found, _intel_total], ic, 10, _intel_found >= _intel_total and _intel_total > 0) + 6.0
+	if not _campaign_hud: # the intel dossiers belong to the Horde map
+		var ic := COL_AMBER if _intel_found > 0 else COL_DIM
+		pkx += _pill(ci, Vector2(pkx, pky), "INTEL %d/%d" % [_intel_found, _intel_total], ic, 10, _intel_found >= _intel_total and _intel_total > 0) + 6.0
 	for tag in _perk_tags:
 		var pc := _perk_color(tag)
 		var tw_p := _tw(_font_wide, tag, 9) + 14.0
@@ -2853,10 +2947,11 @@ func _draw_panels(ci: CanvasItem) -> void:
 
 	# Points: amber, unboxed
 	var pts_y := _points_baseline(h)
-	var pts_s := str(int(round(_points_shown)))
-	var pts_w := _tw(_font_c, pts_s, 22)
-	_txt(ci, _font_c, Vector2(rx - pts_w, pts_y), pts_s, 22, Color(COL_AMBER, a))
-	_txt(ci, _font_wide, Vector2(rx - pts_w - 8.0 - _tw(_font_wide, "PTS", 9), pts_y - 2.0), "PTS", 9, Color(COL_AMBER, 0.7))
+	if not _campaign_hud:
+		var pts_s := str(int(round(_points_shown)))
+		var pts_w := _tw(_font_c, pts_s, 22)
+		_txt(ci, _font_c, Vector2(rx - pts_w, pts_y), pts_s, 22, Color(COL_AMBER, a))
+		_txt(ci, _font_wide, Vector2(rx - pts_w - 8.0 - _tw(_font_wide, "PTS", 9), pts_y - 2.0), "PTS", 9, Color(COL_AMBER, 0.7))
 
 	# Weapon slot strip: only for 2.2 s after a switch, then it fades so the frame stays raw footage
 	var sa := _strip_alpha()
@@ -2907,11 +3002,12 @@ func _draw_raw_panels(ci: CanvasItem) -> void:
 		_txt(ci, _font_wide, Vector2(rx - _tw(_font_wide, lbl, 7), by - 24.0), lbl, 7, Color(mono, 0.42))
 		if empty and _reserve > 0:
 			_keycap(ci, Vector2(rx - aw - 12.0 - _keycap_w("R", 9), by - 10.0), "R", 9, Color(COL_RED, pulse))
-	var pts_s := str(int(round(_points_shown)))
-	var pw := _tw(_font_c, pts_s, 14)
-	var py := by - (40.0 if not _is_melee else 4.0)
-	_txt(ci, _font_c, Vector2(rx - pw, py), pts_s, 14, Color(mono, 0.74))
-	_txt(ci, _font_wide, Vector2(rx - pw - 6.0 - _tw(_font_wide, "PTS", 7), py - 1.0), "PTS", 7, Color(mono, 0.42))
+	if not _campaign_hud:
+		var pts_s := str(int(round(_points_shown)))
+		var pw := _tw(_font_c, pts_s, 14)
+		var py := by - (40.0 if not _is_melee else 4.0)
+		_txt(ci, _font_c, Vector2(rx - pw, py), pts_s, 14, Color(mono, 0.74))
+		_txt(ci, _font_wide, Vector2(rx - pw - 6.0 - _tw(_font_wide, "PTS", 7), py - 1.0), "PTS", 7, Color(mono, 0.42))
 
 
 ## Mastery tier pill (VET I / ELITE II) with a hairline toward the next tier, drawn right-aligned ending at right_x
@@ -2955,7 +3051,7 @@ func _draw_cam_stamp(ci: CanvasItem) -> void:
 	var now_ms := Time.get_ticks_msec()
 	var y := 34.0
 	# Line 1: (o) REC   UNIT-04 · CAM 1
-	var unit := "UNIT-04  ·  CAM 1"
+	var unit := _unit_stamp if _unit_stamp != "" else "UNIT-04  ·  CAM 1"
 	var uw := _tw(_font_wide, unit, 12)
 	_txt(ci, _font_wide, Vector2(rx - uw, y), unit, 12, Color(0.94, 0.95, 0.92, 0.80))
 	var rec_w := _tw(_font_wide, "REC", 12)
@@ -2979,7 +3075,10 @@ func _draw_cam_stamp(ci: CanvasItem) -> void:
 	# Line 4: WAVE NN  ·  XX HOSTILES (or the intermission countdown)
 	y += 21.0
 	var parts: Array = []
-	if _intermission >= 0.0:
+	if _campaign_hud:
+		if _campaign_stamp != "":
+			parts = [[_campaign_stamp, Color(0.97, 0.96, 0.92, 0.88), _font_wide]]
+	elif _intermission >= 0.0:
 		parts = [["NEXT WAVE IN  ", Color(COL_GREEN, 0.75), _font_wide], ["%0.1fs" % _intermission, COL_GREEN, _font_b]]
 	else:
 		parts = [["WAVE ", Color(COL_DIM, 0.95), _font_wide], ["%02d" % _wave, Color(0.97, 0.96, 0.92), _font_b], ["   ·   ", Color(COL_DIM, 0.6), _font_wide],
@@ -2990,7 +3089,7 @@ func _draw_cam_stamp(ci: CanvasItem) -> void:
 		var pw := _tw(pt[2], str(pt[0]), 13)
 		px -= pw
 		_txt(ci, pt[2], Vector2(px, y), str(pt[0]), 13, pt[1])
-	if _intermission < 0.0 and _wave_total > 0:
+	if not _campaign_hud and _intermission < 0.0 and _wave_total > 0:
 		var pw2 := 150.0
 		var done := clampf(1.0 - float(_hostiles) / float(_wave_total), 0.0, 1.0)
 		ci.draw_rect(Rect2(rx - pw2, y + 6.0, pw2, 1.0), Color(1, 1, 1, 0.16), true)
@@ -3489,7 +3588,9 @@ func _draw_boot(ci: CanvasItem, sz: Vector2) -> void:
 		ci.draw_line(corner, corner + Vector2(0.0, L * sy), bc, 2.0)
 	# Typed header line
 	var typed := clampf((t - 0.10) / 0.70, 0.0, 1.0)
-	var head := BOOT_LINE.substr(0, int(round(float(BOOT_LINE.length()) * typed)))
+	var story := GameManager.boot_mode == "campaign"
+	var line := CAMPAIGN_BOOT_LINE if story else BOOT_LINE
+	var head := line.substr(0, int(round(float(line.length()) * typed)))
 	var caret := "_" if fmod(t, 0.24) < 0.12 and typed < 1.0 else ""
 	_txt(ci, _font_b, Vector2(x0, y0), head + caret, 20, green)
 	# Diagnostics that tick in under it
@@ -3498,7 +3599,7 @@ func _draw_boot(ci: CanvasItem, sz: Vector2) -> void:
 		["IR-CUT FILTER", "NIGHT"],
 		["STORAGE  64GB", "REC"],
 		["EVIDENCE CHAIN  SHA-256", "SEALED"],
-		["UPLINK  LTE-B14", "3 BARS"],
+		["UPLINK  LTE-B14", "NO CARRIER" if story else "3 BARS"],
 	]
 	for i in range(diags.size()):
 		var t_in := 0.35 + float(i) * 0.12

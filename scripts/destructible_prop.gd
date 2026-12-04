@@ -25,6 +25,18 @@ static var _shard_pm: ParticleProcessMaterial = null
 # links a transform-feedback process program (~1.3-1.5 s on ANGLE); the shard mesh shader is already warm.
 static var _burst_pool: Array[MultiMeshInstance3D] = []
 
+
+## Called by GameManager as its scene leaves the tree. Statics survive reload_current_scene(), so nothing in them may
+## keep pointing into the old scene (a freed instance popped from a typed pool is a script error).
+static func release_scene_state(scene_root: Node) -> void:
+	if not is_instance_valid(game_manager) or game_manager == scene_root:
+		game_manager = null
+	for i in range(_burst_pool.size() - 1, -1, -1):
+		var shards: Variant = _burst_pool[i]
+		if not is_instance_valid(shards) or (scene_root != null and scene_root.is_ancestor_of(shards)):
+			_burst_pool.remove_at(i)
+
+
 @export var prop_type: String = "crate"
 var max_hp: float = 45.0
 var hp: float = 45.0

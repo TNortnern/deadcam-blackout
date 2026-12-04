@@ -1054,6 +1054,27 @@ var sfx_heart: AudioStreamPlayer
 
 signal score_event(kind: String, amount: int)
 signal feed_message(msg: String)
+## Something the player did that can be heard: at `pos`, out to `radius` metres. `kind` is "gunshot",
+## "gunshot_suppressed", "bow", "flamethrower", "melee_wall", "melee_metal", "explosion", "fire", "shock", "glass" or
+## "prop_break" (campaign interactables pass their own). Nothing in Horde listens.
+signal noise_emitted(pos: Vector3, radius: float, kind: String)
+
+const NOISE_GUNSHOT := 22.0
+const NOISE_SUPPRESSED := 4.5
+const NOISE_BOW := 3.5
+const NOISE_ROCKET_LAUNCH := 30.0
+const NOISE_FLAMETHROWER := 12.0
+const NOISE_MELEE_WALL := 6.0
+const NOISE_MELEE_METAL := 11.0
+const NOISE_EXPLOSION := 32.0
+const NOISE_MOLOTOV := 12.0
+const NOISE_SHOCK := 16.0
+
+
+func emit_player_noise(pos: Vector3, radius: float, kind: String) -> void:
+	if radius > 0.0:
+		noise_emitted.emit(pos, radius, kind)
+
 
 # Throwables state (Frag, Molotov, Shock)
 var grenade_counts: Dictionary = {"frag": 2, "molotov": 1, "shock": 1}
@@ -8895,6 +8916,7 @@ func _attach_explosive_head(root: Node3D) -> Array:
 
 func _fire_bow_arrow(power: float, weapon_idx: int = 4) -> void:
 	var is_xbow := (weapon_idx == 15)
+	emit_player_noise(global_position, NOISE_BOW, "bow")
 	if not is_xbow:
 		ammo_in_mag[4] = maxi(0, ammo_in_mag[4] - 1)
 		# Trigger full 0.78s visible quiver-draw & string re-nock sequence if reserve arrows remain!
@@ -9237,6 +9259,7 @@ func _detonate_explosive_bolt(pos: Vector3) -> void:
 	if grounded:
 		_spawn_crater(floor_p, 2.8)
 	_broadcast_blast(pos, R)
+	emit_player_noise(pos, NOISE_EXPLOSION, "explosion")
 
 
 ## Energy of the "off" flashlight. Compatibility keeps the SpotLight3D visible (shadow casters masked off) so the
@@ -9900,13 +9923,23 @@ func _melee_wall_impact(wh: Dictionary, dir: Vector3, m: Dictionary) -> void:
 	_melee_hitstop_timer = maxf(_melee_hitstop_timer, 0.03)
 	_melee_timer = minf(_melee_timer, _melee_dur * 0.42)
 	_melee_hit_done = true
+	var surf := _melee_impact_noise(wh["position"], col)
 	if sfx_hit and (_sfx_melee_wall or _sfx_impact_hard):
 		sfx_hit.stream = _sfx_melee_wall if _sfx_melee_wall else _sfx_impact_hard
-		var surf := "plaster"
-		if col is Object and (col as Object).has_meta(&"surface"):
-			surf = str((col as Object).get_meta(&"surface"))
 		sfx_hit.pitch_scale = (1.25 if surf == "metal" else (0.72 if surf == "wood" else 0.95)) * randf_range(0.94, 1.06)
 		sfx_hit.play()
+
+
+## Reports a blade or blunt weapon striking the world (metal rings further) and returns the struck surface.
+func _melee_impact_noise(pos: Vector3, col: Variant) -> String:
+	var surf := "plaster"
+	if col != null and is_instance_valid(col) and (col as Object).has_meta(&"surface"):
+		surf = str((col as Object).get_meta(&"surface"))
+	if surf == "metal":
+		emit_player_noise(pos, NOISE_MELEE_METAL, "melee_metal")
+	else:
+		emit_player_noise(pos, NOISE_MELEE_WALL, "melee_wall")
+	return surf
 
 
 func get_melee_focus() -> bool:
@@ -10993,6 +11026,8 @@ func _thrown_hit_world(wh: Dictionary, dir: Vector3) -> void:
 	var wcol = wh.get("collider")
 	if st == "flight" and wcol != null and is_instance_valid(wcol) and (wcol as Object).has_method("take_prop_damage"):
 		wcol.take_prop_damage(90.0, pos, dir, "melee")
+	if st == "flight":
+		_melee_impact_noise(pos, wcol)
 	var blunt := mid == "bat" or mid == "bat_spiked"
 	if not blunt:
 		# Edges and the crowbar's claw bite into walls, props and floors and stay there
@@ -12445,6 +12480,7 @@ func _detonate_frag(pos: Vector3) -> void:
 	if grounded:
 		_spawn_crater(floor_p, 3.8)
 	_broadcast_blast(pos, FRAG_RADIUS)
+	emit_player_noise(pos, NOISE_EXPLOSION, "explosion")
 
 
 func _detonate_molotov(pos: Vector3, throw_vel: Vector3) -> void:
@@ -12483,6 +12519,7 @@ func _detonate_molotov(pos: Vector3, throw_vel: Vector3) -> void:
 		if splash > 0.0:
 			z.apply_status_damage(splash)
 	_broadcast_blast(fp, 3.6)
+	emit_player_noise(fp, NOISE_MOLOTOV, "fire")
 
 
 ## Organic multi-lobe gasoline splatter: 3 smaller burning pockets thrown on along the bottle's travel,
@@ -12526,6 +12563,7 @@ func _detonate_shock(pos: Vector3) -> void:
 	elif sfx_gun and _weapon_audio.size() > 2 and _weapon_audio[2]:
 		_play_gun_sfx(_weapon_audio[2], 1.35)
 	_spawn_shock_field(fp)
+	emit_player_noise(fp, NOISE_SHOCK, "shock")
 
 
 ## Loading-screen pipeline warm-up: builds every grenade / shock FX material in front of the camera for a frame
@@ -14230,7 +14268,7 @@ func _soot_write(s: Dictionary) -> void:
 func _spawn_soot(pos: Vector3, vel: Vector3, dur: float, size: float, heat := 0.55, walls: Array[Plane] = []) -> void:
 	if not _ensure_soot():
 		return
-	_soot_next = (_soot_next + 1) % _soot_mm.instance_count
+	_soot_next = (_soot_next + 1) % AutoGraphics.cap(_soot_mm.instance_count, AutoGraphics.particle_scale, 8)
 	var slot := _soot_next
 	for li in range(_soot_live.size() - 1, -1, -1):
 		if int(_soot_live[li]["slot"]) == slot:
@@ -14509,7 +14547,7 @@ func _retire_fire_to_scorch(h: Dictionary) -> void:
 		node.get_parent().remove_child(node)
 	_fx_parent().add_child(node)
 	node.global_transform = xf
-	var cap := 4 if _flame_lite() else 10
+	var cap := AutoGraphics.cap(4 if _flame_lite() else 10, AutoGraphics.particle_scale, 2)
 	while _scorches.size() >= cap:
 		var old: Dictionary = _scorches.pop_front()
 		if is_instance_valid(old.get("node")):
@@ -14604,7 +14642,7 @@ func _spawn_flame_ember(pos: Vector3, vel: Vector3, dur: float) -> void:
 	_ensure_fire_fx_assets()
 	if _ember_mesh == null:
 		return
-	var cap := 20 if OS.has_feature("web") else 56
+	var cap := AutoGraphics.cap(20 if OS.has_feature("web") else 56, AutoGraphics.particle_scale, 6)
 	while _flame_embers.size() >= cap:
 		var old: Dictionary = _flame_embers.pop_front()
 		if is_instance_valid(old.get("node")):
@@ -16147,6 +16185,8 @@ func _clear_napalm_ribbon() -> void:
 func _fire_flamethrower(w: Dictionary) -> void:
 	var fresh := _flame_firing_timer <= 0.0
 	_flame_firing_timer = 0.16
+	if fresh:
+		emit_player_noise(global_position, NOISE_FLAMETHROWER, "flamethrower")
 	# The stream itself is the persistent napalm ribbon (_update_napalm_ribbon); no per-shot flame billboards
 	_ensure_napalm_ribbon()
 	var has_rib := is_instance_valid(_rib_mi)
@@ -16432,6 +16472,7 @@ func _detonate_rpg(pos: Vector3, base_dmg: float, blast_normal: Vector3 = Vector
 	_spawn_hazard_pool("frag_flash", pos, 0.45, 4.2)
 	_spawn_hazard_pool("fire", _project_to_floor(pos), 4.5, 2.8)
 	_broadcast_blast(pos, radius)
+	emit_player_noise(pos, NOISE_EXPLOSION, "explosion")
 
 
 func get_spread_now() -> float:
@@ -16632,6 +16673,11 @@ func fire_weapon(is_burst_shot: bool = false) -> bool:
 		fire_cd = float(w["fire_rate"])
 
 	var is_sup := has_attachment(current_weapon, "suppressor")
+	# The bow family reports from _fire_bow_arrow and the flamethrower once per trigger pull
+	if bool(w.get("is_rpg", false)):
+		emit_player_noise(global_position, NOISE_ROCKET_LAUNCH, "gunshot")
+	elif not (bool(w.get("is_crossbow", false)) or bool(w.get("is_flamethrower", false)) or bool(w.get("is_bow", false))):
+		emit_player_noise(global_position, NOISE_SUPPRESSED if is_sup else NOISE_GUNSHOT, "gunshot_suppressed" if is_sup else "gunshot")
 	var f_scale_base := float(w["flash_scale"]) * (0.42 if is_sup else 1.0)
 	var rb_fx := _rb_active()
 	muzzle_elapsed = 0.0
@@ -17191,3 +17237,116 @@ func heal_full(reset_unlocks: bool = false) -> void:
 			ammo_in_mag[i] = get_weapon_mag_size(i)
 			ammo_reserve[i] = WEAPONS[i]["reserve_max"]
 			weapon_chambered[i] = true
+
+
+## Everything a story-campaign checkpoint restores, as plain values. A thrown melee weapon is still on loan, so it is
+## listed as carried. Unlock flags are not stored: import_campaign_loadout derives them from the slots.
+func export_campaign_loadout() -> Dictionary:
+	var melee: Array = Array(owned_melee).duplicate()
+	var melee_id := equipped_melee_id
+	if not _thrown.is_empty():
+		var mid := str(_thrown["id"])
+		if not melee.has(mid) and not (mid == "bat" and melee.has("bat_spiked")):
+			melee.append(mid)
+		if melee_id == "":
+			melee_id = mid
+	var attach := {}
+	for k in weapon_attachments:
+		attach[int(k)] = (weapon_attachments[k] as Dictionary).duplicate()
+	return {
+		"version": 1,
+		"health": health,
+		"max_health": max_health,
+		"stamina": stamina,
+		"current_weapon": current_weapon,
+		"firearm_slots": Array(firearm_slots).duplicate(),
+		"special_slot": special_slot,
+		"owned_melee": melee,
+		"equipped_melee_id": melee_id,
+		"ammo_in_mag": Array(ammo_in_mag).duplicate(),
+		"ammo_reserve": Array(ammo_reserve).duplicate(),
+		"weapon_chambered": Array(weapon_chambered).duplicate(),
+		"upgraded_weapons": Array(upgraded_weapons).duplicate(),
+		"weapon_attachments": attach,
+		"grenade_counts": grenade_counts.duplicate(),
+		"equipped_grenade": equipped_grenade,
+		"perks": perks.duplicate(),
+		"flashlight_on": flashlight_on,
+	}
+
+
+## Restores a loadout from export_campaign_loadout (also after a JSON round trip). Anything in flight is put away first,
+## unknown weapons are dropped, and the unlock flags are rebuilt from the restored slots.
+func import_campaign_loadout(data: Dictionary) -> void:
+	if data.is_empty():
+		return
+	if not _thrown.is_empty():
+		_return_thrown_weapon(false)
+	if is_grenade_throwing():
+		_cancel_grenade_throw(true)
+	cancel_bow_draw(false)
+	stop_melee_block()
+	dead = false
+	max_health = maxf(1.0, float(data.get("max_health", 100.0)))
+	health = clampf(float(data.get("health", max_health)), 1.0, max_health)
+	stamina = clampf(float(data.get("stamina", max_stamina)), 0.0, max_stamina)
+	_stamina_regen_delay = 0.0
+	_melee_winded = false
+	perks = (data.get("perks", {}) as Dictionary).duplicate()
+
+	var count := WEAPONS.size()
+	var slots: Array[int] = []
+	for v in data.get("firearm_slots", [0]):
+		var wi := int(v)
+		if wi >= 0 and wi < count and wi != 3 and not bool(WEAPONS[wi].get("is_special", false)) and not slots.has(wi) and slots.size() < MAX_FIREARM_SLOTS:
+			slots.append(wi)
+	if slots.is_empty():
+		slots.append(0)
+	firearm_slots = slots
+	var spec := int(data.get("special_slot", -1))
+	special_slot = spec if spec >= 0 and spec < count and bool(WEAPONS[spec].get("is_special", false)) else -1
+
+	var attach: Dictionary = data.get("weapon_attachments", {})
+	weapon_attachments.clear()
+	for k in attach:
+		var wi := int(k)
+		if wi >= 0 and wi < count:
+			weapon_attachments[wi] = (attach[k] as Dictionary).duplicate()
+	var upg: Array = data.get("upgraded_weapons", [])
+	upgraded_weapons.resize(count)
+	for i in range(count):
+		upgraded_weapons[i] = bool(upg[i]) if i < upg.size() else false
+	var mags: Array = data.get("ammo_in_mag", [])
+	var reserve: Array = data.get("ammo_reserve", [])
+	var chambered: Array = data.get("weapon_chambered", [])
+	weapon_chambered.resize(count)
+	for i in range(count):
+		ammo_in_mag[i] = int(mags[i]) if i < mags.size() else get_weapon_mag_size(i)
+		ammo_reserve[i] = int(reserve[i]) if i < reserve.size() else int(WEAPONS[i]["reserve_max"])
+		weapon_chambered[i] = bool(chambered[i]) if i < chambered.size() else true
+
+	var gren: Dictionary = data.get("grenade_counts", {})
+	grenade_counts = {"frag": int(gren.get("frag", 0)), "molotov": int(gren.get("molotov", 0)), "shock": int(gren.get("shock", 0))}
+	var g_id := str(data.get("equipped_grenade", "frag"))
+	equipped_grenade = g_id if grenade_counts.has(g_id) else "frag"
+
+	var melee: Array[String] = []
+	for v in data.get("owned_melee", ["knife"]):
+		var mid := str(v)
+		if MELEE_CATALOG.has(mid) and not melee.has(mid):
+			melee.append(mid)
+	owned_melee = melee
+	var melee_id := str(data.get("equipped_melee_id", ""))
+	if not melee.has(melee_id):
+		melee_id = melee[0] if not melee.is_empty() else ""
+	select_melee_weapon(melee_id) # also rebuilds unlocked_weapons from the slots
+
+	for wi: int in firearm_slots:
+		ensure_weapon_rig(wi)
+	if special_slot >= 0:
+		ensure_weapon_rig(special_slot)
+	var cur := int(data.get("current_weapon", firearm_slots[0]))
+	if cur < 0 or cur >= count or not unlocked_weapons[cur]:
+		cur = firearm_slots[0]
+	_equip_weapon(cur, true)
+	set_flashlight_silent(bool(data.get("flashlight_on", false)))

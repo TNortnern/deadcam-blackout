@@ -738,7 +738,7 @@ func spawn_blood_decal(pos: Vector3, normal: Vector3, size_vec: Vector3, tangent
 			pos = fp
 			normal = Vector3.UP
 	if not _blood_splats.is_empty():
-		var splat := _blood_splats[_blood_decal_idx % _blood_splats.size()]
+		var splat := _blood_splats[_blood_decal_idx % _ring(_blood_splats.size())]
 		_blood_decal_idx += 1
 		var xf := _orient_decal_onto_surface(pos, normal, tangent_hint)
 		var layer := float(_blood_decal_idx % 5) * 0.0006
@@ -747,7 +747,7 @@ func spawn_blood_decal(pos: Vector3, normal: Vector3, size_vec: Vector3, tangent
 		return splat
 	if _blood_decals.is_empty():
 		return null
-	var d := _blood_decals[_blood_decal_idx % _blood_decals.size()]
+	var d := _blood_decals[_blood_decal_idx % _ring(_blood_decals.size())]
 	_blood_decal_idx += 1
 	d.global_transform = _orient_decal_onto_surface(pos, normal, tangent_hint)
 	d.size = size_vec
@@ -762,7 +762,7 @@ func spawn_blood_decal(pos: Vector3, normal: Vector3, size_vec: Vector3, tangent
 func spawn_blood_pool(floor_pos: Vector3, normal: Vector3 = Vector3.UP, target_size: float = 1.65, speed: float = 0.32) -> MeshInstance3D:
 	if _blood_pools.is_empty():
 		return null
-	var entry: Dictionary = _blood_pools[_blood_pool_idx % _blood_pools.size()]
+	var entry: Dictionary = _blood_pools[_blood_pool_idx % _ring(_blood_pools.size())]
 	_blood_pool_idx += 1
 	var mi: MeshInstance3D = entry["mesh"]
 	var sm: ShaderMaterial = entry["mat"]
@@ -836,7 +836,7 @@ func _spawn_tread_mark(st: Dictionary, across: float, run: float, along: Vector3
 	var za: Vector3 = lay["z"]
 	var c: Vector3 = lay["pos"]
 	if not _blood_splats.is_empty():
-		var splat := _blood_splats[_blood_decal_idx % _blood_splats.size()]
+		var splat := _blood_splats[_blood_decal_idx % _ring(_blood_splats.size())]
 		_blood_decal_idx += 1
 		var layer := float(_blood_decal_idx % 4) * 0.0003
 		splat.global_transform = Transform3D(Basis(xa * float(lay["w"]), -za * float(lay["d"]), Vector3.UP * 0.143), c + Vector3(0.0, float(lay["lift"]) + 0.004 + layer, 0.0))
@@ -844,7 +844,7 @@ func _spawn_tread_mark(st: Dictionary, across: float, run: float, along: Vector3
 		return splat
 	if _blood_decals.is_empty():
 		return null
-	var d := _blood_decals[_blood_decal_idx % _blood_decals.size()]
+	var d := _blood_decals[_blood_decal_idx % _ring(_blood_decals.size())]
 	_blood_decal_idx += 1
 	d.global_transform = Transform3D(Basis(xa, Vector3.UP, za), c + Vector3(0.0, float(lay["lift"]) * 0.5, 0.0))
 	d.size = Vector3(float(lay["w"]), 0.08 + float(lay["lift"]), float(lay["d"]))
@@ -872,14 +872,14 @@ func _spawn_riser_mark(st: Dictionary, across: float, height: float) -> Node3D:
 	var c := base + Vector3.UP * (0.012 + h * 0.5)
 	var za := acr.cross(n).normalized() # vertical
 	if not _blood_splats.is_empty():
-		var splat := _blood_splats[_blood_decal_idx % _blood_splats.size()]
+		var splat := _blood_splats[_blood_decal_idx % _ring(_blood_splats.size())]
 		_blood_decal_idx += 1
 		splat.global_transform = Transform3D(Basis(acr * w, -za * h, n * 0.143), c + n * 0.004)
 		splat.visible = true
 		return splat
 	if _blood_decals.is_empty():
 		return null
-	var d := _blood_decals[_blood_decal_idx % _blood_decals.size()]
+	var d := _blood_decals[_blood_decal_idx % _ring(_blood_decals.size())]
 	_blood_decal_idx += 1
 	d.global_transform = Transform3D(Basis(acr, n, za), c)
 	d.size = Vector3(w, 0.06, h)
@@ -1084,7 +1084,7 @@ func spawn_surface_impact(pos: Vector3, normal: Vector3, incident_dir: Vector3, 
 
 	# 4. Normal+ORM Crater Decal (omitted cleanly on loose snow)
 	if surface != "snow" and not _impact_decals.is_empty():
-		var d := _impact_decals[_impact_decal_idx % _impact_decals.size()]
+		var d := _impact_decals[_impact_decal_idx % _ring(_impact_decals.size())]
 		_impact_decal_idx += 1
 		d.global_transform = _orient_decal_onto_surface(pos, normal)
 		if surface == "wood":
@@ -1177,6 +1177,22 @@ func run_pipeline_warmup(cam_pos: Vector3, cam_fwd: Vector3) -> void:
 	dummy_wood.free()
 	dummy_metal.free()
 	spawn_blood_pool(Vector3(target_pos.x, 0.01, target_pos.z), Vector3.UP, 1.1, 1.5)
+
+## Decal / pool ring length at the current performance tier (the whole pool at FULL).
+func _ring(size: int) -> int:
+	return AutoGraphics.cap(size, AutoGraphics.decal_scale, 6)
+
+
+## Called when the performance tier changes: marks beyond the shorter rings would never be recycled, so hide them.
+func apply_auto_caps() -> void:
+	for pool: Array in [_blood_splats, _blood_decals, _impact_decals]:
+		for i in range(_ring(pool.size()), pool.size()):
+			(pool[i] as Node3D).visible = false
+	for i in range(_ring(_blood_pools.size()), _blood_pools.size()):
+		var entry: Dictionary = _blood_pools[i]
+		(entry["mesh"] as MeshInstance3D).visible = false
+		_active_pool_growths.erase(entry)
+
 
 func clear_warmup_effects() -> void:
 	for splat in _blood_splats:
