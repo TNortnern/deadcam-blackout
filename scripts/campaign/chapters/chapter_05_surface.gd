@@ -640,7 +640,9 @@ func cold_open() -> Dictionary:
 
 func ambience() -> Array:
 	return [
-		{"pos": Vector3(0.0, 0.4, 74.0), "sound": "hum", "every": [1.8, 2.4], "db": -7.0},
+		{"pos": Vector3(0.0, 0.4, 74.0), "sound": "hum", "every": [3.5, 6.0], "db": -9.0},
+		{"pos": Vector3(-6.0, 2.8, 50.0), "sound": "pipe_bang", "every": [18.0, 34.0], "db": -11.0, "roam": 5.0},
+		{"pos": Vector3(9.5, 1.0, 16.0), "sound": "stalker_scrape", "every": [16.0, 30.0], "db": -9.0, "roam": 5.0},
 		# the wind over the walls, and what it moves
 		{"pos": Vector3(0.0, 4.0, 22.0), "sound": "vent", "every": [7.0, 13.0], "db": -9.0},
 		{"pos": Vector3(0.0, 4.0, -42.0), "sound": "vent", "every": [5.0, 10.0], "db": -7.0},
@@ -649,6 +651,54 @@ func ambience() -> Array:
 		{"pos": Vector3(13.5, 1.2, 26.0), "sound": "chain", "every": [4.0, 9.0], "db": -10.0},
 		{"pos": Vector3(-15.0, 3.0, -12.0), "sound": "groan", "every": [11.0, 22.0], "db": -15.0},
 	]
+
+
+# ---- scares -----------------------------------------------------------------------------------------------------------
+
+## Something is still pacing the commanding officer's office. It comes out into the armory after whoever is arming up
+## there: it walks while it is not watched, stands when the lamp finds it, and runs at a turned back.
+func stalkers() -> Array:
+	return [{
+		"id": "c5_office_prowler", "variant": ZombieAI.Variant.RUNNER, "start_trigger": "c5_t_armory",
+		"waypoints": [Vector3(10.6, 0.0, 47.4), Vector3(10.6, 0.0, 51.0), Vector3(5.4, 0.0, 48.0),
+				Vector3(2.0, 0.0, 44.4), Vector3(-3.0, 0.0, 47.2), Vector3(4.6, 0.0, 52.4)],
+		"speed_scale": 0.42, "alert_dist": 5.0, "back_dist": 10.0, "stare_break": 2.2, "dwell": [1.0, 3.0],
+		"sound": "stalker_scrape", "sound_every": [8.0, 14.0], "sound_db": -4.0,
+	}]
+
+
+## The bunker door slams behind the first steps outside. Two more hounds come over the sandbags out of a flurry of
+## snow as the yard is left, from behind; and stepping into the gatehouse brings a breach through the yard passage:
+## three runners with two of the garrison at their backs, across open ground under the M249 on its tripod.
+func ambushes() -> Array:
+	var runner := ZombieAI.Variant.RUNNER
+	var hound := ZombieAI.Variant.HELLHOUND
+	var soldier := ZombieAI.Variant.TACTICAL_SOLDIER
+	return [
+		{"id": "c5_bunker_slam", "trigger": "c5_t_outside", "delay": 2.2, "slam_door": "c5_d_bunker", "trauma": 0.12},
+		{"id": "c5_k9_flank", "box": _box(-13.0, -6.5, 6.6, 11.5, -0.5, 2.5),
+				"spawn": [{"variant": hound, "pos": Vector3(-12.5, 0.0, 18.5), "alt": Vector3(9.5, 0.0, 15.4)},
+						{"variant": hound, "pos": Vector3(0.5, 0.0, 15.4), "alt": Vector3(-5.0, 0.0, 25.4)}],
+				"sound": "ambush_sting", "sound_db": 1.0, "trauma": 0.25, "grace": 1.5},
+		{"id": "c5_breach", "box": _box(7.6, 13.8, -15.6, -2.4, -0.5, 2.5), "delay": 2.2,
+				"spawn": [{"variant": runner, "pos": Vector3(-10.5, 0.0, 10.0)}, {"variant": runner, "pos": Vector3(-9.3, 0.0, 11.6)},
+						{"variant": runner, "pos": Vector3(-10.7, 0.0, 13.2)}, {"variant": soldier, "pos": Vector3(-9.2, 0.0, 14.8)},
+						{"variant": soldier, "pos": Vector3(-9.6, 0.0, 16.4)}],
+				"sound": "ambush_sting", "sound_at": Vector3(-10.0, 1.6, 5.4), "sound_db": 6.0, "trauma": 0.3,
+				"grace": 1.5, "enrage": 5.0},
+	]
+
+
+## The hounds of the flank come out of the snow they kick up.
+func on_ambush(director: Node, ambush_id: String) -> void:
+	var d := director as CampaignDirector
+	if ambush_id == "c5_k9_flank":
+		d.play_sound("vent", d.player_position() + Vector3(0.0, 3.0, 0.0), 1.0)
+		if d.gm.vfx != null:
+			for at: Vector3 in [Vector3(-12.5, 0.5, 17.6), Vector3(0.5, 0.5, 14.6), Vector3(-12.0, 0.6, 16.6)]:
+				d.gm.vfx.spawn_tinted_mist(at, Vector3(0.0, 0.7, -0.7), Color(0.90, 0.94, 1.0, 0.6), 1.6)
+	elif ambush_id == "c5_breach":
+		d.play_sound("klaxon", Vector3(-10.0, 3.2, 4.0), 0.0)
 
 
 # ---- kit --------------------------------------------------------------------------------------------------------------

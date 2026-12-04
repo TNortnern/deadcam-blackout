@@ -166,7 +166,7 @@ func items() -> Array:
 		{"id": "i_clip_c", "room": "lodge", "kind": "lore", "line": "c1_clip_c", "pos": Vector3(-6.42, 0.40, -24.12), "size": Vector3(0.45, 0.3, 0.4)},
 		{"id": "i_handle", "room": "lodge", "kind": "pickup_part", "pos": Vector3(-6.25, 0.70, -18.40), "size": Vector3(0.66, 0.3, 0.62),
 				"label": "TAKE THE IRON WINCH HANDLE", "toast": "IRON WINCH HANDLE", "noise": 3.0, "sound": "clank",
-				"checkpoint": "cp_lodge"},
+				"sets_flag": "have_handle", "checkpoint": "cp_lodge"},
 		{"id": "i_niche_latch", "room": "lodge", "kind": "door", "door": "d_niche", "pos": Vector3(-3.40, 1.1, -20.52),
 				"size": Vector3(0.2, 0.35, 0.35), "label": "UNBAR THE RUSTED LATCH", "noise": 8.0, "sound": "groan", "open_time": 1.8,
 				"line": "c1_niche"},
@@ -319,17 +319,58 @@ func cold_open() -> Dictionary:
 	return {"line": "c1_record", "black_seconds": 7.0, "fade_seconds": 12.0, "line_at": 2.4}
 
 
+## Water is heard in the one wet room and nowhere else, and seldom. Everywhere else the dark has its own sounds: stone
+## settling, something breathing, something dragged, iron struck a long way off, never twice from the same place.
 func ambience() -> Array:
 	return [
-		{"pos": Vector3(1.4, 2.2, 3.6), "sound": "drip", "every": [1.7, 3.1], "db": -9.0},
-		{"pos": Vector3(-1.0, 2.4, -5.0), "sound": "drip", "every": [3.0, 5.5], "db": -11.0},
-		{"pos": Vector3(0.0, 2.6, -18.0), "sound": "creak", "every": [9.0, 17.0], "db": -8.0},
-		{"pos": Vector3(-10.0, 2.2, -32.0), "sound": "drip", "every": [2.6, 4.8], "db": -10.0},
-		{"pos": Vector3(-18.6, 2.6, -43.5), "sound": "drip", "every": [0.9, 1.9], "db": -8.0},
-		{"pos": Vector3(2.0, 3.0, -41.0), "sound": "creak", "every": [11.0, 20.0], "db": -9.0},
-		{"pos": Vector3(-20.2, 1.2, -27.0), "sound": "drip", "every": [0.8, 1.7], "db": -9.0},
-		{"pos": Vector3(-12.5, 1.2, -21.2), "sound": "drip", "every": [1.4, 2.9], "db": -10.0},
-		{"pos": Vector3(-6.0, 2.4, -22.0), "sound": "creak", "every": [8.0, 15.0], "db": -12.0},
+		{"pos": Vector3(1.4, 2.2, 3.6), "sound": "creak", "every": [15.0, 27.0], "db": -11.0},
+		{"pos": Vector3(2.7, 0.9, -7.6), "sound": "breath", "every": [13.0, 24.0], "db": -15.0},
+		{"pos": Vector3(0.0, 2.6, -18.0), "sound": "creak", "every": [12.0, 22.0], "db": -8.0},
+		{"pos": Vector3(-2.6, 0.9, -24.2), "sound": "breath", "every": [16.0, 29.0], "db": -16.0},
+		{"pos": Vector3(0.0, 2.8, -29.0), "sound": "pipe_bang", "every": [21.0, 38.0], "db": -9.0, "roam": 4.0},
+		{"pos": Vector3(-10.0, 1.2, -32.0), "sound": "stalker_scrape", "every": [17.0, 31.0], "db": -10.0, "roam": 4.0},
+		{"pos": Vector3(-18.6, 2.6, -43.5), "sound": "drip", "every": [9.0, 18.0], "db": -11.0},
+		{"pos": Vector3(2.0, 3.0, -41.0), "sound": "creak", "every": [13.0, 24.0], "db": -9.0},
+		{"pos": Vector3(-20.2, 1.2, -27.0), "sound": "drip", "every": [12.0, 20.0], "db": -13.0},
+		{"pos": Vector3(-12.5, 1.2, -21.2), "sound": "pipe_bang", "every": [19.0, 34.0], "db": -13.0, "roam": 2.5},
+		{"pos": Vector3(-6.0, 2.4, -22.0), "sound": "creak", "every": [10.0, 19.0], "db": -12.0},
+	]
+
+
+# ---- scares -----------------------------------------------------------------------------------------------------------
+
+## Something walks the gallery and the crypt passage from the moment the crowbar leaves its hook: a patient that was
+## never under a sheet. It keeps to where Ines is not looking, stands dead still in the beam, and comes for a turned
+## back. The winch and the latches do not bring it; running does.
+func stalkers() -> Array:
+	return [{
+		"id": "c1_prowler", "variant": ZombieAI.Variant.ASYLUM_PATIENT, "start_item": "i_crowbar",
+		"waypoints": [Vector3(0.0, 0.0, -19.5), Vector3(0.0, 0.0, -26.0), Vector3(-0.6, 0.0, -31.9),
+				Vector3(-6.6, 0.0, -32.2), Vector3(-11.6, 0.0, -32.2), Vector3(-16.75, 0.0, -32.3),
+				Vector3(-16.75, 0.0, -36.4)],
+		"speed_scale": 0.55, "alert_dist": 4.5, "back_dist": 8.0, "stare_break": 2.8, "hears": 99.0, "hp_scale": 0.7,
+		"dwell": [1.5, 4.5], "sound": "stalker_scrape", "sound_every": [10.0, 18.0], "sound_db": -4.0,
+	}]
+
+
+## The gallery door slams behind the first walk north; the cistern answers the crowbar with struck iron and a dying
+## lamp; a runner comes out of the burial niches of the crypt passage on the way back for the handle; and on the last
+## walk to the winch one of the sheeted sitters is standing in the aisle behind.
+func ambushes() -> Array:
+	var runner := ZombieAI.Variant.RUNNER
+	return [
+		{"id": "c1_door_slam", "box": _box(-1.8, 1.8, -23.0, -20.0, -0.5, 2.5), "unless_flag": "took_crowbar",
+				"slam_door": "d_gallery", "trauma": 0.12},
+		{"id": "c1_crowbar_dread", "item": "i_crowbar", "delay": 0.7, "flicker": 0.4, "sound": "pipe_bang",
+				"sound_at": Vector3(-16.75, 1.7, -36.5), "sound_db": 3.0, "trauma": 0.18},
+		{"id": "c1_niche_runner", "box": _box(-9.5, -6.5, -33.6, -30.9, -0.5, 2.5), "requires_flag": "need_handle",
+				"spawn": [{"variant": runner, "pos": Vector3(-13.3, 0.0, -32.2), "alt": Vector3(-1.8, 0.0, -32.4),
+						"hp_scale": 0.75}],
+				"flicker": 0.45, "sound": "ambush_sting", "sound_db": 1.0, "trauma": 0.3, "grace": 1.3, "enrage": 2.5},
+		{"id": "c1_false_safe", "box": _box(-1.8, 1.8, -29.6, -26.4, -0.5, 2.5), "requires_flag": "have_handle",
+				"sound": "stalker_scrape", "sound_at": Vector3(0.0, 0.7, -22.4), "sound_db": 0.0,
+				"reposition": {"ids": ["s_g3", "s_g1", "s_g4", "s_g2"], "pos": Vector3(0.0, 0.0, -21.9), "yaw": PI,
+						"pose": STANDING, "wake": true, "wake_dist": 9.0, "wake_after": 6.0, "window": 20.0}},
 	]
 
 

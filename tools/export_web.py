@@ -556,6 +556,44 @@ def short_hash(*paths):
     return h.hexdigest()[:8]
 
 
+def patch_web_audio_js(out_dir: Path, base: str) -> None:
+    """Fix Godot 4.7 single-threaded Web Sample audio glitches in the exported engine JS:
+    1. Share immutable AudioBuffer instead of copying megabytes of Float32Array on every play/loop.
+    2. Use native WebAudio hardware looping (source.loop = true) instead of main-thread ended->restart gaps.
+    3. Skip per-sound PositionWorklet MessagePort flood (375 msgs/sec/sound on the single main thread).
+    4. Smooth subsequent 3D volume updates with setTargetAtTime (5ms) to eliminate camera-turn zipper clicks.
+    """
+    js_p = out_dir / f"{base}.js"
+    if not js_p.exists():
+        return
+    src = js_p.read_text(encoding="utf-8")
+    patches = [
+        (
+            "getAudioBuffer(){return this._duplicateAudioBuffer()}",
+            "getAudioBuffer(){return this._audioBuffer}",
+        ),
+        (
+            "start(){if(this.isStarted){return}this._resetSourceStartTime();this._source.start(this.startTime,this.offset);this.isStarted=true}",
+            'start(){if(this.isStarted){return}this._resetSourceStartTime();const sm=this.getSample();if(sm&&sm.loopMode==="forward"){this._source.loop=true;if(sm.loopEnd>sm.loopBegin){const sr=sm.sampleRate||this._source.buffer.sampleRate;this._source.loopStart=sm.loopBegin/sr;this._source.loopEnd=sm.loopEnd/sr}}this._source.start(this.startTime,this.offset);this.isStarted=true}',
+        ),
+        (
+            "async connectPositionWorklet(start){await GodotAudio.audioPositionWorkletPromise;if(this.isCanceled){return}this._source.connect(this.getPositionWorklet());if(start){this.start()}}",
+            "async connectPositionWorklet(start){if(this.isCanceled){return}if(start){this.start()}}",
+        ),
+        (
+            "this._l.gain.value=volume[GodotAudio.GodotChannel.CHANNEL_L]??0;this._r.gain.value=volume[GodotAudio.GodotChannel.CHANNEL_R]??0;this._sl.gain.value=volume[GodotAudio.GodotChannel.CHANNEL_SL]??0;this._sr.gain.value=volume[GodotAudio.GodotChannel.CHANNEL_SR]??0;this._c.gain.value=volume[GodotAudio.GodotChannel.CHANNEL_C]??0;this._lfe.gain.value=volume[GodotAudio.GodotChannel.CHANNEL_LFE]??0",
+            "const vl=volume[GodotAudio.GodotChannel.CHANNEL_L]??0,vr=volume[GodotAudio.GodotChannel.CHANNEL_R]??0,vsl=volume[GodotAudio.GodotChannel.CHANNEL_SL]??0,vsr=volume[GodotAudio.GodotChannel.CHANNEL_SR]??0,vc=volume[GodotAudio.GodotChannel.CHANNEL_C]??0,vlfe=volume[GodotAudio.GodotChannel.CHANNEL_LFE]??0;if(!this._volInit){this._volInit=true;this._l.gain.value=vl;this._r.gain.value=vr;this._sl.gain.value=vsl;this._sr.gain.value=vsr;this._c.gain.value=vc;this._lfe.gain.value=vlfe}else{const t=GodotAudio.ctx.currentTime;this._l.gain.setTargetAtTime(vl,t,0.005);this._r.gain.setTargetAtTime(vr,t,0.005);this._sl.gain.setTargetAtTime(vsl,t,0.005);this._sr.gain.setTargetAtTime(vsr,t,0.005);this._c.gain.setTargetAtTime(vc,t,0.005);this._lfe.gain.setTargetAtTime(vlfe,t,0.005)}",
+        ),
+    ]
+    applied = 0
+    for old, new in patches:
+        if old in src:
+            src = src.replace(old, new, 1)
+            applied += 1
+    js_p.write_text(src, encoding="utf-8")
+    print(f"      patched WebAudio sample runtime ({applied}/{len(patches)} fixes) in {js_p.name}")
+
+
 def finalize(out_dir: Path, br_quality: int):
     """Content-hash engine + pack names, pre-compress them, then write index.html with the new names and sizes."""
     html_p = out_dir / "index.html"
@@ -565,6 +603,7 @@ def finalize(out_dir: Path, br_quality: int):
         raise RuntimeError("GODOT_CONFIG not found in index.html")
     cfg = json.loads(m.group(1))
     base = cfg.get("executable", "index")
+    patch_web_audio_js(out_dir, base)
     engine_files = [out_dir / (base + s) for s in ENGINE_SUFFIXES if (out_dir / (base + s)).exists()]
     eh = short_hash(*engine_files)
     ph = short_hash(out_dir / f"{base}.pck")

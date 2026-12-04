@@ -1,10 +1,16 @@
 extends RefCounted
 class_name CampaignAudio
-## Small procedural one-shots the project has no recording for (drips, stone creaks, camera boot tone, radio click,
-## breath, chain, latch groan, door slam, knife switch, ballast hum, purge vent, key ring, klaxon), built once as
-## 22 kHz mono AudioStreamWAV so web sample playback takes them.
+## Campaign one-shots by name. The sounds of the place (water drop, creak, breath, chain, latch groan, iron door, vault
+## slam, pipe bang, stalker scrape) are recordings in SFX_DIR, mastered by tools/gen_horror_sfx.py. The interface and
+## machinery clicks the project has no recording for (camera boot tone, radio click, tape, ratchet, thud, clank, knife
+## switch, ballast hum, purge vent, key ring, klaxon) are synthesised once as 22 kHz mono AudioStreamWAV so web sample
+## playback takes them.
 
 const RATE := 22050
+const SFX_DIR := "res://assets/audio/campaign/sfx/"
+## Kinds that only ever play a recording. One whose file is missing is silent: there is no synthesised stand-in.
+const RECORDED := ["drip", "creak", "breath", "chain", "groan", "door", "slam", "pipe_bang", "stalker_scrape"]
+const SYNTHESISED := ["boot", "radio", "tape", "ratchet", "thud", "clank", "breaker", "hum", "vent", "keys", "klaxon"]
 
 static var _cache: Dictionary = {}
 
@@ -12,14 +18,13 @@ static var _cache: Dictionary = {}
 static func get_stream(kind: String) -> AudioStreamWAV:
 	if _cache.has(kind):
 		return _cache[kind]
-	var s := _synth(kind)
+	var s := _recording(kind) if RECORDED.has(kind) else _synth(kind)
 	_cache[kind] = s
 	return s
 
 
 static func kinds() -> Array:
-	return ["drip", "creak", "boot", "radio", "breath", "tape", "chain", "groan", "slam", "door", "ratchet", "thud", "clank",
-			"breaker", "hum", "vent", "keys", "klaxon"]
+	return RECORDED + SYNTHESISED
 
 
 ## Registers every one-shot as a web sample while the screen is black (a no-op elsewhere).
@@ -32,6 +37,16 @@ static func preregister() -> void:
 
 static func release() -> void:
 	_cache.clear()
+
+
+static func _recording(kind: String) -> AudioStreamWAV:
+	var path := SFX_DIR + kind + ".wav"
+	if ResourceLoader.exists(path):
+		var s := load(path) as AudioStreamWAV
+		if s != null:
+			return s
+	push_warning("CampaignAudio: no recording at %s" % path)
+	return _wav(_buf(0.1))
 
 
 static func _wav(samples: PackedFloat32Array, looped := false) -> AudioStreamWAV:
@@ -75,7 +90,7 @@ static func _noise(b: PackedFloat32Array, rng: RandomNumberGenerator, t0: float,
 		b[j] += lp * env * gain
 
 
-## A damped sine partial (metal ring, drip ping), pitch sliding from f0 to f1.
+## A damped sine partial (metal ring, mains tone), pitch sliding from f0 to f1.
 static func _tone(b: PackedFloat32Array, t0: float, dur: float, f0: float, f1: float, gain: float, decay := 6.0,
 		attack := 0.002) -> void:
 	var i0 := int(t0 * RATE)
@@ -97,17 +112,6 @@ static func _synth(kind: String) -> AudioStreamWAV:
 	rng.seed = hash(kind)
 	var b: PackedFloat32Array
 	match kind:
-		"drip":
-			b = _buf(0.7)
-			_tone(b, 0.01, 0.09, 900.0, 1750.0, 0.45, 4.0)
-			_tone(b, 0.17, 0.22, 640.0, 760.0, 0.12, 5.0)
-			_tone(b, 0.34, 0.30, 520.0, 560.0, 0.05, 5.0)
-		"creak":
-			b = _buf(1.9)
-			for k in 26:
-				var t := 0.05 + float(k) * 0.062 + rng.randf_range(-0.02, 0.02)
-				_tone(b, t, 0.09, rng.randf_range(78.0, 122.0), rng.randf_range(60.0, 90.0), 0.16 * sin(PI * float(k + 1) / 28.0), 3.0)
-			_noise(b, rng, 0.0, 1.9, 190.0, 0.35, 0.4, 2.5)
 		"boot":
 			b = _buf(1.5)
 			_tone(b, 0.05, 0.09, 1320.0, 1320.0, 0.20, 1.0)
@@ -119,51 +123,16 @@ static func _synth(kind: String) -> AudioStreamWAV:
 			_noise(b, rng, 0.0, 0.05, 6000.0, 0.75, 0.001, 3.0)
 			_noise(b, rng, 0.05, 0.42, 2400.0, 0.20, 0.02, 1.2)
 			_tone(b, 0.07, 0.07, 1900.0, 1900.0, 0.12, 1.0)
-		"breath":
-			b = _buf(1.1)
-			_noise(b, rng, 0.0, 0.5, 900.0, 0.17, 0.20, 2.4)
-			_noise(b, rng, 0.55, 0.52, 620.0, 0.13, 0.14, 3.0)
 		"tape":
 			b = _buf(0.7)
 			_noise(b, rng, 0.0, 0.03, 5000.0, 0.65, 0.001, 3.0)
 			_noise(b, rng, 0.09, 0.03, 3500.0, 0.45, 0.001, 3.0)
 			_noise(b, rng, 0.12, 0.55, 4200.0, 0.07, 0.05, 0.8)
-		"chain":
-			b = _buf(1.5)
-			for k in 11:
-				var t := 0.02 + float(k) * 0.085 + rng.randf_range(-0.025, 0.025)
-				var f := rng.randf_range(520.0, 880.0)
-				_tone(b, t, 0.30, f, f * 0.985, 0.17, 7.0)
-				_tone(b, t, 0.22, f * 2.76, f * 2.74, 0.09, 8.0)
-				_noise(b, rng, t, 0.045, 5200.0, 0.34, 0.001, 5.0)
-			_tone(b, 0.0, 1.3, 61.0, 52.0, 0.20, 2.0, 0.05)
 		"clank":
 			b = _buf(0.9)
 			for f: float in [310.0, 742.0, 1260.0, 2110.0]:
 				_tone(b, 0.0, 0.8, f, f * 0.99, 0.18, 6.0)
 			_noise(b, rng, 0.0, 0.06, 4200.0, 0.55, 0.001, 4.0)
-		"groan":
-			b = _buf(2.1)
-			for k in 44:
-				var t := float(k) * 0.040 + rng.randf_range(-0.008, 0.008)
-				var u := float(k) / 44.0
-				_tone(b, t, 0.10, 150.0 + 190.0 * u + rng.randf_range(-14.0, 14.0), 140.0 + 210.0 * u, 0.13, 3.0)
-				_tone(b, t, 0.08, 610.0 + 420.0 * u, 590.0 + 440.0 * u, 0.045, 4.0)
-			_noise(b, rng, 0.0, 2.0, 1400.0, 0.14, 0.3, 1.6)
-			_noise(b, rng, 1.78, 0.30, 3200.0, 0.55, 0.001, 5.0)
-		"slam":
-			b = _buf(1.6)
-			_tone(b, 0.0, 1.4, 54.0, 38.0, 0.70, 5.0)
-			_noise(b, rng, 0.0, 0.5, 900.0, 0.80, 0.001, 5.0)
-			for f: float in [180.0, 420.0, 930.0]:
-				_tone(b, 0.0, 1.3, f, f * 0.99, 0.11, 5.0)
-		"door":
-			b = _buf(1.4)
-			for k in 20:
-				var t := float(k) * 0.058 + rng.randf_range(-0.012, 0.012)
-				_tone(b, t, 0.11, rng.randf_range(210.0, 250.0) + float(k) * 6.0, rng.randf_range(200.0, 240.0), 0.09, 3.0)
-			_noise(b, rng, 0.0, 1.3, 700.0, 0.12, 0.2, 2.0)
-			_tone(b, 1.12, 0.28, 90.0, 70.0, 0.30, 5.0)
 		"ratchet":
 			b = _buf(0.22)
 			_noise(b, rng, 0.0, 0.025, 5200.0, 0.55, 0.001, 4.0)

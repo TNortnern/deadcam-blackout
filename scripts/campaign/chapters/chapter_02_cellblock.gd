@@ -409,17 +409,58 @@ func cold_open() -> Dictionary:
 	return {"line": "c2_arrive", "black_seconds": 1.2, "fade_seconds": 2.6, "line_at": 0.8}
 
 
+## The flooded drain is the one place water is heard, and seldom. The block itself breathes, drags and knocks.
 func ambience() -> Array:
 	return [
-		{"pos": Vector3(0.0, 2.7, 2.0), "sound": "creak", "every": [9.0, 16.0], "db": -10.0},
-		{"pos": Vector3(-8.5, 2.2, -16.0), "sound": "drip", "every": [1.1, 2.3], "db": -9.0},
-		{"pos": Vector3(-8.5, 2.2, -28.0), "sound": "drip", "every": [1.7, 3.1], "db": -10.0},
-		{"pos": Vector3(0.0, 4.2, -24.0), "sound": "groan", "every": [13.0, 22.0], "db": -15.0},
-		{"pos": Vector3(4.5, 2.7, -13.0), "sound": "chain", "every": [11.0, 19.0], "db": -14.0},
-		{"pos": Vector3(-6.6, 2.7, -48.0), "sound": "vent", "every": [7.0, 12.0], "db": -13.0},
-		{"pos": Vector3(10.0, 1.4, -44.0), "sound": "hum", "every": [4.0, 6.0], "db": -17.0},
-		{"pos": Vector3(12.25, 3.2, -22.0), "sound": "creak", "every": [10.0, 18.0], "db": -11.0},
-		{"pos": Vector3(16.75, 1.2, -33.0), "sound": "drip", "every": [1.4, 2.6], "db": -11.0},
+		{"pos": Vector3(0.0, 2.7, 2.0), "sound": "creak", "every": [11.0, 20.0], "db": -10.0},
+		{"pos": Vector3(-8.5, 2.2, -22.0), "sound": "drip", "every": [10.0, 18.0], "db": -12.0},
+		{"pos": Vector3(0.0, 4.2, -24.0), "sound": "groan", "every": [15.0, 26.0], "db": -15.0},
+		{"pos": Vector3(4.5, 2.7, -13.0), "sound": "chain", "every": [13.0, 23.0], "db": -14.0},
+		{"pos": Vector3(-1.5, 1.0, -27.0), "sound": "stalker_scrape", "every": [17.0, 31.0], "db": -11.0, "roam": 5.0},
+		{"pos": Vector3(5.6, 0.9, -17.0), "sound": "breath", "every": [14.0, 26.0], "db": -16.0},
+		{"pos": Vector3(-6.6, 2.7, -48.0), "sound": "vent", "every": [11.0, 20.0], "db": -13.0},
+		{"pos": Vector3(0.0, 2.8, -45.0), "sound": "pipe_bang", "every": [19.0, 35.0], "db": -10.0, "roam": 5.0},
+		{"pos": Vector3(10.0, 1.4, -44.0), "sound": "hum", "every": [9.0, 16.0], "db": -18.0},
+		{"pos": Vector3(12.25, 3.2, -22.0), "sound": "creak", "every": [11.0, 20.0], "db": -11.0},
+		{"pos": Vector3(16.75, 1.2, -33.0), "sound": "pipe_bang", "every": [17.0, 32.0], "db": -11.0, "roam": 6.0},
+	]
+
+
+# ---- scares ------------------------------------------------------------------------------------------------------------
+
+## The quiet way round is no longer empty: a patient walks the flooded drain, end to end. In the beam it stops and
+## stares; in the dark it keeps coming.
+func stalkers() -> Array:
+	return [{
+		"id": "c2_prowler", "variant": ZombieAI.Variant.ASYLUM_PATIENT, "start_trigger": "c2_t_block",
+		"waypoints": [Vector3(-8.5, 0.0, -10.6), Vector3(-8.5, 0.0, -15.5), Vector3(-8.5, 0.0, -21.5),
+				Vector3(-8.5, 0.0, -27.0), Vector3(-8.5, 0.0, -31.6)],
+		"speed_scale": 0.5, "alert_dist": 4.5, "back_dist": 8.0, "stare_break": 2.6, "dwell": [1.5, 4.5],
+		"hp_scale": 0.8, "sound": "stalker_scrape", "sound_every": [9.0, 16.0], "sound_db": -5.0,
+	}]
+
+
+## The block gate slams behind the first steps in; a runner tears out of the interrogation room as the loop is walked;
+## the wing door slams and the sleeper by the cabinet sits bolt upright the moment the axe is lifted; the sheeted one
+## by the booth door comes through it behind whoever takes the keys; and at the airlock the last sheet in the hall
+## gets up.
+func ambushes() -> Array:
+	var runner := ZombieAI.Variant.RUNNER
+	return [
+		{"id": "c2_gate_slam_a", "trigger": "c2_t_screamer", "slam_door": "c2_d_block", "trauma": 0.1},
+		{"id": "c2_gate_slam_b", "trigger": "c2_t_flood", "slam_door": "c2_d_block", "trauma": 0.1},
+		{"id": "c2_room_burst", "box": _box(-7.3, -4.6, -53.6, -50.7, -0.5, 2.5),
+				"spawn": [{"variant": runner, "pos": Vector3(-2.3, 0.0, -47.4), "alt": Vector3(-6.4, 0.0, -40.8)}],
+				"flicker": 0.45, "sound": "ambush_sting", "sound_db": 1.0, "trauma": 0.3, "grace": 1.3, "enrage": 2.5},
+		{"id": "c2_axe_rear", "item": "c2_i_axe", "delay": 0.5, "slam_door": "c2_d_interrog", "wake": ["c2_s_run2"],
+				"backup": [{"variant": runner, "pos": Vector3(-3.0, 0.0, -37.5), "alt": Vector3(3.0, 0.0, -52.0)}],
+				"flicker": 0.4, "trauma": 0.25, "grace": 1.5},
+		{"id": "c2_keys_rear", "item": "c2_i_keys", "delay": 1.2, "wake": ["c2_s_run3"],
+				"backup": [{"variant": runner, "pos": Vector3(6.7, 0.0, -45.5), "alt": Vector3(3.0, 0.0, -52.0)}],
+				"flicker": 0.4, "sound": "ambush_sting", "sound_at": Vector3(8.6, 1.4, -48.9), "sound_db": 0.0,
+				"trauma": 0.25, "grace": 1.5, "enrage": 3.0},
+		{"id": "c2_airlock_burst", "trigger": "c2_t_airlock", "delay": 0.6, "wake": ["c2_s_hall_sh2"],
+				"flicker": 0.45, "sound": "ambush_sting", "sound_db": 1.0, "trauma": 0.3, "grace": 1.4, "enrage": 3.0},
 	]
 
 

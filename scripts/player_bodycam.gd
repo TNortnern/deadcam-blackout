@@ -1939,10 +1939,11 @@ func _build_rig() -> void:
 	_build_muzzle_smoke()
 
 	var master_idx := AudioServer.get_bus_index("Master")
-	if master_idx >= 0:
+	if master_idx >= 0 and not OS.has_feature("web"):
 		# Look-ahead hard limiter (replaces the old soft AudioEffectLimiter, which let clustered blasts sit ON its
 		# -0.3 dBFS ceiling for 0.1-0.6 % of their samples): it predicts each peak and eases the gain down ahead of it,
 		# so nothing ever reaches -0.3 dBFS and a big cluster keeps its weight instead of being ducked away.
+		# WebGL2 single-threaded Sample playback does not process bus effects; skipping keeps Master zero-overhead.
 		var has_limiter := false
 		for bi in range(AudioServer.get_bus_effect_count(master_idx) - 1, -1, -1):
 			var fx := AudioServer.get_bus_effect(master_idx, bi)
@@ -2110,11 +2111,12 @@ func _setup_room_audio() -> void:
 			samples.encode_s16(i * 2, roundi(6500.0 * envelope * (sin(phase) + 0.12 * sin(phase * 1.013))))
 		_ring_tone.data = samples
 	_tinnitus.stream = _ring_tone
-	_concussion_filter = AudioEffectLowPassFilter.new()
-	_concussion_filter.cutoff_hz = 20000.0
-	_concussion_filter.resonance = 0.5
-	AudioServer.add_bus_effect(0, _concussion_filter, 0)
-	AudioServer.set_bus_effect_enabled(0, 0, false)
+	if not OS.has_feature("web"):
+		_concussion_filter = AudioEffectLowPassFilter.new()
+		_concussion_filter.cutoff_hz = 20000.0
+		_concussion_filter.resonance = 0.5
+		AudioServer.add_bus_effect(0, _concussion_filter, 0)
+		AudioServer.set_bus_effect_enabled(0, 0, false)
 
 
 func _concussion_slot() -> int:

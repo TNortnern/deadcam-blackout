@@ -538,14 +538,56 @@ func cold_open() -> Dictionary:
 	return {"line": "c3_arrive", "black_seconds": 0.6, "fade_seconds": 1.8, "line_at": 0.8}
 
 
+## Water only in the washbay, and seldom. The ward breathes in its bags; the cold pipes knock; something is dragged.
 func ambience() -> Array:
 	return [
-		{"pos": Vector3(-19.6, 2.2, 2.0), "sound": "drip", "every": [1.6, 4.0], "db": -5.0},
-		{"pos": Vector3(-2.0, 2.8, -22.0), "sound": "drip", "every": [3.0, 8.0], "db": -9.0},
-		{"pos": Vector3(12.0, 2.6, -20.0), "sound": "vent", "every": [9.0, 17.0], "db": -13.0},
+		{"pos": Vector3(-19.6, 2.2, 2.0), "sound": "drip", "every": [9.0, 17.0], "db": -10.0},
+		{"pos": Vector3(-1.5, 1.0, -22.0), "sound": "stalker_scrape", "every": [18.0, 32.0], "db": -11.0, "roam": 5.0},
+		{"pos": Vector3(2.9, 0.4, -11.0), "sound": "breath", "every": [14.0, 26.0], "db": -16.0},
+		{"pos": Vector3(-6.0, 2.4, -16.0), "sound": "creak", "every": [13.0, 24.0], "db": -12.0},
+		{"pos": Vector3(12.0, 2.6, -20.0), "sound": "vent", "every": [11.0, 20.0], "db": -13.0},
+		{"pos": Vector3(16.5, 2.4, -34.0), "sound": "pipe_bang", "every": [16.0, 30.0], "db": -10.0, "roam": 2.5},
+		{"pos": Vector3(0.0, 3.4, -48.0), "sound": "pipe_bang", "every": [22.0, 40.0], "db": -12.0, "roam": 4.0},
 		# the plant below: a turbine that never quite stops, heard louder the nearer the lift
-		{"pos": Vector3(0.0, 0.4, -67.0), "sound": "hum", "every": [1.8, 2.4], "db": -4.0},
+		{"pos": Vector3(0.0, 0.4, -67.0), "sound": "hum", "every": [3.5, 6.0], "db": -7.0},
 		{"pos": Vector3(0.0, 0.2, -72.0), "sound": "thud", "every": [3.5, 6.0], "db": -9.0},
+	]
+
+
+# ---- scares -----------------------------------------------------------------------------------------------------------
+
+## Breaker A lights the ward and unlocks the bio-lab, and something in there starts to walk: a patient the pods never
+## held. It waits inside the bio-lab door, out of the ward's sight, for whoever comes to throw Breaker B.
+func stalkers() -> Array:
+	return [{
+		"id": "c3_prowler", "variant": ZombieAI.Variant.ASYLUM_PATIENT, "start_flag": "c3_ward_lit",
+		"waypoints": [Vector3(6.6, 0.0, -14.0), Vector3(12.0, 0.0, -12.6), Vector3(18.0, 0.0, -13.0),
+				Vector3(16.8, 0.0, -21.8), Vector3(11.0, 0.0, -22.0), Vector3(5.8, 0.0, -21.6)],
+		"speed_scale": 0.6, "alert_dist": 5.0, "back_dist": 9.0, "stare_break": 2.4, "dwell": [1.2, 3.5],
+		"sound": "stalker_scrape", "sound_every": [9.0, 16.0], "sound_db": -4.0,
+	}]
+
+
+## The security gate slams behind the first steps into the ward. While Breaker A is being found, one of the ward's
+## sheeted sitters gets up and stands in the middle of the aisle, waiting under the tube that is about to come on. A
+## runner bursts out of the drawer aisle as the ward is walked north, and another comes round the corner of the cold
+## bypass.
+func ambushes() -> Array:
+	var runner := ZombieAI.Variant.RUNNER
+	return [
+		{"id": "c3_gate_slam", "trigger": "c3_t_ward", "delay": 0.8, "slam_door": "c3_d_bio_gate", "trauma": 0.12},
+		{"id": "c3_drawer_burst", "box": _box(-3.2, 3.2, -12.6, -9.8, -0.5, 2.5),
+				"spawn": [{"variant": runner, "pos": Vector3(-4.7, 0.0, -17.5), "alt": Vector3(-5.6, 0.0, -3.0)}],
+				"flicker": 0.45, "sound": "ambush_sting", "sound_at": Vector3(-4.2, 1.4, -17.5), "sound_db": 1.0,
+				"trauma": 0.3, "grace": 1.4, "enrage": 2.5},
+		{"id": "c3_bypass_burst", "box": _box(15.6, 17.5, -33.6, -30.4, -0.5, 2.5),
+				"spawn": [{"variant": runner, "pos": Vector3(10.6, 0.0, -38.0), "alt": Vector3(7.4, 0.0, -38.0)}],
+				"flicker": 0.45, "sound": "ambush_sting", "sound_at": Vector3(14.6, 1.4, -38.0), "sound_db": 1.0,
+				"trauma": 0.3, "grace": 1.4, "enrage": 3.0},
+		{"id": "c3_ward_stander", "trigger": "c3_t_autopsy", "sound": "pipe_bang", "sound_at": Vector3(0.0, 2.6, -20.0),
+				"sound_db": -3.0,
+				"reposition": {"ids": ["c3_s_ward_5", "c3_s_ward_6", "c3_s_ward_8"], "pos": Vector3(0.0, 0.0, -16.2),
+						"yaw": 0.0, "pose": "STANDING", "wake": false, "window": 40.0}},
 	]
 
 

@@ -293,6 +293,9 @@ var _burn_t := 0.0
 var _burn_tick := 0.0
 var _rage_cd := 0.0
 var _wake_queue: Array = [] # [seconds left, sleeper id]
+var _dread_cd := 0.0 # seconds until the Butcher's nearness may take the lamp again
+var _bang_cd := 0.0 # seconds until a hunting Butcher next hits the pipework
+var _butcher_gap := INF # how far off he was at the last look (the lamp only dips while he is closing)
 
 
 # ---- identity ---------------------------------------------------------------------------------------------------------
@@ -683,14 +686,51 @@ func cold_open() -> Dictionary:
 	return {"line": "c4_arrive", "black_seconds": 0.6, "fade_seconds": 1.8, "line_at": 0.8}
 
 
+## No water down here: steam, the furnace, and the pipework hammering as the pressure moves through it, never twice
+## from the same place.
 func ambience() -> Array:
 	return [
-		{"pos": Vector3(0.0, 2.9, 20.0), "sound": "vent", "every": [5.0, 11.0], "db": -9.0},
-		{"pos": Vector3(-18.4, 1.2, 19.0), "sound": "thud", "every": [4.0, 8.0], "db": -10.0},
-		{"pos": Vector3(-2.5, 3.0, -5.0), "sound": "hum", "every": [1.8, 2.4], "db": -8.0},
-		{"pos": Vector3(15.7, 1.5, -11.0), "sound": "hum", "every": [2.0, 2.6], "db": -6.0},
-		{"pos": Vector3(-8.0, 2.0, 2.0), "sound": "drip", "every": [2.0, 6.0], "db": -9.0},
-		{"pos": Vector3(0.0, 3.0, -59.0), "sound": "chain", "every": [8.0, 15.0], "db": -12.0},
+		{"pos": Vector3(0.0, 2.9, 20.0), "sound": "vent", "every": [7.0, 14.0], "db": -9.0},
+		{"pos": Vector3(3.5, 3.0, 17.0), "sound": "pipe_bang", "every": [13.0, 26.0], "db": -8.0, "roam": 4.0},
+		{"pos": Vector3(-18.4, 1.2, 19.0), "sound": "thud", "every": [5.0, 10.0], "db": -10.0},
+		{"pos": Vector3(-2.5, 3.0, -5.0), "sound": "hum", "every": [3.0, 5.0], "db": -10.0},
+		{"pos": Vector3(-2.5, 4.2, -5.0), "sound": "pipe_bang", "every": [9.0, 19.0], "db": -6.0, "roam": 8.0},
+		{"pos": Vector3(15.7, 1.5, -11.0), "sound": "hum", "every": [3.0, 5.0], "db": -8.0},
+		{"pos": Vector3(16.0, 2.8, -24.0), "sound": "creak", "every": [12.0, 22.0], "db": -11.0},
+		{"pos": Vector3(-3.0, 1.0, -34.0), "sound": "stalker_scrape", "every": [15.0, 28.0], "db": -9.0, "roam": 6.0},
+		{"pos": Vector3(0.0, 3.0, -59.0), "sound": "chain", "every": [10.0, 18.0], "db": -12.0},
+	]
+
+
+# ---- scares -----------------------------------------------------------------------------------------------------------
+
+## The Butcher no longer waits to be woken. Valve A's hiss gets him up, and from then on he walks the boiler aisles,
+## the diesel room, the gallery and (once its door is open) the turbine floor, hammering the pipes as he goes, always
+## working toward the place the player is not watching. He stands in a beam, comes for a turned back or a loud noise,
+## and when he loses his prey he goes back to looking for it. The aisle over the ash pit is on his beat.
+func stalkers() -> Array:
+	return [{
+		"id": "c4_butcher_hunt", "sleeper": "c4_butcher", "variant": ZombieAI.Variant.BUTCHER, "start_item": "c4_i_valve_a",
+		"waypoints": [Vector3(-2.5, 0.0, -12.6), Vector3(-11.3, 0.0, -15.0), Vector3(-11.3, 0.0, -3.0),
+				Vector3(-11.3, 0.0, 3.6), Vector3(-2.5, 0.0, 3.6), Vector3(7.0, 0.0, 3.6), Vector3(7.0, 0.0, -4.8),
+				Vector3(7.0, 0.0, -12.6), Vector3(-2.5, 0.0, -4.6), Vector3(12.4, 0.0, -5.0), Vector3(20.5, 0.0, -6.4),
+				Vector3(21.0, 0.0, -14.6), Vector3(19.6, 0.0, -21.6), Vector3(12.0, 0.0, -24.0), Vector3(4.6, 0.0, -24.4),
+				Vector3(3.8, 0.0, -33.2), Vector3(-7.8, 0.0, -33.6), Vector3(-2.0, 0.0, -43.0)],
+		"speed_scale": 0.8, "alert_dist": 6.0, "back_dist": 10.0, "stare_break": 2.0, "hears": 8.0, "keep_off": 4.5,
+		"dwell": [0.8, 2.4], "lose_after": 8.0, "grace": 1.0, "enrage": 4.0,
+		"sound": "pipe_bang", "sound_every": [8.0, 15.0], "sound_db": 1.0,
+	}]
+
+
+## The boiler shutter comes down behind whoever walks in on him, and a runner comes out of the steam at the bend of
+## the manifold, round the baffle, while the one asleep against the pipes has all the attention.
+func ambushes() -> Array:
+	return [
+		{"id": "c4_steam_runner", "box": _box(-4.4, -1.9, 14.2, 17.2, -0.5, 2.5),
+				"spawn": [{"variant": ZombieAI.Variant.RUNNER, "pos": Vector3(3.5, 0.0, 10.4), "alt": Vector3(-2.2, 0.0, 26.5)}],
+				"flicker": 0.45, "sound": "ambush_sting", "sound_at": Vector3(3.4, 1.4, 12.9), "sound_db": 1.0,
+				"trauma": 0.3, "grace": 1.4, "enrage": 3.0},
+		{"id": "c4_shutter_slam", "trigger": "c4_t_boiler", "delay": 1.0, "slam_door": "c4_d_boiler", "trauma": 0.15},
 	]
 
 
@@ -737,6 +777,9 @@ func _reset_set_pieces() -> void:
 	_burn_tick = 0.0
 	_rage_cd = 0.0
 	_wake_queue.clear()
+	_dread_cd = 6.0
+	_bang_cd = 0.0
+	_butcher_gap = INF
 
 
 func on_chapter_start(director: Node, _carried: bool) -> void:
@@ -836,6 +879,55 @@ func on_tick(director: Node, delta: float) -> void:
 			_wake_queue.remove_at(i)
 	if _burn_t > 0.0:
 		_tick_burners(d, delta)
+	_tick_butcher_dread(d, delta)
+
+
+## The Butcher is felt before he is seen. Hunting, he hammers the pipework every few seconds on his way; and each time
+## he closes inside nine metres the flashlight's voltage sags (never twice in ten seconds, and only while he is still
+## coming on).
+func _tick_butcher_dread(d: CampaignDirector, delta: float) -> void:
+	_dread_cd = maxf(0.0, _dread_cd - delta)
+	_bang_cd = maxf(0.0, _bang_cd - delta)
+	var butcher := d.body("c4_butcher")
+	if butcher == null or butcher.dead or butcher.is_dormant():
+		_butcher_gap = INF
+		return
+	var gap: float = d.player_distance(butcher.global_position)
+	var closing := gap < _butcher_gap - 0.02
+	_butcher_gap = gap
+	if d.stalker_state("c4_butcher_hunt") != "prowl" and _bang_cd <= 0.0 and gap < 24.0 and gap > 5.0:
+		_bang_cd = randf_range(6.0, 10.0)
+		d.play_scare("pipe_bang", butcher.global_position + Vector3(randf_range(-1.5, 1.5), 2.6, randf_range(-1.5, 1.5)), 2.0)
+	if _dread_cd <= 0.0 and closing and gap < 9.0 and gap > 3.0 and d.sputter_flashlight(0.4):
+		_dread_cd = randf_range(10.0, 16.0)
+
+
+## The moment he turns from prowling to hunting: the pipe beside him rings and the lamp gives.
+func on_stalker_hunt(director: Node, stalker_id: String, _cause: String) -> void:
+	if stalker_id != "c4_butcher_hunt":
+		return
+	var d := director as CampaignDirector
+	var butcher := d.body("c4_butcher")
+	if butcher == null:
+		return
+	d.play_scare("pipe_bang", butcher.global_position + Vector3(0.0, 2.4, 0.0), 5.0)
+	_bang_cd = randf_range(4.0, 6.0)
+	if d.sputter_flashlight(0.45):
+		_dread_cd = randf_range(10.0, 16.0)
+	if not d.flag("c4_butcher_heard"):
+		d.set_flag("c4_butcher_heard")
+		d.say("c4_butcher_hears", true)
+
+
+## The runner in the manifold comes out of a burst of steam.
+func on_ambush(director: Node, ambush_id: String) -> void:
+	if ambush_id != "c4_steam_runner":
+		return
+	var d := director as CampaignDirector
+	d.play_sound("vent", Vector3(3.6, 2.2, 12.9), 3.0)
+	if d.gm.vfx != null:
+		for at: Vector3 in [Vector3(4.4, 1.6, 12.4), Vector3(3.0, 2.4, 13.4)]:
+			d.gm.vfx.spawn_tinted_mist(at, Vector3(-0.6, 0.5, 0.2), Color(0.86, 0.86, 0.84, 0.55), 1.5)
 
 
 func _show_burners(d: CampaignDirector, on: bool) -> void:

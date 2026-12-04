@@ -63,6 +63,25 @@ const SKIN_WET_MAX := 0.45
 const CLOTH_WET_MAX := 0.15
 const SKIN_TINT_DEFAULT := Color(1.06, 1.02, 0.98)
 const CLOTH_TINT_DEFAULT := Color(0.55, 0.56, 0.52)
+## Scare sounds that ship as recordings; every other sound kind is a CampaignAudio one-shot. A kind neither knows falls
+## back to the nearest thing the project always has.
+const SCARE_SOUNDS := {
+	"ambush_sting": "res://assets/audio/ambush_sting.wav",
+	"door_slam_heavy": "res://assets/audio/door_slam_heavy.wav",
+}
+const SCARE_FALLBACK := {"ambush_sting": "groan", "door_slam_heavy": "slam", "pipe_bang": "clank", "stalker_scrape": "creak"}
+## A prowler is never put on its beat nearer the player than this, nor anywhere the player has a line to
+const STALKER_SPAWN_MIN := 8.0
+const STALKER_SOUND_RANGE := 26.0
+## A turned back has to stay turned this long before a prowler takes it
+const STALKER_BACK_HOLD := 0.6
+## Nothing an ambush sends is ever spawned nearer the player than this
+const AMBUSH_MIN_DIST := 2.8
+## How long an ambush waits for a moment when its spawn point is not being looked at before it gives the body up
+const AMBUSH_PATIENCE := 6.0
+## The flashlight sputter ends in a dark cut this long (or 55% of a shorter sputter)
+const SPUTTER_DARK := 0.25
+const SPUTTER_TAIL := 0.16
 
 var gm: GameManager = null
 var voice: CampaignVoice = null
@@ -91,6 +110,10 @@ var case_state: Dictionary = {}
 var holdouts_done: Dictionary = {}
 var alarm_log: Array[Dictionary] = [] # {alarm, source, woken: [ids], t}
 var resettle_log: Array[Dictionary] = [] # {id, zone, t}
+## Scares. Off: no prowler is put out and no ambush goes off (verification walks that need an empty corridor).
+var scares_enabled := true
+var stalker_log: Array[Dictionary] = [] # {id, event: "spawn" | "freeze" | "hunt" | "dead", cause, t}
+var ambush_log: Array[Dictionary] = [] # {id, event: "fired" | "skipped" | "bodies" | "moved", t}
 
 var _chapter_fallback: ChapterDef = null
 var _sleeper_ids: Array[String] = []
@@ -129,18 +152,36 @@ var _spawned: Array = [] # enemies spawned by holdouts and chapter hooks
 var _dark: Dictionary = {} # zone -> true once every fixture of it is broken
 var _calm_time: Dictionary = {} # sleeper id -> seconds it has had nothing to find in the dark
 var _shriek: Dictionary = {} # sleeper id -> seconds left to cry out once it is up
+var _stalkers: Dictionary = {} # stalker id -> {spec, z, state, idx, dir, wait, stare, unlit, back, sound_t}
+var _stalkers_dead: Dictionary = {} # stalker id -> true (saved)
+var _ambushes_fired: Dictionary = {} # ambush id -> true from the moment it is tripped
+var _ambushes_done: Dictionary = {} # ambush id -> true once it has played out (saved)
+var _ambush_live: Array = [] # running ambushes: {spec, t, stage, at, wait, left: [spawn specs still to place]}
+var _ambush_watch: Array = [] # jobs waiting on the player: {kind: "slam" | "move" | "found", t, ...}
+var _slammed: Dictionary = {} # door id -> true while a slammed door has not been opened again (saved)
+var _scare_owner: ChapterDef = null # the chapter the two lists below were read from
+var _stalker_specs: Array = []
+var _ambush_specs: Array = []
+var _scare_streams: Dictionary = {} # sound kind -> AudioStream
+var _sputter: Dictionary = {} # the running flashlight sputter: {t, len, dark, seed}
+var _sputter_saved: Array = [] # [Light3D, energy] pairs dimmed for the frame being drawn
+var _sputter_cone := false # the beam cone was hidden for the frame being drawn
 
 
 func setup(game_manager: GameManager) -> void:
 	gm = game_manager
 	process_mode = Node.PROCESS_MODE_PAUSABLE
+	# verification walks that want the corridors as empty as they were: godot ... -- --no-scares
+	scares_enabled = not OS.get_cmdline_user_args().has("--no-scares")
 
 
 func _exit_tree() -> void:
 	_end_crawl()
+	_end_sputter()
 	if _covered_root != null and is_instance_valid(_covered_root):
 		_covered_root.queue_free()
 	_calm_cache.clear()
+	_scare_streams.clear()
 	CampaignShroud.release()
 	CampaignAudio.release()
 
@@ -197,6 +238,9 @@ func on_player_died() -> void:
 	_offer_takedown(null)
 	_pending.clear()
 	_shriek.clear()
+	_ambush_live.clear()
+	_ambush_watch.clear()
+	_end_sputter()
 	_stop_holdout()
 	Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
 	if voice:
@@ -337,6 +381,7 @@ func _start_fresh() -> void:
 	_damage_mark = p.damage_taken_total
 	_save(c.first_checkpoint())
 	c.on_chapter_start(self, carried)
+	_start_stalkers()
 	_open_cues.clear()
 	_open_fast = -1.0
 	if c.cold_open().is_empty():
@@ -387,6 +432,7 @@ func _restore(save: Dictionary) -> void:
 			continue
 		_restore_dead(bodies[str(sid)], st)
 	_restore_devices(save)
+	_restore_scares(save)
 	elapsed = float(save.get("elapsed", 0.0))
 	takedowns = int(save.get("takedowns", 0))
 	woken = int(save.get("woken", 0))
@@ -452,6 +498,7 @@ func reset_chapter(keep_screen := false) -> void:
 	_dark.clear()
 	_calm_time.clear()
 	_shriek.clear()
+	_reset_scares()
 	for node: Variant in _spawned:
 		if is_instance_valid(node):
 			(node as Node).queue_free()
@@ -821,6 +868,8 @@ func tick(delta: float) -> void:
 		_poll_accum = minf(_poll_accum - WAKE_POLL, WAKE_POLL)
 		poll(WAKE_POLL)
 		_tick_resettle(WAKE_POLL)
+		_tick_stalkers(WAKE_POLL)
+		_tick_ambush_watch(WAKE_POLL)
 	for id in _sleeper_ids:
 		var z := body(id)
 		if z != null and not z.dead and z.is_dormant() and not z.has_meta(&"under_shroud"):
@@ -833,6 +882,8 @@ func tick(delta: float) -> void:
 	_tick_followers()
 	_tick_shrieks(delta)
 	_tick_holdout(delta)
+	_tick_ambushes(delta)
+	_tick_sputter(delta)
 	chapter().on_tick(self, delta)
 	_tick_objective()
 
@@ -850,9 +901,14 @@ func _process(delta: float) -> void:
 		e["t"] = float(e["t"]) - delta
 		if float(e["t"]) <= 0.0:
 			var a := e["player"] as AudioStreamPlayer3D
-			if is_instance_valid(a):
-				a.pitch_scale = randf_range(0.88, 1.12)
-				a.play()
+			if is_instance_valid(a) and gm.player != null:
+				var roam := float(e.get("roam", 0.0))
+				if roam > 0.0:
+					# never from the same place twice: nobody learns where the pipe is
+					a.global_position = (e["at"] as Vector3) + Vector3(randf_range(-roam, roam), 0.0, randf_range(-roam, roam))
+				if a.global_position.distance_to(gm.player.global_position) <= a.max_distance + 2.0:
+					a.pitch_scale = randf_range(0.88, 1.12)
+					a.play()
 			e["t"] = randf_range(float(e["min"]), float(e["max"]))
 
 
@@ -898,6 +954,7 @@ func _tick_triggers() -> void:
 			continue
 		fired[id] = true
 		chapter().on_trigger(self, id)
+		_trip_ambushes("trigger", id)
 		for h: Dictionary in chapter().holdouts():
 			if str(h.get("start_trigger", "")) == id:
 				start_holdout(str(h["id"]))
@@ -918,7 +975,7 @@ func _tick_cold_open(delta: float) -> void:
 	if _open_t >= float(spec.get("line_at", 2.0)) and not _open_cues.has("line"):
 		_open_cues["line"] = true
 		say(str(spec.get("line", "")))
-	for cue: Array in [[3.9, "creak"], [black + 2.0, "drip"], [black + 5.5, "creak"]]:
+	for cue: Array in spec.get("cues", [[3.9, "creak"], [black + 2.0, "breath"], [black + 5.5, "creak"]]):
 		var key := "%s%d" % [cue[1], int(float(cue[0]) * 10.0)]
 		if _open_t >= float(cue[0]) and not _open_cues.has(key):
 			_open_cues[key] = true
@@ -968,9 +1025,15 @@ func _tick_crawl() -> void:
 		_crawl_forced = true
 	elif _crawl_forced and not under:
 		_release_forced_crouch()
+	var followers: Array = []
 	for id in _sleeper_ids:
-		var z := body(id)
-		if z == null or z.dead or z.is_crawler or z.is_dormant():
+		followers.append(body(id))
+	for node: Variant in _spawned: # prowlers and whatever an ambush sent
+		if is_instance_valid(node):
+			followers.append(node)
+	for follower: Variant in followers:
+		var z := follower as CampaignZombie
+		if z == null or z.dead or z.is_crawler or z.is_dormant() or z.is_prowling() or z.variant == ZombieAI.Variant.HELLHOUND:
 			continue
 		var zp := z.global_position + Vector3(0.0, 0.3, 0.0)
 		for zone2: Dictionary in zones:
@@ -1134,6 +1197,7 @@ func _on_player_noise(pos: Vector3, radius: float, kind: String) -> void:
 func _hear_noise(pos: Vector3, radius: float, kind: String) -> void:
 	if not loading and not finishing:
 		chapter().on_noise(self, pos, radius, kind)
+		_stalkers_hear(pos, radius, kind)
 	for id in _sleeper_ids:
 		var z := body(id)
 		if z == null or z.dead or not z.is_dormant() or z.is_waking():
@@ -1719,6 +1783,809 @@ func _stop_holdout() -> void:
 		overlay.hide_progress()
 
 
+# ---- scares: prowlers, ambushes and the sputtering lamp ---------------------------------------------------------------
+
+## The chapter's scare data, read once per built chapter.
+func _read_scares() -> void:
+	var c := chapter()
+	if c == _scare_owner:
+		return
+	_scare_owner = c
+	_stalker_specs = c.stalkers()
+	_ambush_specs = c.ambushes()
+
+
+func _reset_scares() -> void:
+	_end_sputter()
+	_stalkers.clear()
+	_stalkers_dead.clear()
+	_ambushes_fired.clear()
+	_ambushes_done.clear()
+	_ambush_live.clear()
+	_ambush_watch.clear()
+	_slammed.clear()
+	stalker_log.clear()
+	ambush_log.clear()
+
+
+## Killed prowlers stay dead and ambushes that played out stay played; a live prowler goes back on its beat. An ambush
+## that was tripped by the very thing that saved (or was still waiting for its moment) is owed, and goes off again.
+## Doors that were slammed and not opened again are shut.
+func _restore_scares(save: Dictionary) -> void:
+	var w := _world()
+	for did in save.get("slammed", []):
+		var door := w.doors.get(str(did)) as CampaignDoor
+		if door != null:
+			door.set_fraction(0.0)
+			_rearm_door(str(did))
+	for sid in save.get("stalkers_dead", []):
+		_stalkers_dead[str(sid)] = true
+	for aid in save.get("ambushes", []):
+		_ambushes_fired[str(aid)] = true
+		_ambushes_done[str(aid)] = true
+	_start_stalkers()
+	if not scares_enabled:
+		return
+	_read_scares()
+	var owed: Array = save.get("ambushes_owed", [])
+	for spec: Dictionary in _ambush_specs:
+		if owed.has(str(spec["id"])) and _trip_ambush(spec, true):
+			# not while the picture is still coming up
+			(_ambush_live[-1] as Dictionary)["t"] = float(_ambush_live[-1]["t"]) - 2.5
+
+
+## Could the player be watching this point? (In frame, in the open and near enough to make anything out.)
+func _watched(point: Vector3) -> bool:
+	return player_distance(point) < 34.0 and can_see_point(point)
+
+
+## Turns a body loose on the player with a fair start: nothing it does can land before `grace` seconds are up, and it
+## announces itself (the Runner's shriek, anything else's snarl) the moment it starts.
+func _send_at_player(z: CampaignZombie, grace: float, rage: float) -> void:
+	z.attack_cd = maxf(z.attack_cd, grace)
+	z._special_cd = maxf(z._special_cd, grace + 0.35)
+	if rage > 0.0:
+		z.enrage(rage)
+	z.cry_out()
+
+
+# prowlers
+
+## Puts out every prowler whose moment has come (its trigger fired, its item was used, its flag is set) and that is
+## neither out already nor dead.
+func _start_stalkers() -> void:
+	if not scares_enabled or gm == null or gm.player == null or _world() == null:
+		return
+	_read_scares()
+	for spec: Dictionary in _stalker_specs:
+		var id := str(spec["id"])
+		if _stalkers.has(id) or _stalkers_dead.has(id):
+			continue
+		if spec.has("start_trigger") and not fired.has(str(spec["start_trigger"])):
+			continue
+		if spec.has("start_item") and not used.has(str(spec["start_item"])):
+			continue
+		if spec.has("start_flag") and not flag(str(spec["start_flag"])):
+			continue
+		_put_out_stalker(spec)
+
+
+func _put_out_stalker(spec: Dictionary) -> void:
+	var id := str(spec["id"])
+	var points: Array = spec.get("waypoints", [])
+	if points.size() < 2:
+		push_warning("Stalker %s needs two waypoints or more" % id)
+		_stalkers_dead[id] = true
+		return
+	var z: CampaignZombie = null
+	var state := "prowl"
+	var idx := 0
+	if spec.has("sleeper"):
+		# one of the chapter's own bodies takes up the beat: roused if it still sleeps, adopted as it is if it is up
+		var sid := str(spec["sleeper"])
+		z = body(sid)
+		if z == null or z.dead:
+			_stalkers_dead[id] = true
+			return
+		idx = _stalker_nearest(points, z.global_position)
+		if z.is_dormant() or z.is_waking():
+			state = "rise"
+			if not z.is_waking():
+				z.wake_from_dormant(points[idx], WAKE_TELL, "stalker")
+		else:
+			state = "hunt"
+	else:
+		var from := _stalker_far(points, -1, STALKER_SPAWN_MIN, true)
+		if from < 0:
+			return # every point of its beat is in the open or too near: the next poll tries again
+		idx = (from + 1) % points.size()
+		var a: Vector3 = points[from]
+		var b: Vector3 = points[idx]
+		var made := {"id": id, "variant": int(spec["variant"]), "pos": a, "yaw": atan2(b.x - a.x, b.z - a.z)}
+		if spec.has("hp_scale"):
+			made["hp_scale"] = spec["hp_scale"]
+		z = spawn_enemy(made)
+		if spec.has("gear"):
+			_dress_gear(z, spec["gear"])
+		_world().track(z)
+	var every: Array = spec.get("sound_every", [9.0, 17.0])
+	_stalkers[id] = {"spec": spec, "z": z, "state": state, "idx": idx, "dir": 1, "wait": -1.0, "stare": 0.0, "unlit": 0.0,
+			"back": 0.0, "lost": 0.0, "sound_t": randf_range(float(every[0]) * 0.5, float(every[1]))}
+	if state == "prowl":
+		_stalker_walk(_stalkers[id], idx)
+	stalker_log.append({"id": id, "event": "spawn", "cause": state, "t": elapsed})
+
+
+func _stalker_walk(s: Dictionary, idx: int, hurry := 1.0) -> void:
+	var spec: Dictionary = s["spec"]
+	var points: Array = spec["waypoints"]
+	s["idx"] = clampi(idx, 0, points.size() - 1)
+	s["wait"] = -1.0
+	(s["z"] as CampaignZombie).set_prowl(points[int(s["idx"])], float(spec.get("speed_scale", 0.5)) * hurry)
+
+
+func _stalker_nearest(points: Array, at: Vector3) -> int:
+	var best := 0
+	var best_d := INF
+	for i in points.size():
+		var d := (points[i] as Vector3).distance_to(at)
+		if d < best_d:
+			best_d = d
+			best = i
+	return best
+
+
+## The waypoint farthest from the player that they cannot see (never `skip`, never nearer than `min_gap`), or -1.
+## `hidden` asks for more than a turned back: nothing but stone between it and the player (where a body is first put).
+func _stalker_far(points: Array, skip: int, min_gap := 0.0, hidden := false) -> int:
+	var best := -1
+	var best_d := -1.0
+	for i in points.size():
+		var wp: Vector3 = points[i]
+		var d := player_distance(wp)
+		if i == skip or d < min_gap:
+			continue
+		if hidden and d < 34.0 and (_has_sight(wp + Vector3(0.0, 1.4, 0.0)) or _has_sight(wp + Vector3(0.0, 0.5, 0.0))):
+			continue
+		if not hidden and can_see_point(wp + Vector3(0.0, 1.2, 0.0)):
+			continue
+		if d > best_d:
+			best_d = d
+			best = i
+	return best
+
+
+## Where a prowler that the light has just left goes to ground: the nearest waypoint to itself that the player cannot
+## see and is not standing near. It is gone when the beam comes back, but it has not gone far. -1 when there is none.
+func _stalker_cover(points: Array, from: Vector3) -> int:
+	var best := -1
+	var best_d := INF
+	for i in points.size():
+		var wp: Vector3 = points[i]
+		var d := wp.distance_to(from)
+		if d < 1.5 or player_distance(wp) < 7.0 or can_see_point(wp + Vector3(0.0, 1.2, 0.0)):
+			continue
+		if d < best_d:
+			best_d = d
+			best = i
+	return best if best >= 0 else _stalker_far(points, -1)
+
+
+## Where a prowler goes next. Stalking, it works toward the waypoint nearest the player that the player cannot see,
+## better still one at their back, with enough chance in it that it never comes the same way twice. Otherwise (or
+## with nowhere unseen to go) it walks its beat: there and back, or round when the chapter says "loop".
+func _stalker_pick(s: Dictionary, look: Vector3) -> int:
+	var spec: Dictionary = s["spec"]
+	var points: Array = spec["waypoints"]
+	var cur := int(s["idx"])
+	var n := points.size()
+	if bool(spec.get("stalk", true)):
+		var at := gm.player.global_position
+		var keep_off := float(spec.get("keep_off", 3.0))
+		var best := -1
+		var best_score := -INF
+		for i in n:
+			var wp: Vector3 = points[i]
+			var gap := player_distance(wp)
+			if i == cur or gap < keep_off or can_see_point(wp + Vector3(0.0, 1.2, 0.0)):
+				continue
+			var dir := wp - at
+			dir.y = 0.0
+			var score := -gap + randf_range(0.0, 5.0)
+			if dir.length_squared() > 0.01 and look.dot(dir.normalized()) < 0.0:
+				score += 4.0
+			if score > best_score:
+				best_score = score
+				best = i
+		if best >= 0:
+			return best
+	if bool(spec.get("loop", false)):
+		return (cur + 1) % n
+	var step := int(s["dir"])
+	if cur + step < 0 or cur + step >= n:
+		step = -step
+		s["dir"] = step
+	return clampi(cur + step, 0, n - 1)
+
+
+## Five times a second: every prowler decides whether to keep walking, stand in the light, slip away or charge.
+func _tick_stalkers(step: float) -> void:
+	_start_stalkers()
+	if _stalkers.is_empty():
+		return
+	var p := gm.player
+	if p == null or p.camera == null or p.dead:
+		return
+	var look := -p.camera.global_transform.basis.z
+	look.y = 0.0
+	look = look.normalized() if look.length_squared() > 0.0001 else Vector3.FORWARD
+	for id: String in _stalkers.keys():
+		var s: Dictionary = _stalkers[id]
+		var zv: Variant = s["z"]
+		if not is_instance_valid(zv) or (zv as CampaignZombie).dead:
+			_stalkers.erase(id)
+			_stalkers_dead[id] = true
+			stalker_log.append({"id": id, "event": "dead", "cause": "", "t": elapsed})
+			continue
+		var z := zv as CampaignZombie
+		var spec: Dictionary = s["spec"]
+		var state := str(s["state"])
+		if state == "rise":
+			if not z.is_dormant() and not z.is_waking():
+				s["state"] = "prowl"
+				_stalker_walk(s, int(s["idx"]))
+			continue
+		var gap := player_distance(z.global_position)
+		var face := z.face_focus_position()
+		var chest := z.global_position + Vector3(0.0, 1.0, 0.0)
+		var open := gap < 40.0 and (_has_sight(face) or _has_sight(chest))
+		if state == "hunt":
+			# a hunter that has lost its prey long enough goes back to working the dark (only where the chapter says so)
+			var lose := float(spec.get("lose_after", 0.0))
+			if lose <= 0.0 or open or gap < 4.0 or z.state != ZombieAI.State.CHASE or z.is_dormant() or z.is_waking() or z.is_crawler:
+				s["lost"] = 0.0
+				continue
+			s["lost"] = float(s["lost"]) + step
+			if float(s["lost"]) >= lose:
+				s["state"] = "prowl"
+				s["lost"] = 0.0
+				s["stare"] = 0.0
+				s["back"] = 0.0
+				_stalker_walk(s, _stalker_pick(s, look))
+				stalker_log.append({"id": id, "event": "prowl", "cause": "lost", "t": elapsed})
+			continue
+		# knocked about, hurt, burnt or shocked: it knows exactly where the player is
+		if not z.is_prowling() or z.state != ZombieAI.State.CHASE:
+			_stalker_hunt(id, "damage")
+			continue
+		if open and gap <= float(spec.get("alert_dist", 5.0)):
+			_stalker_hunt(id, "close")
+			continue
+		var to_z := z.global_position - p.global_position
+		to_z.y = 0.0
+		if bool(spec.get("ambush_on_back", true)) and open and gap > 0.3 and gap <= float(spec.get("back_dist", 9.0)) \
+				and look.dot(to_z.normalized()) < -0.25:
+			s["back"] = float(s["back"]) + step
+			if float(s["back"]) >= STALKER_BACK_HOLD:
+				_stalker_hunt(id, "back")
+				continue
+		else:
+			s["back"] = 0.0
+		# the beam: it stops dead and stares. Held on it, the light brings it; taken off, it is gone when it comes back.
+		if open and (_in_beam(face) or _in_beam(chest)):
+			s["unlit"] = 0.0
+			if not z.prowl_held():
+				z.hold_prowl(true)
+				stalker_log.append({"id": id, "event": "freeze", "cause": "beam", "t": elapsed})
+			s["stare"] = float(s["stare"]) + step
+			if float(s["stare"]) >= float(spec.get("stare_break", 2.6)):
+				_stalker_hunt(id, "stare")
+			continue
+		if z.prowl_held():
+			s["unlit"] = float(s["unlit"]) + step
+			if float(s["unlit"]) >= 0.5:
+				z.hold_prowl(false)
+				var away := _stalker_cover(spec["waypoints"], z.global_position)
+				_stalker_walk(s, away if away >= 0 else _stalker_pick(s, look), 1.5)
+			continue
+		s["stare"] = maxf(0.0, float(s["stare"]) - step * 0.5)
+		if z.prowl_arrived():
+			if float(s["wait"]) < 0.0:
+				var dwell: Array = spec.get("dwell", [1.2, 3.5])
+				s["wait"] = randf_range(float(dwell[0]), float(dwell[1]))
+			s["wait"] = float(s["wait"]) - step
+			if float(s["wait"]) <= 0.0:
+				_stalker_walk(s, _stalker_pick(s, look))
+		# what it is heard by, somewhere out in the dark
+		s["sound_t"] = float(s["sound_t"]) - step
+		if float(s["sound_t"]) <= 0.0:
+			var every: Array = spec.get("sound_every", [9.0, 17.0])
+			s["sound_t"] = randf_range(float(every[0]), float(every[1]))
+			var kind := str(spec.get("sound", "stalker_scrape"))
+			if kind != "" and gap <= STALKER_SOUND_RANGE:
+				_sound(kind, z.global_position + Vector3(0.0, 0.6, 0.0), float(spec.get("sound_db", -3.0)))
+
+
+## The prowl is over: it comes for the player, with its cry and a moment's grace.
+func _stalker_hunt(id: String, cause: String) -> void:
+	if not _stalkers.has(id):
+		return
+	var s: Dictionary = _stalkers[id]
+	var zv: Variant = s["z"]
+	if str(s["state"]) == "hunt" or not is_instance_valid(zv) or (zv as CampaignZombie).dead:
+		return
+	var z := zv as CampaignZombie
+	var spec: Dictionary = s["spec"]
+	s["state"] = "hunt"
+	s["lost"] = 0.0
+	z.hold_prowl(false)
+	z.end_prowl()
+	_send_at_player(z, float(spec.get("grace", 1.0)), float(spec.get("enrage", 3.0)))
+	if spec.has("hunt_sound"):
+		_sound(str(spec["hunt_sound"]), z.global_position + Vector3(0.0, 1.3, 0.0), float(spec.get("hunt_db", 2.0)))
+	if spec.has("line") and not flag("stalker_said:" + id):
+		set_flag("stalker_said:" + id)
+		say(str(spec["line"]))
+	stalker_log.append({"id": id, "event": "hunt", "cause": cause, "t": elapsed})
+	chapter().on_stalker_hunt(self, id, cause)
+
+
+## A noise the player made: a prowler it carries to stops prowling. The winch and a knife in the dark are not its cue.
+func _stalkers_hear(pos: Vector3, radius: float, kind: String) -> void:
+	if _stalkers.is_empty() or kind == "crank" or kind == "takedown":
+		return
+	for id: String in _stalkers.keys():
+		var s: Dictionary = _stalkers[id]
+		var zv: Variant = s["z"]
+		if str(s["state"]) != "prowl" or not is_instance_valid(zv):
+			continue
+		if radius < float((s["spec"] as Dictionary).get("hears", 9.0)) and kind != "sprint":
+			continue
+		if noise_carries(pos, radius, (zv as CampaignZombie).global_position + Vector3(0.0, 1.0, 0.0)):
+			_stalker_hunt(id, "noise")
+
+
+# ambushes
+
+## A trigger fired or an item was used: every ambush hung on it goes off.
+func _trip_ambushes(event: String, key: String) -> void:
+	if loading or finishing or not scares_enabled:
+		return
+	_read_scares()
+	for spec: Dictionary in _ambush_specs:
+		if str(spec.get(event, "")) == key:
+			_trip_ambush(spec)
+
+
+## Starts one ambush unless it has gone off already, its flags say no, or its dice do (one roll per run; `sure` is an
+## ambush that already won its roll and is owed after a checkpoint restore).
+func _trip_ambush(spec: Dictionary, sure := false) -> bool:
+	var id := str(spec["id"])
+	if _ambushes_fired.has(id) or gm.player.dead:
+		return false
+	if spec.has("requires_flag") and not flag(str(spec["requires_flag"])):
+		return false
+	if spec.has("unless_flag") and flag(str(spec["unless_flag"])):
+		return false
+	_ambushes_fired[id] = true
+	if not sure and randf() > float(spec.get("chance", 1.0)):
+		_ambushes_done[id] = true
+		ambush_log.append({"id": id, "event": "skipped", "t": elapsed})
+		return false
+	_ambush_live.append({"spec": spec, "t": -float(spec.get("delay", 0.0)), "staged": false, "left": [], "wait": 0.0})
+	return true
+
+
+## Every frame: a tripped ambush waits out its delay, plays its cue, then puts its bodies out. A body is never set down
+## where the player is looking: it waits for the lamp's dark cut or a turned head, and after AMBUSH_PATIENCE seconds of
+## being stared at the ambush keeps its cue and gives the body up.
+func _tick_ambushes(delta: float) -> void:
+	var i := 0
+	while i < _ambush_live.size():
+		var a: Dictionary = _ambush_live[i]
+		var spec: Dictionary = a["spec"]
+		a["t"] = float(a["t"]) + delta
+		if float(a["t"]) < 0.0:
+			i += 1
+			continue
+		if not bool(a["staged"]):
+			a["staged"] = true
+			_stage_ambush(a)
+		var left: Array = a["left"]
+		var cover := _sputter_dark()
+		var k := 0
+		while k < left.size():
+			var sp: Dictionary = left[k]
+			var spot := _ambush_spot(sp, cover)
+			if spot == Vector3.INF:
+				k += 1
+				continue
+			var made := sp.duplicate()
+			made["pos"] = spot
+			if not made.has("yaw"):
+				var to := gm.player.global_position - spot
+				made["yaw"] = atan2(to.x, to.z)
+			_send_at_player(spawn_enemy(made), float(spec.get("grace", 1.2)), float(spec.get("enrage", 0.0)))
+			left.remove_at(k)
+		if not left.is_empty():
+			a["wait"] = float(a["wait"]) + delta
+			if float(a["wait"]) < AMBUSH_PATIENCE:
+				i += 1
+				continue
+			ambush_log.append({"id": str(spec["id"]), "event": "bodies_dropped", "t": elapsed})
+		_ambush_live.remove_at(i)
+		_ambushes_done[str(spec["id"])] = true
+		ambush_log.append({"id": str(spec["id"]), "event": "fired", "t": elapsed})
+		chapter().on_ambush(self, str(spec["id"]))
+
+
+## Where one ambush body can be set down right now (its `pos`, else its `alt`), or INF when both are too near the
+## player or being looked at. Under the cover of the lamp's dark cut nothing is being looked at.
+func _ambush_spot(sp: Dictionary, cover: bool) -> Vector3:
+	for key: String in ["pos", "alt"]:
+		if not sp.has(key):
+			continue
+		var at: Vector3 = sp[key]
+		if player_distance(at) < AMBUSH_MIN_DIST:
+			continue
+		if (cover and _dark_without_lamp(at)) or not _watched(at + Vector3(0.0, 1.2, 0.0)):
+			return at
+	return Vector3.INF
+
+
+## With the flashlight out, is this spot black? Not under the open sky, and not within reach of a lit ceiling tube.
+func _dark_without_lamp(at: Vector3) -> bool:
+	if bool(chapter().environment().get("outdoor", false)):
+		return false
+	var w := _world()
+	for fid in w.fixtures:
+		var f := w.fixtures[fid] as CampaignFixture
+		if not f.is_lit():
+			continue
+		var c := f.center_global()
+		if Vector2(c.x - at.x, c.z - at.z).length() <= float((w.light_groups.get(f.group_id, {}) as Dictionary).get("range", 4.5)) + 1.0:
+			return false
+	return true
+
+
+## The cue of an ambush: the door, the sleepers it rouses, the lamp, the sound, the body it moves, the jolt and the line.
+func _stage_ambush(a: Dictionary) -> void:
+	var spec: Dictionary = a["spec"]
+	var p := gm.player
+	var grace := float(spec.get("grace", 1.2))
+	var rage := float(spec.get("enrage", 0.0))
+	var source := Vector3.INF
+	if spec.has("slam_door"):
+		source = _slam_door(str(spec["slam_door"]))
+	var up := 0
+	for sid in spec.get("wake", []):
+		var z := body(str(sid))
+		if z == null or z.dead:
+			continue
+		up += 1
+		if not z.is_dormant() or z.is_waking():
+			continue # on its feet already: it needs no telling
+		z.dormant_disturb("ambush")
+		_send_at_player(z, grace, rage)
+		if source == Vector3.INF:
+			source = z.global_position + Vector3(0.0, 1.2, 0.0)
+	var spawns: Array = (spec.get("spawn", []) as Array).duplicate()
+	if up == 0:
+		# everybody it would have roused is dead: the ambush still has somebody to send
+		spawns.append_array(spec.get("backup", []))
+	if source == Vector3.INF and not spawns.is_empty():
+		source = ((spawns[0] as Dictionary)["pos"] as Vector3) + Vector3(0.0, 1.2, 0.0)
+	a["left"] = spawns
+	if spec.has("flicker"):
+		sputter_flashlight(float(spec["flicker"]))
+	if spec.has("sound"):
+		var at: Vector3 = spec.get("sound_at", source)
+		if at == Vector3.INF:
+			# out of the dark at the player's back
+			var back := p.camera.global_transform.basis.z
+			back.y = 0.0
+			at = p.global_position + back.normalized() * 4.0 + Vector3(0.0, 1.4, 0.0)
+		_sound(str(spec["sound"]), at, float(spec.get("sound_db", 2.0)))
+	if spec.has("reposition"):
+		var move: Dictionary = spec["reposition"]
+		_ambush_watch.append({"kind": "move", "ambush": str(spec["id"]), "spec": move, "t": float(move.get("window", 25.0))})
+	var jolt := float(spec.get("trauma", 0.0))
+	if jolt > 0.0:
+		p.trauma = minf(1.0, p.trauma + jolt)
+	say(str(spec.get("line", "")), bool(spec.get("line_now", false)))
+	toast(str(spec.get("toast", "")))
+
+
+## The opening a door stands in (its portal), for sound and for keeping it off the player's heels.
+func _door_centre(door_id: String) -> Vector3:
+	var w := _world()
+	for portal: Dictionary in w.portals():
+		if str(portal.get("door", "")) == door_id:
+			var c := (portal["box"] as AABB).get_center()
+			return Vector3(c.x, 1.2, c.z)
+	var door := w.doors.get(door_id) as CampaignDoor
+	return door.global_position + Vector3(0.0, 1.2, 0.0) if door != null else Vector3.INF
+
+
+## Slams an open door shut. Only a door with a handle of its own (a "door" or "pry" item) is ever shut, and the handle
+## works again afterwards, so nobody is locked in or out; a player standing in the opening is waited out first. Returns
+## where the slam is heard from (INF when there is nothing to slam).
+func _slam_door(door_id: String) -> Vector3:
+	var w := _world()
+	var door := w.doors.get(door_id) as CampaignDoor
+	if door == null or not door.is_open() or _door_items(door_id).is_empty():
+		return Vector3.INF
+	var at := _door_centre(door_id)
+	if player_distance(at) < 1.6:
+		_ambush_watch.append({"kind": "slam", "door": door_id, "at": at, "t": 5.0})
+	else:
+		_do_slam(door_id, at)
+	return at
+
+
+## A slammed door stays "opened" as far as the story goes (objectives never step back); it is listed as slammed so a
+## checkpoint puts it back shut, and its handle takes [E] again, from either side: the handle's box is made to stand
+## proud of both faces of the door, so the look ray finds it before the leaf whichever side the player was shut on.
+func _rearm_door(door_id: String) -> void:
+	_slammed[door_id] = true
+	var centre := _door_centre(door_id)
+	for item: Variant in _door_items(door_id):
+		var it := item as CampaignInteractable
+		it.set_spent(false)
+		used.erase(it.item_id)
+		for child in it.get_children():
+			var cs := child as CollisionShape3D
+			var box := cs.shape as BoxShape3D if cs != null else null
+			if box == null or centre == Vector3.INF:
+				continue
+			var plane := it.to_local(Vector3(centre.x, it.global_position.y, centre.z))
+			var size := box.size
+			if size.x <= size.z:
+				cs.position.x = plane.x
+				size.x = maxf(size.x, 0.9)
+			else:
+				cs.position.z = plane.z
+				size.z = maxf(size.z, 0.9)
+			box.size = size
+
+
+func _door_items(door_id: String) -> Array:
+	var out: Array = []
+	var w := _world()
+	for iid in w.items:
+		var it := w.items[iid] as CampaignInteractable
+		if str(it.spec.get("door", "")) == door_id and (it.item_kind == "door" or it.item_kind == "pry"):
+			out.append(it)
+	return out
+
+
+func _do_slam(door_id: String, at: Vector3) -> void:
+	var door := _world().doors.get(door_id) as CampaignDoor
+	if door == null or not door.is_open():
+		return
+	door.close(0.24)
+	_sound("door_slam_heavy", at, 5.0)
+	_rearm_door(door_id)
+	var p := gm.player
+	p.trauma = minf(1.0, p.trauma + 0.3 * clampf(1.0 - player_distance(at) / 14.0, 0.0, 1.0))
+	ambush_log.append({"id": door_id, "event": "slam", "t": elapsed})
+
+
+## Five times a second: ambushes hung on a flag, doors waiting for the player to step clear, bodies waiting to be moved
+## unseen and moved bodies waiting to be found.
+func _tick_ambush_watch(step: float) -> void:
+	if scares_enabled and not gm.player.dead:
+		_read_scares()
+		var at := gm.player.global_position + Vector3(0.0, 0.9, 0.0)
+		for spec: Dictionary in _ambush_specs:
+			if _ambushes_fired.has(str(spec["id"])):
+				continue
+			if (spec.has("flag") and flag(str(spec["flag"]))) or (spec.has("box") and (spec["box"] as AABB).has_point(at)):
+				_trip_ambush(spec)
+	for i in range(_ambush_watch.size() - 1, -1, -1):
+		var job: Dictionary = _ambush_watch[i]
+		job["t"] = float(job["t"]) - step
+		var done := false
+		match str(job["kind"]):
+			"slam":
+				if player_distance(job["at"]) >= 1.6:
+					_do_slam(str(job["door"]), job["at"])
+					done = true
+			"move":
+				done = _move_unseen(job)
+			"found":
+				done = _wake_when_found(job)
+		if done or float(job["t"]) <= 0.0:
+			_ambush_watch.remove_at(i)
+
+
+## Moves a sleeping body to where the ambush wants it once neither place is in the player's sight. With "wake" the job
+## then waits for the player to find it. True when the job is over.
+func _move_unseen(job: Dictionary) -> bool:
+	var move: Dictionary = job["spec"]
+	var sid := ""
+	for candidate in move.get("ids", [move.get("id", "")]):
+		if sleeper_dormant(str(candidate)):
+			sid = str(candidate)
+			break
+	if sid == "":
+		return true # every one of them was woken or killed where it lay: the moment has passed
+	job["id"] = sid
+	var z := body(sid)
+	var to: Vector3 = move["pos"]
+	if player_distance(to) < 4.5 or can_see_point(z.global_position + Vector3(0.0, 0.6, 0.0)) or can_see_point(to + Vector3(0.0, 1.2, 0.0)):
+		return false
+	relocate_sleeper(sid, to, float(move.get("yaw", 0.0)), str(move.get("pose", "STANDING")))
+	ambush_log.append({"id": str(job["ambush"]), "event": "moved", "t": elapsed})
+	if not bool(move.get("wake", true)):
+		return true
+	job["kind"] = "found"
+	job["t"] = float(move.get("wake_after", 10.0)) + WAKE_POLL * 2.0
+	return false
+
+
+## The body that was moved: the moment the player sees it within reach it lifts its head and comes (the ordinary tell,
+## growl and all). Never looked at, it comes anyway once `wake_after` seconds are up.
+func _wake_when_found(job: Dictionary) -> bool:
+	var move: Dictionary = job["spec"]
+	var sid := str(job["id"])
+	if not sleeper_dormant(sid):
+		return true
+	var z := body(sid)
+	var found := player_distance(z.global_position) <= float(move.get("wake_dist", 7.0)) and can_see_point(z.face_focus_position())
+	if not found and float(job["t"]) > WAKE_POLL * 1.5:
+		return false
+	wake(sid, "ambush")
+	return true
+
+
+# the lamp
+
+## The flashlight's voltage drops: it stutters two or three times, cuts out, and catches again `seconds` later. The lamp
+## is never switched off, so nothing that asks whether the light is on notices: its light is only taken out of the
+## frames that are drawn. False when the lamp is off or already sputtering.
+func sputter_flashlight(seconds := 0.45) -> bool:
+	var p := gm.player
+	if p == null or p.dead or not p.flashlight_on or p.flashlight == null or seconds < 0.1 or not _sputter.is_empty():
+		return false
+	_sputter = {"t": 0.0, "len": seconds, "dark": minf(SPUTTER_DARK, seconds * 0.55), "seed": randi() % 997}
+	if not RenderingServer.frame_pre_draw.is_connected(_sputter_pre_draw):
+		RenderingServer.frame_pre_draw.connect(_sputter_pre_draw)
+		RenderingServer.frame_post_draw.connect(_sputter_post_draw)
+		# and once more before anything is processed, in case the renderer reports its frame late (threaded drawing)
+		get_tree().process_frame.connect(_sputter_post_draw)
+	ambush_log.append({"id": "", "event": "sputter", "t": elapsed})
+	return true
+
+
+func sputtering() -> bool:
+	return not _sputter.is_empty()
+
+
+## True while the sputter has the lamp fully out.
+func _sputter_dark() -> bool:
+	if _sputter.is_empty():
+		return false
+	var t := float(_sputter["t"])
+	return t >= float(_sputter["len"]) - float(_sputter["dark"]) and t < float(_sputter["len"])
+
+
+## Share of its light the lamp gives at this moment of the sputter: the stutter, the dark cut, then the bulb catching.
+func _sputter_level() -> float:
+	if _sputter.is_empty():
+		return 1.0
+	var t := float(_sputter["t"])
+	var length := float(_sputter["len"])
+	var lead := length - float(_sputter["dark"])
+	if t < lead:
+		# two dips, each long enough to survive the feed's temporal smoothing, the second from a weaker glow
+		var u := t / maxf(lead, 0.01)
+		var jitter := 0.12 * fposmod(sin(float(int(_sputter["seed"])) * 12.9898) * 43758.5453, 1.0)
+		if u < 0.30:
+			return 0.04
+		if u < 0.52:
+			return 0.78 + jitter
+		if u < 0.76:
+			return 0.08
+		return 0.5 + jitter
+	if t < length:
+		return 0.0
+	var u := (t - length) / SPUTTER_TAIL
+	return 0.45 if u < 0.3 else (0.0 if u < 0.55 else 1.0)
+
+
+func _tick_sputter(delta: float) -> void:
+	if _sputter.is_empty():
+		return
+	_sputter["t"] = float(_sputter["t"]) + delta
+	if float(_sputter["t"]) >= float(_sputter["len"]) + SPUTTER_TAIL or gm.player.dead or not gm.player.flashlight_on:
+		_end_sputter()
+
+
+## Just before a frame is drawn: the lamp and everything that rides on it is turned down for that frame only.
+func _sputter_pre_draw() -> void:
+	if _sputter.is_empty() or gm == null or gm.player == null or not _sputter_saved.is_empty():
+		return
+	var k := _sputter_level()
+	if k >= 0.999:
+		return
+	var p := gm.player
+	for light: Light3D in [p.flashlight, p.flashlight_spill, p.flashlight_bounce, p.vm_fill]:
+		if light == null or not is_instance_valid(light) or not light.visible:
+			continue
+		var energy := light.light_energy
+		_sputter_saved.append([light, energy])
+		# never quite zero: a lamp at nothing drops out of the Compatibility light set and comes back with a hitch
+		light.light_energy = maxf(energy * k, minf(energy, 0.001))
+	if k < 0.3 and p.flashlight_cone != null and p.flashlight_cone.visible:
+		p.flashlight_cone.visible = false
+		_sputter_cone = true
+
+
+func _sputter_post_draw() -> void:
+	for pair: Array in _sputter_saved:
+		if is_instance_valid(pair[0]):
+			(pair[0] as Light3D).light_energy = float(pair[1])
+	_sputter_saved.clear()
+	if _sputter_cone:
+		_sputter_cone = false
+		if gm != null and gm.player != null and gm.player.flashlight_cone != null:
+			gm.player.flashlight_cone.visible = true
+
+
+func _end_sputter() -> void:
+	_sputter = {}
+	_sputter_post_draw()
+	if RenderingServer.frame_pre_draw.is_connected(_sputter_pre_draw):
+		RenderingServer.frame_pre_draw.disconnect(_sputter_pre_draw)
+		RenderingServer.frame_post_draw.disconnect(_sputter_post_draw)
+		if is_inside_tree() and get_tree().process_frame.is_connected(_sputter_post_draw):
+			get_tree().process_frame.disconnect(_sputter_post_draw)
+
+
+# the chapters' side of it
+
+## The live body of a prowler, or null (not out yet, or dead).
+func stalker(id: String) -> CampaignZombie:
+	if not _stalkers.has(id):
+		return null
+	var zv: Variant = _stalkers[id]["z"]
+	return zv as CampaignZombie if is_instance_valid(zv) else null
+
+
+## "" (not out yet), "rise", "prowl", "hunt" or "dead".
+func stalker_state(id: String) -> String:
+	if _stalkers_dead.has(id):
+		return "dead"
+	return str(_stalkers[id]["state"]) if _stalkers.has(id) else ""
+
+
+## Sends a prowler at the player now.
+func release_stalker(id: String, cause := "scripted") -> void:
+	_stalker_hunt(id, cause)
+
+
+## True from the moment an ambush is tripped (whether or not its dice let it play).
+func ambush_fired(id: String) -> bool:
+	return _ambushes_fired.has(id)
+
+
+## Sets off one of the chapter's ambushes by id (a story hook's own moment). False when it cannot go off.
+func fire_ambush(id: String) -> bool:
+	if not scares_enabled or loading or finishing:
+		return false
+	_read_scares()
+	for spec: Dictionary in _ambush_specs:
+		if str(spec["id"]) == id:
+			return _trip_ambush(spec)
+	return false
+
+
+## A scare sound by name (see SCARE_SOUNDS) or any CampaignAudio kind, at a point.
+func play_scare(kind: String, at: Vector3, db := 0.0) -> void:
+	_sound(kind, at, db)
+
+
 # ---- glass cabinets and pickpockets -----------------------------------------------------------------------------------
 
 func _has_case_key(spec: Dictionary) -> bool:
@@ -1743,6 +2610,7 @@ func _open_case(item_id: String, how: String) -> void:
 	say(str(spec.get("line", "")))
 	chapter().on_item_used(self, item_id)
 	chapter().on_case_opened(self, item_id, how)
+	_trip_ambushes("item", item_id)
 	if spec.has("checkpoint"):
 		_save(str(spec["checkpoint"]))
 
@@ -1925,6 +2793,7 @@ func _use_winch(it: CampaignInteractable) -> String:
 		set_flag(str(spec["spindle_flag"]))
 		say(str(spec.get("spindle_line", "")), true)
 	chapter().on_item_used(self, it.item_id)
+	_trip_ambushes("item", it.item_id)
 	return msg
 
 
@@ -1951,6 +2820,7 @@ func use_item(it: CampaignInteractable) -> String:
 			var door_id := str(it.spec["door"])
 			it.set_spent(true)
 			used["open:" + door_id] = true
+			_slammed.erase(door_id)
 			# The noise goes out while the door is still shut; the leaf gives a moment later
 			p.emit_player_noise(at, float(it.spec.get("noise", 4.0)), "pry" if it.item_kind == "pry" else "door")
 			_sound(str(it.spec.get("sound", "door")), at, 0.0)
@@ -2066,6 +2936,7 @@ func use_item(it: CampaignInteractable) -> String:
 	if it.item_kind != "lore" and it.spec.has("line"):
 		say(str(it.spec["line"]))
 	c.on_item_used(self, it.item_id)
+	_trip_ambushes("item", it.item_id)
 	if it.spec.has("checkpoint"):
 		_save(str(it.spec["checkpoint"]))
 	return msg
@@ -2190,6 +3061,8 @@ func _save(id: String) -> void:
 		"power": power.keys(), "broken": broken_fixtures.keys(), "cases": case_state.duplicate(),
 		"holdouts": holdouts_done.keys(), "entry": _entry_kit,
 		"relocated": _relocated.duplicate(),
+		"stalkers_dead": _stalkers_dead.keys(), "ambushes": _ambushes_done.keys(), "slammed": _slammed.keys(),
+		"ambushes_owed": _ambush_live.map(func(a: Dictionary) -> String: return str((a["spec"] as Dictionary)["id"])),
 		"elapsed": elapsed, "takedowns": takedowns, "woken": woken, "evidence": evidence, "damage_taken": damage_taken(),
 	})
 
@@ -2238,6 +3111,9 @@ func _start_finale() -> void:
 	_open_t = -1.0
 	_pending.clear()
 	_shriek.clear()
+	_ambush_live.clear()
+	_ambush_watch.clear()
+	_end_sputter()
 	_stop_holdout()
 	_end_crawl()
 	_offer_takedown(null)
@@ -2422,6 +3298,10 @@ func _unload_chapter() -> void:
 	CampaignShroud.release()
 	CampaignAudio.release()
 	_calm_cache.clear()
+	_scare_streams.clear()
+	_scare_owner = null
+	_stalker_specs = []
+	_ambush_specs = []
 	_chapter_fallback = null
 	if gm.vfx:
 		gm.vfx.clear_warmup_effects()
@@ -2510,7 +3390,7 @@ func _sound(kind: String, at: Vector3, db := 0.0) -> void:
 	if w == null:
 		return
 	var a := AudioStreamPlayer3D.new()
-	a.stream = CampaignAudio.get_stream(kind)
+	a.stream = _stream(kind)
 	a.volume_db = db
 	a.unit_size = 5.0
 	a.max_distance = 40.0
@@ -2521,9 +3401,27 @@ func _sound(kind: String, at: Vector3, db := 0.0) -> void:
 	a.play()
 
 
+## The stream behind a sound name: its recording when it has one and the file is there, the synthesised one-shot of
+## that kind, or the stand-in for a kind nothing knows yet. Never null, never an error.
+func _stream(kind: String) -> AudioStream:
+	if _scare_streams.has(kind):
+		return _scare_streams[kind]
+	var out: AudioStream = null
+	var path := str(SCARE_SOUNDS.get(kind, ""))
+	if path != "" and ResourceLoader.exists(path):
+		out = load(path) as AudioStream
+	if out == null:
+		out = CampaignAudio.get_stream(kind)
+		# CampaignAudio answers a name it does not know with a tenth of a second of silence
+		if SCARE_FALLBACK.has(kind) and not CampaignAudio.kinds().has(kind) and (out == null or out.get_length() < 0.15):
+			out = CampaignAudio.get_stream(str(SCARE_FALLBACK[kind]))
+	_scare_streams[kind] = out
+	return out
+
+
 func _sound_2d(kind: String, db := 0.0) -> void:
 	var a := AudioStreamPlayer.new()
-	a.stream = CampaignAudio.get_stream(kind)
+	a.stream = _stream(kind)
 	a.volume_db = db
 	add_child(a)
 	a.finished.connect(a.queue_free)
@@ -2535,10 +3433,11 @@ func _build_ambience() -> void:
 		return
 	_ambient.clear()
 	var w := _world()
+	var idx := 0
 	for spec: Dictionary in chapter().ambience():
 		var a := AudioStreamPlayer3D.new()
 		a.name = "Ambience"
-		a.stream = CampaignAudio.get_stream(str(spec["sound"]))
+		a.stream = _stream(str(spec["sound"]))
 		a.volume_db = float(spec.get("db", -8.0))
 		a.unit_size = 4.0
 		a.max_distance = 24.0
@@ -2546,7 +3445,9 @@ func _build_ambience() -> void:
 		w.add_child(a)
 		a.global_position = spec["pos"]
 		var every: Array = spec["every"]
-		_ambient.append({"player": a, "t": randf_range(0.4, float(every[1])), "min": every[0], "max": every[1]})
+		_ambient.append({"player": a, "t": randf_range(1.6, float(every[1])) + float(idx) * 1.1, "min": every[0], "max": every[1],
+				"at": spec["pos"], "roam": float(spec.get("roam", 0.0))})
+		idx += 1
 
 
 # ---- loading-screen warmup -------------------------------------------------------------------------------------------
@@ -2593,6 +3494,14 @@ func run_warmup() -> void:
 	for extra_v: Variant in c.warmup_variants():
 		if not variants.has(int(extra_v)):
 			variants.append(int(extra_v))
+	# whatever prowls or jumps out is drawn here too, never first in play
+	for prowler: Dictionary in c.stalkers():
+		if prowler.has("variant") and not variants.has(int(prowler["variant"])):
+			variants.append(int(prowler["variant"]))
+	for ambush: Dictionary in c.ambushes():
+		for sp2: Dictionary in ambush.get("spawn", []):
+			if not variants.has(int(sp2["variant"])):
+				variants.append(int(sp2["variant"]))
 	var warm: Array[CampaignZombie] = []
 	for fid in w.fixtures:
 		(w.fixtures[fid] as CampaignFixture).power_on(true) # lit tubes are drawn here, not first in play
@@ -2666,6 +3575,12 @@ func run_warmup() -> void:
 	if OS.has_feature("web"):
 		await _warm_rooms()
 	CampaignAudio.preregister()
+	if OS.has_feature("web"):
+		# the recorded scare sounds are samples too: registered behind the loading screen, not on the first scare
+		for kind: String in SCARE_SOUNDS:
+			var recorded := _stream(kind)
+			if recorded != null:
+				AudioServer.register_stream_as_sample(recorded)
 	if voice:
 		voice.preregister(VoiceManifest.ids_of(c.number()))
 	p.set_flashlight_silent(false)

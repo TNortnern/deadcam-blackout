@@ -61,6 +61,48 @@ class_name ChapterDef
 ##                    label, sets_flag, done_line, checkpoint}]
 ##   beacons():       [{id, room, pos, color, mode: "pulse" | "rotate", period, energy_forward, energy_compat, range}]
 ##                    unshadowed emergency lamps (counts toward the <= 4 omnis per mesh budget)
+##
+## Scares (CampaignDirector runs both from this data; every `pos` and waypoint is a floor point at y = 0 that is on the
+## navigation mesh with 0.8 m clear all round, and nothing here may move a wall or a floor):
+##   stalkers():      [{id, variant, waypoints: [Vector3, ...] (two or more; it is put out on the one farthest from the
+##                    player with stone between them, never nearer than 8 m),
+##                    start_trigger: trigger id | start_item: item id | start_flag: flag (none: from the chapter's first
+##                    moment), sleeper: sleeper id (instead of a fresh body, that sleeper takes up the beat: roused if
+##                    it sleeps, adopted as it is if it is up),
+##                    speed_scale (0.5 of its pace), stalk (true: it works toward the waypoint nearest the player that
+##                    the player is not looking at, never one within keep_off, 3.0 m; false: it walks them in order,
+##                    there and back, or round with loop: true), dwell: [min, max] seconds it stands at each waypoint,
+##                    alert_dist (5.0 m: this close with a line to the player it charges), ambush_on_back (true: it
+##                    also charges a back kept turned on it inside back_dist, 9.0 m), stare_break (2.6 s: a beam on it
+##                    from beyond alert_dist stops it dead, staring; taken off, it slips away to the far end of its
+##                    beat; held this long, it charges), hears (9.0: a noise at least this many metres loud that
+##                    carries to it sets it off; running always does),
+##                    lose_after (0 = never: seconds out of the player's sight after which a hunting one goes back to
+##                    prowling),
+##                    sound ("stalker_scrape": what it is heard by while it prowls; "" = silent) + sound_every:
+##                    [min, max] + sound_db, hunt_sound + hunt_db (a sound the moment it charges),
+##                    grace (1.0 s before anything it does can land), enrage (3.0 s of sprint), hp_scale, gear,
+##                    line (voice id, said the first time it charges)}]
+##                    A live body that prowls instead of sleeping. Killed ones stay dead across a checkpoint; a live one
+##                    is put back on its beat.
+##   ambushes():      [{id, trigger: trigger id | item: item id | flag: flag | box: AABB (the last two are checked five
+##                    times a second, so they can wait on requires_flag), requires_flag, unless_flag,
+##                    chance (1.0: rolled once per run, so not every run is the same), delay (seconds),
+##                    spawn: [{variant, pos, alt (used when `pos` is being looked at or is too near), yaw (default:
+##                    facing the player), id, hp_scale}]  (a body is only ever set down unwatched: in the lamp's dark
+##                    cut, or out of the player's view; stared at for 6 s it is given up),
+##                    wake: [sleeper ids: up at once, no tell], backup: [spawn specs used when everybody in `wake` is
+##                    dead], grace (1.2 s before anything this ambush sends can land a blow), enrage (seconds of
+##                    sprint),
+##                    slam_door: door id (an open door with a handle of its own slams shut; the handle works again),
+##                    flicker: seconds (the flashlight stutters, then cuts out for the last 0.25 s),
+##                    sound: "ambush_sting" | "door_slam_heavy" | "pipe_bang" | "stalker_scrape" | any CampaignAudio
+##                    kind, sound_at: Vector3 (default: the door, the first body, else behind the player), sound_db,
+##                    reposition: {id | ids: [the first still asleep], pos, yaw, pose ("STANDING"), wake (true: it comes
+##                    the moment the player sees it within wake_dist, 7.0 m, or after wake_after, 10 s, if they never
+##                    look), window (25 s to find a moment when neither place is in view)},
+##                    trauma (camera jolt, 0..1), line (voice id), line_now, toast}]
+##                    Fire once per run and are saved with the checkpoint. Whatever they spawn is not.
 
 # ---- the campaign ----------------------------------------------------------------------------------------------------
 
@@ -286,6 +328,18 @@ func beacons() -> Array:
 	return []
 
 
+# ---- scares ----------------------------------------------------------------------------------------------------------
+
+## Bodies that prowl the dark between waypoints and hunt the player from behind or round a corner.
+func stalkers() -> Array:
+	return []
+
+
+## One-off jump scares set off by a trigger box, an item or a flag.
+func ambushes() -> Array:
+	return []
+
+
 # ---- geometry --------------------------------------------------------------------------------------------------------
 
 ## Builds the static geometry through the world's helpers. `world` is a CampaignWorld.
@@ -318,12 +372,14 @@ func finale_spec() -> Dictionary:
 	return {}
 
 
-## {line, black_seconds, fade_seconds, boot_sound}
+## {line, black_seconds, fade_seconds, line_at, cues: [[seconds, sound], ...] (heard over the black; default: two creaks
+## and a breath)}
 func cold_open() -> Dictionary:
 	return {}
 
 
-## [{pos, sound (CampaignAudio kind), every: [min, max], db}]
+## [{pos, sound (a CampaignAudio kind or a scare sound), every: [min, max], db, roam (metres: each time it sounds from
+## somewhere new within this far of `pos`, so nobody learns where the pipe is)}]
 func ambience() -> Array:
 	return []
 
@@ -423,6 +479,16 @@ func on_holdout_event(_director: Node, _holdout_id: String, _index: int) -> void
 
 
 func on_holdout_done(_director: Node, _holdout_id: String) -> void:
+	pass
+
+
+## A stalker stopped prowling and came for the player. `cause`: "close", "back", "stare", "noise" or "damage".
+func on_stalker_hunt(_director: Node, _stalker_id: String, _cause: String) -> void:
+	pass
+
+
+## An ambush went off (after the director staged everything its data asked for).
+func on_ambush(_director: Node, _ambush_id: String) -> void:
 	pass
 
 

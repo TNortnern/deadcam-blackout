@@ -646,6 +646,25 @@ var _stuck_timer: float = 0.0
 var _stuck_anchor: Vector3 = Vector3.ZERO
 var _barricade_cd: float = 0.0
 var _runner_telegraphed: bool = false
+# Runner voice and sprint bursts (see the "Runner: feral voice and sprint bursts" section)
+var _runner_pitch: float = 1.0 # this body's own voice pitch, so no two runners shriek alike
+var _runner_shriek_cd: float = 0.0
+var _runner_wake_shriek_t: float = -1.0 # >= 0: seconds until the shriek that follows getting up
+var _runner_wake_tries: int = 0
+var _runner_lost_t: float = 0.0 # seconds without sight of the prey (re-arms the first-sight shriek)
+var _runner_burst_t: float = 0.0 # seconds left of the current sprint burst
+var _runner_burst_cd: float = 1.2
+var _runner_burst_k: float = 0.0 # 0..1 smoothed burst weight (speed, lean, hunch)
+var _runner_breath: AudioStreamPlayer3D = null
+var _runner_pant_cd: float = 0.0
+var _runner_pant_live: bool = false # this body holds one of the shared breath voices
+# Prowl (campaign stalkers): the body walks to a point instead of hunting its target
+var _prowl_on: bool = false
+var _prowl_point: Vector3 = Vector3.ZERO
+var _prowl_speed_k: float = 0.55
+var _prowl_hold: bool = false
+var _prowl_arrived: bool = false
+var _prowl_health: float = 0.0
 
 # Ragdoll & corpse settlement state
 var death_floor_y: float = 0.0
@@ -795,6 +814,10 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 	var _last_state: int = -1
 	var _u_head := Vector3.ZERO
 	var _u_neck := Vector3.ZERO
+	# Runner: the held head-cock (current roll, the roll it is snapping to, seconds until the next change)
+	var _cock := 0.0
+	var _cock_to := 0.0
+	var _cock_t := 1.5
 
 	# Electrocution pose layer (character-space rotations added on top of every other layer)
 	var sh_spine := Vector3.ZERO
@@ -1098,8 +1121,9 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 			_rotate_bone_char(sk, rig_basis, skb, z.l_arm_bone, Vector3(0.0, 0.0, -0.16))
 			_rotate_bone_char(sk, rig_basis, skb, z.r_arm_bone, Vector3(0.0, 0.0, 0.16))
 		else:
-			# Predatory sprint crouch: spine bowed forward, shoulders rolled in, head craned up to keep the eyes on the prey
-			var spd := clampf(Vector2(z.velocity.x, z.velocity.z).length() / 3.6, 0.35, 1.0)
+			# Predatory sprint crouch: spine bowed forward, shoulders rolled in, head craned up to keep the eyes on the prey.
+			# A sprint burst drops it lower still, the head held level on the hunched back.
+			var spd := clampf(Vector2(z.velocity.x, z.velocity.z).length() / 3.6, 0.35, 1.0) * (1.0 + 0.45 * z._runner_burst_k)
 			var bob := sin(ph * 2.0) * 0.03 * spd
 			_rotate_bone_char(sk, rig_basis, skb, z.spine_bone, Vector3(0.12 * spd + bob, 0.0, 0.0))
 			_rotate_bone_char(sk, rig_basis, skb, z.spine1_bone, Vector3(0.12 * spd, 0.0, 0.0))
@@ -1151,7 +1175,8 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 				want.x = clampf(atan2(loc.x, loc.z), -0.55, 0.55)
 				want.y = clampf(-atan2(loc.y, Vector2(loc.x, loc.z).length()), -0.32, 0.28)
 		var feral: bool = z.variant == Variant.RUNNER
-		var lock := 1.0 if (z.state == State.WINDUP or feral) else 0.62
+		# (a prowler caught in a beam holds its stare just as hard)
+		var lock := 1.0 if (z.state == State.WINDUP or feral or z._prowl_hold) else 0.62
 		# The Runner snaps its head onto the prey (fast, bird-like tracking) and ticks with constant nervous jerks
 		_look = _look.lerp(want * lock, 1.0 - exp(-d * (9.0 if z.state == State.WINDUP else (11.0 if feral else 4.5))))
 		z._twitch_cd -= d
@@ -1165,6 +1190,18 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 					add_spring_impulse(z.l_shoulder_bone if randf() < 0.5 else z.r_shoulder_bone, Vector3(-5.0, 0.0, randf_range(-4.0, 4.0)))
 		var t := float(Time.get_ticks_msec()) * 0.001
 		var cant := z._neck_cant + sin(t * 0.41 + z._twitch_seed) * 0.035 + sin(t * 1.13 + z._twitch_seed * 2.0) * 0.015
+		if feral:
+			# The head snaps over onto one shoulder and hangs there a moment, listening, before it jerks back
+			_cock_t -= d
+			if _cock_t <= 0.0:
+				if absf(_cock_to) > 0.01:
+					_cock_to = 0.0
+					_cock_t = randf_range(1.1, 3.4)
+				else:
+					_cock_to = randf_range(0.20, 0.36) * (1.0 if randf() < 0.5 else -1.0)
+					_cock_t = randf_range(0.22, 0.7)
+			_cock = lerpf(_cock, _cock_to, 1.0 - exp(-d * 22.0))
+			cant += _cock
 		_u_head = Vector3(_look.y * 0.55, _look.x * 0.62, cant)
 		_u_neck = Vector3(_look.y * 0.25, _look.x * 0.34, cant * 0.4)
 
@@ -1834,7 +1871,9 @@ func _ready() -> void:
 	elif variant == Variant.RUNNER:
 		kill_points = 110
 		_special_cd = randf_range(1.0, 3.0)
-		_model_scale_val = 0.99 * 0.94
+		var is_baking_init: bool = Engine.get_main_loop() != null and Engine.get_main_loop().has_meta("baking_zombies")
+		if not is_baking_init:
+			_model_scale_val = 0.99 * 0.94
 	_strafe_sign = 1.0 if (int(get_instance_id()) % 2 == 0) else -1.0
 	health = max_health
 	anim_phase = randf() * TAU
@@ -1845,6 +1884,9 @@ func _ready() -> void:
 	_neck_cant = cad.randf_range(-0.11, 0.11)
 	_twitch_seed = cad.randf() * 100.0
 	_twitch_cd = cad.randf_range(1.0, 4.0)
+	# drawn after everything above, so the older per-body values keep the numbers they always had
+	_runner_pitch = cad.randf_range(0.90, 1.10)
+	_runner_burst_cd = cad.randf_range(0.8, 2.2)
 	growl_timer = randf_range(1.2, 4.5)
 	_build_body()
 	_setup_audio()
@@ -2176,7 +2218,8 @@ func _build_body() -> void:
 			skeleton.add_child(mod)
 			sk_mod = mod
 		_play_horror_anim("walk", randf() * 1.4)
-		_setup_variant_identity()
+		if not is_baking:
+			_setup_variant_identity()
 
 
 ## Heavy variants share the bruiser's rules: never knocked flat, never crawl, never grab, shrug off shoves.
@@ -2323,6 +2366,7 @@ func _exit_tree() -> void:
 		_attach_burn_shell(false)
 	if VFXManager.instance:
 		VFXManager.instance.clear_burning(get_instance_id())
+	_on_runner_pant_done()
 	_all_zombies.erase(self)
 	_active_ragdolls.erase(self)
 	_corpses.erase(self)
@@ -3302,8 +3346,10 @@ func _setup_audio() -> void:
 	impact_audio.volume_db = -1.5
 	add_child(impact_audio)
 
-	if variant == Variant.SPITTER or variant == Variant.BUTCHER or variant == Variant.SIEGE_BRUTE or variant == Variant.HELLHOUND:
-		# Attack telegraphs carry: loud, wide attenuation, highs kept so a hiss behind you still reads
+	if variant == Variant.SPITTER or variant == Variant.BUTCHER or variant == Variant.SIEGE_BRUTE or variant == Variant.HELLHOUND \
+			or variant == Variant.RUNNER:
+		# Attack telegraphs carry: loud, wide attenuation, highs kept so a hiss behind you still reads (the Runner's
+		# shriek goes out on this one, so its snarls and pain cries never cut it short)
 		_tele_audio = AudioStreamPlayer3D.new()
 		_tele_audio.unit_size = 7.5
 		_tele_audio.max_distance = 30.0
@@ -5442,6 +5488,8 @@ func _physics_process(delta: float) -> void:
 		_slam_cd -= delta
 	if _enrage_timer > 0.0:
 		_enrage_timer -= delta
+	if variant == Variant.RUNNER:
+		_tick_runner_voice(delta)
 
 	if _rise_t >= 0.0:
 		if _low_mode == 2 or state != State.KNOCKDOWN:
@@ -5519,6 +5567,10 @@ func _physics_process(delta: float) -> void:
 		if state_timer <= 0.0:
 			state = State.CHASE
 			parry_vulnerable = 0.0
+		return
+
+	if _prowl_on and state == State.CHASE:
+		_tick_prowl(delta)
 		return
 
 	growl_timer -= delta
@@ -5676,6 +5728,8 @@ func _physics_process(delta: float) -> void:
 			var shock_mult := _shock_move_mult() if shock_timer > 0.0 else 1.0
 			var enrage_mult := 1.32 if _enrage_timer > 0.0 else 1.0
 			var effective_speed := (1.15 if is_crawler else move_speed * (0.34 if crippled_side != 0 else 1.0) * enrage_mult) * shock_mult
+			if variant == Variant.RUNNER:
+				effective_speed *= _runner_burst_mult(delta, dist, has_los)
 
 			if _sidestep_time > 0.0:
 				effective_speed = minf(effective_speed, 1.5)
@@ -5704,15 +5758,24 @@ func _physics_process(delta: float) -> void:
 			rotation.y = lerp_angle(rotation.y, desired_yaw if (dist < 4.0 or kiting) else steer_yaw, delta * (9.0 if variant == Variant.HELLHOUND else 6.5))
 
 			if anim_player and not deterministic_pose:
-				anim_player.speed_scale = clampf(effective_speed / 2.15 * _gait_rate, 0.12 if shock_timer > 0.0 else 0.45, 1.85)
-			# Runner approach telegraph snarl when closing inside 7.5m
-			if variant == Variant.RUNNER and not _runner_telegraphed and dist < 7.5 and has_los:
-				_runner_telegraphed = true
-				if growl_player and not _snarl_streams.is_empty():
-					growl_player.stream = _snarl_streams[randi() % _snarl_streams.size()]
-					growl_player.pitch_scale = randf_range(1.12, 1.28)
-					growl_player.volume_db = 0.5
-					growl_player.play()
+				anim_player.speed_scale = clampf(effective_speed / 2.15 * _gait_rate, 0.12 if shock_timer > 0.0 else 0.45, 1.85 + 0.4 * _runner_burst_k)
+			# Runner first-sight telegraph: its shriek the moment it has its prey in the open (it carries, so one coming
+			# from behind is heard), armed again once it has lost them for a few seconds. With the shriek still on
+			# cooldown, or two already in the air, it is the old approach snarl.
+			if variant == Variant.RUNNER:
+				if has_los:
+					_runner_lost_t = 0.0
+				else:
+					_runner_lost_t += delta
+					if _runner_lost_t > RUNNER_RESPOT_AFTER:
+						_runner_telegraphed = false
+				if not _runner_telegraphed and dist < RUNNER_SPOT_RANGE and has_los:
+					_runner_telegraphed = true
+					if not _runner_shriek(5.0) and growl_player and not _snarl_streams.is_empty():
+						growl_player.stream = _snarl_streams[randi() % _snarl_streams.size()]
+						growl_player.pitch_scale = randf_range(1.12, 1.28)
+						growl_player.volume_db = 0.5
+						growl_player.play()
 			# Periodically tear down nearby window barricade planks
 			if _barricade_cd > 0.0:
 				_barricade_cd -= delta
@@ -5842,9 +5905,289 @@ func _physics_process(delta: float) -> void:
 		base_lean = 0.02
 	elif variant == Variant.HELLHOUND:
 		base_lean = 0.0
+	elif variant == Variant.RUNNER:
+		base_lean = 0.13 + 0.15 * _runner_burst_k # thrown forward over its own feet, further in a burst
 	if _shock_blend > 0.01 and not is_crawler:
 		base_lean = lerpf(base_lean, _shock_rig_lean(), _shock_blend)
 	rig_root.rotation.x = lerp(rig_root.rotation.x, 1.38 if is_crawler else base_lean, delta * (10.0 if is_crawler else 6.0))
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Runner: feral voice and sprint bursts
+# ---------------------------------------------------------------------------------------------------------------------
+
+const RUNNER_SPOT_RANGE := 11.0 # first sight inside this far sets off the shriek
+const RUNNER_RESPOT_AFTER := 4.0 # seconds out of sight before the next first sight counts again
+const RUNNER_SHRIEK_GAP := 2.6 # one body never shrieks more often than this
+const RUNNER_BURST_SPEED := 0.36 # share of its pace a sprint burst adds
+const RUNNER_PANT_RANGE := 13.0
+static var _runner_shriek_window_tick: int = -1000 # physics tick the current crowd window opened on
+static var _runner_shriek_window_count: int = 0
+
+
+## The Runner's shriek: on getting up, on first sight of its prey and into every pounce. Pitched per body. Goes out on
+## the telegraph player so it carries round corners. Without the recordings it is the stock scream, then a snarl.
+## False when nothing was played (cooldown, two already in the air, or no sound at all).
+func _runner_shriek(vol_db := 5.0) -> bool:
+	if variant != Variant.RUNNER or dead or _runner_shriek_cd > 0.0:
+		return false
+	# game time, not the wall clock: the window is the same length paused, slowed or run flat out by a test
+	var now := Engine.get_physics_frames()
+	if now - _runner_shriek_window_tick > int(0.9 * float(Engine.physics_ticks_per_second)) or now < _runner_shriek_window_tick:
+		_runner_shriek_window_tick = now
+		_runner_shriek_window_count = 0
+	if _runner_shriek_window_count >= 2:
+		return false # a pack arriving together: two voices cut through, a dozen would only be noise
+	var stream: AudioStream = null
+	var pitch := _runner_pitch * randf_range(0.97, 1.04)
+	if not _sfx_runner_shrieks.is_empty():
+		stream = _sfx_runner_shrieks[randi() % _sfx_runner_shrieks.size()]
+	elif _sfx_scream != null:
+		stream = _sfx_scream
+		pitch *= 1.22
+	elif not _snarl_streams.is_empty():
+		stream = _snarl_streams[randi() % _snarl_streams.size()]
+		pitch *= 1.30
+	if stream == null:
+		return false
+	_runner_shriek_window_count += 1
+	_runner_shriek_cd = RUNNER_SHRIEK_GAP
+	_play_tele(stream, pitch, vol_db)
+	# the cry jolts through it: head thrown back, shoulders hiked
+	var mod := sk_mod as ZombieSkeletonModifier
+	if mod != null and not deterministic_pose:
+		mod.add_spring_impulse(head_bone, Vector3(-7.0, randf_range(-2.5, 2.5), 0.0))
+		mod.add_spring_impulse(spine2_bone, Vector3(-3.2, 0.0, 0.0))
+	return true
+
+
+## Cuts the Runner's voice (death, or settling back into a sleeping pose).
+func _silence_runner() -> void:
+	_runner_wake_shriek_t = -1.0
+	if variant != Variant.RUNNER:
+		return
+	if _tele_audio != null and is_instance_valid(_tele_audio) and _tele_audio.playing:
+		_tele_audio.stop()
+	if _runner_breath != null and is_instance_valid(_runner_breath) and _runner_breath.playing:
+		_runner_breath.stop()
+	_on_runner_pant_done()
+
+
+## Gives back this body's share of the breath voices.
+func _on_runner_pant_done() -> void:
+	if _runner_pant_live:
+		_runner_pant_live = false
+		_runner_pant_voices = maxi(0, _runner_pant_voices - 1)
+
+
+## Every live frame for a Runner: the shriek that follows getting up, and the fast raspy breath of one running its prey
+## down. The breath is near bodies only and a few voices at most; each clip is pitched off the body's own voice.
+func _tick_runner_voice(delta: float) -> void:
+	if _runner_shriek_cd > 0.0:
+		_runner_shriek_cd -= delta
+	if _runner_wake_shriek_t >= 0.0:
+		_runner_wake_shriek_t -= delta
+		if _runner_wake_shriek_t < 0.0:
+			_runner_wake_shriek_t = -1.0
+			_runner_wake_tries += 1
+			# two others already screaming: it waits its turn, so a row of them getting up cry out one after another
+			if not _runner_shriek(5.0) and _runner_shriek_cd <= 0.0 and _runner_wake_tries < 4:
+				_runner_wake_shriek_t = 0.4
+	if state != State.CHASE:
+		_runner_burst_t = 0.0
+		_runner_burst_k = move_toward(_runner_burst_k, 0.0, delta * 4.0)
+	if _sfx_runner_pant == null:
+		return
+	var charging := state == State.CHASE and not _prowl_on and not is_crawler and _rise_t < 0.0 and shock_timer <= 0.0 \
+			and _lod_level == 0 and velocity.x * velocity.x + velocity.z * velocity.z > 2.0 and target != null \
+			and is_instance_valid(target) \
+			and global_position.distance_squared_to(target.global_position) < RUNNER_PANT_RANGE * RUNNER_PANT_RANGE
+	var playing := _runner_breath != null and _runner_breath.playing
+	if not charging:
+		# a clip already going is left to run out over a strike; one that loops, or a body gone still, is cut
+		_runner_pant_cd += delta
+		if playing and (_runner_pant_cd > 0.9 or state == State.KNOCKDOWN or is_crawler):
+			_runner_breath.stop()
+			_on_runner_pant_done()
+		return
+	_runner_pant_cd = 0.0
+	if playing:
+		return
+	if not _runner_pant_live:
+		if _runner_pant_voices >= (2 if OS.has_feature("web") else 3):
+			return
+		_runner_pant_live = true
+		_runner_pant_voices += 1
+	if _runner_breath == null:
+		_runner_breath = AudioStreamPlayer3D.new()
+		_runner_breath.name = "RunnerBreath"
+		_runner_breath.unit_size = 3.4
+		_runner_breath.max_distance = 16.0
+		_runner_breath.attenuation_filter_cutoff_hz = 9000.0
+		add_child(_runner_breath)
+		_runner_breath.position = Vector3(0.0, 1.45, 0.0)
+		_runner_breath.finished.connect(_on_runner_pant_done)
+	_runner_breath.stream = _sfx_runner_pant
+	_runner_breath.pitch_scale = _runner_pitch * randf_range(0.96, 1.06) * (1.0 + 0.10 * _runner_burst_k)
+	_runner_breath.volume_db = -5.0 + 3.0 * _runner_burst_k
+	_runner_breath.play()
+
+
+## Stop-start rushes: on an irregular clock a Runner with its prey in sight drops lower and tears forward for half a
+## second. Returns the speed multiplier for this frame (1 outside a burst).
+func _runner_burst_mult(delta: float, dist: float, has_los: bool) -> float:
+	var able := not is_crawler and crippled_side == 0 and shock_timer <= 0.0 and _sidestep_time <= 0.0 and not deterministic_pose
+	if _runner_burst_t > 0.0:
+		_runner_burst_t = _runner_burst_t - delta if able else 0.0
+	elif able:
+		_runner_burst_cd -= delta
+		if _runner_burst_cd <= 0.0 and has_los and dist > 2.4 and dist < 12.0:
+			_runner_burst_t = randf_range(0.45, 0.80)
+			_runner_burst_cd = randf_range(1.3, 2.9)
+			# the rush starts with a jolt: the shoulders drop and the head snaps onto the prey
+			var mod := sk_mod as ZombieSkeletonModifier
+			if mod != null:
+				mod.add_pelvis_drop(-1.1)
+				mod.add_spring_impulse(spine2_bone, Vector3(4.0, randf_range(-2.0, 2.0), 0.0))
+				mod.add_spring_impulse(head_bone, Vector3(-3.0, randf_range(-5.0, 5.0), randf_range(-4.0, 4.0)))
+	_runner_burst_k = move_toward(_runner_burst_k, 1.0 if _runner_burst_t > 0.0 else 0.0, delta * (9.0 if _runner_burst_t > 0.0 else 4.0))
+	return 1.0 + RUNNER_BURST_SPEED * _runner_burst_k
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Prowl: a body that walks the dark instead of hunting (campaign stalkers; see CampaignDirector)
+# ---------------------------------------------------------------------------------------------------------------------
+
+const PROWL_ARRIVE := 0.7
+var _prowl_stuck_t: float = 0.0
+var _prowl_stuck_at: Vector3 = Vector3.ZERO
+
+
+## Sends an upright, awake body walking to `point` at `speed_scale` of its pace. While it prowls it makes no sound,
+## starts no attack and takes no notice of its target; any damage, fire or shock ends the prowl by itself. Call again
+## to move the point.
+func set_prowl(point: Vector3, speed_scale := 0.55) -> void:
+	if dead or state == State.DORMANT:
+		return
+	if not _prowl_on:
+		_prowl_health = health
+		_release_token()
+		_prowl_stuck_at = global_position
+	_prowl_on = true
+	_prowl_point = point
+	_prowl_speed_k = clampf(speed_scale, 0.05, 1.5)
+	_prowl_arrived = false
+	_prowl_stuck_t = 0.0
+
+
+## Freezes a prowling body where it stands, its face turned to its target, until released.
+func hold_prowl(hold: bool) -> void:
+	_prowl_hold = hold and _prowl_on
+
+
+## Back to hunting its target.
+func end_prowl() -> void:
+	if not _prowl_on:
+		return
+	_prowl_on = false
+	_prowl_hold = false
+	_nav_path.clear()
+	_nav_timer = 0.0
+	_stuck_timer = 0.0
+	_stuck_anchor = Vector3.ZERO
+	growl_timer = minf(growl_timer, 0.6)
+	if anim_player and is_instance_valid(anim_player):
+		anim_player.speed_scale = 1.0
+
+
+func is_prowling() -> bool:
+	return _prowl_on and not dead
+
+
+func prowl_held() -> bool:
+	return _prowl_on and _prowl_hold
+
+
+## The cry of a body that has just turned on its prey, loud enough to turn a head: the Runner's shriek, a hound's
+## snarl, anything else's low growl.
+func cry_out() -> void:
+	if dead:
+		return
+	growl_timer = maxf(growl_timer, 2.5)
+	if variant == Variant.RUNNER:
+		_runner_telegraphed = true
+		_runner_wake_shriek_t = -1.0
+		_runner_shriek_cd = 0.0
+		if _runner_shriek(6.0):
+			return
+	if variant == Variant.HELLHOUND and (_sfx_dog_snarl != null or _sfx_dog_bark != null):
+		_play_voice(_sfx_dog_snarl if _sfx_dog_snarl != null else _sfx_dog_bark, randf_range(0.92, 1.05), 3.0)
+	elif not _growl_streams.is_empty():
+		_play_voice(_growl_streams[randi() % _growl_streams.size()], randf_range(0.62, 0.72) if _is_heavy() else randf_range(0.74, 0.90), 3.0)
+
+
+## True once the prowl point is reached (or cannot be: a body that makes no headway for three seconds gives up on it).
+func prowl_arrived() -> bool:
+	return _prowl_arrived
+
+
+func _tick_prowl(delta: float) -> void:
+	if health < _prowl_health - 0.01 or burn_timer > 0.0 or shock_timer > 0.0:
+		end_prowl()
+		return
+	var to := _prowl_point - global_position
+	to.y = 0.0
+	if to.length() < PROWL_ARRIVE:
+		_prowl_arrived = true
+	var moving := not _prowl_hold and not _prowl_arrived
+	var dir := Vector3.ZERO
+	if moving:
+		var corner: Variant = _nav_waypoint(_prowl_point)
+		var step: Vector3 = to
+		if corner != null:
+			step = (corner as Vector3) - global_position
+			step.y = 0.0
+			if step.length_squared() < 0.01:
+				step = to
+		dir = step.normalized()
+		if global_position.distance_to(_prowl_stuck_at) > 0.4:
+			_prowl_stuck_at = global_position
+			_prowl_stuck_t = 0.0
+		else:
+			_prowl_stuck_t += delta
+			if _prowl_stuck_t > 3.0:
+				_prowl_arrived = true
+	else:
+		_prowl_stuck_t = 0.0
+	var pace := (1.15 if is_crawler else move_speed * (0.34 if crippled_side != 0 else 1.0)) * _prowl_speed_k
+	var speed := pace if moving else 0.0
+	var blend := minf(1.0, delta * 7.0)
+	velocity.x = lerpf(velocity.x, dir.x * speed, blend) + _knockback_vel.x
+	velocity.z = lerpf(velocity.z, dir.z * speed, blend) + _knockback_vel.z
+	if moving:
+		rotation.y = lerp_angle(rotation.y, atan2(dir.x, dir.z), delta * 5.0)
+		anim_phase += delta * speed * (4.8 if is_crawler else 3.4)
+	elif _prowl_hold and target != null and is_instance_valid(target):
+		# caught in the light: it stops dead and its whole body comes slowly round to face the lamp
+		var look := target.global_position - global_position
+		if look.x * look.x + look.z * look.z > 0.01:
+			rotation.y = lerp_angle(rotation.y, atan2(look.x, look.z), delta * 1.8)
+	if anim_player and is_instance_valid(anim_player) and not deterministic_pose:
+		var rate := clampf(speed / 2.15 * _gait_rate, 0.25, 1.6) if moving else 0.03
+		anim_player.speed_scale = lerpf(anim_player.speed_scale, rate, minf(1.0, delta * 9.0))
+	if variant == Variant.HELLHOUND or rig_root == null:
+		move_and_slide()
+		return
+	if is_crawler:
+		rig_root.rotation.x = lerp(rig_root.rotation.x, 1.38, delta * 10.0)
+		rig_root.position = rig_root.position.lerp(Vector3(0.0, 0.24, -0.92), delta * 10.0)
+	else:
+		var sway := sin(anim_phase) * 0.05 if moving else 0.0
+		var lift := absf(sin(anim_phase * 2.0)) * 0.03 if moving else 0.0
+		rig_root.rotation.z = lerpf(rig_root.rotation.z, sway + _gait_asym * 0.025, delta * 8.0)
+		rig_root.position = rig_root.position.lerp(Vector3(0.0, lift, 0.0), delta * 8.0)
+		rig_root.rotation.x = lerp(rig_root.rotation.x, 0.09 if moving else 0.03, delta * 5.0)
+	move_and_slide()
 
 
 func _has_clear_los_to_player() -> bool:
@@ -6426,6 +6769,8 @@ static func _trim_corpse_budget() -> void:
 
 ## Each variant lists one or more Blender kits (all authored on the same rest-pose body).
 const KIT_PATHS := {
+	# The basic infected's own kit. Optional like every other: a missing GLB leaves the bare body (_attach_kit_scene).
+	Variant.ASYLUM_PATIENT: ["res://assets/models/zombie_kit_patient.glb"],
 	Variant.SPITTER: ["res://assets/models/zombie_kit_spitter.glb", "res://assets/models/zombie_kit_spitter_hazmat.glb"],
 	Variant.SCREAMER: ["res://assets/models/zombie_kit_screamer.glb"],
 	Variant.BRUISER: ["res://assets/models/zombie_kit_riot.glb"],
@@ -6460,6 +6805,9 @@ static var _sfx_shield_clang: AudioStream = null
 static var _sfx_dog_bark: AudioStream = null
 static var _sfx_dog_snarl: AudioStream = null
 static var _sfx_stalker_roar: AudioStream = null
+static var _sfx_runner_shrieks: Array[AudioStream] = []
+static var _sfx_runner_pant: AudioStream = null
+static var _runner_pant_voices: int = 0 # live Runner breath emitters (bounded: 3 desktop / 2 web)
 static var _extra_audio_loaded: bool = false
 
 
@@ -6493,6 +6841,13 @@ static func _ensure_extra_audio() -> void:
 	_sfx_dog_bark = _load_first(["res://assets/audio/dog_bark.wav"])
 	_sfx_dog_snarl = _load_first(["res://assets/audio/dog_snarl.wav"])
 	_sfx_stalker_roar = _load_first(["res://assets/audio/boss_stalker_roar.wav"])
+	# The Runner's own voice. Both are optional: without the shrieks it keeps the stock scream / snarl, without the
+	# pant it simply runs without one.
+	for shriek_path: String in ["res://assets/audio/runner_shriek_a.wav", "res://assets/audio/runner_shriek_b.wav"]:
+		var shriek := _load_first([shriek_path])
+		if shriek != null:
+			_sfx_runner_shrieks.append(shriek)
+	_sfx_runner_pant = _load_first(["res://assets/audio/runner_pant.wav"])
 
 
 static func _load_first(paths: Array) -> AudioStream:
@@ -7075,6 +7430,9 @@ func _part_world_center(n: Node3D) -> Vector3:
 
 func _death_extras() -> void:
 	# Variant-specific pay-offs at the moment of death
+	_prowl_on = false
+	if variant == Variant.RUNNER:
+		_silence_runner() # the shriek dies with it
 	if variant == Variant.SPITTER and CombatDirector.instance:
 		CombatDirector.instance.spawn_acid_pool(global_position, 1.15, 3.2)
 	elif variant == Variant.SCREAMER and _special == "scream_wind" and target and is_instance_valid(target) and target.has_signal("score_event"):
@@ -7805,6 +8163,8 @@ func _start_special(kind: String, dur: float) -> void:
 				_play_voice(_sfx_dog_bark if _sfx_dog_bark else _sfx_pounce, randf_range(0.95, 1.08) if _sfx_dog_bark else 1.45, 2.0)
 			else:
 				_play_voice(_sfx_pounce, randf_range(0.95, 1.1), 1.0)
+				if variant == Variant.RUNNER:
+					_runner_shriek(4.0) # over the pounce snarl, on its own player
 		"ravager_leap":
 			_play_tele(_sfx_stalker_roar if _sfx_stalker_roar else _sfx_butcher_roar, randf_range(0.94, 1.02) if _sfx_stalker_roar else 0.78, 7.0)
 			if CombatDirector.instance and target and is_instance_valid(target):
@@ -8897,6 +9257,12 @@ func make_boss_surgeon() -> void:
 	_special_cd = 2.2
 	_boss_alt_cd = 5.0
 	_boss_resize_capsule(0.46, 2.30)
+	# The Patient body may arrive wearing its own kit: strip it for the surgeon's (as the Incinerator sheds the riot kit)
+	for pn in _kit_parts.keys():
+		var old := _kit_parts[pn] as Node
+		if old and is_instance_valid(old):
+			old.queue_free()
+	_kit_parts.clear()
 	_attach_boss_kit(SURGEON_KIT_PATH)
 	_setup_wp_glow("Spine2__SerumTanks", "surgeonglass", SERUM_TEAL, 0.45)
 	_ensure_tele_audio()
@@ -9896,6 +10262,12 @@ func enter_dormant(pose_mode: String) -> bool:
 	_low_grace_t = 0.0
 	_crawl_w = 1.0
 	_woke_emitted = false
+	_prowl_on = false
+	_prowl_hold = false
+	_runner_burst_t = 0.0
+	_runner_burst_k = 0.0
+	_runner_wake_shriek_t = -1.0
+	_silence_runner()
 	state = State.DORMANT
 	state_timer = 0.0
 	dormant_pose = mode
@@ -10068,6 +10440,12 @@ func settle_to_dormant(pose: String = "SEATED", blend_dur: float = 0.85) -> void
 func _calm_for_dormancy() -> void:
 	_drop_grab()
 	_release_token()
+	_prowl_on = false
+	_prowl_hold = false
+	_runner_burst_t = 0.0
+	_runner_burst_k = 0.0
+	_runner_telegraphed = false
+	_silence_runner()
 	velocity = Vector3.ZERO
 	_knockback_vel = Vector3.ZERO
 	_kd_slide = Vector3.ZERO
@@ -10365,6 +10743,11 @@ func _begin_dormant_rise(from_damage: bool) -> void:
 	collision_layer = 4
 	if _body_col:
 		_body_col.disabled = false
+	if variant == Variant.RUNNER:
+		# It comes up screaming. A beat later, so one killed where it sleeps (a silent takedown) never makes a sound.
+		_runner_wake_shriek_t = 0.12 if from_damage else 0.05
+		_runner_wake_tries = 0
+		_runner_telegraphed = true
 
 
 func _tick_dormant_rise(delta: float) -> void:
