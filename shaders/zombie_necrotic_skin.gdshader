@@ -92,8 +92,15 @@ void fragment() {
 	}
 	dead_skin = clamp(dead_skin, vec3(0.01), vec3(0.64));
 
-	vec3 blood_col = mix(vec3(0.18, 0.012, 0.010), vec3(0.055, 0.004, 0.004), smoothstep(0.45, 0.95, blood_noise));
-	vec3 col = mix(dead_skin, blood_col, wet_blood * 0.86);
+	// Blood is a dye over the skin, not paint mixed into it: a thin smear filters the skin through blood's own
+	// transmittance (green and blue are gone within microns, red only slowly) and just a thick clot reads as the pooled
+	// colour, so a smear is always darker and redder than the skin under it. The old straight mix toward a fixed red left
+	// every smear's edge a pale salmon (half skin, half blood) that AgX + auto-exposure turned orange in the weapon light.
+	// Burgundy-leaning (blue >= green), so the tonemapper's warm skew on lit reds lands on crimson, never orange.
+	float film = smoothstep(0.0, 0.40, wet_blood);
+	vec3 dyed = dead_skin * pow(vec3(0.30, 0.020, 0.034), vec3(film));
+	vec3 clot = mix(vec3(0.095, 0.0035, 0.009), vec3(0.034, 0.0015, 0.005), smoothstep(0.45, 0.95, blood_noise));
+	vec3 col = mix(dyed, clot, smoothstep(0.35, 1.0, wet_blood) * 0.88);
 
 	vec3 n_base = has_normal_tex ? unpack_nrm(texture(normal_tex, UV).rgb) : vec3(0.0, 0.0, 1.0);
 	vec3 n_pore = unpack_nrm(texture(detail_normal_tex, UV * detail_uv_scale).rgb);
@@ -160,7 +167,7 @@ void light() {
 	// Wrapped dermal diffuse + warm sub-dermal crimson terminator scatter for co-axial flashlight!
 	float wrap_nl = clamp((ndotl + 0.26) / 1.26, 0.0, 1.0);
 	float term = smoothstep(-0.14, 0.24, ndotl) * (1.0 - smoothstep(0.18, 0.64, ndotl));
-	vec3 sss_tint = vec3(0.26, 0.032, 0.022) * term * (1.0 - wet_w * 0.55);
+	vec3 sss_tint = vec3(0.25, 0.022, 0.030) * term * (1.0 - wet_w * 0.55); // crimson, not orange, under the blood
 	DIFFUSE_LIGHT += (wrap_nl * 0.95 + sss_tint) * (1.0 / 3.14159265) * ATTENUATION * LIGHT_COLOR;
 
 	// Dual-lobe Schlick-GGX specular: broad sebaceous pore sheen + crisp wet blood glint

@@ -30,6 +30,12 @@ const FLOOR := "FLOOR"
 const STANDING := "STANDING"
 
 const BEACON_RED := Color(1.0, 0.07, 0.03)
+## The booth's armoury rack and the M870 standing in its second slot, in the rack's own space (its GLB scaled by
+## RACK_SCALE): belly out, the barrel down in the rubber-lined notch, the magazine tube against the shut lock bar, the
+## butt on the tray floor. Measured against both meshes (no interpenetration beyond 0.4 mm of rubber).
+const RACK_SCALE := 1.15
+const M870_IN_RACK := Transform3D(Basis(Vector3(-1.0, 0.0, 0.0), Vector3(0.0, 0.0, -1.0), Vector3(0.0, -1.0, 0.0)),
+		Vector3(-0.115, 0.4918, 0.26378))
 ## Cells are 4 m of wall each; cell k spans z = CELL_FIRST - 4k .. CELL_FIRST - 4k + 4
 const CELL_FIRST := -11.0
 ## Which cells have their bar door standing open (the ones with somebody who can get up, and the drain bypass)
@@ -961,6 +967,9 @@ func _build_interrog(w: Node3D) -> void:
 	w.prop(g, "wooden_chair", Vector3(-3.9, 0.14, -46.4), 0.9, Vector3.ONE, Vector3.ZERO, Vector3(0.0, 0.0, PI * 0.5))
 	w.prop(g, "clipboard", Vector3(-2.05, 0.75, -44.9), -0.5)
 	w.prop(g, "vintage_lamp", Vector3(-3.3, 0.75, -45.1), 0.0)
+	# the evidence recorder on the table, its transport toward the officer's side; the reels turn while its tape plays
+	w.hero_prop(g, "tape_deck", Vector3(-2.6, 0.7466, -45.02), PI, {"id": "c2_evidence_tape", "item": "c2_i_tape",
+			"lines": ["c2_tape_b"]})
 	w.prop(g, "prop_gurney", Vector3(-4.45, 0.0, -42.0), PI * 0.5, Vector3.ONE, Vector3(1.96, 0.9, 0.75))
 	w.prop(g, "hanging_industrial_lamp", Vector3(-2.6, 3.0, -45.0), 0.0, Vector3(0.45, 0.45, 0.45))
 	w.omni(g, Vector3(-2.6, 2.35, -45.0), Color(1.0, 0.86, 0.64), 0.6, 0.85, 3.4)
@@ -1023,19 +1032,31 @@ func _build_booth(w: Node3D) -> void:
 	w.prop(g, "folding_wooden_stool", Vector3(10.2, 0.0, -44.75), 0.3)
 	w.prop(g, "wooden_table", Vector3(10.6, 0.0, -53.4), 0.0, Vector3(1.0, 1.36, 1.0), Vector3(1.8, 0.55, 0.66))
 	w.prop(g, "wooden_chair", Vector3(10.4, 0.0, -52.75), PI + 0.4)
-	w.prop(g, "office_notepads", Vector3(10.5, 0.75, -53.4), 0.2)
 	w.prop(g, "vintage_lamp", Vector3(11.3, 0.75, -53.45), 0.0)
-	w.prop(g, "medical_box", Vector3(9.95, 0.79, -53.45), 0.1)
+	# on the guard desk: the booth's medkit, left open, and the duty officer's radio with its dial still lit
+	if w.hero_prop(g, "medkit", Vector3(9.98, 0.747, -53.43), 0.14, {"id": "c2_booth_medkit", "lid_deg": -100.0}) == null:
+		w.prop(g, "medical_box", Vector3(9.95, 0.79, -53.45), 0.1)
+	if w.hero_prop(g, "radio", Vector3(10.62, 0.747, -53.45), -0.1, {"id": "c2_guard_radio"}) == null:
+		w.prop(g, "office_notepads", Vector3(10.5, 0.75, -53.4), 0.2)
+	else:
+		# the spread of notepads would run under both: one clipboard beside the radio instead
+		w.prop(g, "clipboard", Vector3(10.99, 0.749, -53.36), 0.3)
 	w.prop(g, "folding_wooden_stool", Vector3(12.35, 0.27, -53.1), 0.6, Vector3.ONE, Vector3.ZERO, Vector3(0.0, 0.0, PI * 0.5))
 	w.prop(g, "drawer_cabinet", Vector3(17.5, 0.0, -52.0), -PI * 0.5, Vector3.ONE, Vector3(1.14, 1.88, 0.49))
-	# the shotgun rack: two uprights on the east wall, cradles under stock and barrel, a locking bar
-	for rz: float in [-48.68, -47.32]:
-		w.box(g, Vector3(17.72, 1.22, rz), Vector3(0.06, 1.2, 0.06), iron)
-	for ry: float in [0.72, 1.66]:
-		w.box(g, Vector3(17.72, ry, -48.0), Vector3(0.05, 0.07, 1.42), w.mats["steel"])
-	w.box(g, Vector3(17.66, 1.075, -47.55), Vector3(0.18, 0.025, 0.05), iron)
-	w.box(g, Vector3(17.66, 1.19, -48.46), Vector3(0.18, 0.025, 0.05), iron)
-	w.box(g, Vector3(17.72, 1.19, -48.46), Vector3(0.05, 0.1, 0.05), iron)
+	# the shotgun rack: a six-slot armoury rack on the east wall, its lock bar padlocked over the barrel notches. Built
+	# 15 % over its authored size so the M870's barrel and magazine tube fit the pocket between notch and bar. The
+	# tray's box stays inside the 0.5 m band the navigation bake keeps clear along the wall.
+	var rack: Node3D = w.hero_prop(g, "gun_rack", Vector3(17.75, 0.0, -48.0), -PI * 0.5, {"id": "c2_shotgun_rack",
+			"item": "c2_i_m870", "scale": RACK_SCALE, "collider": [[Vector3(0.0, 0.0875, 0.25), Vector3(1.518, 0.175, 0.5)]]})
+	if rack == null:
+		# the stand-in: two uprights, cradles under stock and barrel, a locking bar
+		for rz: float in [-48.68, -47.32]:
+			w.box(g, Vector3(17.72, 1.22, rz), Vector3(0.06, 1.2, 0.06), iron)
+		for ry: float in [0.72, 1.66]:
+			w.box(g, Vector3(17.72, ry, -48.0), Vector3(0.05, 0.07, 1.42), w.mats["steel"])
+		w.box(g, Vector3(17.66, 1.075, -47.55), Vector3(0.18, 0.025, 0.05), iron)
+		w.box(g, Vector3(17.66, 1.19, -48.46), Vector3(0.18, 0.025, 0.05), iron)
+		w.box(g, Vector3(17.72, 1.19, -48.46), Vector3(0.05, 0.1, 0.05), iron)
 	# shell shelf
 	w.box(g, Vector3(17.55, 0.70, -46.8), Vector3(0.4, 0.04, 0.6), w.mats["steel"])
 	for bz: float in [-47.05, -46.55]:
@@ -1358,15 +1379,24 @@ func _item_visual(w: Node3D, it: CampaignInteractable) -> void:
 				axe.position = Vector3(0.0, -0.14, 0.0)
 				holder.add_child(axe)
 		"pickup_firearm":
-			# The breacher lies in the rack without the first-person arms
+			# The breacher, without the first-person arms: stood in the armoury rack behind its lock bar, or lying
+			# on the stand-in's cradles
 			if w.glbs.has("weapon_shotgun"):
 				var gun := (w.glbs["weapon_shotgun"] as PackedScene).instantiate() as Node3D
 				var arms := gun.find_child("ShotgunArms", true, false)
 				if arms != null:
 					arms.get_parent().remove_child(arms)
 					arms.free()
-				gun.position = Vector3(0.0, 0.064, 0.165)
 				holder.add_child(gun)
+				var rack := it.hero as Node3D
+				if rack != null and is_instance_valid(rack) and str(rack.get("kind")) == "gun_rack":
+					var stand := rack.global_transform * M870_IN_RACK
+					it.set_box(stand * Vector3(0.0, -0.06, -0.17), Vector3(0.26, 1.1, 0.2))
+					holder.global_transform = stand
+					# gone once the padlock is off and the bar is up
+					it.hide_delay = 0.35
+				else:
+					gun.position = Vector3(0.0, 0.064, 0.165)
 		"pickup_throwable":
 			if w.glbs.has("weapon_grenade_shock"):
 				var grenade := (w.glbs["weapon_grenade_shock"] as PackedScene).instantiate() as Node3D
@@ -1392,7 +1422,11 @@ func _item_visual(w: Node3D, it: CampaignInteractable) -> void:
 				parts.append_array(_key_parts(Vector3(sin(angle) * 0.045, 0.0, cos(angle) * 0.045), angle))
 			_merged(holder, parts, w.mats["brass"], "KeyRing")
 		"lore":
-			# a reel-to-reel evidence recorder
+			# the hero recorder on the table is the visual (and stays put once played)
+			if it.hero != null:
+				holder.free()
+				return
+			# the stand-in: a reel-to-reel evidence recorder
 			holder.position = Vector3(0.0, -0.045, 0.0)
 			_merged(holder, [[_bm(Vector3(0.28, 0.06, 0.18)), _at(Vector3.ZERO)]], w.mats["iron"], "Deck")
 			var reel := _cyl(0.045, 0.012, 18)

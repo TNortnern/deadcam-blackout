@@ -557,6 +557,7 @@ var _boss_wp_hp: float = 0.0 # destructible weak point (Surgeon serum tanks / In
 var _boss_wp_max: float = 0.0
 var boss_wp_broken: bool = false
 var _boss_vuln_t: float = 0.0 # bonus-damage window after a weak-point rupture
+var _boss_roar_pending: bool = false # phase 2 came while it reeled: it roars once the stagger ends
 var _boss_alt_cd: float = 0.0 # second special (bio-mist / slag lob) on its own cooldown
 var _boss_dash: bool = false # CHARGE state is the Surgeon's dash-slash, not a bruiser ram
 var _boss_wp_mats: Array[BaseMaterial3D] = []
@@ -593,6 +594,7 @@ var _hound_bark_cd: float = 0.0
 var _ravager_leap_slam: bool = false
 var _armor_broken: bool = false
 var _kit_attachments: Array[BoneAttachment3D] = []
+var _kit_skinned: Array[MeshInstance3D] = []
 # --- Telegraph / heavy-variant state (spit charge, Butcher knee drop, Siege back tank) ---
 var _tele_audio: AudioStreamPlayer3D = null # loud wide-range player for attack telegraphs (heard from behind / flanks)
 var _tele_charge: float = 0.0 # 0..1 visual charge of the current telegraph (drives glow, sac swell, light)
@@ -674,6 +676,7 @@ var death_settled: bool = false
 var dead_age: float = 0.0
 var _ragdoll_active: bool = false
 var _rag_floor_gap := INF
+var _rag_drive_gap := INF # height above the slope of whichever part (pelvis, else chest) put the body on it
 var _last_step_thud_y := INF
 var _ragdoll_age: float = 0.0
 var _ragdoll_settle_timer: float = 0.0
@@ -688,6 +691,7 @@ var _pb_l_leg: PhysicalBone3D = null
 var _pb_r_leg: PhysicalBone3D = null
 var _pending_impulse_frames: int = 0
 var _pending_impulses: Dictionary = {}
+var _pending_torques: Dictionary = {} # angular impulses staged with _pending_impulses (a flat club arc spins the body)
 # Death-cause hint for the ragdoll hurl: "" (plain shot), "heavy_melee", "dropkick" or "blast".
 # Set just before the lethal apply_shot() by apply_melee() / prime_blast_death(), cleared afterwards.
 var _death_hurl_kind: String = ""
@@ -699,7 +703,32 @@ var _ragdoll_settle_damped: bool = false
 var _slump_t: float = 0.0
 var _slump_g: float = 0.0
 var _slump_knee: float = 0.0
+var _slump_dir := Vector3.ZERO # which way the knees fold, when not the way it faced (a stair tumble: back toward the blow)
 const RAGDOLL_GRAVITY_SCALE := 2.0
+
+# --- Hit reactions, gait damage and momentum (the pose half lives in ZombieSkeletonModifier) ---
+var _hit_hitch: float = 0.0 # 0..1 stride broken by recent impacts: slows the advance and stutters the walk
+var _fire_heat: float = 0.0 # 0..1 how sustained the incoming fire is (wound up by rounds landing close together)
+var _attack_landed: bool = false # the lunge in progress connected (a Runner that misses skids)
+var _skid_t: float = 0.0 # seconds left of a missed-lunge skid
+var _skid_dur: float = 0.5
+var _skid_side: int = 1 # +1: the right hand goes down
+var _skid_vel: Vector3 = Vector3.ZERO
+var _leap_dur: float = 0.95
+var _crawl_eager: float = 0.0 # 0..1 crawler hauling itself frantically at prey in reach
+var _crawl_scramble_t: float = 0.0 # seconds left of the frantic first scramble after the legs go
+var _lunge_t: float = 0.0 # seconds left of the burst a sleeper comes up off the floor with
+var _death_vel: Vector3 = Vector3.ZERO # what the body was doing when it died, carried into the ragdoll
+var _wall_pin_t: float = 0.0 # seconds left of a body killed against a wall being held to it
+var _wall_pin_n: Vector3 = Vector3.BACK # that wall's normal (horizontal)
+var _reel_gut: float = 0.0 # 0..1 how much the stagger in progress is a gut double-over (set by the blow that broke its poise)
+var _step_audio: AudioStreamPlayer3D = null
+static var _sfx_heavy_steps: Array[AudioStream] = []
+static var _heavy_steps_loaded: bool = false
+const HIT_SLOW := 0.32 # share of its pace a body loses while its stride is fully broken by gunfire
+const HIT_STUMBLE_CAP := 2.3 # m/s: bullet back-step momentum stays under the 2.6 m/s wall-slam threshold
+const LUNGE_BURST := 0.55 # seconds
+const SKID_MAX_SPEED := 5.0
 
 # Warden Juggernaut boss (see make_boss_warden)
 var is_boss: bool = false
@@ -818,6 +847,113 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 	var _cock := 0.0
 	var _cock_to := 0.0
 	var _cock_t := 1.5
+	var _beam_lit := false # the player's torch beam is on its head (this tick)
+
+	# ---- Locational hit reactions (see hit_react). Three things stack on every impact:
+	#  * the slow bone springs above carry the gross reel of the struck part,
+	#  * a second, stiff spring bank (~8 Hz) carries the flesh shudder of each round, so automatic fire shakes the body
+	#    in time with the gun instead of pinning it against the slow springs' limit,
+	#  * an authored whole-body flinch per zone (head whiplash, shoulder spin, gut crunch, chest slam, knee buckle) on a
+	#    fast-attack / slow-release envelope, aimed by the direction the round was travelling.
+	const F_HEAD := 0
+	const F_ARM_L := 1
+	const F_ARM_R := 2
+	const F_GUT := 3
+	const F_CHEST := 4
+	const F_LEG_L := 5
+	const F_LEG_R := 6
+	const F_COUNT := 7
+	const F_DECAY: Array[float] = [5.2, 4.0, 4.0, 2.5, 4.6, 2.9, 2.9] # per second: how fast each flinch lets go
+	const JIT_STIFF := 2600.0
+	const JIT_DAMP := 22.0
+	const JIT_LIMIT := 0.32
+	var _fl_e := PackedFloat32Array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) # envelope now
+	var _fl_t := PackedFloat32Array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) # envelope target (decays)
+	var _fl_lag := PackedFloat32Array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) # a beat behind: counterbalance and follow-through
+	var _fl_dir: Array[Vector3] = [Vector3.BACK, Vector3.BACK, Vector3.BACK, Vector3.BACK, Vector3.BACK, Vector3.BACK, Vector3.BACK]
+	var _fl_live: bool = false
+	var _jit_rot: Dictionary = {} # bone_idx -> Vector3
+	var _jit_vel: Dictionary = {} # bone_idx -> Vector3
+	var _jolt_pos := Vector3.ZERO # whole-body jolt of the pelvis (character space, metres)
+	var _jolt_vel := Vector3.ZERO
+	var _hit_alt := 1.0 # flips on every impact so successive rounds rock the body opposite ways
+	var _burn_jolt_t := 0.0
+
+	# ---- Locomotion layer (near bodies only): which foot carries the weight, read off the animated pose
+	var _stance := 0.0 # -1 right foot planted .. +1 left foot planted
+	var _stance_side := 0 # last foot counted as down
+	var _stance_ev := 0.0 # the same read normalised by the clip's own swing between the feet: what counts footfalls
+	# envelope of the clip's foot-height difference over the last few strides (some clips carry one foot higher all round)
+	var _dy_init := false
+	var _dy_mean := 0.0
+	var _dy_lo := 0.0
+	var _dy_hi := 0.0
+	# ---- Runner low sprint (see _tick_sprint): the legs on their own cadence, each foot planted where it lands
+	const SPRINT_DUTY := 0.30 # fraction of the cycle a foot is on the floor; the rest is swing, with flight between
+	var _run_k := 0.0 # weight of the sprint legs over the clip's
+	var _run_ph := 0.0 # sprint cycle 0..1: the left foot strikes at 0, the right at 0.5
+	var _run_st := 0.0 # the sprint's own stance signal (+1 left foot mid-stance .. -1 right)
+	var _run_plant: Array[Vector3] = [Vector3.ZERO, Vector3.ZERO] # world ankle point of each foot while it is down
+	var _run_lift: Array[Vector3] = [Vector3.ZERO, Vector3.ZERO] # where each swing left the floor
+	var _run_down: Array[bool] = [false, false]
+	var _run_tgt: Array[Vector3] = [Vector3.ZERO, Vector3.ZERO] # this tick's ankle targets
+	var _run_pitch: Array[float] = [0.0, 0.0] # toes-down pitch of each foot this tick (rad)
+	var _run_ok := false # plants initialised for this run
+	var _run_toe: Array[int] = [-2, -2] # first child of each foot (-2: not looked up yet)
+	var _run_foot_a := 0.45 # rest slope of the ankle -> toe segment below level (rad)
+	var _run_foot_l := 0.12 # its length (world metres)
+	var _run_seen_f := 0 # last frame the sprint ran (a body the modifier skipped for a while picks its feet up afresh)
+	# ---- Walkers and heavies (see _tick_walk): the same planted-foot legs (_run_k / _run_ph / _run_plant / _run_tgt /
+	# _run_down / _run_st) on a walking cadence
+	var _walk_on := false # the planted-foot legs are the walk's (never set on a Runner)
+	var _walk_duty: Array[float] = [0.5, 0.5] # share of the cycle each foot is on the floor
+	var _walk_off: Array[float] = [0.0, 0.5] # where in the cycle each foot strikes (the left at 0)
+	var _walk_load: Array[float] = [0.0, 0.0] # weight each foot carries this tick (0..1, peaks through its stance)
+	var _walk_hj := -1.0 # hip-joint height over the floor, held at the top of the clip's own bob (world metres)
+	var _walk_stride := 1.0 # the walk's stride (one left + one right step, world metres), eased
+	var _walk_dt := 0.5 # its base duty factor, eased
+	var _walk_gp: Array[Vector3] = [Vector3.INF, Vector3.INF] # where each swing's landing floor was last sampled
+	var _walk_gy: Array[float] = [0.0, 0.0] # that floor's height
+	var _leg_pole: Array[float] = [0.12, 0.12] # how far each knee splays out over its foot (the reach pole's sideways share)
+	var _foot_yaw: Array[float] = [0.0, 0.0] # toe-out of each foot (rad, turned outward)
+	var _walk_cad := 0.0 # steps per second the walk is taking (read by the gait probes)
+	var _walk_g := 0.0 # the walk's own pelvis sink last tick (leg lengths, at full gait weight)
+	var _walk_sink := 0.0 # the stance depth the body has settled into off the walk (leg lengths; see _ease_walk_sink)
+	var _walk_engaged := false # the walk wants the legs this tick
+	var _reach := 0.0 # 0..1 arms coming up for the prey
+	var _weave_ph := 0.0
+	var _heave_ph := 0.0
+	var _last_special := ""
+	var _recoil_from := "" # the special whose follow-through is still ringing through the body
+	var _recoil_t := 0.0
+	var _reel := 0.0 # 0..1 eased weight of the poise-break reel
+	var _crawl_lift := 1.0 # 0 while a sleeper that has just dropped into the crawl must stay flat
+
+	# Extra additive rotations of the layers above (character space; cleared at the start of every pass)
+	var x_sp0 := Vector3.ZERO
+	var x_sp1 := Vector3.ZERO
+	var x_sp2 := Vector3.ZERO
+	var x_neck := Vector3.ZERO
+	var x_head := Vector3.ZERO
+	var x_sh_l := Vector3.ZERO
+	var x_sh_r := Vector3.ZERO
+	var x_arm_l := Vector3.ZERO
+	var x_arm_r := Vector3.ZERO
+	var x_fore_l := Vector3.ZERO
+	var x_fore_r := Vector3.ZERO
+	var x_ul := Vector3.ZERO
+	var x_ur := Vector3.ZERO
+	var x_ll := Vector3.ZERO
+	var x_lr := Vector3.ZERO
+	var x_pelvis := Vector3.ZERO # pelvis tilt; the thighs counter-rotate so the feet stay under the body
+	var x_drop: float = 0.0 # pelvis drop, fraction of leg length
+	var x_shift := Vector3.ZERO # pelvis translation (character space, metres)
+	var x_hang_l: float = 0.0 # weight of "upper arm hanging at the side" under the additive arm layer
+	var x_hang_r: float = 0.0
+	var x_gut_clutch: float = 0.0 # weight of both hands clamped over a belly wound (see _apply_gut_clutch)
+	var _reel_ph: float = 0.0 # game-time phase of the arms wheeling for balance through a reel
+	var _stag_age: float = 0.0 # seconds into the stagger in progress
+	var _stag_len: float = 0.0 # how long that stagger was set to last when it began (> 0.9 s: it turns dazed)
 
 	# Electrocution pose layer (character-space rotations added on top of every other layer)
 	var sh_spine := Vector3.ZERO
@@ -1044,7 +1180,29 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 	# counter-scale cannot shear the arms / neck.
 	var _shape_bones: Array[int] = []
 	var _shape_parent: Array[int] = [] # index into _shape_bones of the nearest shaped ancestor, -1 = none
+	var _shape_g: Array[Vector3] = [] # the last global shape scales, per _shape_bones entry
 	var _breath_ph: float = 0.0
+	# Bloater: the gut is a damped spring (each footfall of the waddle and each hit sets it wobbling) and it swells as the
+	# gas builds: a little as it closes on its prey, all the way through the wind-up before it bursts
+	var _gut_jig: float = 0.0
+	var _gut_jig_v: float = 0.0
+	var _gait_sign: float = 0.0
+	var _swell: float = 0.0
+	var _ex_hug: float = 0.0 # bear-hug lunge arms still letting go after the STRIKE ended
+	# Bloater arm poses over hanging arms: thrown out wide in the wind-up, clamped round the prey in the lunge
+	const EX_WIDE_R := Vector3(-0.35, -0.20, 1.15)
+	const EX_WIDE_L := Vector3(-0.35, 0.20, -1.15)
+	const EX_HUG_R := Vector3(-1.30, 0.45, 0.0)
+	const EX_HUG_L := Vector3(-1.30, -0.45, 0.0)
+	# Shoulder-charge arms: the lead forearm guarding in front, the other arm swung back (the brace ends exactly here)
+	const CHARGE_ARM_R := Vector3(-0.55, -0.35, 0.0)
+	const CHARGE_ARM_L := Vector3(0.75, 0.25, 0.0)
+	var _prowl_k: float = 0.0 # hunched prowl creep weight
+	var _scan_ph: float = 0.0
+	var _wall_k: float = 0.0 # hand-on-the-wall weight while creeping along one
+	var _wall_side_used: float = 0.0
+	var _wall_finger_l: int = -2
+	var _wall_finger_r: int = -2
 
 	func _shape_setup(sk: Skeleton3D) -> void:
 		var z := zombie
@@ -1073,11 +1231,36 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 			# Gas-swollen gut breathing: slow heaving pants that turn into fast, ragged gasps as it is shot up or overcharged
 			var dmg_k := 1.0 - clampf(z.health / maxf(z.max_health, 1.0), 0.0, 1.0)
 			var over := clampf(z._shock_accum / 2.2, 0.0, 1.0) * z._shock_blend
-			_breath_ph += d * TAU * (0.55 + 1.6 * dmg_k * dmg_k + 2.4 * over)
+			# Volatile swell: arming as it closes on the prey (inside ~4.5 m), all the way up through the wind-up and the
+			# lunge, settling back slowly if it is driven off
+			var arm_want := 0.0
+			if z.state == State.WINDUP and z.attack_kind == "swipe":
+				arm_want = 0.40 + 0.60 * clampf(1.0 - z.state_timer / maxf(z._windup_dur, 0.01), 0.0, 1.0)
+			elif z.state == State.STRIKE:
+				arm_want = 1.0
+			elif z.state == State.CHASE and not z._prowl_on and z.target != null and is_instance_valid(z.target):
+				arm_want = 0.32 * (1.0 - smoothstep(2.2, 4.5, z.global_position.distance_to(z.target.global_position)))
+			_swell = move_toward(_swell, arm_want, d * (2.8 if arm_want > _swell else 0.9))
+			_breath_ph += d * TAU * (0.55 + 1.6 * dmg_k * dmg_k + 2.4 * over + 2.6 * _swell)
 			var br := sin(_breath_ph)
-			var gut := 1.0 + (0.035 + 0.02 * dmg_k) * br
-			var chest := 1.0 + 0.016 * sin(_breath_ph - 0.5)
-			g = [Vector3(1.12, 1.0, 1.16), Vector3(1.18 * gut, 1.0, 1.24 * gut), Vector3.ONE * 1.10 * chest,
+			# Belly wobble: every planted foot of the waddle drops the gut onto it and it bounces back a beat later
+			var step_s := signf(sin(z.anim_phase))
+			if z.state == State.CHASE and step_s != 0.0 and step_s != _gait_sign:
+				_gut_jig_v -= 0.50 * clampf(Vector2(z.velocity.x, z.velocity.z).length() / 2.5, 0.3, 1.2)
+			_gait_sign = step_s
+			_gut_jig_v += (-170.0 * _gut_jig - 6.5 * _gut_jig_v) * d
+			_gut_jig = clampf(_gut_jig + _gut_jig_v * d, -0.10, 0.10)
+			# the skin crawls and quivers over the gut as it swells. The swell is a uniform scale on the trunk bones: a
+			# lopsided one would be inherited as a shear by everything above them the moment the spine bends (it threw the
+			# arms 29% long in the lunge); only the small breathing / wobble terms stay lopsided.
+			var quiver := (sin(_breath_ph * 7.3) * 0.012 + sin(_breath_ph * 11.9) * 0.008) * _swell
+			var gut := 1.0 + (0.035 + 0.02 * dmg_k) * br + _gut_jig
+			var gut_y := 1.0 - 0.45 * _gut_jig
+			var gut_u := 1.0 + 0.17 * _swell + quiver
+			var low := 1.0 + 0.35 * _gut_jig
+			var low_u := 1.0 + 0.06 * _swell
+			var chest := 1.0 + 0.016 * sin(_breath_ph - 0.5) + 0.05 * _swell + 0.5 * quiver
+			g = [Vector3(1.12 * low, 1.0, 1.16 * low) * low_u, Vector3(1.18 * gut, gut_y, 1.24 * gut) * gut_u, Vector3.ONE * 1.10 * chest,
 				Vector3(1.22, 1.0, 1.20), Vector3(1.07, 1.02, 1.05),                       # neck, head (jowls)
 				Vector3.ONE * 1.07, Vector3.ONE * 1.07,                                    # shoulders
 				Vector3(1.14, 1.0, 1.14), Vector3(1.14, 1.0, 1.14),                        # swollen upper arms
@@ -1093,6 +1276,7 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 				Vector3(0.92, 1.0, 0.92), Vector3(0.92, 1.0, 0.92),
 				Vector3(0.92, 1.0, 0.92), Vector3(0.92, 1.0, 0.92),
 				Vector3(0.94, 1.0, 0.94), Vector3(0.94, 1.0, 0.94)]
+		_shape_g = g
 		for i in _shape_bones.size():
 			var b := _shape_bones[i]
 			if b < 0:
@@ -1101,7 +1285,7 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 			sk.set_bone_pose_scale(b, sk.get_bone_pose_scale(b) * (g[i] / gp))
 		if z.is_crawler or z._lod_level >= 2 or z.deterministic_pose:
 			return
-		var moving := z.state == State.CHASE
+		var moving := z.state == State.CHASE and z._rise_t < 0.0 # (getting up out of a sleeping pose is not the gait)
 		if not moving:
 			return
 		var rig_basis := z.rig_root.global_transform.basis.orthonormalized()
@@ -1133,6 +1317,40 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 			_rotate_bone_char(sk, rig_basis, skb, z.l_shoulder_bone, Vector3(0.0, 0.10 * spd, 0.0))
 			_rotate_bone_char(sk, rig_basis, skb, z.r_shoulder_bone, Vector3(0.0, -0.10 * spd, 0.0))
 
+	## Holds a shaped body's arm and leg bones to their length after the pose. A limb thickened but not lengthened (or the
+	## gut's wide trunk under the shoulders) turns into a shear the moment the joint above it bends, which TRS cannot
+	## cancel: a Bloater's forearm came out 22% long in the bear hug, a Runner's shin short in the sprint's heel kick. Each
+	## bone is scaled along its own length (the rig's bones point down +Y at their child) by the error, which puts the next
+	## joint back where an unsheared limb has it.
+	func _hold_limb_lengths(sk: Skeleton3D) -> void:
+		var z := zombie
+		if z._lod_level >= 2 or _shape_g.size() != _shape_bones.size():
+			return
+		var chains: Array = []
+		if not z.dismembered.has("ARM_L"):
+			chains.append([z.l_arm_bone, z.l_forearm_bone, z.l_hand_bone])
+		if not z.dismembered.has("ARM_R"):
+			chains.append([z.r_arm_bone, z.r_forearm_bone, z.r_hand_bone])
+		if not z.dismembered.has("LEG_L"):
+			chains.append([z.l_upleg_bone, z.l_leg_bone, z.l_foot_bone])
+		if not z.dismembered.has("LEG_R"):
+			chains.append([z.r_upleg_bone, z.r_leg_bone, z.r_foot_bone])
+		for chain: Array in chains:
+			for k in 2:
+				var b: int = chain[k]
+				var c: int = chain[k + 1]
+				var gi := _shape_bones.find(b)
+				if b < 0 or c < 0 or gi < 0:
+					break
+				var off := sk.get_bone_rest(c).origin
+				var want := (sk.get_bone_global_rest(b).basis * off).length() * _shape_g[gi].y
+				var cur := (sk.get_bone_global_pose(b).basis * off).length()
+				if cur > 1e-6 and absf(want / cur - 1.0) > 0.003:
+					var f := want / cur
+					var oa := off.abs()
+					var sv := Vector3(f, 1.0, 1.0) if (oa.x > oa.y and oa.x > oa.z) else (Vector3(1.0, 1.0, f) if oa.z > oa.y else Vector3(1.0, f, 1.0))
+					sk.set_bone_pose_scale(b, sk.get_bone_pose_scale(b) * sv)
+
 	func add_spring_impulse(bone_idx: int, char_rot_vel: Vector3) -> void:
 		if bone_idx < 0 or (zombie != null and zombie._lod_level >= 2):
 			return # far LOD: a 40 m flinch is sub-pixel, skip the secondary spring entirely
@@ -1143,10 +1361,1096 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 	func add_pelvis_drop(vel_y: float) -> void:
 		_pelvis_vel_y = clampf(_pelvis_vel_y + vel_y, -3.5, 1.5)
 
+	## The tilt (as _rotate_bone_char angles) that tips an upright part along `dir_c`, a direction in character space
+	## (x = the body's left, y up, z forward). _rotate_bone_char rolls about the body's BACK axis, hence the flipped z.
+	static func _tip(dir_c: Vector3) -> Vector3:
+		var a := Vector3.UP.cross(dir_c)
+		return Vector3(a.x, a.y, -a.z)
+
+	## add_spring_impulse for impacts: a part already bent that way takes less of the next push. Rapid fire into one spot
+	## used to drive the spring to its limit and hold it there, which read as a rigid body shrugging the rounds off.
+	func add_hit_impulse(bone_idx: int, char_rot_vel: Vector3) -> void:
+		if bone_idx < 0 or (zombie != null and zombie._lod_level >= 2):
+			return
+		var l := char_rot_vel.length()
+		if l < 0.001:
+			return
+		var cur: Vector3 = _spring_rot.get(bone_idx, Vector3.ZERO)
+		var att := clampf(1.0 - cur.dot(char_rot_vel / l) / 0.55, 0.22, 1.0)
+		var v: Vector3 = _spring_vel.get(bone_idx, Vector3.ZERO)
+		_spring_vel[bone_idx] = (v + char_rot_vel * att).limit_length(16.0)
+
+	## A kick into the stiff "flesh" springs: small, fast, gone in a quarter second.
+	func add_jitter(bone_idx: int, char_rot_vel: Vector3) -> void:
+		if bone_idx < 0 or (zombie != null and zombie._lod_level >= 2):
+			return
+		var v: Vector3 = _jit_vel.get(bone_idx, Vector3.ZERO)
+		_jit_vel[bone_idx] = (v + char_rot_vel).limit_length(14.0)
+
+	func _flinch(ch: int, hd: Vector3, w: float, cap: float) -> void:
+		# A fresh blow aims the flinch; more of them deepen it toward the cap instead of restarting it
+		var cur := _fl_t[ch]
+		var nxt := w
+		if cur > 0.05:
+			nxt = maxf(cur, w) + w * 0.22
+			var mixed := _fl_dir[ch].lerp(hd, 0.6)
+			_fl_dir[ch] = mixed.normalized() if mixed.length_squared() > 0.01 else hd
+		else:
+			_fl_dir[ch] = hd
+		_fl_t[ch] = minf(cap, nxt)
+		_fl_live = true
+
+	## One impact: a round, a pellet cluster, a blade or a club. `zone` as apply_shot names it; `hd` the direction the blow
+	## was travelling, in character space; `side` -1..1 which side of the body it landed on (+ = its left); `k` how much
+	## this body gives (impulse scale, armour, rapid-fire allowance); `heavy` 0..1 the weight of the blow; `low` 0..1 how
+	## far below the sternum a torso hit landed.
+	func hit_react(zone: String, hd: Vector3, side: float, k: float, heavy: float, low: float) -> void:
+		var z := zombie
+		if z == null or z._lod_level >= 2 or z.deterministic_pose or k <= 0.0:
+			return
+		hd = hd.normalized() if hd.length_squared() > 0.01 else Vector3(0.0, 0.0, -1.0)
+		_hit_alt = -_hit_alt
+		var alt := _hit_alt
+		var tip := _tip(hd)
+		var fb := -hd.z # +1: taken from the front
+		var w := clampf(k * (0.55 + 0.75 * heavy), 0.0, 1.25)
+		match zone:
+			"HEAD":
+				_flinch(F_HEAD, hd, w * 1.15, 1.25)
+				# an off-centre round also spins the skull: the struck side goes back
+				add_hit_impulse(z.head_bone, tip * (13.5 * k) + Vector3(0.0, signf(side) * fb * 7.5 * k, 0.0))
+				add_hit_impulse(z.neck_bone, tip * (7.0 * k))
+				add_hit_impulse(z.spine2_bone, tip * (4.0 * k))
+				add_jitter(z.head_bone, Vector3(randf_range(-2.0, 2.0), alt * 7.0, -alt * 5.0) * k)
+				add_jitter(z.neck_bone, Vector3(0.0, -alt * 3.0, alt * 2.0) * k)
+			"ARM_L", "ARM_R":
+				var s := 1.0 if zone == "ARM_L" else -1.0
+				var left := s > 0.0
+				_flinch(F_ARM_L if left else F_ARM_R, hd, w, 1.2)
+				var arm := z.l_arm_bone if left else z.r_arm_bone
+				add_hit_impulse(arm, Vector3(9.0 * fb, 0.0, -s * 6.0) * k) # thrown back and out
+				add_hit_impulse(z.l_forearm_bone if left else z.r_forearm_bone, Vector3(-6.0 * k, 0.0, 0.0))
+				add_hit_impulse(z.l_shoulder_bone if left else z.r_shoulder_bone, Vector3(0.0, 8.0 * s * fb, 0.0) * k)
+				add_hit_impulse(z.spine2_bone, Vector3(-2.0 * fb, 8.5 * s * fb, 2.5 * s) * k)
+				add_hit_impulse(z.spine1_bone, Vector3(-1.0 * fb, 4.0 * s * fb, 0.0) * k)
+				add_hit_impulse(z.head_bone, Vector3(1.5, -5.0 * s * fb, 0.0) * k) # the eyes stay on the prey a beat longer
+				add_hit_impulse(z.r_arm_bone if left else z.l_arm_bone, Vector3(-4.5, 0.0, s * 6.5) * k) # off arm flung out
+				add_jitter(z.spine2_bone, Vector3(0.0, alt * 4.0, alt * 2.5) * k)
+				add_jitter(arm, Vector3(alt * 5.0, 0.0, -s * 3.0) * k)
+			"LEG_L", "LEG_R":
+				var s := 1.0 if zone == "LEG_L" else -1.0
+				var left := s > 0.0
+				_flinch(F_LEG_L if left else F_LEG_R, hd, w, 1.2)
+				add_hit_impulse(z.l_upleg_bone if left else z.r_upleg_bone, Vector3(-5.5 * k, 0.0, 0.0))
+				add_hit_impulse(z.l_leg_bone if left else z.r_leg_bone, Vector3(12.0 * k, 0.0, 0.0))
+				add_hit_impulse(z.spine_bone, Vector3(4.5, 0.0, 4.0 * s) * k)
+				add_hit_impulse(z.head_bone, Vector3(-3.0, 0.0, -3.0 * s) * k)
+				add_pelvis_drop(-2.4 * k)
+				add_jitter(z.spine1_bone, Vector3(alt * 3.0, 0.0, alt * 3.0) * k)
+			_:
+				# Low and heavy doubles the body over the wound; high slams the chest back
+				var gut := clampf(low * (0.35 + 0.65 * heavy), 0.0, 1.0)
+				if gut > 0.05:
+					_flinch(F_GUT, hd, w * gut, 1.25)
+				if gut < 0.95:
+					_flinch(F_CHEST, hd, w * (1.0 - gut) * (0.5 + 0.5 * heavy), 1.1)
+				# A blow high in the chest punches the ribcage back along the round. Low in the belly it drives the gut in
+				# and the trunk above it folds forward round the wound (the shoulders' own weight carries on): the two
+				# blend by how low the round went in.
+				var slam := 1.0 - gut
+				add_hit_impulse(z.spine_bone, tip * (2.5 * k * gut))
+				add_hit_impulse(z.spine2_bone, tip * (k * (10.5 * slam - 5.5 * gut)) + Vector3(0.0, side * fb * 6.0 * k, 0.0))
+				add_hit_impulse(z.spine1_bone, tip * (k * (6.0 * slam - 7.0 * gut)) + Vector3(0.0, side * fb * 3.0 * k, 0.0))
+				add_hit_impulse(z.head_bone, -tip * (5.5 * k) + Vector3(0.0, -side * fb * 3.5 * k, 0.0)) # the neck lags the chest
+				if absf(side) > 0.35:
+					add_hit_impulse(z.l_shoulder_bone if side > 0.0 else z.r_shoulder_bone, Vector3(0.0, 8.0 * signf(side) * fb, 0.0) * (k * absf(side)))
+				add_pelvis_drop(-(0.8 + 1.4 * gut) * k)
+				add_jitter(z.spine2_bone, Vector3(randf_range(-2.0, 2.0), alt * 5.5, alt * 3.0) * k)
+				add_jitter(z.spine1_bone, Vector3(0.0, -alt * 3.0, 0.0) * k)
+				add_jitter(z.head_bone, Vector3(randf_range(-2.0, 2.0), -alt * 4.5, alt * 3.0) * k)
+				add_jitter(z.l_shoulder_bone if alt > 0.0 else z.r_shoulder_bone, Vector3(0.0, alt * 4.0, -alt * 3.0) * k)
+		# the pelvis itself is knocked along the blow and down
+		_jolt_vel = (_jolt_vel + Vector3(hd.x, 0.0, hd.z) * (0.75 * k * (0.5 + heavy)) + Vector3(0.0, -0.35 * k * heavy, 0.0)).limit_length(2.2)
+		if z.variant == Variant.EXPLODER:
+			# the swollen gut takes the blow and wobbles with it (a round in the body far more than one in a limb)
+			var limb := zone == "HEAD" or zone.begins_with("ARM") or zone.begins_with("LEG")
+			_gut_jig_v -= 1.4 * k * (0.45 if limb else 1.0)
+
+	## A burn or bleed tick: a ragged convulsion through whichever part the pain finds (no direction to it).
+	func pain_jolt(k: float) -> void:
+		var z := zombie
+		if z == null or z._lod_level >= 2 or z.deterministic_pose:
+			return
+		_hit_alt = -_hit_alt
+		var a := _hit_alt
+		add_jitter(z.spine2_bone, Vector3(randf_range(-4.0, 2.0), a * randf_range(3.0, 7.0), a * randf_range(-4.0, 4.0)) * k)
+		add_jitter(z.head_bone, Vector3(randf_range(-6.0, 3.0), -a * randf_range(2.0, 7.0), randf_range(-4.0, 4.0)) * k)
+		add_hit_impulse(z.spine1_bone, Vector3(randf_range(-2.5, 1.5), a * 2.5, 0.0) * k)
+		var arm := z.l_arm_bone if randf() < 0.5 else z.r_arm_bone
+		add_hit_impulse(arm, Vector3(randf_range(-6.0, -2.0), 0.0, randf_range(-4.0, 4.0)) * k)
+
+	## Sinks the pelvis by `f` leg lengths and folds both knees to match, so the feet stay on the floor.
+	func _crouch(f: float) -> void:
+		if f <= 0.0005:
+			return
+		var a := sqrt(2.0 * f)
+		x_drop += f
+		x_ul.x -= a
+		x_ur.x -= a
+		x_ll.x += 2.0 * a
+		x_lr.x += 2.0 * a
+
+	func _clear_extra() -> void:
+		x_sp0 = Vector3.ZERO
+		x_sp1 = Vector3.ZERO
+		x_sp2 = Vector3.ZERO
+		x_neck = Vector3.ZERO
+		x_head = Vector3.ZERO
+		x_sh_l = Vector3.ZERO
+		x_sh_r = Vector3.ZERO
+		x_arm_l = Vector3.ZERO
+		x_arm_r = Vector3.ZERO
+		x_fore_l = Vector3.ZERO
+		x_fore_r = Vector3.ZERO
+		x_ul = Vector3.ZERO
+		x_ur = Vector3.ZERO
+		x_ll = Vector3.ZERO
+		x_lr = Vector3.ZERO
+		x_pelvis = Vector3.ZERO
+		x_drop = 0.0
+		x_shift = Vector3.ZERO
+		x_hang_l = 0.0
+		x_hang_r = 0.0
+		x_gut_clutch = 0.0
+
+	func _reactions_live() -> bool:
+		return _fl_live or not _jit_vel.is_empty() or not _jit_rot.is_empty() \
+				or _jolt_pos.length_squared() > 1e-7 or _jolt_vel.length_squared() > 1e-5
+
+	## Stiff springs and the pelvis jolt, sub-stepped: at 8 Hz one 50 ms frame would blow a single Euler step up.
+	func _step_fast(d: float) -> void:
+		var steps := clampi(int(ceil(d / 0.011)), 1, 6)
+		var h := d / float(steps)
+		if not _jit_vel.is_empty():
+			var done: Array[int] = []
+			for b_key in _jit_vel.keys():
+				var b: int = b_key
+				var p: Vector3 = _jit_rot.get(b, Vector3.ZERO)
+				var v: Vector3 = _jit_vel[b]
+				for _i in steps:
+					v += (-JIT_STIFF * p - JIT_DAMP * v) * h
+					p += v * h
+				p = p.limit_length(JIT_LIMIT)
+				if p.length_squared() < 4e-6 and v.length_squared() < 4e-4:
+					done.append(b)
+				else:
+					_jit_rot[b] = p
+					_jit_vel[b] = v
+			for b in done:
+				_jit_rot.erase(b)
+				_jit_vel.erase(b)
+		if _jolt_pos.length_squared() > 1e-7 or _jolt_vel.length_squared() > 1e-5:
+			for _i in steps:
+				_jolt_vel += (-900.0 * _jolt_pos - 30.0 * _jolt_vel) * h
+				_jolt_pos += _jolt_vel * h
+			_jolt_pos = _jolt_pos.limit_length(0.085)
+			if _jolt_pos.length_squared() < 1e-7 and _jolt_vel.length_squared() < 1e-5:
+				_jolt_pos = Vector3.ZERO
+				_jolt_vel = Vector3.ZERO
+
+	## Advances the flinch envelopes and writes their poses into the x_* accumulators.
+	func _compose_flinch(d: float) -> void:
+		var live := false
+		var att := 1.0 - exp(-d * 36.0)
+		var lagk := 1.0 - exp(-d * 8.5)
+		for i in F_COUNT:
+			var t := _fl_t[i] * exp(-d * F_DECAY[i])
+			if t < 0.004:
+				t = 0.0
+			_fl_t[i] = t
+			var e := lerpf(_fl_e[i], t, att)
+			if t == 0.0 and e < 0.003:
+				e = 0.0
+			_fl_e[i] = e
+			var lg := lerpf(_fl_lag[i], e, lagk)
+			if e == 0.0 and lg < 0.003:
+				lg = 0.0
+			_fl_lag[i] = lg
+			if e > 0.0 or lg > 0.0:
+				live = true
+		_fl_live = live
+		if not live:
+			return
+		var w := _fl_e[F_HEAD]
+		var lg := _fl_lag[F_HEAD]
+		if w > 0.0 or lg > 0.0:
+			# Whiplash: skull and neck snap along the round. A beat later the shoulders hike and the chest rocks the other
+			# way to catch the weight of the head.
+			var tip := _tip(_fl_dir[F_HEAD])
+			x_head += tip * (0.58 * w)
+			x_neck += tip * (0.34 * w)
+			x_sp2 += tip * (0.10 * w - 0.20 * lg) + Vector3(0.08 * lg, 0.0, 0.0)
+			x_sh_l += Vector3(0.0, 0.0, -0.26 * lg)
+			x_sh_r += Vector3(0.0, 0.0, 0.26 * lg)
+			# The reaching arms go slack under the blow, then jerk out wide to catch the weight. (Lifted instead, they rode
+			# the chest tipping back and the walk's bent elbows stood the forearms straight up past the skull.)
+			x_hang_l = maxf(x_hang_l, 0.55 * w)
+			x_hang_r = maxf(x_hang_r, 0.55 * w)
+			x_arm_l += Vector3(0.06 * lg, 0.0, -0.24 * lg)
+			x_arm_r += Vector3(0.06 * lg, 0.0, 0.24 * lg)
+		for side_i in 2:
+			var ch := F_ARM_L if side_i == 0 else F_ARM_R
+			w = _fl_e[ch]
+			lg = _fl_lag[ch]
+			if w <= 0.0 and lg <= 0.0:
+				continue
+			# The struck shoulder is spun back (forward, if shot from behind) with the hips turning the other way under it;
+			# the far arm flies up and out to keep the body on its feet.
+			var s := 1.0 if side_i == 0 else -1.0
+			var fb := -_fl_dir[ch].z
+			var twist := s * fb
+			x_sp2 += Vector3(-0.08 * w * fb, 0.40 * twist * w, 0.09 * s * w)
+			x_sp1 += Vector3(0.0, 0.20 * twist * w, 0.0)
+			x_sp0 += Vector3(0.0, 0.08 * twist * w, 0.0)
+			x_pelvis += Vector3(0.0, -0.07 * twist * lg, 0.0)
+			x_neck += Vector3(0.0, -0.16 * twist * lg, 0.0)
+			x_head += Vector3(0.0, -0.22 * twist * lg, 0.05 * s * lg)
+			var struck := Vector3(0.62 * fb * w, 0.0, -s * 0.34 * w)
+			var struck_fore := Vector3(-0.30 * w, 0.0, 0.0)
+			var struck_sh := Vector3(0.0, 0.30 * twist * w, -s * 0.12 * w)
+			var far := Vector3(-0.50 * lg, 0.0, s * 0.66 * lg)
+			var far_fore := Vector3(-0.34 * lg, 0.0, 0.0)
+			if s > 0.0:
+				x_arm_l += struck
+				x_fore_l += struck_fore
+				x_sh_l += struck_sh
+				x_arm_r += far
+				x_fore_r += far_fore
+			else:
+				x_arm_r += struck
+				x_fore_r += struck_fore
+				x_sh_r += struck_sh
+				x_arm_l += far
+				x_fore_l += far_fore
+		w = _fl_e[F_GUT]
+		lg = _fl_lag[F_GUT]
+		if w > 0.0 or lg > 0.0:
+			# Doubled over: the belly caves round the wound, the back hunches, the knees give and both arms clamp
+			# across it. The head whips back as the body folds, then hangs. From behind, the small of the back arches.
+			var hd := _fl_dir[F_GUT]
+			var fold := 1.0 if hd.z <= 0.15 else -0.55
+			x_sp0 += Vector3(0.13 * w * fold, 0.0, 0.0)
+			x_sp1 += Vector3(0.19 * w * fold, 0.10 * hd.x * w, 0.0)
+			x_sp2 += Vector3(0.12 * w * fold, 0.0, 0.0)
+			# the hips hinge forward under it (the thighs take the tilt back out, so the feet stay planted)
+			x_pelvis += Vector3(0.10 * maxf(w, lg) * maxf(fold, 0.0), 0.0, 0.0)
+			x_neck += Vector3(0.14 * lg * fold, 0.0, 0.0)
+			x_head += Vector3(0.20 * lg * fold - 0.10 * w, 0.0, 0.0)
+			# both hands go to the wound (two-bone reach after the arm layer; this only pre-bends the elbows under it)
+			var clutch := clampf(maxf(w, lg) * maxf(fold, 0.0) * 1.7, 0.0, 1.0)
+			x_gut_clutch = maxf(x_gut_clutch, clutch)
+			x_fore_l += Vector3(-0.60 * clutch, 0.0, 0.0)
+			x_fore_r += Vector3(-0.60 * clutch, 0.0, 0.0)
+			_crouch(0.040 * w)
+			x_shift += Vector3(hd.x * 0.03, 0.0, hd.z * 0.05) * w
+		w = _fl_e[F_CHEST]
+		lg = _fl_lag[F_CHEST]
+		if w > 0.0 or lg > 0.0:
+			# Chest slam: the ribcage is punched back along the round, shoulders rolling in round it; the arms and the
+			# head trail a beat behind, thrown forward by their own weight.
+			var hd := _fl_dir[F_CHEST]
+			var tip := _tip(hd)
+			x_sp2 += tip * (0.22 * w)
+			x_sp1 += tip * (0.12 * w)
+			x_head -= tip * (0.20 * lg)
+			x_neck -= tip * (0.08 * lg)
+			x_arm_l += Vector3(-0.34 * lg, 0.0, -0.16 * lg)
+			x_arm_r += Vector3(-0.34 * lg, 0.0, 0.16 * lg)
+			x_sh_l += Vector3(0.0, -0.14 * w, 0.0)
+			x_sh_r += Vector3(0.0, 0.14 * w, 0.0)
+			x_shift += Vector3(hd.x * 0.02, 0.0, hd.z * 0.035) * w
+		for side_i in 2:
+			var ch := F_LEG_L if side_i == 0 else F_LEG_R
+			w = _fl_e[ch]
+			lg = _fl_lag[ch]
+			if w <= 0.0 and lg <= 0.0:
+				continue
+			# Knee buckle: the struck knee folds under the body and that hip drops; the trunk pitches over it, then
+			# heaves back the other way with the far arm thrown out.
+			var s := 1.0 if side_i == 0 else -1.0
+			_crouch(0.050 * w)
+			x_pelvis += Vector3(0.0, 0.0, 0.15 * s * w)
+			x_sp1 += Vector3(0.20 * w, 0.0, 0.08 * s * w)
+			x_sp2 += Vector3(0.08 * w, 0.0, -0.14 * s * lg)
+			x_head += Vector3(-0.12 * lg, 0.0, -0.08 * s * lg)
+			var thigh := Vector3(-0.22 * w, 0.0, 0.0)
+			var shin := Vector3(0.50 * w, 0.0, 0.0)
+			var near_arm := Vector3(-0.14 * w, 0.0, 0.0)
+			var far_arm := Vector3(-0.20 * lg, 0.0, s * 0.48 * lg)
+			if s > 0.0:
+				x_ul += thigh
+				x_ll += shin
+				x_arm_l += near_arm
+				x_arm_r += far_arm
+			else:
+				x_ur += thigh
+				x_lr += shin
+				x_arm_r += near_arm
+				x_arm_l += far_arm
+
+	## Two-bone reach: puts the `tip` joint on `target_w` (world) with the middle joint toward `pole_w`, blended by `w`.
+	func _reach_limb(sk: Skeleton3D, sk_world_basis: Basis, root_b: int, mid: int, tip: int, target_w: Vector3, pole_w: Vector3, w: float) -> void:
+		if root_b < 0 or mid < 0 or tip < 0 or w <= 0.001:
+			return
+		var gx := sk.global_transform
+		var a := gx * sk.get_bone_global_pose(root_b).origin
+		var m := gx * sk.get_bone_global_pose(mid).origin
+		var la := a.distance_to(m)
+		var lb := m.distance_to(gx * sk.get_bone_global_pose(tip).origin)
+		var to := target_w - a
+		if la < 0.01 or lb < 0.01 or to.length_squared() < 1e-6:
+			return
+		var dist := clampf(to.length(), absf(la - lb) + 0.005, (la + lb) * 0.985)
+		var dir := to.normalized()
+		var cos_a := clampf((la * la + dist * dist - lb * lb) / (2.0 * la * dist), -1.0, 1.0)
+		var bend := pole_w - dir * pole_w.dot(dir)
+		if bend.length_squared() < 1e-6:
+			bend = Vector3.UP - dir * dir.y
+		var joint := a + dir * (la * cos_a) + bend.normalized() * (la * sqrt(maxf(0.0, 1.0 - cos_a * cos_a)))
+		_aim_bone(sk, sk_world_basis, root_b, mid, joint - a, w)
+		_aim_bone(sk, sk_world_basis, mid, tip, (a + dir * dist) - gx * sk.get_bone_global_pose(mid).origin, w)
+
+	## Runner low sprint. Its only clip is a slow shamble (one stride per 4 s, ~0.3 m/s), so at 3.6-4.9 m/s the planted
+	## foot slid along the floor at the full body speed and the arms, pumping off the clip's feet, held one pose through a
+	## whole burst. Flat out, the legs are its own: a stride that grows with speed (never longer than the legs can span
+	## under the dropped hips) sets a run cadence; each foot is planted in world space where it lands, ahead of the hips by
+	## half the ground the body covers over it, peels up over the ball of the foot, then whips through a heel kick to the
+	## next landing. Writes the ankle targets (_apply_sprint_legs reaches the legs to them), the pelvis drop and bob, and
+	## a stance signal for the arm pump.
+	func _tick_sprint(sk: Skeleton3D, d: float, hv: float, mv: float, moving: bool) -> void:
+		var z := zombie
+		var legs_ok := z.l_upleg_bone >= 0 and z.r_upleg_bone >= 0 and z.l_leg_bone >= 0 and z.r_leg_bone >= 0 and z.l_foot_bone >= 0 \
+				and z.r_foot_bone >= 0 and z.hips_bone >= 0 and not z.dismembered.has("LEG_L") and not z.dismembered.has("LEG_R")
+		# a round in the legs or the gut breaks the stride: the buckle / double-over owns the legs until it lets go
+		var hit := _fl_e[F_LEG_L] > 0.05 or _fl_e[F_LEG_R] > 0.05 or _fl_e[F_GUT] > 0.15 or _reel > 0.002
+		var want := 1.0 if (legs_ok and moving and z.state == State.CHASE and hv > 1.5 and z.crippled_side == 0 and not hit) else 0.0
+		_run_k = move_toward(_run_k, want, d * (5.0 if want > _run_k else 9.0))
+		if _run_k <= 0.0 or not legs_ok:
+			_run_k = 0.0
+			_run_ok = false
+			return
+		var gx := sk.global_transform
+		if _run_toe[0] == -2:
+			for i in 2:
+				var kids := sk.get_bone_children(z.l_foot_bone if i == 0 else z.r_foot_bone)
+				_run_toe[i] = kids[0] if kids.size() > 0 else -1
+			if _run_toe[0] >= 0:
+				# the foot's rest slope, measured in the rig's own upright frame
+				var to_rig := z.rig_root.global_transform.basis.orthonormalized().inverse() * gx.basis.orthonormalized()
+				var seg := to_rig * (sk.get_bone_global_rest(_run_toe[0]).origin - sk.get_bone_global_rest(z.l_foot_bone).origin)
+				if seg.length_squared() > 1e-8:
+					_run_foot_a = asin(clampf(-seg.normalized().y, -1.0, 1.0))
+					_run_foot_l = seg.length() * gx.basis.get_scale().x
+		var vel := Vector3(z.velocity.x, 0.0, z.velocity.z)
+		var face := z.global_transform.basis.z
+		face.y = 0.0
+		face = face.normalized() if face.length_squared() > 1e-6 else Vector3.FORWARD
+		var fwd := vel / hv if hv > 0.3 else face
+		var left := Vector3.UP.cross(face).normalized()
+		var floor_y := z.global_position.y
+		var hip_w := gx * sk.get_bone_global_pose(z.hips_bone).origin
+		var center := Vector3(hip_w.x, floor_y, hip_w.z)
+		var hip_j := gx * sk.get_bone_global_pose(z.l_upleg_bone).origin
+		var knee_j := gx * sk.get_bone_global_pose(z.l_leg_bone).origin
+		var thigh := hip_j.distance_to(knee_j)
+		var leg := thigh + knee_j.distance_to(gx * sk.get_bone_global_pose(z.l_foot_bone).origin)
+		var ank := thigh * 0.17
+		var sc := z.rig_root.global_transform.basis.get_scale().x
+		# low, driving sprint: the pelvis sits down into it (lower in a burst) and bobs, lowest at each mid-stance
+		var drop_f := 0.10 + 0.03 * z._runner_burst_k
+		var bob_f := 0.035
+		var hip_h := hip_j.y - floor_y - ank - leg * (drop_f + 0.2 * bob_f)
+		var half_max := sqrt(maxf(0.0, (leg * 0.95) * (leg * 0.95) - hip_h * hip_h))
+		var stride := clampf(1.2 + 0.30 * hv, 1.6, 2.8) * sc
+		if half_max > 0.08:
+			stride = minf(stride, 2.0 * half_max / SPRINT_DUTY)
+		var freq := hv / maxf(stride, 0.3)
+		# feet planted before a gap in the ticks (culled, far LOD) or a teleport are stale: pick the cycle up afresh
+		# (counted in frames, not wall time: one long hitch is not a gap)
+		var now_f := Engine.get_process_frames()
+		if now_f - _run_seen_f > 10:
+			_run_ok = false
+		_run_seen_f = now_f
+		if _run_ok:
+			for i in 2:
+				if _run_down[i] and Vector2(_run_plant[i].x - center.x, _run_plant[i].z - center.z).length() > leg * 1.6:
+					_run_ok = false
+		if not _run_ok:
+			# pick the cycle up with the foot the clip has lower already on the floor
+			var lf := gx * sk.get_bone_global_pose(z.l_foot_bone).origin
+			var rf := gx * sk.get_bone_global_pose(z.r_foot_bone).origin
+			_run_ph = SPRINT_DUTY * 0.5 if lf.y <= rf.y else 0.5 + SPRINT_DUTY * 0.5
+			for i in 2:
+				var f := lf if i == 0 else rf
+				_run_down[i] = false
+				_run_lift[i] = Vector3(f.x, floor_y + ank, f.z)
+				_run_plant[i] = _run_lift[i]
+				_run_tgt[i] = f
+			_run_ok = true
+		else:
+			_run_ph = fposmod(_run_ph + freq * d, 1.0)
+		for i in 2:
+			var ph_i := fposmod(_run_ph + 0.5 * float(i), 1.0)
+			var lat := left * ((0.075 if i == 0 else -0.075) * sc)
+			if ph_i < SPRINT_DUTY:
+				if not _run_down[i]:
+					# touchdown, ahead of the hips by half the ground the body will cover over this foot
+					_run_down[i] = true
+					_run_plant[i] = center + fwd * (stride * (SPRINT_DUTY * 0.5 - ph_i)) + lat + Vector3.UP * ank
+					if _run_k >= 0.5:
+						_stance_side = 1 if i == 0 else -1
+						z._on_footfall(_stance_side, mv)
+				var u := ph_i / SPRINT_DUTY
+				# the heel peels up through the push-off, rolling over the ball of the foot
+				var pitch := 0.55 * smoothstep(0.5, 1.0, u)
+				_run_pitch[i] = pitch
+				_run_tgt[i] = _run_plant[i] + Vector3.UP * (_run_foot_l * (sin(_run_foot_a + pitch) - sin(_run_foot_a)))
+			else:
+				if _run_down[i]:
+					_run_down[i] = false
+					_run_lift[i] = _run_tgt[i]
+				var s := (ph_i - SPRINT_DUTY) / (1.0 - SPRINT_DUTY)
+				var t_left := (1.0 - s) * (1.0 - SPRINT_DUTY) / maxf(freq, 0.1)
+				var nxt := center + vel * t_left + fwd * (stride * SPRINT_DUTY * 0.5) + lat + Vector3.UP * ank
+				var e := smoothstep(0.08, 0.92, s)
+				var pt := _run_lift[i].lerp(nxt, e)
+				# heel kick: the foot whips up behind first, then comes through low, reaching for the floor
+				pt.y += (0.20 + 0.035 * hv) * sc * pow(sin(PI * pow(s, 0.7)), 1.2)
+				_run_tgt[i] = pt
+				_run_pitch[i] = lerpf(0.70, -0.10, smoothstep(0.15, 0.85, s))
+		_run_st = cos(TAU * (_run_ph - SPRINT_DUTY * 0.5))
+		x_drop += _run_k * (drop_f + bob_f * (0.5 + 0.5 * cos(2.0 * TAU * (_run_ph - SPRINT_DUTY * 0.5))))
+
+	## Reaches both legs to the sprint's ankle targets (knees driving forward) and pitches each foot over its ball.
+	## Under physics interpolation the body is drawn between its last two physics poses while the pose is solved against
+	## the newest one, so a point pinned in world space (a planted sole, a planted palm) is drawn off its spot by up to a
+	## tick of travel, by a different amount every frame once the display outruns the physics rate: a sprinting Runner's
+	## planted sole shimmered 2-3 cm a frame (8 cm at worst). Maps where a point must be seen to where it is solved for.
+	func _seen_to_solved(sk: Skeleton3D) -> Transform3D:
+		if not sk.is_physics_interpolated_and_enabled():
+			return Transform3D.IDENTITY
+		return sk.global_transform * sk.get_global_transform_interpolated().affine_inverse()
+
+	func _apply_sprint_legs(sk: Skeleton3D, sk_world_basis: Basis) -> void:
+		var z := zombie
+		var face := z.global_transform.basis.z
+		face.y = 0.0
+		if face.length_squared() < 1e-6:
+			return
+		face = face.normalized()
+		var left := Vector3.UP.cross(face)
+		var seen := _seen_to_solved(sk)
+		for i in 2:
+			var ft := z.l_foot_bone if i == 0 else z.r_foot_bone
+			var out := 1.0 if i == 0 else -1.0
+			# (the knee splays out over the foot and the toe turns out by the walk's own amounts; the sprint's are 0.12 / 0)
+			var pole := face + left * (_leg_pole[i] * out) + Vector3.DOWN * 0.1
+			_reach_limb(sk, sk_world_basis, z.l_upleg_bone if i == 0 else z.r_upleg_bone, z.l_leg_bone if i == 0 else z.r_leg_bone, ft, seen * _run_tgt[i], pole, _run_k)
+			if _run_toe[i] >= 0:
+				var a := _run_foot_a + _run_pitch[i]
+				var fd := face.rotated(Vector3.UP, _foot_yaw[i] * out) if absf(_foot_yaw[i]) > 0.001 else face
+				_aim_bone(sk, sk_world_basis, ft, _run_toe[i], fd * cos(a) + Vector3.DOWN * sin(a), _run_k)
+
+	## The first child of each foot bone (the toe) and the foot's rest slope / length, looked up once.
+	func _find_toes(sk: Skeleton3D) -> void:
+		if _run_toe[0] != -2:
+			return
+		var z := zombie
+		var gx := sk.global_transform
+		for i in 2:
+			var kids := sk.get_bone_children(z.l_foot_bone if i == 0 else z.r_foot_bone)
+			_run_toe[i] = kids[0] if kids.size() > 0 else -1
+		if _run_toe[0] >= 0:
+			var to_rig := z.rig_root.global_transform.basis.orthonormalized().inverse() * gx.basis.orthonormalized()
+			var seg := to_rig * (sk.get_bone_global_rest(_run_toe[0]).origin - sk.get_bone_global_rest(z.l_foot_bone).origin)
+			if seg.length_squared() > 1e-8:
+				_run_foot_a = asin(clampf(-seg.normalized().y, -1.0, 1.0))
+				_run_foot_l = seg.length() * gx.basis.get_scale().x
+
+	## How far the ankle rises when the foot pitches `p` toes-down about the ball of the foot (0 for a heel-first foot).
+	func _toe_rise(p: float) -> float:
+		return _run_foot_l * (sin(_run_foot_a + maxf(p, 0.0)) - sin(_run_foot_a))
+
+	## Floor under a foot about to be planted: the visible tread on a staircase (it collides as a smooth ramp), else the
+	## walkable floor straight below within a kerb's height of the body's own floor, else that floor.
+	func _foot_ground(p: Vector3, floor_y: float) -> float:
+		var tr := WorldBuilder.stair_tread_at(Vector3(p.x, floor_y + 0.25, p.z), 0.45, true)
+		if not tr.is_empty() and absf(float(tr["top_y"]) - floor_y) < 0.55:
+			return float(tr["top_y"])
+		var z := zombie
+		if not z.is_inside_tree():
+			return floor_y
+		var space := z.get_world_3d().direct_space_state
+		if space == null:
+			return floor_y
+		var hit := space.intersect_ray(PhysicsRayQueryParameters3D.create(Vector3(p.x, floor_y + 0.45, p.z), Vector3(p.x, floor_y - 0.45, p.z), 1))
+		if hit.is_empty() or (hit["normal"] as Vector3).y < 0.45:
+			return floor_y
+		var gy := float((hit["position"] as Vector3).y)
+		return gy if (gy < floor_y + 0.25 and gy > floor_y - 0.30) else floor_y
+
+	## Where the hips will be drawn this pass. The pelvis layer pins the clip's sideways / fore-aft hip travel to nothing
+	## whenever it sinks the pelvis (the tactical body's Zombie_Walk_Root carries the hips round its loop), and the walk
+	## always sinks it, so the planted feet are laid out from the pinned hips, not the clip's.
+	func _hips_pinned_w(sk: Skeleton3D) -> Vector3:
+		var z := zombie
+		var par := sk.get_bone_parent(z.hips_bone)
+		var pg := sk.get_bone_global_pose(par) if par >= 0 else Transform3D.IDENTITY
+		return sk.global_transform * (pg * Vector3(0.0, sk.get_bone_pose_position(z.hips_bone).y, 0.0))
+
+	## Walkers and heavies. Every walk clip is a slow shamble (one stride per 2.6-4 s, ~0.3 m/s natively) played at 2-3 m/s,
+	## so the planted boot slid along the floor at nearly the full body speed (a Patient's sole travelled ~3.4 m through one
+	## "stance") and a heavy set a foot down less than once a second. Walking forward, the legs are the walk's own, on the
+	## Runner's machinery: a cadence per build (a quick lurch for the shamblers, a slow wide stomp for the heavies), each
+	## foot planted where it lands, ahead of the hips by its share of the ground the body covers over it, and never over
+	## more ground than the legs span under the sunk hips (the lighter builds trade double support for a short loping flight
+	## first, a heavy never leaves the ground; then the step shortens and the cadence rises). The broken-hip shamblers (and any lamed body) hurry off the bad leg and drag it through low with
+	## the toe trailing, turned out; the heavies stomp flat-footed, knees out, sinking onto every boot. Writes the sprint's
+	## ankle targets and flags (_apply_sprint_legs reaches the legs to them), the pelvis sink and a stance signal for the
+	## weight-shift layers (+1 the left foot carrying the body).
+	func _tick_walk(sk: Skeleton3D, d: float, hv: float, mv: float, moving: bool) -> void:
+		var z := zombie
+		_walk_on = true
+		var legs_ok := z.l_upleg_bone >= 0 and z.r_upleg_bone >= 0 and z.l_leg_bone >= 0 and z.r_leg_bone >= 0 and z.l_foot_bone >= 0 \
+				and z.r_foot_bone >= 0 and z.hips_bone >= 0 and z.rig_root != null and not z.dismembered.has("LEG_L") and not z.dismembered.has("LEG_R")
+		var face := z.global_transform.basis.z
+		face.y = 0.0
+		face = face.normalized() if face.length_squared() > 1e-6 else Vector3.FORWARD
+		var vel := Vector3(z.velocity.x, 0.0, z.velocity.z)
+		var fwd := vel / hv if hv > 0.05 else face
+		# Forward-ish only: side-stepping or backing off the clip keeps the legs (a cycle laid out along the travel would
+		# cross the feet), as does a charge (a sprint, not a walk) and a stagger's reel (its own stumbling steps)
+		var want := 1.0 if (legs_ok and moving and z.state == State.CHASE and hv > 0.40 and fwd.dot(face) > 0.30 and _reel <= 0.002) else 0.0
+		_walk_engaged = want > 0.0
+		_run_k = move_toward(_run_k, want, d * (4.5 if want > _run_k else 8.0))
+		if _run_k <= 0.0 or not legs_ok:
+			_run_k = 0.0
+			_run_ok = false
+			_walk_cad = 0.0
+			return
+		_find_toes(sk)
+		# ---- The build's walk: steps / s at its own pace, share of the cycle a foot is down (wanted / least), pelvis sink
+		# (leg lengths) and its extra sink at mid-stance, half track and swing clearance (x body scale), knee splay,
+		# toe-out, heel strike / push-off pitch (rad), and how unevenly it favours one leg
+		var sc := z.rig_root.global_transform.basis.get_scale().x
+		var heavy := z._is_heavy()
+		var cad := 2.5
+		var duty := 0.52
+		var duty_lo := 0.36
+		var drop_f := 0.09
+		var bob_f := 0.045
+		var track := 0.090
+		var clear := 0.075
+		var splay := 0.14
+		var toe_out := 0.07
+		var strike := 0.12
+		var peel := 0.42
+		var peel_from := 0.55
+		var bad := 0.0 # +1 the left leg is the bad one, -1 the right
+		var ak := 0.0 # 0..1 how badly
+		var shambler: bool = z.variant == Variant.TACTICAL_SOLDIER or z.variant == Variant.ASYLUM_PATIENT or z.variant == Variant.SPITTER
+		if heavy:
+			# heavy stomp: slow, wide, flat-footed, knees out; the biggest the slowest
+			cad = 1.55 if (z.is_boss or z.variant == Variant.SIEGE_BRUTE) else (1.75 if z.variant == Variant.SHIELD_TROOPER else 1.65)
+			duty = 0.60
+			# (a heavy never leaves the ground: past its reach it steps quicker instead of bounding)
+			duty_lo = 0.52
+			drop_f = 0.13
+			bob_f = 0.055
+			track = 0.150
+			clear = 0.10
+			splay = 0.40
+			toe_out = 0.20
+			strike = 0.05
+			peel = 0.30
+			peel_from = 0.65
+			bad = 1.0 if z._gait_asym >= 0.0 else -1.0
+			ak = 0.25 * clampf(absf(z._gait_asym) / 0.38, 0.0, 1.0)
+		elif z.variant == Variant.SCREAMER:
+			# gaunt banshee: quick, light, up on the balls of the feet, narrow
+			cad = 2.9
+			duty = 0.46
+			duty_lo = 0.33
+			drop_f = 0.075
+			bob_f = 0.035
+			track = 0.075
+			clear = 0.10
+			splay = 0.10
+			toe_out = 0.04
+			strike = 0.08
+			peel = 0.50
+			peel_from = 0.45
+		elif z.variant == Variant.EXPLODER:
+			# swollen waddle: wide, toes out, rolling from boot to boot, feet barely clearing the floor
+			cad = 2.7
+			duty = 0.50
+			duty_lo = 0.34
+			drop_f = 0.09
+			bob_f = 0.05
+			track = 0.130
+			clear = 0.060
+			splay = 0.32
+			toe_out = 0.30
+			strike = 0.06
+			peel = 0.34
+			peel_from = 0.60
+		if shambler or not heavy:
+			bad = 1.0 if z._gait_asym >= 0.0 else -1.0
+			ak = (0.45 + 0.55 * clampf(absf(z._gait_asym) / 0.38, 0.0, 1.0)) if shambler else 0.25 * clampf(absf(z._gait_asym) / 0.38, 0.0, 1.0)
+		if z.crippled_side != 0:
+			# a lamed leg is the bad leg, whatever the build
+			bad = -float(z.crippled_side)
+			ak = 1.0
+			cad *= 0.85
+		# ---- Geometry
+		var gx := sk.global_transform
+		var floor_y := z.global_position.y
+		var hips_pin := _hips_pinned_w(sk)
+		var hip_j := gx * sk.get_bone_global_pose(z.l_upleg_bone).origin
+		var knee_j := gx * sk.get_bone_global_pose(z.l_leg_bone).origin
+		var thigh := hip_j.distance_to(knee_j)
+		var leg := thigh + knee_j.distance_to(gx * sk.get_bone_global_pose(z.l_foot_bone).origin)
+		var ank := thigh * 0.17
+		var hj := hip_j.y - floor_y
+		var now_f := Engine.get_process_frames()
+		if now_f - _run_seen_f > 10:
+			_run_ok = false
+		_run_seen_f = now_f
+		if not _run_ok or _walk_hj < 0.0:
+			_walk_hj = hj
+		# (held at the top of the clip's own hip bob over the last couple of seconds: a stance must fit the highest hips)
+		_walk_hj = maxf(hj, lerpf(_walk_hj, hj, 1.0 - exp(-d / 1.5)))
+		var hip_h := _walk_hj - ank - leg * drop_f
+		var reach_l := leg * 0.94
+		# ahead of the hips a planted foot reaches as far as the leg spans; behind, the heel peeling up buys some more
+		var front := sqrt(maxf(0.0, reach_l * reach_l - hip_h * hip_h))
+		var hb := hip_h - _toe_rise(peel * 0.85)
+		var back := sqrt(maxf(0.0, reach_l * reach_l - hb * hb))
+		var span := (front + back) * 0.92
+		var front_k := front / maxf(front + back, 0.01)
+		# ---- Cadence and stride: the build's cadence at its own pace (slower when checked by a hit), then a stance never
+		# spans more ground than the legs reach: first less double support / a short flight, then a shorter step
+		var cad_now := cad * z._gait_rate * clampf(0.55 + 0.45 * hv / maxf(z.move_speed, 0.6), 0.55, 1.30)
+		var stride := 2.0 * hv / maxf(cad_now, 0.3)
+		var dk := 1.0 + 0.10 * ak # the good leg stays down longer than the base share
+		var dt := duty
+		if stride * dt * dk > span:
+			dt = maxf(duty_lo, span / maxf(stride * dk, 0.01))
+		if not _run_ok:
+			_walk_stride = stride
+			_walk_dt = dt
+		var ease := 1.0 - exp(-d * 5.0)
+		_walk_stride = lerpf(_walk_stride, stride, ease)
+		_walk_dt = lerpf(_walk_dt, dt, ease)
+		dt = _walk_dt
+		stride = minf(_walk_stride, span / maxf(dt * dk, 0.05))
+		var freq := hv / maxf(stride, 0.2)
+		_walk_cad = 2.0 * freq
+		# per leg: the good leg strikes at 0 and stays down longer; the bad one strikes late and is hurried off
+		var off_r := 0.5 - 0.06 * ak * bad
+		var lame_k := ak * absf(bad)
+		var b_i := 0 if bad > 0.0 else 1
+		var mv_k := d * 0.6
+		for i in 2:
+			var want_duty := dt * ((1.0 - 0.16 * lame_k) if i == b_i else (1.0 + 0.10 * lame_k))
+			_walk_duty[i] = want_duty if not _run_ok else move_toward(_walk_duty[i], want_duty, mv_k)
+		_walk_off[0] = 0.0
+		_walk_off[1] = off_r if not _run_ok else move_toward(_walk_off[1], off_r, mv_k)
+		# ---- Layout: along the travel from the pinned hips (the rig's lean included), each foot on its own line either
+		# side of the line of travel
+		var lat_dir := Vector3.UP.cross(fwd).normalized()
+		var along := (hips_pin - z.global_position).dot(fwd)
+		var center := Vector3(z.global_position.x, floor_y, z.global_position.z) + fwd * along
+		if not _run_ok:
+			# pick the cycle up with the foot the clip has lower mid-stance
+			var lf := gx * sk.get_bone_global_pose(z.l_foot_bone).origin
+			var rf := gx * sk.get_bone_global_pose(z.r_foot_bone).origin
+			_run_ph = _walk_duty[0] * 0.5 if lf.y <= rf.y else fposmod(_walk_off[1] + _walk_duty[1] * 0.5, 1.0)
+			for i in 2:
+				var f := lf if i == 0 else rf
+				_run_down[i] = false
+				_run_plant[i] = Vector3(f.x, floor_y + ank, f.z)
+				_run_lift[i] = _run_plant[i]
+				_run_tgt[i] = f
+				_run_pitch[i] = 0.0
+				_walk_gp[i] = Vector3.INF
+				_walk_load[i] = 0.0
+			_run_ok = true
+		else:
+			_run_ph = fposmod(_run_ph + freq * d, 1.0)
+		for i in 2:
+			var is_bad := lame_k > 0.3 and i == b_i # dragged: the shamblers' broken hip, a lamed leg
+			var lat := lat_dir * (track * sc * (1.0 if i == 0 else -1.0))
+			_leg_pole[i] = splay + (0.20 * lame_k if is_bad else 0.0)
+			_foot_yaw[i] = toe_out + (0.34 * lame_k if is_bad else 0.0)
+			var dt_i := _walk_duty[i]
+			var ph_i := fposmod(_run_ph - _walk_off[i], 1.0)
+			var pk := peel * (0.55 if is_bad else 1.0)
+			if ph_i < dt_i:
+				if not _run_down[i]:
+					# touchdown: ahead of the hips by this foot's share of the ground the body covers over it
+					_run_down[i] = true
+					var p := center + fwd * (stride * (dt_i * front_k - ph_i)) + lat
+					_run_plant[i] = Vector3(p.x, _foot_ground(p, floor_y) + ank, p.z)
+					_walk_gp[i] = Vector3.INF
+					if _run_k >= 0.5:
+						_stance_side = 1 if i == 0 else -1
+						z._on_footfall(_stance_side, mv)
+				var u := ph_i / dt_i
+				# heel strike slapping down flat, then the heel peeling up over the ball through the push-off (a dragged
+				# foot lands flat and barely pushes)
+				var pitch := -(0.0 if is_bad else strike) * (1.0 - smoothstep(0.0, 0.16, u)) + pk * smoothstep(peel_from, 1.0, u)
+				_run_pitch[i] = pitch
+				_run_tgt[i] = _run_plant[i] + Vector3.UP * _toe_rise(pitch)
+				_walk_load[i] = sin(PI * (pow(u, 0.75) if heavy else u))
+			else:
+				if _run_down[i]:
+					_run_down[i] = false
+					_run_lift[i] = _run_tgt[i]
+				var s := clampf((ph_i - dt_i) / maxf(1.0 - dt_i, 0.05), 0.0, 1.0)
+				var t_left := (1.0 - s) * (1.0 - dt_i) / maxf(freq, 0.05)
+				var land := center + vel * t_left + fwd * (stride * dt_i * front_k) + lat
+				if not _walk_gp[i].is_finite() or Vector2(land.x - _walk_gp[i].x, land.z - _walk_gp[i].z).length() > 0.12:
+					_walk_gp[i] = land
+					_walk_gy[i] = _foot_ground(land, floor_y)
+				land.y = _walk_gy[i] + ank
+				var base := _run_plant[i].lerp(land, smoothstep(0.0, 1.0, s))
+				var pitch: float
+				var lift: float
+				if is_bad:
+					# dragged through: toe trailing, scuffing the floor, brought flat only as it lands
+					pitch = lerpf(pk, 0.62, smoothstep(0.0, 0.28, s))
+					pitch = lerpf(pitch, 0.0, smoothstep(0.62, 1.0, s))
+					lift = 0.012 * sc * sin(PI * s)
+				else:
+					pitch = lerpf(pk, -strike, smoothstep(0.0, 0.85, s))
+					lift = clear * sc * pow(sin(PI * s), 0.8)
+				_run_pitch[i] = pitch
+				_run_tgt[i] = base + Vector3.UP * (_toe_rise(pitch) + lift)
+				_walk_load[i] = 0.0
+		_run_st = clampf(_walk_load[0] - _walk_load[1], -1.0, 1.0)
+		# the pelvis sinks onto every planted leg (a heavy straight after the strike: the boot taking the weight)
+		_walk_g = drop_f + bob_f * maxf(_walk_load[0], _walk_load[1])
+		x_drop += _run_k * _walk_g
+		if _walk_engaged:
+			_walk_sink = lerpf(_walk_sink, _walk_g, 1.0 - exp(-d / 0.10))
+
+	## The walk's sunk stance is let go slowly, not with its legs in an eighth of a second: a body that stops walking eases
+	## up out of it (about a third of a second), and a heavy stays down on its braced knees right through a special, so the
+	## blow drives its pelvis below the stance it walked in on. Applied as a crouch (the knees fold to match, so the clip's
+	## feet stay on the floor) for the share of the pose the walk's legs no longer hold.
+	func _ease_walk_sink(d: float) -> void:
+		var z := zombie
+		var st := z.state
+		if not _walk_on or st == State.KNOCKDOWN or st == State.TRIPPED or st == State.LEAP or st == State.DEAD or st == State.DORMANT or st == State.SPAWNING:
+			_walk_sink = 0.0
+			return
+		if not _walk_engaged and not (z._is_heavy() and st == State.SPECIAL):
+			_walk_sink *= exp(-d / 0.35)
+		if _walk_sink < 0.0005:
+			_walk_sink = 0.0
+			return
+		_crouch(_walk_sink * (1.0 - _run_k))
+
+	## Per-variant gait and approach layer for near, upright bodies. Reads which foot is down straight off the animated
+	## pose (so it holds for every walk clip), counts footfalls, and writes the x_* accumulators.
+	func _compose_locomotion(sk: Skeleton3D, d: float) -> void:
+		var z := zombie
+		var hv := Vector2(z.velocity.x, z.velocity.z).length()
+		var mv := clampf(hv / maxf(z.move_speed, 0.4), 0.0, 1.2)
+		if z.l_foot_bone >= 0 and z.r_foot_bone >= 0:
+			var dy := (sk.global_transform.basis * (sk.get_bone_global_pose(z.r_foot_bone).origin - sk.get_bone_global_pose(z.l_foot_bone).origin)).y
+			# Read about the centre of the clip's own swing, not the raw difference: the tactical body's Zombie_Walk_Root
+			# (every heavy, the soldiers) holds the left ankle 0.0-0.12 m over the right the whole way round, so read raw the
+			# weight never passed to the left boot. Each heavy got one footfall (one boot thud, one pelvis drop, one camera
+			# kick) in its life, and the weight-shift, broken-hip and limp layers sat parked over one leg. The envelope relaxes
+			# toward the running mean over a few strides, so a new clip re-centres it; the scale stays the old 0.09 m, so a
+			# clip that was already centred (the patient body's) reads as it did.
+			if not _dy_init:
+				_dy_init = true
+				_dy_mean = dy
+				_dy_lo = dy
+				_dy_hi = dy
+			_dy_mean = lerpf(_dy_mean, dy, 1.0 - exp(-d / 3.0))
+			var relax := 1.0 - exp(-d / 6.0)
+			_dy_hi = maxf(dy, lerpf(_dy_hi, _dy_mean, relax))
+			_dy_lo = minf(dy, lerpf(_dy_lo, _dy_mean, relax))
+			var dyc := dy - (_dy_hi + _dy_lo) * 0.5
+			var k_st := 1.0 - exp(-d * 16.0)
+			_stance = lerpf(_stance, clampf(dyc / 0.09, -1.0, 1.0), k_st)
+			# (footfalls count off the read normalised by the swing itself, so a clip with a short swing still crosses)
+			_stance_ev = lerpf(_stance_ev, clampf(dyc / maxf((_dy_hi - _dy_lo) * 0.5, 0.06), -1.0, 1.0), k_st)
+			if hv > 0.35 and _run_k < 0.5:
+				if _stance_side <= 0 and _stance_ev > 0.40:
+					_stance_side = 1
+					z._on_footfall(1, mv)
+				elif _stance_side >= 0 and _stance_ev < -0.40:
+					_stance_side = -1
+					z._on_footfall(-1, mv)
+		var st := _stance
+		var chasing := z.state == State.CHASE
+		var moving := (chasing or z.state == State.CHARGE) and hv > 0.25
+		if z.variant != Variant.RUNNER and z.variant != Variant.HELLHOUND:
+			# Walkers and heavies walk on their own cadence, every boot planted where it lands; the weight-shift, broken-hip
+			# and limp layers follow its feet instead of the clip's
+			_tick_walk(sk, d, hv, mv, moving)
+			if _run_k > 0.0:
+				st = lerpf(st, _run_st, _run_k)
+				_stance = st
+		if z._is_heavy():
+			if moving:
+				# Every step is a transfer of a great deal of weight: the trunk loads over the planted boot, the shoulders
+				# swing against it and the arms hang heavy and wide
+				var m := minf(mv, 1.0)
+				x_sp0 += Vector3(0.0, 0.0, 0.060 * st * m)
+				x_sp1 += Vector3(0.02 * m, -0.05 * st * m, 0.045 * st * m)
+				x_sp2 += Vector3(0.0, 0.07 * st * m, -0.03 * st * m)
+				x_head += Vector3(0.0, -0.03 * st * m, -0.05 * st * m)
+				x_arm_l += Vector3(0.12 * st * m, 0.0, -0.10 * m)
+				x_arm_r += Vector3(-0.12 * st * m, 0.0, 0.10 * m)
+		elif z.variant == Variant.RUNNER:
+			# Flat out the legs run on their own cadence (the clip is a slow shamble) and the arms pump off the same cycle
+			_tick_sprint(sk, d, hv, mv, moving)
+			if _run_k > 0.0:
+				st = lerpf(st, _run_st, _run_k)
+			if moving:
+				# Pumping elbows: upper arms dropped to the ribs and driven fore and aft against the legs, forearms cocked
+				var pw := smoothstep(0.35, 0.85, clampf(hv / 3.6, 0.0, 1.3))
+				var disarmed_l: bool = z.dismembered.has("ARM_L") or (z.disabled_arm_timer > 0.0 and z.disabled_arm_side < 0)
+				var disarmed_r: bool = z.dismembered.has("ARM_R") or (z.disabled_arm_timer > 0.0 and z.disabled_arm_side > 0)
+				if not disarmed_l:
+					x_hang_l = 0.80 * pw
+					x_arm_l += Vector3(-0.50 * st - 0.12, 0.0, -0.06) * pw
+					x_fore_l += Vector3(-1.20 - 0.28 * st, 0.0, 0.0) * pw
+				if not disarmed_r:
+					x_hang_r = 0.80 * pw
+					x_arm_r += Vector3(0.50 * st - 0.12, 0.0, 0.06) * pw
+					x_fore_r += Vector3(-1.20 + 0.28 * st, 0.0, 0.0) * pw
+				x_sp2 += Vector3(0.0, -0.11 * st * pw, 0.0)
+				x_sp0 += Vector3(0.0, 0.06 * st * pw, 0.0)
+				# In a burst the head weaves side to side on the hunched back, hunting for the gap
+				var bk := z._runner_burst_k
+				if bk > 0.01:
+					_weave_ph = fmod(_weave_ph + d * TAU * 2.5, TAU)
+					var wv := sin(_weave_ph) * bk
+					x_neck += Vector3(0.0, 0.16 * wv, -0.10 * wv)
+					x_head += Vector3(0.0, 0.13 * wv, -0.15 * wv)
+					x_sp2 += Vector3(0.0, 0.0, 0.05 * wv)
+		elif z.variant == Variant.TACTICAL_SOLDIER or z.variant == Variant.ASYLUM_PATIENT or z.variant == Variant.SPITTER:
+			if moving and z.crippled_side == 0:
+				# Broken-hip shamble: one hip (fixed per body) cannot carry it. The pelvis dumps onto that side every time
+				# the leg is planted and the trunk lurches over it; then the leg is dragged through turned out, toe trailing.
+				var bad := 1.0 if z._gait_asym >= 0.0 else -1.0
+				var hipk := (0.45 + 0.55 * clampf(absf(z._gait_asym) / 0.38, 0.0, 1.0)) * minf(mv, 1.0)
+				var on_bad := maxf(0.0, st * bad)
+				var off_bad := maxf(0.0, -st * bad)
+				x_pelvis += Vector3(0.0, 0.0, bad * 0.11 * hipk * on_bad)
+				x_drop += 0.022 * hipk * on_bad
+				x_sp1 += Vector3(0.05 * hipk * on_bad, 0.0, bad * 0.07 * hipk * on_bad)
+				x_sp2 += Vector3(0.0, bad * 0.05 * hipk * off_bad, -bad * 0.05 * hipk * off_bad)
+				x_head += Vector3(0.0, 0.0, bad * 0.05 * hipk)
+				var drag := Vector3(0.12 * off_bad, bad * 0.20 * off_bad, 0.0) * hipk
+				var dangle := Vector3(0.10 * hipk, 0.0, 0.0)
+				if bad > 0.0:
+					x_ul += drag
+					x_arm_l += dangle
+				else:
+					x_ur += drag
+					x_arm_r += dangle
+		# Reaching for the prey: inside 3.5 m the arms come up and strain toward it, one leading, hands clawing the air
+		var want := 0.0
+		if chasing and z._prowl_on == false and z.target != null and is_instance_valid(z.target) \
+				and (z.variant == Variant.TACTICAL_SOLDIER or z.variant == Variant.ASYLUM_PATIENT) and not z._is_heavy():
+			var to := z.target.global_position - z.global_position
+			if absf(to.y) < 1.6:
+				to.y = 0.0
+				want = 1.0 - smoothstep(1.7, 3.5, to.length())
+		_reach = lerpf(_reach, want, 1.0 - exp(-d * (5.5 if want > _reach else 3.0)))
+		if _reach < 0.004:
+			_reach = 0.0
+		# Prowling (stalking, unseen): a hunched, wary creep, knees bent and back bowed, shoulders up round the ears, the
+		# head pushed out ahead and slowly scanning (still while it is held in a beam: the stare locks on the lamp)
+		var prowl_want := 1.0 if (z._prowl_on and chasing and not z._is_heavy() and z.variant != Variant.HELLHOUND) else 0.0
+		_prowl_k = move_toward(_prowl_k, prowl_want, d * 2.5)
+		if _prowl_k > 0.002:
+			var pk := _prowl_k * (0.60 + 0.40 * clampf(hv / 0.6, 0.0, 1.0))
+			_scan_ph = fmod(_scan_ph + d * 0.85, TAU)
+			var scan := sin(_scan_ph + z._twitch_seed) * (0.0 if z._prowl_hold else 1.0)
+			x_sp1 += Vector3(0.14 * pk, 0.0, 0.0)
+			x_sp2 += Vector3(0.12 * pk, 0.0, 0.0)
+			x_neck += Vector3(0.10 * pk, 0.16 * scan * pk, 0.0)
+			x_head += Vector3(-0.30 * pk, 0.10 * scan * pk, 0.0)
+			x_sh_l += Vector3(0.0, -0.10 * pk, -0.12 * pk)
+			x_sh_r += Vector3(0.0, 0.10 * pk, 0.12 * pk)
+			x_hang_l = maxf(x_hang_l, 0.60 * pk)
+			x_hang_r = maxf(x_hang_r, 0.60 * pk)
+			x_arm_l += Vector3(-0.25 * pk, 0.0, 0.0)
+			x_arm_r += Vector3(-0.25 * pk, 0.0, 0.0)
+			x_fore_l += Vector3(-0.45 * pk, 0.0, 0.0)
+			x_fore_r += Vector3(-0.45 * pk, 0.0, 0.0)
+			_crouch(0.070 * pk)
+		# Creeping along a wall within reach of the near shoulder: the trunk leans in to it and that hand trails along it
+		# (laid on it by _apply_wall_trail after the arm pass)
+		var wall_want := 0.0
+		if _prowl_k > 0.5 and z._prowl_wall_side != 0.0 and hv > 0.15:
+			if _wall_side_used != z._prowl_wall_side and _wall_k > 0.02:
+				wall_want = 0.0 # changing walls: let go of the old one first
+			else:
+				_wall_side_used = z._prowl_wall_side
+				var left := _wall_side_used > 0.0
+				var ab := z.l_arm_bone if left else z.r_arm_bone
+				var fb := z.l_forearm_bone if left else z.r_forearm_bone
+				var hb := z.l_hand_bone if left else z.r_hand_bone
+				if ab >= 0 and fb >= 0 and hb >= 0 and not z.dismembered.has("ARM_L" if left else "ARM_R"):
+					var gx := sk.global_transform
+					var sh := gx * sk.get_bone_global_pose(ab).origin
+					var el := gx * sk.get_bone_global_pose(fb).origin
+					var arm_len := sh.distance_to(el) + el.distance_to(gx * sk.get_bone_global_pose(hb).origin)
+					var gap := (sh - z._prowl_wall_pt).dot(z._prowl_wall_n)
+					wall_want = (1.0 - smoothstep(0.70 * arm_len, 0.82 * arm_len, gap)) * smoothstep(0.08 * arm_len, 0.16 * arm_len, gap)
+		_wall_k = move_toward(_wall_k, wall_want, d * 3.0)
+		if _wall_k > 0.002:
+			var ws := _wall_side_used * _wall_k
+			x_sp1 += Vector3(0.0, 0.0, 0.06 * ws)
+			x_sp2 += Vector3(0.0, 0.0, 0.04 * ws)
+			x_head += Vector3(0.0, -0.10 * ws, -0.06 * ws)
+
+	## A prowler's hand laid on the wall it creeps along: the wrist just off the wall a little ahead of the shoulder at
+	## chest height, sliding to and fro with the walk, elbow down and back, fingers spread along the wall. Two-bone reach
+	## in world space, so it stays on the wall whatever the walk cycle does with the arm.
+	func _apply_wall_trail(sk: Skeleton3D, rig_basis: Basis, sk_world_basis: Basis, w: float) -> void:
+		var z := zombie
+		var left := _wall_side_used > 0.0
+		if z.dismembered.has("ARM_L" if left else "ARM_R") or (z.disabled_arm_timer > 0.0 and (z.disabled_arm_side < 0) == left):
+			return
+		var arm := z.l_arm_bone if left else z.r_arm_bone
+		var fore := z.l_forearm_bone if left else z.r_forearm_bone
+		var hand := z.l_hand_bone if left else z.r_hand_bone
+		if arm < 0 or fore < 0 or hand < 0:
+			return
+		var gx := sk.global_transform
+		var sh := gx * sk.get_bone_global_pose(arm).origin
+		var el := gx * sk.get_bone_global_pose(fore).origin
+		var arm_len := sh.distance_to(el) + el.distance_to(gx * sk.get_bone_global_pose(hand).origin)
+		var n := z._prowl_wall_n
+		var fwd := rig_basis.z.normalized()
+		fwd -= n * fwd.dot(n)
+		if fwd.length_squared() < 1e-4:
+			return
+		fwd = fwd.normalized()
+		var gap := (sh - z._prowl_wall_pt).dot(n)
+		var slide := sin(z.anim_phase) * 0.10 * arm_len
+		var wrist := sh - n * (gap - 0.06 * arm_len) + fwd * (0.25 * arm_len + slide) + Vector3.DOWN * (0.35 * arm_len)
+		_reach_limb(sk, sk_world_basis, arm, fore, hand, wrist, Vector3.DOWN * 0.8 - fwd * 0.5 + n * 0.25, w)
+		var finger := _wall_finger(sk, hand, left)
+		if finger >= 0:
+			_aim_bone(sk, sk_world_basis, hand, finger, fwd * 0.75 + Vector3.UP * 0.5 - n * 0.18, w)
+
+	## The left palm a staged get-up pushes off (ZombieAI._palm_pin_weight): the wrist held on its spot by two-bone reach,
+	## the elbow kept on the side the pose has it, the hand laid flat along the floor. Done last, so nothing layered on the
+	## get-up (twitch springs, the shaped bodies' trunk) can slide it.
+	func _apply_palm_pin(sk: Skeleton3D, sk_world_basis: Basis, w: float) -> void:
+		var z := zombie
+		if z.l_arm_bone < 0 or z.l_forearm_bone < 0 or z.l_hand_bone < 0:
+			return
+		var gx := sk.global_transform
+		var sh := gx * sk.get_bone_global_pose(z.l_arm_bone).origin
+		var el := gx * sk.get_bone_global_pose(z.l_forearm_bone).origin
+		var wr := gx * sk.get_bone_global_pose(z.l_hand_bone).origin
+		_reach_limb(sk, sk_world_basis, z.l_arm_bone, z.l_forearm_bone, z.l_hand_bone, _seen_to_solved(sk) * z._palm_anchor, el - (sh + wr) * 0.5, w)
+		var finger := _wall_finger(sk, z.l_hand_bone, true)
+		if finger >= 0:
+			var seg := sk_world_basis * (sk.get_bone_global_pose(finger).origin - sk.get_bone_global_pose(z.l_hand_bone).origin)
+			seg.y = 0.0
+			if seg.length_squared() > 1e-8:
+				_aim_bone(sk, sk_world_basis, z.l_hand_bone, finger, seg.normalized() + Vector3.UP * 0.07, w)
+
+	## The middle finger's root under `hand` (cached per side): aims the hand flat along a wall.
+	func _wall_finger(sk: Skeleton3D, hand: int, left: bool) -> int:
+		var cached := _wall_finger_l if left else _wall_finger_r
+		if cached != -2:
+			return cached
+		var pick := -1
+		var kids := sk.get_bone_children(hand)
+		for c in kids:
+			if sk.get_bone_name(c).to_lower().contains("middle"):
+				pick = c
+				break
+		if pick < 0 and kids.size() > 0:
+			pick = kids[kids.size() / 2]
+		if left:
+			_wall_finger_l = pick
+		else:
+			_wall_finger_r = pick
+		return pick
+
+	## Arms straining for the prey (after the spine pass, under the additive arm layer).
+	func _apply_reach(sk: Skeleton3D, rig_basis: Basis, sk_world_basis: Basis) -> void:
+		var z := zombie
+		if z.target == null or not is_instance_valid(z.target):
+			return
+		var t := float(Time.get_ticks_msec()) * 0.001 + z._twitch_seed
+		var aim := z.target.global_position + Vector3(0.0, 1.22, 0.0)
+		var gx := sk.global_transform
+		var up := rig_basis.y.normalized()
+		for side_i in 2:
+			var left := side_i == 0
+			if z.dismembered.has("ARM_L" if left else "ARM_R"):
+				continue
+			if z.disabled_arm_timer > 0.0 and (z.disabled_arm_side < 0) == left:
+				continue
+			var arm := z.l_arm_bone if left else z.r_arm_bone
+			var fore := z.l_forearm_bone if left else z.r_forearm_bone
+			var hand := z.l_hand_bone if left else z.r_hand_bone
+			if arm < 0 or fore < 0:
+				continue
+			# one arm leads, the other trails and grabs: the lead swaps on a slow, uneven clock
+			var lead := 0.5 + 0.5 * sin(t * 2.3 + (0.0 if left else PI) + z._gait_asym * 4.0)
+			var w := _reach * (0.50 + 0.34 * lead)
+			var dir := (aim - gx * sk.get_bone_global_pose(arm).origin).normalized()
+			var claw := sin(t * 7.3 + (1.7 if left else 0.0)) * 0.06
+			_aim_bone(sk, sk_world_basis, arm, fore, dir + up * (0.08 + claw), w)
+			if hand >= 0:
+				_aim_bone(sk, sk_world_basis, fore, hand, dir - up * (0.10 - claw), w * 0.85)
+
 	## One-shot secondary motion on attack phase changes: the body loads into the wind-up, and the strike releases with
 	## a whip through the spine and the swinging arm (springs, so it settles organically into the authored pose)
 	func _on_state_enter(st: int) -> void:
 		var z := zombie
+		if st == State.STAGGER:
+			_stag_age = 0.0
+			_stag_len = z.state_timer
+		if st == State.RECOVER:
+			# What the body is recovering FROM shapes the recovery (see the RECOVER pose): a two-fisted slam, a cleaver
+			# buried in the floor and a missed pounce each ring through it differently
+			_recoil_from = _last_special if _last_state == State.SPECIAL else ("leap" if _last_state == State.LEAP else "")
+			_recoil_t = maxf(z.state_timer, 0.05)
+			match _recoil_from:
+				"slam", "siege_pound":
+					add_pelvis_drop(-2.6)
+					add_spring_impulse(z.head_bone, Vector3(7.0, 0.0, 0.0))
+				"cleave_chop_hit":
+					add_pelvis_drop(-1.8)
+					add_spring_impulse(z.head_bone, Vector3(5.0, 0.0, 0.0))
+					add_spring_impulse(z.r_forearm_bone, Vector3(4.0, 0.0, 0.0))
+				"cleave_sweep_hit":
+					add_spring_impulse(z.head_bone, Vector3(0.0, 5.0, 0.0))
+					add_spring_impulse(z.l_arm_bone, Vector3(-3.0, 0.0, -5.0))
+				"spit":
+					add_spring_impulse(z.head_bone, Vector3(-6.0, 0.0, 0.0))
+					add_spring_impulse(z.spine2_bone, Vector3(-3.0, 0.0, 0.0))
+		elif st != State.RECOVER and _recoil_from != "":
+			_recoil_from = ""
 		if z.is_crawler or z.attack_kind != "swipe":
 			return
 		var s := float(z.attack_side)
@@ -1175,8 +2479,17 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 				want.x = clampf(atan2(loc.x, loc.z), -0.55, 0.55)
 				want.y = clampf(-atan2(loc.y, Vector2(loc.x, loc.z).length()), -0.32, 0.28)
 		var feral: bool = z.variant == Variant.RUNNER
+		# Caught in the player's torch beam the basic infected fix on the lamp: the stare locks and the head starts
+		# tipping over in slow, broken jerks (see the held tilt below)
+		var lit := false
+		if not feral and z.target is PlayerBodycam:
+			var pl := z.target as PlayerBodycam
+			if pl.flashlight_on and is_instance_valid(pl.flashlight):
+				var from_lamp := sk.global_transform * sk.get_bone_global_pose(z.head_bone).origin - pl.flashlight.global_position
+				var dl := from_lamp.length()
+				lit = dl > 0.2 and dl < 16.0 and (-pl.flashlight.global_transform.basis.z).dot(from_lamp / dl) > 0.90
 		# (a prowler caught in a beam holds its stare just as hard)
-		var lock := 1.0 if (z.state == State.WINDUP or feral or z._prowl_hold) else 0.62
+		var lock := 1.0 if (z.state == State.WINDUP or feral or z._prowl_hold or lit) else 0.62
 		# The Runner snaps its head onto the prey (fast, bird-like tracking) and ticks with constant nervous jerks
 		_look = _look.lerp(want * lock, 1.0 - exp(-d * (9.0 if z.state == State.WINDUP else (11.0 if feral else 4.5))))
 		z._twitch_cd -= d
@@ -1202,6 +2515,28 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 					_cock_t = randf_range(0.22, 0.7)
 			_cock = lerpf(_cock, _cock_to, 1.0 - exp(-d * 22.0))
 			cant += _cock
+		elif z.variant == Variant.TACTICAL_SOLDIER or z.variant == Variant.ASYLUM_PATIENT:
+			# The basic infected: the head drops onto one shoulder and hangs, then jerks to a new angle. Slow and rare in the
+			# dark; in the beam it does not stop, each tilt further than a living neck would go.
+			if lit and not _beam_lit:
+				_cock_t = minf(_cock_t, randf_range(0.10, 0.45)) # the beam finds it: the first tilt comes at once
+			_cock_t -= d
+			if _cock_t <= 0.0:
+				if lit:
+					var side := -signf(_cock_to) if absf(_cock_to) > 0.02 else (1.0 if randf() < 0.5 else -1.0)
+					_cock_to = randf_range(0.20, 0.44) * (side if randf() < 0.7 else -side)
+					_cock_t = randf_range(0.45, 1.5)
+				elif absf(_cock_to) > 0.01:
+					_cock_to = 0.0
+					_cock_t = randf_range(2.6, 6.5)
+				else:
+					_cock_to = randf_range(0.10, 0.24) * (1.0 if randf() < 0.5 else -1.0)
+					_cock_t = randf_range(0.9, 2.4)
+			# a creak, not the Runner's snap: it gets there in a fifth of a second, in two uneven halves
+			var rate := 11.0 if absf(_cock_to - _cock) > 0.12 else 5.0
+			_cock = lerpf(_cock, _cock_to, 1.0 - exp(-d * rate))
+			cant += _cock
+		_beam_lit = lit
 		_u_head = Vector3(_look.y * 0.55, _look.x * 0.62, cant)
 		_u_neck = Vector3(_look.y * 0.25, _look.x * 0.34, cant * 0.4)
 
@@ -1288,11 +2623,50 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 		var has_dismember := not zombie.dismembered.is_empty()
 		var has_heavy_pose := kn > 0.001 or zombie._vent_timer > 0.0 or zombie._armor_flinch > 0.001
 		var has_guard: bool = zombie.variant == Variant.SHIELD_TROOPER and zombie._shield_guard > 0.01
-		if not has_springs and not is_attack and not is_burning and not has_limp and not has_dismember and not has_heavy_pose and not is_shocked and not has_guard and not uncanny:
+		var has_react := _reactions_live()
+		# Gait and approach layer: near, upright, on its feet and not still getting up out of a sleeping pose
+		var loco: bool = not zombie.deterministic_pose and zombie._lod_level == 0 and not zombie.is_crawler and zombie._rise_t < 0.0 \
+				and zombie.l_foot_bone >= 0 and (uncanny or zombie.state == State.CHARGE)
+		# (a stagger with no hit behind it, e.g. a boss's weak point bursting or a heavy slammed into a wall, still reels)
+		var reeling := _reel > 0.002 or (not zombie.deterministic_pose and (zombie.state == State.STAGGER or zombie.state == State.TRIPPED))
+		if not has_springs and not is_attack and not is_burning and not has_limp and not has_dismember and not has_heavy_pose and not is_shocked and not has_guard and not uncanny \
+				and not has_react and not loco and _reach <= 0.0 and not reeling:
+			_last_special = ""
+			_run_k = 0.0
+			_run_ok = false
+			_walk_sink = 0.0
+			if zombie.variant == Variant.EXPLODER or zombie.variant == Variant.RUNNER:
+				_hold_limb_lengths(sk)
 			return
 		_compose_shock(zombie)
 
 		var d := clampf(delta, 0.0001, 0.05)
+		_clear_extra()
+		_walk_engaged = false
+		if loco:
+			_compose_locomotion(sk, d)
+		else:
+			_prowl_k = 0.0
+			_wall_k = 0.0
+			# off its feet or out of the gait (a hit, the pounce): the sprint legs let go over a tenth of a second, the
+			# planted foot staying where it was (a walk's pelvis sink going with them)
+			_run_k = move_toward(_run_k, 0.0, d * 10.0)
+			if _run_k <= 0.0:
+				_run_ok = false
+			elif _walk_on:
+				x_drop += _run_k * _walk_g
+			if _reach > 0.0:
+				_reach = maxf(0.0, _reach - d * 4.0)
+		_ease_walk_sink(d)
+		if has_react:
+			_step_fast(d)
+			_compose_flinch(d)
+		if is_burning and not zombie.deterministic_pose:
+			# Every lick of flame jolts through the body on top of the flailing
+			_burn_jolt_t -= d
+			if _burn_jolt_t <= 0.0:
+				_burn_jolt_t = randf_range(0.14, 0.32)
+				pain_jolt(0.55 + 0.45 * zombie._burn_flail)
 
 		# Distance LOD: far bodies integrate their secondary springs every other frame (double step); the stored rotation is
 		# still applied every frame, so nothing pops
@@ -1329,24 +2703,16 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 			_pelvis_vel_y += p_acc * d
 			_pelvis_spring_y = clampf(_pelvis_spring_y + _pelvis_vel_y * d, -0.28, 0.12)
 
-		if zombie.hips_bone >= 0 and (absf(_pelvis_spring_y) > 0.002 or zombie.crippled_side != 0 or kn > 0.001 or sh_drop > 0.0005):
-			var hp := sk.get_bone_pose_position(zombie.hips_bone)
-			var m_drop := _pelvis_spring_y
-			if zombie.crippled_side != 0 and kn < 0.5:
-				m_drop -= (0.065 + 0.055 * maxf(0.0, sin(zombie.anim_phase)))
-			if kn > 0.001 or sh_drop > 0.0005:
-				# Knee drop: lower the pelvis by ~45% of the leg length (measured in skeleton units, so rig scale never matters);
-				# an electrocuted heavy also hunkers into its braced wide stance
-				m_drop -= zombie._leg_length_sk() * (0.45 * kn + sh_drop)
-			sk.set_bone_pose_position(zombie.hips_bone, Vector3(0.0, hp.y + m_drop, 0.0))
-
 		var atk_spine := Vector3.ZERO
 		var atk_arm_r := Vector3.ZERO
 		var atk_arm_l := Vector3.ZERO
 		var atk_fore_r := Vector3.ZERO
 		var atk_fore_l := Vector3.ZERO
 		var atk_head := Vector3.ZERO
+		var clutch_w := 0.0 # hands clamped to the temples (Screamer)
 
+		if zombie.state == State.SPECIAL and zombie._special != "":
+			_last_special = zombie._special
 		if zombie.state == State.STAGGER and zombie.parry_vulnerable > 0.0:
 			# Parried: the blow is knocked aside, arms flung wide open, chest out and head thrown back, reeling
 			var pv := clampf(zombie.parry_vulnerable / 1.9, 0.0, 1.0)
@@ -1384,17 +2750,55 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 			var se := sin(su * PI * 0.5)
 			match zombie._special:
 				"slam":
-					# Both fists hauled overhead, hanging for a beat, then driven into the floor in the last 15%
+					# Both fists hauled out wide and up overhead, hanging there trembling for a beat, then driven into the floor
+					# in the last 15% with the knees folding under the blow
 					var drop := smoothstep(0.84, 1.0, su)
-					atk_spine = Vector3(lerpf(-0.42 * se, 0.60, drop), 0.0, 0.0)
-					atk_arm_r = Vector3(lerpf(-2.65 * se, -0.55, drop), -0.10, 0.12)
-					atk_arm_l = Vector3(lerpf(-2.65 * se, -0.55, drop), 0.10, -0.12)
-					atk_head = Vector3(-0.25 * se * (1.0 - drop), 0.0, 0.0)
+					var wide := sin(clampf(su / 0.84, 0.0, 1.0) * PI) * (1.0 - drop) # the arc out to the sides on the way up
+					var strain := sin(su * 52.0) * 0.022 * smoothstep(0.50, 0.84, su) * (1.0 - drop)
+					atk_spine = Vector3(lerpf(-0.46 * se, 0.60, drop) + strain, 0.0, 0.0)
+					atk_arm_r = Vector3(lerpf(-2.65 * se, -0.55, drop) + strain, -0.10 - 0.55 * wide, 0.12 + 0.20 * wide)
+					atk_arm_l = Vector3(lerpf(-2.65 * se, -0.55, drop) + strain, 0.10 + 0.55 * wide, -0.12 - 0.20 * wide)
+					atk_fore_r = Vector3(-0.40 * se * (1.0 - drop), 0.0, 0.0)
+					atk_fore_l = Vector3(-0.40 * se * (1.0 - drop), 0.0, 0.0)
+					atk_head = Vector3(-0.30 * se * (1.0 - drop) + 0.18 * drop, 0.0, 0.0)
+					_crouch(0.035 * se * (1.0 - drop) + 0.095 * drop)
+				"boss_roar":
+					# Phase-two rage: fists driven down and back, chest heaved out, head thrown back and shaking with it; in
+					# the last fifth the head whips down onto the prey
+					var up := smoothstep(0.0, 0.16, su)
+					var out := 1.0 - smoothstep(0.80, 1.0, su)
+					var k_r := up * out
+					var quake := sin(su * 88.0) * 0.035 * k_r
+					atk_spine = Vector3(-0.50 * k_r + quake + 0.22 * (1.0 - out), 0.0, 0.0)
+					atk_head = Vector3(-0.55 * k_r + quake * 2.0 + 0.30 * (1.0 - out), sin(su * 19.0) * 0.10 * k_r, 0.0)
+					atk_arm_r = Vector3(0.55 * k_r + quake, 0.0, 0.62 * k_r)
+					atk_arm_l = Vector3(0.55 * k_r + quake, 0.0, -0.62 * k_r)
+					atk_fore_r = Vector3(-0.55 * k_r, 0.0, 0.0)
+					atk_fore_l = Vector3(-0.55 * k_r, 0.0, 0.0)
+					x_sh_l += Vector3(0.0, 0.30 * k_r, -0.16 * k_r)
+					x_sh_r += Vector3(0.0, -0.30 * k_r, 0.16 * k_r)
+					_crouch(0.045 * k_r + 0.04 * sin(up * PI))
 				"charge":
-					atk_spine = Vector3(0.38 * se, 0.0, 0.0)
-					atk_arm_r = Vector3(0.55 * se, -0.20 * se, 0.0)
-					atk_arm_l = Vector3(0.55 * se, 0.20 * se, 0.0)
-					atk_head = Vector3(-0.30 * se, 0.0, 0.0)
+					# Shoulder-charge brace: it rears up and bellows with both arms flexed out, then drops low behind the lead
+					# shoulder while the back boot paws the floor twice like a bull's, and arrives exactly in the CHARGE pose
+					var rear := sin(clampf(su / 0.34, 0.0, 1.0) * PI)
+					var low := smoothstep(0.22, 0.82, su)
+					var lead_yaw := 0.40 if zombie.variant == Variant.SIEGE_BRUTE else 0.0
+					var paw_ph := clampf((su - 0.36) / 0.52, 0.0, 1.0)
+					var paw_a := paw_ph * TAU * 2.0
+					var paw_k := sin(paw_ph * PI)
+					atk_spine = Vector3(-0.22 * rear + 0.42 * low, lead_yaw * low, 0.0)
+					atk_head = Vector3(-0.45 * rear - 0.35 * low, 0.0, 0.0)
+					atk_arm_r = Vector3(0.25 * rear, 0.0, 0.42 * rear) + CHARGE_ARM_R * low
+					atk_arm_l = Vector3(0.25 * rear, 0.0, -0.42 * rear) + CHARGE_ARM_L * low
+					atk_fore_r = Vector3(-0.95 * rear, 0.0, 0.0)
+					atk_fore_l = Vector3(-0.95 * rear, 0.0, 0.0)
+					x_sh_r += Vector3(0.0, 0.0, 0.18 * rear)
+					x_sh_l += Vector3(0.0, 0.0, -0.18 * rear)
+					# the back (left) boot: planted and dragged back along the floor, lifted and brought forward, twice
+					x_ul += Vector3((0.10 + 0.25 * sin(paw_a)) * paw_k, 0.0, 0.0)
+					x_ll += Vector3((0.35 - 0.30 * cos(paw_a)) * paw_k, 0.0, 0.0)
+					_crouch(0.050 * low * (1.0 - smoothstep(0.84, 1.0, su)))
 				"leap":
 					atk_spine = Vector3(0.50 * se, 0.0, 0.0)
 					atk_arm_r = Vector3(0.70 * se, -0.25 * se, 0.0)
@@ -1405,77 +2809,169 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 					var ch := sin(clampf(su / 0.88, 0.0, 1.0) * PI * 0.5)
 					var snap := smoothstep(0.88, 1.0, su)
 					var conv := sin(su * 74.0) * 0.035 * ch * (1.0 - snap)
-					atk_spine = Vector3(lerpf(-0.64 * ch, 0.42, snap) + conv, 0.0, 0.0)
-					atk_head = Vector3(lerpf(-0.72 * ch, 0.58, snap) + conv * 2.0, sin(su * 31.0) * 0.05 * ch * (1.0 - snap), 0.0)
+					# (deep enough that the head is well back over the hips at any point of the walk clip's hunch and of
+					# the convulsion: at -0.64 the rear read 0.08-0.11 m depending on where those were at the peak)
+					atk_spine = Vector3(lerpf(-0.86 * ch, 0.42, snap) + conv, 0.0, 0.0)
+					atk_head = Vector3(lerpf(-0.90 * ch, 0.58, snap) + conv * 2.0, sin(su * 31.0) * 0.05 * ch * (1.0 - snap), 0.0)
 					atk_arm_r = Vector3(lerpf(0.28 * ch, -0.40, snap), lerpf(-1.12 * ch, -0.25, snap), lerpf(0.38 * ch, 0.05, snap))
 					atk_arm_l = Vector3(lerpf(0.28 * ch, -0.40, snap), lerpf(1.12 * ch, 0.25, snap), lerpf(-0.38 * ch, -0.05, snap))
 					atk_fore_r = Vector3(-0.35 * ch * (1.0 - snap), 0.0, 0.0)
 					atk_fore_l = Vector3(-0.35 * ch * (1.0 - snap), 0.0, 0.0)
+					# The throat works: retching heaves up the neck that come faster and harder as the sac fills, shoulders
+					# hunched round it. On the release the whole neck punches forward.
+					_heave_ph += d * TAU * lerpf(2.6, 8.5, ch * ch)
+					var gulp := sin(_heave_ph) * ch * (1.0 - snap)
+					x_neck += Vector3(-0.10 * ch * (1.0 - snap) + 0.10 * gulp + 0.42 * snap, 0.0, 0.0)
+					x_sp2 += Vector3(0.05 * gulp, 0.0, 0.0)
+					x_sp1 += Vector3(-0.04 * gulp, 0.0, 0.0)
+					x_sh_l += Vector3(0.0, 0.0, (-0.20 * ch - 0.07 * gulp) * (1.0 - snap))
+					x_sh_r += Vector3(0.0, 0.0, (0.20 * ch + 0.07 * gulp) * (1.0 - snap))
 				"cleave_chop":
-					# Cleaver hauled high overhead, torso coiled back and twisted, trembling at the top
+					# Cleaver hauled high overhead, torso coiled back and twisted, weight sunk onto the back leg, trembling at
+					# the top; the free hand comes up to sight the blow
 					var tr := sin(su * 58.0) * 0.03 * smoothstep(0.65, 1.0, su)
 					atk_arm_r = Vector3(-2.70 * se + tr, -0.20 * se, 0.30 * se)
 					atk_fore_r = Vector3(-0.85 * se, 0.0, 0.0)
 					atk_arm_l = Vector3(-0.70 * se, 0.35 * se, -0.25 * se)
 					atk_spine = Vector3(-0.38 * se + tr, -0.30 * se, 0.0)
-					atk_head = Vector3(-0.22 * se, 0.0, 0.0)
+					atk_head = Vector3(-0.22 * se, 0.10 * se, 0.0)
+					x_sh_r += Vector3(0.0, -0.20 * se, 0.24 * se)
+					_crouch(0.035 * se)
 				"cleave_chop_hit":
 					var dn := smoothstep(0.0, 0.55, su)
 					atk_arm_r = Vector3(lerpf(-2.70, 0.45, dn), lerpf(-0.20, 0.10, dn), lerpf(0.30, 0.0, dn))
 					atk_fore_r = Vector3(lerpf(-0.85, -0.05, dn), 0.0, 0.0)
 					atk_arm_l = Vector3(lerpf(-0.70, 0.30, dn), 0.35 * (1.0 - dn), -0.25 * (1.0 - dn))
 					atk_spine = Vector3(lerpf(-0.38, 0.62, dn), lerpf(-0.30, 0.10, dn), 0.0)
-					atk_head = Vector3(lerpf(-0.22, 0.30, dn), 0.0, 0.0)
+					atk_head = Vector3(lerpf(-0.22, 0.30, dn), 0.10 * (1.0 - dn), 0.0)
+					# the shoulder and the knees go through with the blade
+					x_sh_r += Vector3(0.0, lerpf(-0.20, 0.30, dn), 0.24 * (1.0 - dn))
+					_crouch(lerpf(0.035, 0.085, dn))
 				"cleave_sweep":
-					# Right shoulder coiled far back, cleaver held out at shoulder height
+					# Right shoulder coiled far back, cleaver held out at shoulder height, knees loading for the turn
 					atk_spine = Vector3(-0.10 * se, -0.80 * se, 0.0)
 					atk_arm_r = Vector3(-1.20 * se, -1.05 * se, 0.35 * se)
 					atk_fore_r = Vector3(-0.45 * se, 0.0, 0.0)
 					atk_arm_l = Vector3(-0.50 * se, 0.60 * se, -0.20 * se)
 					atk_head = Vector3(0.0, 0.25 * se, 0.0)
+					x_sh_r += Vector3(0.0, -0.26 * se, 0.0)
+					_crouch(0.040 * se)
 				"cleave_sweep_hit":
 					var sw := smoothstep(0.0, 0.60, su)
 					atk_spine = Vector3(lerpf(-0.10, 0.25, sw), lerpf(-0.80, 0.75, sw), 0.0)
 					atk_arm_r = Vector3(-1.20, lerpf(-1.05, 1.35, sw), lerpf(0.35, -0.10, sw))
 					atk_fore_r = Vector3(-0.25, 0.0, 0.0)
 					atk_arm_l = Vector3(-0.50, lerpf(0.60, -0.20, sw), -0.20)
+					atk_head = Vector3(0.0, 0.25 * (1.0 - sw), 0.0)
+					x_sh_r += Vector3(0.0, lerpf(-0.26, 0.30, sw), 0.0)
+					_crouch(lerpf(0.040, 0.030, sw))
 				"siege_pound":
-					# Boots planted, both armoured fists hauled overhead, then hammered into the floor in the last 12%
+					# Boots planted, both armoured fists hauled out and up overhead, then hammered into the floor in the last 12%
 					var se2 := sin(clampf(su / 0.85, 0.0, 1.0) * PI * 0.5)
 					var drop2 := smoothstep(0.88, 1.0, su)
-					atk_spine = Vector3(lerpf(-0.46 * se2, 0.66, drop2), 0.0, 0.0)
-					atk_arm_r = Vector3(lerpf(-2.80 * se2, -0.45, drop2), -0.12, 0.14)
-					atk_arm_l = Vector3(lerpf(-2.80 * se2, -0.45, drop2), 0.12, -0.14)
+					var wide2 := sin(clampf(su / 0.88, 0.0, 1.0) * PI) * (1.0 - drop2)
+					var strain2 := sin(su * 44.0) * 0.020 * smoothstep(0.55, 0.88, su) * (1.0 - drop2)
+					atk_spine = Vector3(lerpf(-0.46 * se2, 0.66, drop2) + strain2, 0.0, 0.0)
+					atk_arm_r = Vector3(lerpf(-2.80 * se2, -0.45, drop2) + strain2, -0.12 - 0.50 * wide2, 0.14 + 0.18 * wide2)
+					atk_arm_l = Vector3(lerpf(-2.80 * se2, -0.45, drop2) + strain2, 0.12 + 0.50 * wide2, -0.14 - 0.18 * wide2)
 					atk_fore_r = Vector3(-0.50 * se2 * (1.0 - drop2), 0.0, 0.0)
 					atk_fore_l = Vector3(-0.50 * se2 * (1.0 - drop2), 0.0, 0.0)
 					atk_head = Vector3(lerpf(-0.30 * se2, 0.20, drop2), 0.0, 0.0)
+					_crouch(0.030 * se2 * (1.0 - drop2) + 0.090 * drop2)
 				"scream_wind":
-					atk_spine = Vector3(0.34 * se, 0.0, 0.0)
-					atk_arm_r = Vector3(0.20 * se, -0.30 * se, 0.0)
-					atk_arm_l = Vector3(0.20 * se, 0.30 * se, 0.0)
+					# The inhale: knees fold and the back rounds down over them while the ribcage drags the air in, in two
+					# ragged gulps that lift the shoulders
+					var gasp := sin(su * PI * 3.0) * 0.06 * se
+					atk_spine = Vector3(0.46 * se - gasp, 0.0, 0.0)
+					atk_head = Vector3(0.30 * se + gasp * 1.5, 0.0, 0.0)
+					atk_arm_r = Vector3(-0.15 * se, 0.10 * se, -0.22 * se)
+					atk_arm_l = Vector3(-0.15 * se, -0.10 * se, 0.22 * se)
+					atk_fore_r = Vector3(-1.10 * se, 0.0, 0.0)
+					atk_fore_l = Vector3(-1.10 * se, 0.0, 0.0)
+					x_sh_l += Vector3(0.0, 0.0, -0.20 * se - gasp * 2.0)
+					x_sh_r += Vector3(0.0, 0.0, 0.20 * se + gasp * 2.0)
+					_crouch(0.13 * se)
 				"scream":
-					# Thrown open: chest out, head back, arms flung wide and shaking
-					var shake := sin(su * 95.0) * 0.045
-					atk_spine = Vector3(-0.46 + shake, 0.0, 0.0)
-					atk_head = Vector3(-0.50 + shake * 2.0, 0.0, 0.0)
-					atk_arm_r = Vector3(0.35, -0.95 + shake, 0.25)
-					atk_arm_l = Vector3(0.35, 0.95 - shake, -0.25)
+					# The shriek: it comes up out of the crouch with the spine arched right back, head thrown back, both
+					# hands clamped to the temples (see _apply_clutch), elbows flared, the whole frame shaking with it
+					var rise := smoothstep(0.0, 0.14, su)
+					var fade := 1.0 - smoothstep(0.86, 1.0, su)
+					var shake := sin(su * 95.0) * 0.045 * fade
+					atk_spine = Vector3(lerpf(0.46, -0.50 * fade, rise) + shake, 0.0, 0.0)
+					atk_head = Vector3(lerpf(0.30, -0.52 * fade, rise) + shake * 2.0, sin(su * 23.0) * 0.07 * fade, 0.0)
+					x_sh_l += Vector3(0.0, 0.0, -0.20 * fade)
+					x_sh_r += Vector3(0.0, 0.0, 0.20 * fade)
+					_crouch(lerpf(0.13, 0.03 * fade, rise))
+					clutch_w = rise * fade
+					if clutch_w < 0.999:
+						# the arms it is leaving: drawn in to the ribs (start), hanging loose again (end)
+						var drawn := 1.0 - rise
+						atk_arm_r = Vector3(-0.15 * drawn, 0.10 * drawn, -0.22 * drawn)
+						atk_arm_l = Vector3(-0.15 * drawn, -0.10 * drawn, 0.22 * drawn)
+						atk_fore_r = Vector3(-1.10 * drawn, 0.0, 0.0)
+						atk_fore_l = Vector3(-1.10 * drawn, 0.0, 0.0)
 		elif zombie.state == State.CHARGE:
-			atk_spine = Vector3(0.42, 0.40 if zombie.variant == Variant.SIEGE_BRUTE else 0.0, 0.0) # the siege brute leads with its left boiler pauldron
-			atk_arm_r = Vector3(-0.55, -0.35, 0.0)
-			atk_arm_l = Vector3(0.75, 0.25, 0.0)
+			atk_spine = Vector3(0.42, 0.40 if zombie.variant == Variant.SIEGE_BRUTE else 0.0, 0.0) # the siege brute turns its right boiler pauldron into the ram
+			atk_arm_r = CHARGE_ARM_R
+			atk_arm_l = CHARGE_ARM_L
 			atk_head = Vector3(-0.35, 0.0, 0.0)
 		elif zombie.state == State.LEAP:
-			atk_spine = Vector3(0.25, 0.0, 0.0)
-			atk_arm_r = Vector3(-1.75, -0.30, 0.2)
-			atk_arm_l = Vector3(-1.75, 0.30, -0.2)
-			atk_head = Vector3(-0.30, 0.0, 0.0)
+			# Stretched out in the air: hurled long off the launch with both arms thrown ahead of the body and the legs
+			# trailing; over the top of the arc the claws come down and the knees swing through to land
+			var climb := clampf(zombie.velocity.y / 4.5, -1.0, 1.0)
+			var up_k := maxf(climb, 0.0)
+			var dn_k := maxf(-climb, 0.0)
+			var lead := float(zombie.attack_side)
+			atk_spine = Vector3(0.06 - 0.16 * up_k + 0.38 * dn_k, 0.0, 0.0)
+			atk_head = Vector3(-0.38 + 0.16 * dn_k, 0.0, 0.0)
+			atk_arm_r = Vector3(-2.15 + 0.75 * dn_k + 0.14 * lead, -0.22, 0.16)
+			atk_arm_l = Vector3(-2.15 + 0.75 * dn_k - 0.14 * lead, 0.22, -0.16)
+			atk_fore_r = Vector3(-0.12 - 0.55 * dn_k, 0.0, 0.0)
+			atk_fore_l = Vector3(-0.12 - 0.55 * dn_k, 0.0, 0.0)
+			x_ul += Vector3(0.10 + 0.62 * up_k - 0.55 * dn_k, 0.0, 0.0)
+			x_ur += Vector3(0.10 + 0.40 * up_k - 0.85 * dn_k, 0.0, 0.0)
+			x_ll += Vector3(0.30 * up_k + 0.95 * dn_k, 0.0, 0.0)
+			x_lr += Vector3(0.55 * up_k + 0.70 * dn_k, 0.0, 0.0)
 		elif zombie.state == State.KNOCKDOWN:
 			var kd := zombie._knock_lay
 			var sprawl := -1.0 if zombie._knock_face_down else 1.0
 			atk_arm_r = Vector3(-0.9 * kd * sprawl, -0.7 * kd, 0.0)
 			atk_arm_l = Vector3(-0.9 * kd * sprawl, 0.7 * kd, 0.0)
 			atk_head = Vector3(-0.25 * kd * sprawl, 0.0, 0.0)
+		elif zombie.variant == Variant.EXPLODER and zombie.state == State.WINDUP:
+			# Bloater wind-up: it rears back and throws its arms out wide, baring the gut as it swells (the body shape pass
+			# blows it up), shuddering harder the closer it comes to bursting; then it lunges in to hug the prey to it
+			var wu := clampf(1.0 - zombie.state_timer / maxf(zombie._windup_dur, 0.01), 0.0, 1.0)
+			var e := sin(wu * PI * 0.5)
+			var shud := (sin(wu * 71.0 + zombie.anim_phase) * 0.030 + sin(wu * 113.0 + 0.7) * 0.018) * smoothstep(0.20, 0.90, wu)
+			x_hang_l = maxf(x_hang_l, e)
+			x_hang_r = maxf(x_hang_r, e)
+			atk_spine = Vector3(-0.30 * e + shud, 0.8 * shud, 0.0)
+			atk_head = Vector3(-0.38 * e + 1.5 * shud, 2.0 * shud, 0.0)
+			atk_arm_r = EX_WIDE_R * e + Vector3(shud, 0.0, 0.0)
+			atk_arm_l = EX_WIDE_L * e - Vector3(shud, 0.0, 0.0)
+			atk_fore_r = Vector3(-0.55 * e, 0.0, 0.0)
+			atk_fore_l = Vector3(-0.55 * e, 0.0, 0.0)
+			x_sh_r += Vector3(0.0, 0.0, 0.14 * e)
+			x_sh_l += Vector3(0.0, 0.0, -0.14 * e)
+			_crouch(0.030 * e)
+			_ex_hug = 0.0
+		elif zombie.variant == Variant.EXPLODER and zombie.state == State.STRIKE:
+			# The lunge: the wide-flung arms swing in to clamp round the prey, the chest driven at it (contact detonates)
+			var st := clampf(1.0 - zombie.state_timer / maxf(zombie._strike_dur, 0.01), 0.0, 1.0)
+			var sg := smoothstep(0.0, 0.55, st)
+			_ex_hug = 1.0
+			x_hang_l = 1.0
+			x_hang_r = 1.0
+			atk_spine = Vector3(lerpf(-0.30, 0.30, sg), 0.0, 0.0)
+			atk_head = Vector3(lerpf(-0.38, 0.08, sg), 0.0, 0.0)
+			atk_arm_r = EX_WIDE_R.lerp(EX_HUG_R, sg)
+			atk_arm_l = EX_WIDE_L.lerp(EX_HUG_L, sg)
+			atk_fore_r = Vector3(lerpf(-0.55, -0.85, sg), 0.0, 0.0)
+			atk_fore_l = Vector3(lerpf(-0.55, -0.85, sg), 0.0, 0.0)
+			x_sh_r += Vector3(0.0, 0.16 * sg, 0.14 * (1.0 - sg))
+			x_sh_l += Vector3(0.0, -0.16 * sg, -0.14 * (1.0 - sg))
+			_crouch(0.030 * (1.0 - sg))
 		elif zombie.state == State.WINDUP:
 			var wu := clampf(1.0 - zombie.state_timer / maxf(zombie._windup_dur, 0.01), 0.0, 1.0)
 			var e := sin(wu * PI * 0.5)
@@ -1487,33 +2983,136 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 			atk_spine = Vector3(-0.30 * e - 0.10 * coil + trem, (-0.40 * e - 0.20 * coil) * s, -0.10 * s * e)
 			# Chin tucks and the head counter-turns over the coiled shoulder: the eyes stay locked on the target
 			atk_head = Vector3(0.14 * coil, 0.12 * s * coil, 0.0)
+			# The whole shoulder is drawn back and hiked with the arm, and the weight settles onto the back foot
+			var draw := Vector3(0.0, -0.28 * s * e, 0.16 * s * e)
 			if s > 0:
 				atk_arm_r = Vector3(-0.88 * e - 0.28 * coil + trem, -0.25 * e - 0.18 * coil, 0.35 * e + 0.10 * coil)
 				atk_fore_r = Vector3(-0.55 * e - 0.25 * coil, 0.0, 0.0)
 				atk_arm_l = Vector3(-0.20 * e, 0.12 * e, -0.18 * e)
+				x_sh_r += draw
 			else:
 				atk_arm_l = Vector3(-0.88 * e - 0.28 * coil + trem, 0.25 * e + 0.18 * coil, -0.35 * e - 0.10 * coil)
 				atk_fore_l = Vector3(-0.55 * e - 0.25 * coil, 0.0, 0.0)
 				atk_arm_r = Vector3(-0.20 * e, -0.12 * e, 0.18 * e)
+				x_sh_l += draw
+			_crouch(0.028 * coil)
 		elif zombie.state == State.STRIKE:
 			var st := clampf(1.0 - zombie.state_timer / maxf(zombie._strike_dur, 0.01), 0.0, 1.0)
 			var s := float(zombie.attack_side)
 			var swing := lerpf(-1.0, 1.15, smoothstep(0.0, 0.72, st))
 			atk_spine = Vector3(0.42 * maxf(0.0, swing), 0.55 * s * swing, 0.18 * s)
+			# Two stages. The claw: the shoulder girdle goes through with the arm. Then, in the back half of the lunge, the
+			# bite: the neck drives the teeth in after the hand while the other hand comes up to grab a hold.
+			var bite := smoothstep(0.42, 0.90, st)
+			var girdle := Vector3(0.0, 0.32 * s * maxf(0.0, swing), 0.0)
+			var grab := Vector3(-0.55 * bite, 0.15 * s * bite, 0.0)
+			x_neck += Vector3(0.30 * bite, 0.0, 0.0)
+			x_head += Vector3(-0.12 * bite, -0.18 * s * bite, 0.0)
+			x_sp2 += Vector3(0.12 * bite, 0.0, 0.0)
 			if s > 0:
 				atk_arm_r = Vector3(-1.15 + swing * 1.95, 0.45 * swing, 0.30 - swing * 0.65)
 				atk_fore_r = Vector3(-0.35, 0.0, 0.0)
+				x_sh_r += girdle
+				x_arm_l += grab
+				x_fore_l += Vector3(-0.35 * bite, 0.0, 0.0)
 			else:
 				atk_arm_l = Vector3(-1.15 + swing * 1.95, -0.45 * swing, -0.30 + swing * 0.65)
 				atk_fore_l = Vector3(-0.35, 0.0, 0.0)
+				x_sh_l += girdle
+				x_arm_r += grab
+				x_fore_r += Vector3(-0.35 * bite, 0.0, 0.0)
 		elif zombie.state == State.RECOVER:
 			var rc := clampf(zombie.state_timer / maxf(zombie._recover_dur, 0.01), 0.0, 1.0)
 			var s := float(zombie.attack_side)
-			atk_spine = Vector3(0.32 * rc, 0.35 * s * rc, 0.0)
-			if s > 0:
-				atk_arm_r = Vector3(0.75 * rc, 0.25 * rc, -0.25 * rc)
+			var ru := clampf(1.0 - zombie.state_timer / maxf(_recoil_t, 0.05), 0.0, 1.0) # 0 -> 1 through this recovery
+			if zombie._skid_t > 0.0:
+				# Missed: it lands long and skids. One hand slaps down to the floor, the other arm is thrown back, the legs
+				# brace wide and the head snaps round to find the prey again.
+				var sk_k := sin(clampf(zombie._skid_t / maxf(zombie._skid_dur, 0.05), 0.0, 1.0) * PI * 0.5)
+				var hand := float(zombie._skid_side) # +1: the right hand goes down
+				atk_spine = Vector3(0.40 * sk_k, 0.22 * hand * sk_k, 0.0)
+				atk_head = Vector3(-0.42 * sk_k, -0.35 * hand * sk_k, 0.0)
+				_crouch(0.17 * sk_k)
+				var down_arm := Vector3(-0.35 * sk_k, 0.0, 0.28 * hand * sk_k)
+				var back_arm := Vector3(0.95 * sk_k, 0.0, -0.55 * hand * sk_k)
+				var brace_thigh := Vector3(-0.25 * sk_k, 0.0, 0.0)
+				var brace_shin := Vector3(-0.55 * sk_k, 0.0, 0.0)
+				var trail_thigh := Vector3(0.45 * sk_k, 0.0, 0.0)
+				var trail_shin := Vector3(0.35 * sk_k, 0.0, 0.0)
+				if hand > 0.0:
+					atk_arm_r = down_arm
+					atk_fore_r = Vector3(-0.20 * sk_k, 0.0, 0.0)
+					atk_arm_l = back_arm
+					atk_fore_l = Vector3(-0.50 * sk_k, 0.0, 0.0)
+					x_ul += brace_thigh
+					x_ll += brace_shin
+					x_ur += trail_thigh
+					x_lr += trail_shin
+				else:
+					atk_arm_l = down_arm
+					atk_fore_l = Vector3(-0.20 * sk_k, 0.0, 0.0)
+					atk_arm_r = back_arm
+					atk_fore_r = Vector3(-0.50 * sk_k, 0.0, 0.0)
+					x_ur += brace_thigh
+					x_lr += brace_shin
+					x_ul += trail_thigh
+					x_ll += trail_shin
+			elif _recoil_from == "slam" or _recoil_from == "siege_pound":
+				# Both fists buried in the floor: the blow rings back up the arms, the trunk rebounds past upright and settles
+				var ring := exp(-3.2 * ru) * cos(ru * 5.2)
+				var hang := exp(-2.6 * ru)
+				var fling := sin(ru * PI) * (1.0 - ru)
+				atk_spine = Vector3(0.62 * ring, 0.0, 0.0)
+				atk_arm_r = Vector3(-0.55 * hang - 0.42 * fling, -0.10 * hang, 0.12 * hang)
+				atk_arm_l = Vector3(-0.55 * hang - 0.42 * fling, 0.10 * hang, -0.12 * hang)
+				atk_head = Vector3(0.20 * ring - 0.22 * fling, 0.0, 0.0)
+				_crouch(0.095 * hang * (1.0 - ru))
+			elif _recoil_from == "cleave_chop_hit":
+				# The cleaver is wrenched back out of whatever it bit into: a jerk up the arm, the shoulders heaving after it
+				var ring := exp(-3.0 * ru) * cos(ru * 4.6)
+				var yank := sin(clampf(ru / 0.5, 0.0, 1.0) * PI)
+				atk_spine = Vector3(0.62 * ring, 0.10 * ring - 0.16 * yank, 0.0)
+				atk_arm_r = Vector3(0.45 * exp(-4.0 * ru) - 0.55 * yank, 0.10 * (1.0 - ru), 0.0)
+				atk_fore_r = Vector3(-0.05 * (1.0 - ru) - 0.45 * yank, 0.0, 0.0)
+				atk_arm_l = Vector3(0.30 * exp(-3.0 * ru), 0.0, 0.0)
+				atk_head = Vector3(0.30 * ring, 0.0, 0.0)
+				x_sh_r += Vector3(0.0, 0.30 * (1.0 - ru) * (1.0 - yank), 0.20 * yank)
+				_crouch(0.085 * exp(-3.0 * ru) * (1.0 - ru))
+			elif _recoil_from == "cleave_sweep_hit":
+				# The sweep carries on round past the mark before all that weight can be hauled back
+				var over := sin(clampf(ru / 0.35, 0.0, 1.0) * PI * 0.5)
+				var back := smoothstep(0.30, 1.0, ru)
+				atk_spine = Vector3(0.25 * (1.0 - back), lerpf(0.75 + 0.22 * over, 0.0, back), 0.0)
+				atk_arm_r = Vector3(-1.20 * (1.0 - back), lerpf(1.35 + 0.25 * over, 0.0, back), -0.10 * (1.0 - back))
+				atk_fore_r = Vector3(-0.25 * (1.0 - back), 0.0, 0.0)
+				atk_arm_l = Vector3(-0.50 * (1.0 - back), -0.20 * (1.0 - back), -0.20 * (1.0 - back))
+				atk_head = Vector3(0.0, -0.30 * over * (1.0 - back), 0.0)
+				x_sh_r += Vector3(0.0, 0.30 * (1.0 - back), 0.0)
+				_crouch(0.030 * (1.0 - back))
 			else:
-				atk_arm_l = Vector3(0.75 * rc, -0.25 * rc, 0.25 * rc)
+				atk_spine = Vector3(0.32 * rc, 0.35 * s * rc, 0.0)
+				# The follow-through: the arm carries on across the body, shoulder dragged after it; the head holds its
+				# thrust a moment (teeth in) before it is pulled back
+				var held := smoothstep(0.55, 1.0, rc)
+				var girdle_r := Vector3(0.0, 0.30 * s * rc, 0.0)
+				x_neck += Vector3(0.26 * held, 0.0, 0.0)
+				x_head += Vector3(-0.10 * held, -0.16 * s * held, 0.0)
+				if s > 0:
+					atk_arm_r = Vector3(0.75 * rc, 0.25 * rc, -0.25 * rc)
+					x_sh_r += girdle_r
+				else:
+					atk_arm_l = Vector3(0.75 * rc, -0.25 * rc, 0.25 * rc)
+					x_sh_l += girdle_r
+		if _ex_hug > 0.0 and zombie.state != State.STRIKE:
+			# A missed (or shot-out-of) bear-hug lets go over the start of whatever follows instead of snapping out of it
+			_ex_hug = move_toward(_ex_hug, 0.0, d * 3.2)
+			var hk := smoothstep(0.0, 1.0, _ex_hug)
+			x_hang_l = maxf(x_hang_l, hk)
+			x_hang_r = maxf(x_hang_r, hk)
+			atk_arm_r = atk_arm_r.lerp(EX_HUG_R, hk)
+			atk_arm_l = atk_arm_l.lerp(EX_HUG_L, hk)
+			atk_fore_r = atk_fore_r.lerp(Vector3(-0.85, 0.0, 0.0), hk)
+			atk_fore_l = atk_fore_l.lerp(Vector3(-0.85, 0.0, 0.0), hk)
 		if zombie._vent_timer > 0.0:
 			# Tank ruptured: reeling, clawing back over the shoulders at the venting tank, head thrashing
 			var vt := float(Time.get_ticks_msec()) * 0.012
@@ -1554,18 +3153,132 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 			atk_fore_r += Vector3(-0.62 * b_amp - 0.55 * pf, 0.0, 0.0)
 			atk_fore_l += Vector3(-0.62 * b_amp - 0.55 * pf, 0.0, 0.0)
 
+		# Reeling out of a blow that broke its poise: thrown along it, arms wheeling to stay up (eased in and out, so the
+		# flinch that came with the blow hands over to it)
+		var reel_want := 0.0
+		if (zombie.state == State.STAGGER or zombie.state == State.TRIPPED) and zombie.parry_vulnerable <= 0.0 and not is_shocked and kn <= 0.001 \
+				and zombie._vent_timer <= 0.0 and not zombie.is_crawler and not zombie.deterministic_pose:
+			reel_want = clampf(zombie.state_timer / 0.22, 0.0, 1.0)
+		_reel = move_toward(_reel, reel_want, d * (11.0 if reel_want > _reel else 5.0))
+		if _reel > 0.002:
+			var rl := zombie._react_local
+			# (game time, not the wall clock: the hit slow-motion lands exactly on these reels)
+			_reel_ph = fmod(_reel_ph + d * 13.0, TAU)
+			var wheel := sin(_reel_ph + zombie._twitch_seed)
+			_stag_age += d
+			# A long stagger (a boss's weak point bursting under it) turns dazed once the first reel is spent: the flailing
+			# stops, the arms drop and dangle, the head hangs and lolls round and the knees sag, the body swaying over its
+			# planted boots: the window to punish it reads from across the room
+			# (the stagger windows: a heavy slammed into a wall or ramming one, a boss's weak point bursting; the ordinary
+			# poise-break staggers stay under 1.15 s and keep the flailing reel)
+			var long_stag := zombie.state == State.STAGGER and _stag_len >= 1.15
+			var frozen := long_stag and zombie.boss_archetype == "surgeon" and zombie.boss_wp_broken
+			var dz := 0.0
+			if frozen:
+				dz = smoothstep(0.0, 0.16, _stag_age)
+			elif long_stag:
+				dz = smoothstep(0.30, 0.75, _stag_age)
+			if dz > 0.0 and frozen:
+				# The Surgeon's cryo burst: flash-frozen mid-recoil, arched away from the blast with the arms thrown up across
+				# the face, held rigid under a fine shiver as the frost grips; over the last half-second it shudders harder
+				# and harder and tears free (straight into the phase-two rage roar)
+				var fk := _reel * dz
+				var thaw := 1.0 - smoothstep(0.15, 0.60, zombie.state_timer)
+				var shiver := (sin(_stag_age * 47.0) * 0.012 + sin(_stag_age * 71.0 + 0.9) * 0.008) * (1.0 + 5.0 * thaw)
+				atk_spine += Vector3(-0.22 * fk + shiver, 0.18 * fk, shiver * 0.5)
+				atk_head += Vector3(-0.22 * fk + shiver * 1.5, -0.38 * fk, 0.10 * fk)
+				x_hang_l = maxf(x_hang_l, fk)
+				x_hang_r = maxf(x_hang_r, fk)
+				atk_arm_r += Vector3(-1.30 * fk + shiver * 2.0, 0.25 * fk, 0.35 * fk)
+				atk_arm_l += Vector3(-1.20 * fk - shiver * 2.0, -0.22 * fk, -0.40 * fk)
+				atk_fore_r += Vector3(-1.05 * fk, 0.0, 0.0)
+				atk_fore_l += Vector3(-1.00 * fk, 0.0, 0.0)
+				_crouch(0.05 * fk)
+			elif dz > 0.0:
+				var dk := _reel * dz
+				var roll := sin(_stag_age * 2.3 + zombie._twitch_seed)
+				var nod := sin(_stag_age * 3.7 + 1.3)
+				atk_spine += Vector3(0.28 * dk, 0.10 * roll * dk, 0.08 * roll * dk)
+				atk_head += Vector3((0.40 + 0.12 * nod) * dk, 0.30 * roll * dk, 0.14 * roll * dk)
+				x_hang_l = maxf(x_hang_l, dk)
+				x_hang_r = maxf(x_hang_r, dk)
+				atk_arm_l += Vector3(0.10 * roll * dk, 0.0, -0.10 * dk)
+				atk_arm_r += Vector3(-0.10 * roll * dk, 0.0, 0.10 * dk)
+				atk_fore_l += Vector3(-0.18 * dk, 0.0, 0.0)
+				atk_fore_r += Vector3(-0.18 * dk, 0.0, 0.0)
+				x_pelvis += Vector3(0.0, 0.0, 0.05 * roll * dk)
+				_crouch(0.07 * dk)
+			if zombie.state == State.TRIPPED:
+				# A leg shot out from under a sprint: pitched forward over it, both hands thrown out to break the fall
+				atk_spine += Vector3(0.34 * _reel, 0.0, 0.0)
+				atk_head += Vector3(-0.36 * _reel, 0.0, 0.0)
+				atk_arm_r += Vector3((-1.10 + 0.20 * wheel) * _reel, 0.0, 0.26 * _reel)
+				atk_arm_l += Vector3((-1.10 - 0.20 * wheel) * _reel, 0.0, -0.26 * _reel)
+				atk_fore_r += Vector3(-0.30 * _reel, 0.0, 0.0)
+				atk_fore_l += Vector3(-0.30 * _reel, 0.0, 0.0)
+				_crouch(0.07 * _reel)
+			else:
+				var back := clampf(-rl.z, -1.0, 1.0) # +1: knocked backward
+				# A gut blow (zombie._reel_gut) folds it over the wound instead of throwing it back
+				var g: float = clampf(zombie._reel_gut, 0.0, 1.0)
+				var br := _reel * (1.0 - g) * (1.0 - dz)
+				var gr := _reel * g * (1.0 - dz)
+				atk_spine += Vector3(-0.20 * back * br + 0.13 * gr, 0.0, 0.14 * rl.x * _reel)
+				# (folded over, the face still comes up off the chest to glare at whatever shot it)
+				atk_head += Vector3(0.22 * back * br - 0.16 * gr, 0.0, -0.12 * rl.x * _reel)
+				# Thrown back, the arms are flung out wide to catch its balance (out and behind if it was hit from behind).
+				# They swing from (mostly) hanging: the walk and run clips carry them reaching forward, and the fling
+				# stacked on that threw both hands straight up over the head.
+				x_hang_l = maxf(x_hang_l, 0.80 * br)
+				x_hang_r = maxf(x_hang_r, 0.80 * br)
+				atk_arm_r += Vector3((-0.42 * back + 0.24 * wheel) * br, 0.0, (0.80 + 0.20 * rl.x) * br)
+				atk_arm_l += Vector3((-0.42 * back - 0.24 * wheel) * br, 0.0, (-0.80 + 0.20 * rl.x) * br)
+				atk_fore_r += Vector3(-0.34 * br, 0.0, 0.0)
+				atk_fore_l += Vector3(-0.34 * br, 0.0, 0.0)
+				# Doubled over: the hips hinge forward, the knees give and both hands stay clamped over the wound
+				x_pelvis += Vector3(0.12 * gr, 0.0, 0.0)
+				x_gut_clutch = maxf(x_gut_clutch, _reel * smoothstep(0.10, 0.45, g))
+				_crouch(0.035 * br + 0.040 * gr)
+
 		var leg_l_mod := Vector3.ZERO
 		var leg_r_mod := Vector3.ZERO
+		var lame_side: int = zombie.crippled_side
 		if zombie.is_crawler:
 			# Trail legs flat behind crawler instead of bicycle-pedaling underground!
 			leg_l_mod = Vector3(-0.35, 0.0, -0.10) * zombie._crawl_w
 			leg_r_mod = Vector3(-0.35, 0.0, 0.10) * zombie._crawl_w
-		elif zombie.crippled_side < 0:
-			var drag := maxf(0.0, sin(zombie.anim_phase))
-			leg_l_mod = Vector3(0.28 + 0.35 * drag, 0.0, -0.14)
-		elif zombie.crippled_side > 0:
-			var drag := maxf(0.0, sin(zombie.anim_phase))
-			leg_r_mod = Vector3(0.28 + 0.35 * drag, 0.0, 0.14)
+			lame_side = 0
+		else:
+			# Limp, graded by how badly the leg is torn up. A fresh leg wound lames it outright; damage that has piled up
+			# without laming it leaves a hitch in the stride for good.
+			var sev: float = zombie._limp_severity()
+			var limp_k := 0.0
+			if lame_side != 0:
+				limp_k = 0.50 + 0.50 * sev
+			elif sev > 0.12:
+				lame_side = -1 if zombie.left_leg_dmg >= zombie.right_leg_dmg else 1
+				limp_k = 0.55 * sev
+			if lame_side != 0:
+				var cs := float(lame_side) # -1 left, +1 right
+				# which leg carries the body right now: read off the animated feet near, off the gait clock far away
+				var bearing := (-_stance * cs) if loco else sin(zombie.anim_phase)
+				var on_bad := maxf(0.0, bearing)
+				var off_bad := maxf(0.0, -bearing)
+				# Swinging through it is dragged stiff and turned out; bearing weight the knee gives, the hip on that side
+				# dumps and the trunk pitches over it, then heaves back across onto the good leg
+				var lame_leg := Vector3(0.20 + 0.36 * off_bad, 0.0, 0.14 * cs) * limp_k
+				if cs < 0.0:
+					leg_l_mod = lame_leg
+					x_arm_r += Vector3(-0.10, 0.0, 0.30) * (limp_k * on_bad)
+				else:
+					leg_r_mod = lame_leg
+					x_arm_l += Vector3(-0.10, 0.0, -0.30) * (limp_k * on_bad)
+				x_pelvis += Vector3(0.0, 0.0, -cs * 0.12 * limp_k * on_bad)
+				x_sp1 += Vector3(0.12 * limp_k * on_bad, 0.0, -cs * 0.08 * limp_k * on_bad)
+				x_sp2 += Vector3(0.0, 0.0, cs * 0.07 * limp_k * off_bad)
+				x_head += Vector3(-0.06 * limp_k * on_bad, 0.0, cs * 0.05 * limp_k)
+				if kn < 0.5:
+					x_drop += (0.045 + 0.075 * on_bad) * limp_k / maxf(zombie._leg_length_sk(), 0.2)
 
 		if kn > 0.001:
 			leg_r_mod = leg_r_mod.lerp(Vector3.ZERO, kn)
@@ -1573,65 +3286,189 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 		var arm_droop_l := Vector3(0.65, 0.0, 0.45) if (zombie.dismembered.has("ARM_L") or (zombie.disabled_arm_timer > 0.0 and zombie.disabled_arm_side < 0)) else Vector3.ZERO
 		var arm_droop_r := Vector3(0.65, 0.0, -0.45) if (zombie.dismembered.has("ARM_R") or (zombie.disabled_arm_timer > 0.0 and zombie.disabled_arm_side > 0)) else Vector3.ZERO
 		if zombie.is_crawler:
-			var cp := sin(zombie.anim_phase * 1.45)
-			var cw := zombie._crawl_w # 1.0 except while a crippled sleeper settles into the crawl
-			arm_droop_l += Vector3(-1.35 + cp * 0.55, 0.15, 0.18) * cw
-			arm_droop_r += Vector3(-1.35 - cp * 0.55, -0.15, -0.18) * cw
-			atk_spine += Vector3(-0.32, cp * 0.14, 0.0) * cw
+			# Dragging itself along on its hands: each arm in turn is flung out ahead, claws in and hauls, the shoulders and
+			# ribs rolling into the reaching side and the head held up off the floor, fixed on the prey. With the prey in
+			# reach the haul turns frantic (the gait clock runs faster) and the head comes up further.
+			var cph := zombie.anim_phase * 1.45
+			var cp := sin(cph)
+			var grip := cos(cph)
+			var cw: float = zombie._crawl_w # 1.0 except while a crippled sleeper settles into the crawl
+			# (a sleeper that has just dropped into the crawl stays flat for a moment: no lift until that grace is over)
+			_crawl_lift = move_toward(_crawl_lift, 0.0 if zombie._low_grace_t > 0.0 else 1.0, d * 2.5)
+			var eager: float = zombie._crawl_eager * _crawl_lift
+			arm_droop_l += Vector3(-1.35 + cp * (0.55 + 0.20 * eager), 0.15, 0.18) * cw
+			arm_droop_r += Vector3(-1.35 - cp * (0.55 + 0.20 * eager), -0.15, -0.18) * cw
+			# the left arm reaches while cp falls and hauls while it climbs (the right arm the other way round): the elbow
+			# folds on the haul
+			atk_fore_l += Vector3(-0.10 - 0.50 * maxf(0.0, grip), 0.0, 0.0) * cw
+			atk_fore_r += Vector3(-0.10 - 0.50 * maxf(0.0, -grip), 0.0, 0.0) * cw
+			atk_spine += Vector3(-0.32 - 0.12 * eager, cp * (0.14 + 0.08 * eager), 0.0) * cw
+			x_sp2 += Vector3(0.0, 0.0, -cp * 0.10 * cw)
+			x_sh_l += Vector3(0.0, 0.0, -0.18 * maxf(0.0, -cp) * cw)
+			x_sh_r += Vector3(0.0, 0.0, 0.18 * maxf(0.0, cp) * cw)
+			x_head += Vector3(-0.30 - 0.22 * eager, -cp * 0.10, 0.0) * (cw * _crawl_lift)
+			x_neck += Vector3(-0.16 - 0.10 * eager, 0.0, 0.0) * (cw * _crawl_lift)
 
 		var rig_basis := zombie.rig_root.global_transform.basis.orthonormalized()
 		var sk_world_basis := sk.global_transform.basis.orthonormalized()
 
+		# Pelvis: sprung drop, kneel, crouch and limp sink it; the hit jolt and the flinches shove it along the floor
+		var shift_c := x_shift + _jolt_pos
+		if zombie.hips_bone >= 0 and (absf(_pelvis_spring_y) > 0.002 or kn > 0.001 or sh_drop > 0.0005 or x_drop > 0.0005 or shift_c.length_squared() > 1e-7):
+			var hp := sk.get_bone_pose_position(zombie.hips_bone)
+			# Knee drop: ~45% of the leg length (measured in skeleton units, so rig scale never matters); an electrocuted
+			# heavy also hunkers into its braced wide stance
+			var m_drop := _pelvis_spring_y - zombie._leg_length_sk() * (0.45 * kn + sh_drop + x_drop)
+			var off := Vector3.ZERO
+			if shift_c.length_squared() > 1e-7:
+				var par := sk.get_bone_parent(zombie.hips_bone)
+				var pg := sk.global_transform.basis * (sk.get_bone_global_pose(par).basis if par >= 0 else Basis.IDENTITY)
+				if absf(pg.determinant()) > 1e-9:
+					off = pg.inverse() * (rig_basis * shift_c)
+			sk.set_bone_pose_position(zombie.hips_bone, Vector3(off.x, hp.y + m_drop + off.y, off.z))
+		if x_pelvis.length_squared() > 1e-7:
+			_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.hips_bone, x_pelvis)
+
 		atk_spine += sh_spine
 		atk_head += sh_head
-		atk_arm_l += sh_arm_l
-		atk_arm_r += sh_arm_r
-		atk_fore_l += sh_fore_l
-		atk_fore_r += sh_fore_r
+		atk_arm_l += sh_arm_l + x_arm_l
+		atk_arm_r += sh_arm_r + x_arm_r
+		atk_fore_l += sh_fore_l + x_fore_l
+		atk_fore_r += sh_fore_r + x_fore_r
 		var u_neck := Vector3.ZERO
 		var u_head := Vector3.ZERO
 		if uncanny and not is_shocked:
 			_uncanny_head(sk, rig_basis, clampf(delta, 0.0001, 0.05))
 			u_neck = _u_neck
 			u_head = _u_head
-		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.spine_bone, _spring_rot.get(zombie.spine_bone, Vector3.ZERO) + atk_spine * 0.35)
-		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.spine1_bone, _spring_rot.get(zombie.spine1_bone, Vector3.ZERO) + atk_spine * 0.45)
-		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.spine2_bone, _spring_rot.get(zombie.spine2_bone, Vector3.ZERO) + atk_spine * 0.65)
-		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.neck_bone, _spring_rot.get(zombie.neck_bone, Vector3.ZERO) + sh_neck + u_neck)
-		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.head_bone, _spring_rot.get(zombie.head_bone, Vector3.ZERO) + atk_head + u_head)
+		var no_rot := Vector3.ZERO
+		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.spine_bone, _spring_rot.get(zombie.spine_bone, no_rot) + _jit_rot.get(zombie.spine_bone, no_rot) + atk_spine * 0.35 + x_sp0)
+		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.spine1_bone, _spring_rot.get(zombie.spine1_bone, no_rot) + _jit_rot.get(zombie.spine1_bone, no_rot) + atk_spine * 0.45 + x_sp1)
+		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.spine2_bone, _spring_rot.get(zombie.spine2_bone, no_rot) + _jit_rot.get(zombie.spine2_bone, no_rot) + atk_spine * 0.65 + x_sp2)
+		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.neck_bone, _spring_rot.get(zombie.neck_bone, no_rot) + _jit_rot.get(zombie.neck_bone, no_rot) + sh_neck + u_neck + x_neck)
+		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.head_bone, _spring_rot.get(zombie.head_bone, no_rot) + _jit_rot.get(zombie.head_bone, no_rot) + atk_head + u_head + x_head)
 
+		# Poses authored from "arms hanging at the sides" drop the arms first, after the spine pass. The electrocution
+		# poses need it because the walk cycle frozen under the STAGGER lock holds the arms reaching forward and a
+		# back-arch swings them further (that stacked the Exploder's clutch overhead and buried the patient's head);
+		# the Runner's pumping elbows need it because its walk clip carries the arms out in front.
+		var hang_l := x_hang_l
+		var hang_r := x_hang_r
 		if is_shocked and not zombie.is_crawler:
-			# The electrocution poses are authored from arms hanging at the sides of the posed torso, but the walk cycle
-			# frozen under the STAGGER lock holds them reaching forward, and a back-arch swings them further forward
-			# (that stacked the Exploder's clutch overhead and buried the patient's head). Drop the arms after the spine
-			# pass, weighted by the shock blend, then the authored shoulder / arm layer applies on top.
-			var hb := zombie._shock_blend
-			_hang_arm(sk, rig_basis, sk_world_basis, zombie.l_arm_bone, zombie.l_forearm_bone, zombie.l_hand_bone, hb)
-			_hang_arm(sk, rig_basis, sk_world_basis, zombie.r_arm_bone, zombie.r_forearm_bone, zombie.r_hand_bone, hb)
+			hang_l = maxf(hang_l, zombie._shock_blend)
+			hang_r = maxf(hang_r, zombie._shock_blend)
+		if hang_l > 0.002:
+			_hang_arm(sk, rig_basis, sk_world_basis, zombie.l_arm_bone, zombie.l_forearm_bone, zombie.l_hand_bone, hang_l)
+		if hang_r > 0.002:
+			_hang_arm(sk, rig_basis, sk_world_basis, zombie.r_arm_bone, zombie.r_forearm_bone, zombie.r_hand_bone, hang_r)
+		if _reach > 0.004 and not is_shocked:
+			_apply_reach(sk, rig_basis, sk_world_basis)
 
-		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.l_shoulder_bone, _spring_rot.get(zombie.l_shoulder_bone, Vector3.ZERO) * 0.45 + sh_sh_l)
-		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.l_arm_bone, _spring_rot.get(zombie.l_arm_bone, Vector3.ZERO) + atk_arm_l + arm_droop_l)
-		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.l_forearm_bone, _spring_rot.get(zombie.l_forearm_bone, Vector3.ZERO) * 0.5 + atk_fore_l)
+		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.l_shoulder_bone, _spring_rot.get(zombie.l_shoulder_bone, no_rot) * 0.45 + _jit_rot.get(zombie.l_shoulder_bone, no_rot) + sh_sh_l + x_sh_l)
+		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.l_arm_bone, _spring_rot.get(zombie.l_arm_bone, no_rot) + _jit_rot.get(zombie.l_arm_bone, no_rot) + atk_arm_l + arm_droop_l)
+		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.l_forearm_bone, _spring_rot.get(zombie.l_forearm_bone, no_rot) * 0.5 + atk_fore_l)
 
-		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.r_shoulder_bone, _spring_rot.get(zombie.r_shoulder_bone, Vector3.ZERO) * 0.45 + sh_sh_r)
-		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.r_arm_bone, _spring_rot.get(zombie.r_arm_bone, Vector3.ZERO) + atk_arm_r + arm_droop_r)
-		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.r_forearm_bone, _spring_rot.get(zombie.r_forearm_bone, Vector3.ZERO) * 0.5 + atk_fore_r)
+		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.r_shoulder_bone, _spring_rot.get(zombie.r_shoulder_bone, no_rot) * 0.45 + _jit_rot.get(zombie.r_shoulder_bone, no_rot) + sh_sh_r + x_sh_r)
+		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.r_arm_bone, _spring_rot.get(zombie.r_arm_bone, no_rot) + _jit_rot.get(zombie.r_arm_bone, no_rot) + atk_arm_r + arm_droop_r)
+		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.r_forearm_bone, _spring_rot.get(zombie.r_forearm_bone, no_rot) * 0.5 + atk_fore_r)
 
-		# Knee-drop leg pose (thigh: +x swings back; shin: +x folds the knee)
+		if clutch_w > 0.002:
+			_apply_clutch(sk, rig_basis, sk_world_basis, clutch_w)
+		elif x_gut_clutch > 0.002 and not is_shocked:
+			_apply_gut_clutch(sk, rig_basis, sk_world_basis, minf(x_gut_clutch, 1.0))
+		elif _wall_k > 0.002 and not is_shocked:
+			_apply_wall_trail(sk, rig_basis, sk_world_basis, _wall_k)
+
+		# Knee-drop leg pose (thigh: +x swings back; shin: +x folds the knee). The thighs take the pelvis tilt back out,
+		# so a dropped hip lowers that side of the body without swinging the feet off the floor.
 		var kneel_ul := Vector3(-1.35, 0.0, -0.10) * kn
 		var kneel_ll := Vector3(1.30, 0.0, 0.0) * kn
 		var kneel_ur := Vector3(0.10, 0.0, 0.06) * kn
 		var kneel_lr := Vector3(1.45, 0.0, 0.0) * kn
-		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.l_upleg_bone, _spring_rot.get(zombie.l_upleg_bone, Vector3.ZERO) + leg_l_mod * 0.4 + kneel_ul + sh_ul)
-		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.l_leg_bone, _spring_rot.get(zombie.l_leg_bone, Vector3.ZERO) * 1.15 + leg_l_mod + kneel_ll + sh_ll)
-		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.r_upleg_bone, _spring_rot.get(zombie.r_upleg_bone, Vector3.ZERO) + leg_r_mod * 0.4 + kneel_ur + sh_ur)
-		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.r_leg_bone, _spring_rot.get(zombie.r_leg_bone, Vector3.ZERO) * 1.15 + leg_r_mod + kneel_lr + sh_lr)
+		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.l_upleg_bone, _spring_rot.get(zombie.l_upleg_bone, no_rot) + leg_l_mod * 0.4 + kneel_ul + sh_ul + x_ul - x_pelvis)
+		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.l_leg_bone, _spring_rot.get(zombie.l_leg_bone, no_rot) * 1.15 + leg_l_mod + kneel_ll + sh_ll + x_ll)
+		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.r_upleg_bone, _spring_rot.get(zombie.r_upleg_bone, no_rot) + leg_r_mod * 0.4 + kneel_ur + sh_ur + x_ur - x_pelvis)
+		_rotate_bone_char(sk, rig_basis, sk_world_basis, zombie.r_leg_bone, _spring_rot.get(zombie.r_leg_bone, no_rot) * 1.15 + leg_r_mod + kneel_lr + sh_lr + x_lr)
+
+		if _run_k > 0.002:
+			# the Runner's sprint or a walker's / heavy's walk: the legs reached to their planted feet
+			_hold_limb_lengths(sk) # (the reach works on the legs' true lengths)
+			_apply_sprint_legs(sk, sk_world_basis)
 
 		if has_guard and not zombie.dismembered.has("ARM_L"):
 			_apply_shield_guard(sk, rig_basis, sk_world_basis, zombie._shield_guard)
 
+		if zombie.variant == Variant.EXPLODER or zombie.variant == Variant.RUNNER:
+			_hold_limb_lengths(sk)
+
+		if zombie._palm_pin_w > 0.001 and zombie._rise_t >= 0.0 and not zombie.dismembered.has("ARM_L"):
+			_apply_palm_pin(sk, sk_world_basis, minf(zombie._palm_pin_w, 1.0))
+
 		if not zombie.dismembered.is_empty():
 			zombie._apply_dismembered_local_scales()
+
+	## Both hands clamped to the temples, elbows flared (the Screamer's shriek). The hand joints are put beside the skull
+	## by two-bone reach, so it holds whatever the spine and head are doing under them.
+	func _apply_clutch(sk: Skeleton3D, rig_basis: Basis, sk_world_basis: Basis, w: float) -> void:
+		var z := zombie
+		if z.head_bone < 0:
+			return
+		var sc: float = z.rig_root.global_transform.basis.get_scale().x
+		var head_xf := sk.global_transform * sk.get_bone_global_pose(z.head_bone)
+		# the head's own up / left / forward: the character axes carried by however far the head has turned from rest
+		var turn := (sk_world_basis * sk.get_bone_global_pose(z.head_bone).basis.orthonormalized()) \
+				* (sk_world_basis * sk.get_bone_global_rest(z.head_bone).basis.orthonormalized()).inverse()
+		var h_left := (turn * rig_basis.x).normalized()
+		var h_up := (turn * rig_basis.y).normalized()
+		var h_fwd := (turn * rig_basis.z).normalized()
+		for side_i in 2:
+			var left := side_i == 0
+			if z.dismembered.has("ARM_L" if left else "ARM_R"):
+				continue
+			var s := 1.0 if left else -1.0
+			var wrist := head_xf.origin + (h_up * 0.085 + h_left * (0.135 * s) + h_fwd * 0.035) * sc
+			var elbow_out := h_left * s * 1.0 + h_fwd * 0.55 - h_up * 0.35
+			_reach_limb(sk, sk_world_basis, z.l_arm_bone if left else z.r_arm_bone, z.l_forearm_bone if left else z.r_forearm_bone,
+					z.l_hand_bone if left else z.r_hand_bone, wrist, elbow_out, w)
+
+	## Both hands clamped over a belly wound, elbows out (the gut double-over). The wrists are put on the front of the
+	## belly by two-bone reach, in the trunk's own frame, so they stay on the wound however far the body folds over it.
+	func _apply_gut_clutch(sk: Skeleton3D, rig_basis: Basis, sk_world_basis: Basis, w: float) -> void:
+		var z := zombie
+		var b := z.spine_bone
+		var b1 := z.spine1_bone
+		if b < 0 or b1 < 0:
+			return
+		var sc: float = z.rig_root.global_transform.basis.get_scale().x
+		var gx := sk.global_transform
+		# the trunk's own left / up / forward: the character axes carried by however far the lower spine has turned
+		var turn := (sk_world_basis * sk.get_bone_global_pose(b1).basis.orthonormalized()) \
+				* (sk_world_basis * sk.get_bone_global_rest(b1).basis.orthonormalized()).inverse()
+		var t_left := (turn * rig_basis.x).normalized()
+		var t_up := (turn * rig_basis.y).normalized()
+		var t_fwd := (turn * rig_basis.z).normalized()
+		var belly := (gx * sk.get_bone_global_pose(b).origin).lerp(gx * sk.get_bone_global_pose(b1).origin, 0.35)
+		var depth := 0.15
+		if z.variant == Variant.EXPLODER:
+			depth = 0.25 # round the swollen gut
+		elif z.variant == Variant.RUNNER:
+			depth = 0.12
+		elif z._is_heavy():
+			depth = 0.19
+		var t := float(Time.get_ticks_msec()) * 0.001 + z._twitch_seed
+		var shake := sin(t * 29.0) * 0.008 + sin(t * 47.0) * 0.005 # the grip trembles on the wound
+		for side_i in 2:
+			var left := side_i == 0
+			if z.dismembered.has("ARM_L" if left else "ARM_R"):
+				continue
+			if z.disabled_arm_timer > 0.0 and (z.disabled_arm_side < 0) == left:
+				continue
+			var s := 1.0 if left else -1.0
+			# one hand a little higher than the other, both pressed in from the sides, fingers toward the middle
+			var wrist := belly + (t_fwd * (depth + shake) + t_left * (0.105 * s) + t_up * (0.035 if left else -0.025)) * sc
+			var elbow_out := t_left * s - t_up * 0.55 - t_fwd * 0.25
+			_reach_limb(sk, sk_world_basis, z.l_arm_bone if left else z.r_arm_bone, z.l_forearm_bone if left else z.r_forearm_bone,
+					z.l_hand_bone if left else z.r_hand_bone, wrist, elbow_out, w)
 
 	## Riot shield raised: elbow tucked down-forward, forearm yawed across the chest so the authored shield faces forward.
 	func _apply_shield_guard(sk: Skeleton3D, rig_basis: Basis, sk_world_basis: Basis, w: float) -> void:
@@ -1653,12 +3490,88 @@ class ZombieSkeletonModifier extends SkeletonModifier3D:
 		sk.set_bone_pose_rotation(fore, cur.slerp(want, clampf(w, 0.0, 1.0)))
 
 
-static func preload_baked_assets() -> void:
+static func prefetch_baked_assets(variants: Array = []) -> void:
+	if OS.has_feature("web"):
+		return
+	var keys: Array = variants if not variants.is_empty() else BAKED_PATHS.keys()
+	for v in keys:
+		if BAKED_PATHS.has(v):
+			TextureDedup.prefetch(str(BAKED_PATHS[v]))
+		if KIT_PATHS.has(v):
+			for kp: String in (KIT_PATHS[v] as Array):
+				TextureDedup.prefetch(kp, "PackedScene")
+
+
+static func preload_baked_assets(variants: Array = []) -> void:
 	_ensure_audio_loaded()
-	for v in BAKED_PATHS.keys():
+	var keys: Array = variants if not variants.is_empty() else BAKED_PATHS.keys()
+	var loaded_by_path: Dictionary = {}
+	for v in keys:
+		if not BAKED_PATHS.has(v):
+			continue
 		var bp: String = BAKED_PATHS[v]
-		if not _baked_scene_cache.has(v) and ResourceLoader.exists(bp):
-			_baked_scene_cache[v] = load(bp)
+		if _baked_scene_cache.has(v):
+			loaded_by_path[bp] = _baked_scene_cache[v]
+			continue
+		if loaded_by_path.has(bp):
+			_baked_scene_cache[v] = loaded_by_path[bp]
+		elif ResourceLoader.exists(bp):
+			var pk = TextureDedup.claim(bp)
+			loaded_by_path[bp] = pk
+			_baked_scene_cache[v] = pk
+
+
+static func release_static_caches(keep_core := false) -> void:
+	_kit_cache.clear()
+	_skinned_kit_cache.clear()
+	_kit_mat_cache.clear()
+	_palette_cache.clear()
+	_scene_cache.clear()
+	_norm_cache.clear()
+	_skin_repaired.clear()
+	if not keep_core:
+		_baked_scene_cache.clear()
+		_stump_scene = null
+		_eye_glint_mesh = null
+		_eye_glint_mat = null
+		_shock_arc_mat = null
+		_burn_fire_shader = null
+		_burn_fire_tex = null
+		_burn_shell_shader = null
+		_growl_streams.clear()
+		_snarl_streams.clear()
+		_pain_streams.clear()
+		_death_stream = null
+		_body_fall_stream = null
+		_audio_loaded = false
+		_sfx_spit_charge = null
+		_sfx_butcher_roar = null
+		_sfx_butcher_cleave = null
+		_sfx_siege_stomp = null
+		_sfx_siege_vent = null
+		_sfx_spit = null
+		_sfx_scream = null
+		_sfx_grab = null
+		_sfx_pounce = null
+		_sfx_armor = null
+		_sfx_visor = null
+		_sfx_helmet_break = null
+		_sfx_shield_clang = null
+		_sfx_dog_bark = null
+		_sfx_dog_snarl = null
+		_sfx_stalker_roar = null
+		_sfx_runner_shrieks.clear()
+		_sfx_runner_pant = null
+		_extra_audio_loaded = false
+		_sfx_heavy_steps.clear()
+		_heavy_steps_loaded = false
+		_sfx_wall_slam = null
+		_sfx_electrocute = null
+		_electrocute_loaded = false
+		_burn_crackle_stream = null
+		_sfx_stair_thuds.clear()
+		_sfx_neck_crack = null
+		_sfx_dormant_scrape = null
 
 
 static func _get_scene(path: String) -> PackedScene:
@@ -1888,6 +3801,7 @@ func _ready() -> void:
 	_runner_pitch = cad.randf_range(0.90, 1.10)
 	_runner_burst_cd = cad.randf_range(0.8, 2.2)
 	growl_timer = randf_range(1.2, 4.5)
+	set_process(false) # only a sleeper holding its pose ticks _process (its breathing)
 	_build_body()
 	_setup_audio()
 	if not _all_zombies.has(self):
@@ -4255,6 +6169,16 @@ func enter_crawler() -> void:
 	move_speed = minf(move_speed, 1.18)
 	_lunge_speed = 2.6
 	_trigger_range = 1.65
+	# The legs go and the body is thrown down onto its hands; it is already clawing forward as it lands
+	_crawl_scramble_t = 1.6
+	_crawl_eager = 1.0
+	if sk_mod and sk_mod is ZombieSkeletonModifier and _low_mode == 0:
+		var sm := sk_mod as ZombieSkeletonModifier
+		sm.add_pelvis_drop(-3.0)
+		sm.add_spring_impulse(l_arm_bone, Vector3(-9.0, 2.0, -3.0))
+		sm.add_spring_impulse(r_arm_bone, Vector3(-9.0, -2.0, 3.0))
+		sm.add_spring_impulse(head_bone, Vector3(8.0, randf_range(-3.0, 3.0), 0.0))
+		sm.add_spring_impulse(spine2_bone, Vector3(5.0, 0.0, 0.0))
 	if _body_col and is_instance_valid(_body_col) and _body_col.shape is CapsuleShape3D:
 		var cap := (_body_col.shape as CapsuleShape3D).duplicate() as CapsuleShape3D
 		cap.radius = 0.34
@@ -4276,8 +6200,12 @@ func _detonate_exploder(was_headshot: bool) -> void:
 	for ka in _kit_attachments:
 		if is_instance_valid(ka):
 			ka.queue_free()
-	if not _kit_attachments.is_empty():
+	for smi in _kit_skinned:
+		if is_instance_valid(smi):
+			smi.queue_free()
+	if not _kit_attachments.is_empty() or not _kit_skinned.is_empty():
 		_kit_attachments.clear()
+		_kit_skinned.clear()
 		_kit_parts.clear()
 		_exploder_sac = null
 	if _exploder_attach and is_instance_valid(_exploder_attach):
@@ -4403,7 +6331,11 @@ func apply_status_damage(dmg: float) -> void:
 		if target and is_instance_valid(target) and target.has_signal("hit_confirmed"):
 			target.emit_signal("hit_confirmed", false, true)
 		emit_signal("died", self, false)
-		_enter_ragdoll(Vector3(0.0, 0.15, -1.0).normalized(), dmg, "CHEST", 2.0, 1)
+		# it goes down the way it was heading (on its face, if it was standing still)
+		var fall := Vector3(velocity.x, 0.0, velocity.z)
+		if fall.length_squared() < 0.09:
+			fall = Vector3(sin(rotation.y), 0.0, cos(rotation.y))
+		_enter_ragdoll((fall.normalized() + Vector3(0.0, 0.15, 0.0)).normalized(), dmg, "CHEST", 2.0, 1)
 		if died_shocked:
 			_shock_death_finisher()
 		_register_corpse(self)
@@ -4445,7 +6377,8 @@ func _tick_status_effects(delta: float) -> void:
 		if _kit_parts.is_empty():
 			_exploder_sac.scale = Vector3.ONE * (pulse + shk * (0.06 + 0.08 * absf(sin(_shock_clock * 21.0))))
 		if _exploder_light and is_instance_valid(_exploder_light):
-			_exploder_light.light_energy = (0.50 + 0.22 * sin(Time.get_ticks_msec() * 0.012)) if not _kit_parts.is_empty() else (1.6 + 0.9 * sin(Time.get_ticks_msec() * 0.012))
+			_exploder_light.light_energy = ((0.50 + 0.22 * sin(Time.get_ticks_msec() * 0.012)) if not _kit_parts.is_empty() else (1.6 + 0.9 * sin(Time.get_ticks_msec() * 0.012))) \
+					* (1.0 + 1.5 * _volatile_swell())
 			_exploder_light.light_color = Color(1.0, 0.50, 0.12).lerp(Color(0.62, 0.88, 1.0), 0.65 * shk)
 			if shk > 0.01:
 				# Overcharged sac strobing faster and harder as the cumulative charge nears overload
@@ -4519,6 +6452,8 @@ func _tick_status_effects(delta: float) -> void:
 			_bleed_tick = 0.0
 			if VFXManager.instance:
 				VFXManager.instance.spawn_blood_impact(global_position + Vector3(0.0, 0.45 if is_crawler else 1.05, 0.0), Vector3.DOWN, 0.45, false, false)
+			if sk_mod and sk_mod is ZombieSkeletonModifier:
+				(sk_mod as ZombieSkeletonModifier).pain_jolt(0.45) # each pulse of the wound doubles it a little
 			apply_status_damage(bleed_dps * 0.40)
 			if dead:
 				return
@@ -4996,6 +6931,11 @@ func _enter_ragdoll(shot_dir: Vector3, _total_dmg: float, primary_zone: String, 
 	_ragdoll_unstuck_done = false
 	collision_layer = 0
 	collision_mask = 0
+	# What the body was doing when it died goes with it: a Runner cut down mid-sprint pitches on along its line, a body
+	# shoved or blown back keeps going, one shot out of the air carries on through its arc
+	_death_vel = velocity # (every state folds its knockback into the velocity it moves with)
+	_death_vel.y = clampf(_death_vel.y, -3.0, 3.0)
+	_death_vel = _death_vel.limit_length(6.4)
 	velocity = Vector3.ZERO
 
 	# Free AnimationPlayer and SkeletonModifier3D so Skeleton3D holds live pose cleanly for ragdoll takeover
@@ -5041,6 +6981,7 @@ func _enter_ragdoll(shot_dir: Vector3, _total_dmg: float, primary_zone: String, 
 		sd = -global_transform.basis.z
 	var sd_horiz := Vector3(sd.x, 0.0, sd.z).normalized()
 	_pending_impulses.clear()
+	_pending_torques.clear()
 	var is_close_shotgun := ((weapon_idx == 2 or weapon_idx == 9 or weapon_idx == 11) and hit_dist < 5.8)
 	var dist_att := clampf(1.25 - hit_dist * 0.11, 0.45, 1.25)
 
@@ -5056,6 +6997,7 @@ func _enter_ragdoll(shot_dir: Vector3, _total_dmg: float, primary_zone: String, 
 	_slump_t = 0.0
 	_slump_g = 0.0
 	_slump_knee = 0.0
+	_slump_dir = Vector3.ZERO
 
 	if is_close_shotgun:
 		_slump_t = 0.36; _slump_g = 3.0; _slump_knee = 0.75
@@ -5070,6 +7012,8 @@ func _enter_ragdoll(shot_dir: Vector3, _total_dmg: float, primary_zone: String, 
 		# Headshot = instant loss of muscle tone: knees buckle toward the shooter, pelvis drops straight
 		# down, torso slumps and the head snaps back crisply along the shot line -> drops into a heap.
 		_add_pending(_pb_head, sd * 15.0 + Vector3(0.0, 2.2, 0.0))
+		if _pb_head == null:
+			_add_pending(_pb_spine2, sd_horiz * 15.0 + Vector3(0.0, 2.2, 0.0)) # head blown off: the neck stump whips back
 		_add_pending(_pb_spine2, sd_horiz * 9.0 + down * 14.0)
 		_add_pending(_pb_hips, down * 30.0 - sd_horiz * 3.0)
 		_add_pending(_pb_l_leg, -sd_horiz * 7.0 + down * 6.0)
@@ -5084,14 +7028,14 @@ func _enter_ragdoll(shot_dir: Vector3, _total_dmg: float, primary_zone: String, 
 		_add_pending(_pb_r_arm, sd * 24.0)
 		_add_pending(_pb_spine2, sd_horiz * 32.0 * imp_k + down * 4.0)
 		_add_pending(_pb_hips, down * 10.0)
-	elif primary_zone == "LEG_L" and _pb_l_leg:
+	elif (primary_zone == "LEG_L" and _pb_l_leg) or (primary_zone == "LEG_R" and _pb_r_leg):
 		_slump_t = 0.45; _slump_g = 4.0; _slump_knee = 1.05
-		_add_pending(_pb_l_leg, sd * 26.0)
+		# Swept out from under it: the legs go with the round and the trunk pitches the other way, face first (a body
+		# coming on at the shooter goes down on its face; one shot through the legs from behind sits back on them)
+		_add_pending(_pb_l_leg if primary_zone == "LEG_L" else _pb_r_leg, sd * 26.0)
 		_add_pending(_pb_hips, sd_horiz * 24.0 - Vector3(0.0, 14.0, 0.0))
-	elif primary_zone == "LEG_R" and _pb_r_leg:
-		_slump_t = 0.45; _slump_g = 4.0; _slump_knee = 1.05
-		_add_pending(_pb_r_leg, sd * 26.0)
-		_add_pending(_pb_hips, sd_horiz * 24.0 - Vector3(0.0, 14.0, 0.0))
+		_add_pending(_pb_spine2, -sd_horiz * 13.0 + down * 3.0)
+		_add_pending(_pb_head, -sd_horiz * 2.5)
 	else:
 		_slump_t = 0.48; _slump_g = 3.6; _slump_knee = 0.9
 		_add_pending(_pb_spine2, sd_horiz * (48.0 * imp_k) + Vector3(0.0, 2.0, 0.0))
@@ -5108,12 +7052,14 @@ func _enter_ragdoll(shot_dir: Vector3, _total_dmg: float, primary_zone: String, 
 		"blast":
 			# Grenade / RPG / exploder: whole body thrown away from the blast and off its feet
 			_slump_t = 0.0 # let the blast carry the body through the air
-			var f := clampf(hurl.length(), 0.25, 1.0) * imp_k
-			_add_pending(_pb_spine2, hurl_dir * (96.0 * f) + Vector3(0.0, 20.0 * f, 0.0))
-			_add_pending(_pb_hips, hurl_dir * (72.0 * f) + Vector3(0.0, 16.0 * f, 0.0))
-			_add_pending(_pb_head, hurl_dir * (9.0 * f) + Vector3(0.0, 2.5 * f, 0.0))
-			_add_pending(_pb_l_leg, hurl_dir * (14.0 * f) + Vector3(0.0, 4.0 * f, 0.0))
-			_add_pending(_pb_r_leg, hurl_dir * (14.0 * f) + Vector3(0.0, 4.0 * f, 0.0))
+			# (armour stops fragments, not the blast wave: a heavy's bulk only halves its say in how far the body goes. The
+			# chest takes the brunt and the legs trail, so it goes over backward chest first, lifted just off its feet.)
+			var f := clampf(hurl.length(), 0.25, 1.0) * lerpf(1.0, imp_k, 0.5)
+			_add_pending(_pb_spine2, hurl_dir * (112.0 * f) + Vector3(0.0, 30.0 * f, 0.0))
+			_add_pending(_pb_hips, hurl_dir * (80.0 * f) + Vector3(0.0, 26.0 * f, 0.0))
+			_add_pending(_pb_head, hurl_dir * (10.0 * f) + Vector3(0.0, 3.0 * f, 0.0))
+			_add_pending(_pb_l_leg, hurl_dir * (14.0 * f) + Vector3(0.0, 6.0 * f, 0.0))
+			_add_pending(_pb_r_leg, hurl_dir * (14.0 * f) + Vector3(0.0, 6.0 * f, 0.0))
 			_ragdoll_vel_cap = 8.5
 		"dropkick":
 			# Two-footed kick to the chest: torso folds backward hard, feet swept forward
@@ -5131,13 +7077,84 @@ func _enter_ragdoll(shot_dir: Vector3, _total_dmg: float, primary_zone: String, 
 			_add_pending(_pb_hips, swing * ((12.0 + 2.0 * kb_len) * imp_k))
 			_add_pending(_pb_head, sd * (6.0 * imp_k))
 			_ragdoll_vel_cap = 8.0
+			# A flat arc running across the body spins it round as it drops (a corkscrew fall toward the side it was swept
+			# to); an overhead blow or a thrust straight down the line only folds it. The spin is the blow's own: the club
+			# strikes the front of the body (the side facing whoever swung it) moving across it. (The swing direction the
+			# player sends is forward + across its own view, so "across" is measured off the line from the swinger.)
+			var into := sd_horiz
+			if target != null and is_instance_valid(target):
+				var from_t := global_position - target.global_position
+				from_t.y = 0.0
+				if from_t.length_squared() > 0.04 and from_t.length_squared() < 16.0:
+					into = from_t.normalized()
+			var lateral := hurl_dir - into * hurl_dir.dot(into)
+			var across := lateral.length()
+			if across > 0.3:
+				# (the whole body turns as one, ~4.4 rad/s for a full bat arc: a twist put into the trunk alone was soaked up
+				# by the planted legs and the corpse fell straight)
+				var spin := (-into).cross(lateral / across) * minf(across * clampf(kb_len / 8.0, 0.6, 1.4) * imp_k * 8.0, 5.0)
+				_add_spin(spin)
+				_slump_t = minf(_slump_t, 0.15) # it is turned off its feet, not folded where it stands
 		"stair_tumble":
-			_slump_t = 0.0
 			_pending_impulses.clear()
-			_add_pending(_pb_spine2, hurl_dir * 20.0 + Vector3.DOWN * 12.0)
-			_add_pending(_pb_hips, hurl_dir * 9.0 + Vector3.DOWN * 16.0)
+			# Driven off its feet and over the edge of the flight: the tumble drive only takes the body once the pelvis is
+			# over the slope. From the head of the stairs the old shove (~0.5 m/s, and no slump) left a corpse standing
+			# stiff on its thighs for a second before it toppled whichever way it leant, mostly onto the landing. Now
+			# the knees fold back toward the blow (the hips go the other way, over the edge) while the trunk is driven on.
+			_slump_t = 0.42; _slump_g = 4.2; _slump_knee = 1.2
+			_slump_dir = -hurl_dir
+			var tf := clampf(hurl.length() / 8.0, 0.6, 1.4) * imp_k
+			_add_pending(_pb_spine2, hurl_dir * (40.0 * tf) + Vector3.DOWN * 6.0)
+			_add_pending(_pb_hips, hurl_dir * (26.0 * tf) + Vector3.DOWN * 8.0)
+			_add_pending(_pb_head, hurl_dir * (4.0 * tf))
+			_add_pending(_pb_l_leg, -hurl_dir * (3.0 * tf))
+			_add_pending(_pb_r_leg, -hurl_dir * (3.0 * tf))
+			# and the whole body goes with the blow (~1.2 m/s more at the centre of mass): the shove above pivots the trunk
+			# over the legs but moved the body as a whole under 0.8 m/s, so where it came down depended on how it stood,
+			# often across the lip, turning over on the landing instead of going down the flight
+			for entry in _pb_entries:
+				var pb_s := entry["pb"] as PhysicalBone3D
+				if is_instance_valid(pb_s):
+					_add_pending(pb_s, hurl_dir * (pb_s.mass * 1.3 * tf))
 			_ragdoll_vel_cap = 8.5
 			_rag_tumble_kick = hurl_dir
+	# The momentum it died with, shared across every part by mass so the body moves on as one piece and the killing
+	# blow above bends it from there. The feet were on the floor: they drag, and the body pitches over them.
+	var carry := _death_vel
+	if carry.length_squared() > 0.16 and hurl_kind != "stair_tumble":
+		for entry in _pb_entries:
+			var pb_m := entry["pb"] as PhysicalBone3D
+			var share := 1.0
+			if pb_m == _pb_l_leg or pb_m == _pb_r_leg:
+				share = 0.62
+			elif pb_m == _pb_head or pb_m == _pb_spine2:
+				share = 1.12
+			_add_pending(pb_m, carry * (pb_m.mass * share))
+		if carry.length() > 3.0:
+			_ragdoll_vel_cap = maxf(_ragdoll_vel_cap, 8.5)
+			_slump_t = minf(_slump_t, 0.20) # it is thrown down by its own speed, not folded on the spot
+	# Killing blows land crisply: the struck part is driven along the round on top of the reaction above, harder for a
+	# heavier weapon (buckshot and blasts already throw the whole body)
+	var punch := clampf((_total_dmg - 30.0) / 130.0, 0.0, 1.0)
+	if hurl_kind == "" and not is_close_shotgun and punch > 0.0:
+		var struck := _pb_for_zone(primary_zone)
+		if is_instance_valid(struck):
+			_add_pending(struck, sd * (struck.mass * 2.6 * punch * imp_k))
+		if primary_zone == "HEAD" or primary_zone == "CHEST":
+			_add_pending(_pb_spine2, sd_horiz * (16.0 * punch * imp_k))
+			_add_pending(_pb_hips, sd_horiz * (7.0 * punch * imp_k))
+	# Against a wall the body does not bounce off it: it is pinned there and slides down (see _tick_ragdoll_slump)
+	_wall_pin_t = 0.0
+	var back_dir := sd_horiz if carry.length_squared() < 1.0 else (sd_horiz + Vector3(carry.x, 0.0, carry.z).normalized() * 0.6).normalized()
+	if back_dir.length_squared() > 0.5 and hurl_kind != "stair_tumble" and is_inside_tree():
+		var w_space := get_world_3d().direct_space_state
+		if w_space:
+			var chest := _bone_w(spine2_bone)
+			var wq := PhysicsRayQueryParameters3D.create(chest, chest + back_dir * 1.15, 1)
+			var wh := w_space.intersect_ray(wq)
+			if not wh.is_empty() and absf((wh["normal"] as Vector3).y) < 0.35:
+				_wall_pin_t = 0.75
+				_wall_pin_n = Vector3((wh["normal"] as Vector3).x, 0.0, (wh["normal"] as Vector3).z).normalized()
 	_pending_impulse_frames = 1
 
 
@@ -5145,6 +7162,39 @@ func _add_pending(pb: PhysicalBone3D, imp: Vector3) -> void:
 	if pb == null:
 		return
 	_pending_impulses[pb] = (_pending_impulses[pb] as Vector3) + imp if _pending_impulses.has(pb) else imp
+
+
+func _add_torque(pb: PhysicalBone3D, ang_imp: Vector3) -> void:
+	if pb == null or not ang_imp.is_finite():
+		return
+	_pending_torques[pb] = (_pending_torques[pb] as Vector3) + ang_imp if _pending_torques.has(pb) else ang_imp
+
+
+## Turns the whole ragdoll as one rigid body at `omega` (rad/s) about the axis through its centre of mass: every part
+## gets the push that carries it round the axis plus its own share of the turn (a capsule ~0.15 m round), so no joint is
+## wrenched against the rest.
+func _add_spin(omega: Vector3) -> void:
+	if not omega.is_finite() or omega.length_squared() < 1e-4:
+		return
+	var c := Vector3.ZERO
+	var m_sum := 0.0
+	for e in _pb_entries:
+		var pb := e["pb"] as PhysicalBone3D
+		if is_instance_valid(pb):
+			c += pb.global_position * pb.mass
+			m_sum += pb.mass
+	if m_sum <= 0.0:
+		return
+	c /= m_sum
+	var ax := omega.normalized()
+	for e in _pb_entries:
+		var pb := e["pb"] as PhysicalBone3D
+		if not is_instance_valid(pb):
+			continue
+		var r := pb.global_position - c
+		r -= ax * r.dot(ax)
+		_add_pending(pb, omega.cross(r) * pb.mass)
+		_add_torque(pb, omega * (pb.mass * 0.012))
 
 
 ## Called by explosives just before their lethal apply_shot(): `dir` points away from the blast,
@@ -5169,12 +7219,48 @@ func _tick_ragdoll_slump(delta: float) -> void:
 	var fwd := global_transform.basis.z
 	fwd = Vector3(fwd.x, 0.0, fwd.z)
 	fwd = fwd.normalized() if fwd.length_squared() > 0.01 else Vector3.FORWARD
+	if _wall_pin_t > 0.0:
+		# Dead against a wall: the knees fold out AWAY from it, so the hips drop straight down the face of it
+		fwd = _wall_pin_n
+	elif _slump_dir.length_squared() > 0.5:
+		fwd = _slump_dir
 	for pb in [_pb_hips, _pb_spine2]:
 		if is_instance_valid(pb):
 			(pb as PhysicalBone3D).apply_central_impulse(Vector3.DOWN * (g * (pb as PhysicalBone3D).mass))
+	# The knees are folded by the body's own muscles letting go, an internal force: the pelvis goes back as far as the
+	# thighs come forward, so the heap drops where it stood instead of being driven across the floor the way it faced
+	# (pushing the thighs alone added up to more than any round: a headshot body skated 2 m on toward the shooter). Against
+	# a wall the pin wants the hips pressed to it, so there the thighs alone are pushed off it.
+	var knee_h := Vector3.ZERO
 	for pb in [_pb_l_leg, _pb_r_leg]:
 		if is_instance_valid(pb):
-			(pb as PhysicalBone3D).apply_central_impulse((fwd * _slump_knee + Vector3.DOWN * 0.3) * (g * (pb as PhysicalBone3D).mass))
+			var m := (pb as PhysicalBone3D).mass
+			(pb as PhysicalBone3D).apply_central_impulse((fwd * _slump_knee + Vector3.DOWN * 0.3) * (g * m))
+			knee_h += fwd * (_slump_knee * g * m)
+	if _wall_pin_t <= 0.0 and is_instance_valid(_pb_hips):
+		_pb_hips.apply_central_impulse(-knee_h)
+
+
+## A body killed against a wall: for three quarters of a second its back is held to the wall while the legs go, so it
+## slides down into a slump instead of rebounding into the room. Pure assist forces; the solver does the rest.
+func _tick_wall_pin(delta: float) -> void:
+	_wall_pin_t -= delta
+	if not is_instance_valid(_pb_spine2) or not is_instance_valid(_pb_hips):
+		_wall_pin_t = 0.0
+		return
+	var k := clampf(_wall_pin_t / 0.75, 0.0, 1.0)
+	for pb in [_pb_spine2, _pb_hips]:
+		var b := pb as PhysicalBone3D
+		# take the rebound off the wall out of the trunk and lean it gently in
+		var away := b.linear_velocity.dot(_wall_pin_n)
+		if away > 0.0:
+			b.linear_velocity -= _wall_pin_n * (away * minf(1.0, delta * 14.0))
+		b.apply_central_impulse(-_wall_pin_n * (b.mass * 5.5 * k * delta))
+	if is_instance_valid(_pb_head):
+		_pb_head.apply_central_impulse(-_wall_pin_n * (_pb_head.mass * 3.0 * k * delta))
+	for pb in [_pb_l_leg, _pb_r_leg]:
+		if is_instance_valid(pb):
+			(pb as PhysicalBone3D).apply_central_impulse(_wall_pin_n * ((pb as PhysicalBone3D).mass * 7.0 * k * delta))
 
 
 ## Staircase / slope tumbling for a killed ragdoll. Probes the floor under the pelvis (mask 1), applies a down-slope
@@ -5191,13 +7277,27 @@ func _tick_ragdoll_tumble(delta: float) -> bool:
 		var space := get_world_3d().direct_space_state
 		_rag_on_slope = false
 		_rag_floor_gap = INF
+		_rag_drive_gap = INF
 		if space:
-			var q := PhysicsRayQueryParameters3D.create(hp + Vector3(0.0, 0.2, 0.0), hp - Vector3(0.0, 1.85, 0.0), 1)
-			var h := space.intersect_ray(q)
-			if not h.is_empty():
-				_rag_floor_gap = hp.y - (h.position as Vector3).y
-				_rag_slope_n = (h["normal"] as Vector3).normalized()
-				_rag_on_slope = _rag_slope_n.y < 0.94 and _rag_slope_n.y > 0.35
+			# the pelvis, then the chest: a body draped over the head of a flight (pelvis still on the landing, chest out
+			# over the stairs) is on its way down. Probing the pelvis alone left it lolling at the lip for most of a
+			# second, turning over in place, before the drive took it (and some runs it never got down the flight).
+			for pb in [_pb_hips, _pb_spine2]:
+				if _rag_on_slope or not is_instance_valid(pb):
+					continue
+				var pp := (pb as PhysicalBone3D).global_position
+				var h := space.intersect_ray(PhysicsRayQueryParameters3D.create(pp + Vector3(0.0, 0.2, 0.0), pp - Vector3(0.0, 1.85, 0.0), 1))
+				if h.is_empty():
+					continue
+				var n := (h["normal"] as Vector3).normalized()
+				var gap := pp.y - (h.position as Vector3).y
+				if pb == _pb_hips:
+					_rag_floor_gap = gap
+					_rag_slope_n = n
+				if n.y < 0.94 and n.y > 0.35:
+					_rag_on_slope = true
+					_rag_slope_n = n
+					_rag_drive_gap = gap
 	var lin := _pb_hips.linear_velocity
 	var moving := lin.length() > 0.35 or _pb_hips.angular_velocity.length() > 1.6
 	if _rag_on_slope and _ragdoll_age < 5.5 and _pending_impulse_frames == 0:
@@ -5215,7 +7315,7 @@ func _tick_ragdoll_tumble(delta: float) -> bool:
 		var kicked := _rag_tumble_kick.length_squared() > 0.01
 		var spin := axis * (18.8 if kicked else 9.0)
 		var descending := down * (1.55 if kicked else 2.4)
-		descending -= _rag_slope_n * clampf((_rag_floor_gap - 0.26) * 11.0, 0.55, 5.0)
+		descending -= _rag_slope_n * clampf((_rag_drive_gap - 0.26) * 11.0, 0.55, 5.0)
 		var follow := 1.0 - exp(-delta * (37.0 if kicked else 12.0))
 		for entry in _pb_entries:
 			var b := entry.pb as PhysicalBone3D
@@ -5288,6 +7388,16 @@ func _undamp_ragdoll() -> void:
 			pb.angular_damp = 0.06
 
 
+## Reeling / planted / recovering: the carried velocity bleeds off and this tick's shove goes on top, both per 60 Hz tick
+## as the feel was tuned. (Added whole every tick, the shove compounded with the tick count: in the hit slow-motion,
+## whose ticks are short, a staggered body slid several metres instead of one.)
+func _bleed_vel(rate: float, delta: float) -> void:
+	var keep := maxf(0.0, 1.0 - delta * rate)
+	var kb_k := delta * 60.0
+	velocity.x = velocity.x * keep + _knockback_vel.x * kb_k
+	velocity.z = velocity.z * keep + _knockback_vel.z * kb_k
+
+
 func _damp_settling_ragdoll() -> void:
 	# Once the pelvis is on the floor, bleed off energy so the heap settles without jitter or Jolt drift
 	_ragdoll_settle_damped = true
@@ -5344,6 +7454,18 @@ func _physics_process(delta: float) -> void:
 					anim_player.active = want_anim
 
 	_pellet_impulse_accum = maxf(0.0, _pellet_impulse_accum - delta * 6.0)
+	if _hit_hitch > 0.0:
+		_hit_hitch = maxf(0.0, _hit_hitch - delta * 2.6)
+	if _fire_heat > 0.0:
+		_fire_heat = maxf(0.0, _fire_heat - delta * 1.5)
+	if _skid_t > 0.0:
+		_skid_t = maxf(0.0, _skid_t - delta) if state == State.RECOVER else 0.0
+	if _crawl_scramble_t > 0.0:
+		_crawl_scramble_t = maxf(0.0, _crawl_scramble_t - delta)
+	if _lunge_t > 0.0:
+		_lunge_t = maxf(0.0, _lunge_t - delta) if state == State.CHASE else 0.0
+	if _reel_gut > 0.0 and state != State.STAGGER:
+		_reel_gut = 0.0 # whatever took over from the double-over (a knockdown, a special, death) owns the pose now
 	_tick_anim_lod(delta)
 	if _smash_cd > 0.0:
 		_smash_cd -= delta
@@ -5391,8 +7513,22 @@ func _physics_process(delta: float) -> void:
 						if is_instance_valid(pb):
 							pb.apply_central_impulse(_pending_impulses[pb_key])
 					_pending_impulses.clear()
+					for pb_key in _pending_torques.keys():
+						var pb_t := pb_key as PhysicalBone3D
+						if is_instance_valid(pb_t):
+							# (PhysicalBone3D has no torque impulse: an equal and opposite pair of impulses either side of
+							# the centre is a pure couple, 2 r x f = L, with no net push)
+							var ang: Vector3 = _pending_torques[pb_key]
+							var ax := ang.normalized()
+							var r := ax.cross(Vector3.UP if absf(ax.y) < 0.9 else Vector3.RIGHT).normalized() * 0.15
+							var f := (ang * 0.5).cross(r) / r.length_squared()
+							pb_t.apply_impulse(f, r)
+							pb_t.apply_impulse(-f, -r)
+					_pending_torques.clear()
 			if _slump_t > 0.0:
 				_tick_ragdoll_slump(delta)
+			if _wall_pin_t > 0.0:
+				_tick_wall_pin(delta)
 			var tumbling := _tick_ragdoll_tumble(delta)
 			if _ragdoll_age < 0.28:
 				# Anti-tunnel / anti-constraint-explosion clamp (7.2 m/s, 8.0-8.5 for hurls: < one capsule per tick)
@@ -5498,12 +7634,17 @@ func _physics_process(delta: float) -> void:
 			else:
 				if _low_mode == 1:
 					var taken_by := state # something else took over mid-knockdown: get up from where it lies
-					_begin_dormant_rise(true)
+					_begin_dormant_rise(true, false)
 					state = taken_by
 				_tick_dormant_rise(delta)
-			velocity.x = 0.0
-			velocity.z = 0.0
+			# (the staged get-up carries the body forward over its feet; everything else stays put)
+			var rise_from := global_position
+			velocity.x = _rise_vel.x
+			velocity.z = _rise_vel.z
 			move_and_slide()
+			if _rise_vel != Vector3.ZERO:
+				_rise_adv_done += (global_position - rise_from).dot(global_transform.basis.z.normalized())
+				_rise_vel = Vector3.ZERO
 			return
 		elif _low_mode == 0:
 			_finish_dormant_rise() # a standing sleeper blown off its feet half-way up: the knockdown takes it over
@@ -5530,8 +7671,7 @@ func _physics_process(delta: float) -> void:
 
 	if state == State.STAGGER or state == State.TRIPPED:
 		state_timer -= delta
-		velocity.x = lerp(velocity.x, 0.0, delta * 8.5) + _knockback_vel.x
-		velocity.z = lerp(velocity.z, 0.0, delta * 8.5) + _knockback_vel.z
+		_bleed_vel(8.5, delta)
 		if is_crawler:
 			var crawl_pitch := 1.28 if state == State.STAGGER else 1.44
 			if _low_grace_t > 0.0:
@@ -5540,7 +7680,7 @@ func _physics_process(delta: float) -> void:
 			rig_root.position = rig_root.position.lerp(Vector3(0.0, 0.24, -0.92), delta * 10.0)
 		else:
 			# Reel away from the blow: pitch along the hit's front/back component, roll along its sideways component
-			var lean_x := -0.34
+			var lean_x := 0.30 # tripped: pitched forward over the leg that went
 			if state == State.STAGGER:
 				lean_x = clampf(_react_local.z * 0.32, -0.32, 0.30) if absf(_react_local.z) > 0.25 else -0.20
 				if parry_vulnerable > 0.0:
@@ -5552,11 +7692,27 @@ func _physics_process(delta: float) -> void:
 				elif shock_timer > 0.0 and parry_vulnerable <= 0.0:
 					# Electrocuted: per-variant seizure silhouette, rocked away from the bolt on the strike
 					lean_x = _shock_rig_lean() + clampf(_react_local.z * 0.14, -0.12, 0.12) * _shock_peak
+				elif _reel_gut > 0.01 and parry_vulnerable <= 0.0:
+					# Gut blow: the feet are driven back but the trunk folds forward over the wound (the rest of the fold is
+					# the modifier's: pelvis hinged forward, back hunched, hands clamped to the belly). A Runner is already
+					# thrown forward over its feet at a sprint: it folds on from there instead of standing up into the blow.
+					if variant == Variant.RUNNER:
+						lean_x = lerpf(lean_x, 0.30, smoothstep(0.10, 0.45, _reel_gut))
+					else:
+						lean_x = lerpf(lean_x, 0.12, _reel_gut)
 			if (_kneel_stun_timer > 0.0 or _vent_timer > 0.0) and anim_player and is_instance_valid(anim_player):
 				anim_player.speed_scale = lerpf(anim_player.speed_scale, 0.05, minf(1.0, delta * 12.0))
 			elif shock_timer > 0.0 and anim_player and is_instance_valid(anim_player):
 				# Muscles locked: the gait freezes under the convulsion (the Warden keeps grinding forward)
 				anim_player.speed_scale = lerpf(anim_player.speed_scale, 0.35 if is_boss else 0.10, minf(1.0, delta * 12.0))
+			elif anim_player and is_instance_valid(anim_player) and not deterministic_pose:
+				# The feet go where the body is thrown: driven backward they back-pedal (the walk cycle runs in reverse),
+				# pitched forward they scrabble to catch up, and a body knocked still stands on planted feet
+				var along := velocity.x * sin(rotation.y) + velocity.z * cos(rotation.y)
+				var step := clampf(along / 1.9, -1.5, 1.6)
+				if absf(step) < 0.22:
+					step = 0.22 * (1.0 if step >= 0.0 else -1.0)
+				anim_player.speed_scale = lerpf(anim_player.speed_scale, step, minf(1.0, delta * 14.0))
 			var roll := clampf(-_react_local.x * 0.36, -0.36, 0.36)
 			if shock_timer > 0.0:
 				roll = roll * (0.35 + 0.65 * _shock_peak) + sin(_shock_clock * TAU * 9.0) * 0.03 * _shock_blend
@@ -5567,6 +7723,9 @@ func _physics_process(delta: float) -> void:
 		if state_timer <= 0.0:
 			state = State.CHASE
 			parry_vulnerable = 0.0
+			_reel_gut = 0.0
+			if anim_player and is_instance_valid(anim_player) and anim_player.speed_scale < 0.0:
+				anim_player.speed_scale = 0.45 # never leave the walk running backward
 		return
 
 	if _prowl_on and state == State.CHASE:
@@ -5608,9 +7767,9 @@ func _physics_process(delta: float) -> void:
 		if state == State.SPECIAL:
 			state_timer -= delta
 			var planted := _special == "spit" or _special.begins_with("cleave") or _special.begins_with("siege_pound") or _special == "slam" \
-				or _special == "surgeon_mist" or _special.begins_with("incin_")
+				or _special == "surgeon_mist" or _special.begins_with("incin_") or _special == "boss_roar" or _special == "charge"
 			if _special != "scream" and not _special.ends_with("_hit"):
-				var turn := 2.2 if (_special == "slam" or _special == "siege_pound") else (1.6 if _special.begins_with("cleave") else 5.0)
+				var turn := 2.2 if (_special == "slam" or _special == "siege_pound") else (1.6 if (_special.begins_with("cleave") or _special == "boss_roar") else 5.0)
 				# the spit locks its aim for the last 0.25 s so a sidestep during the hiss is a real dodge
 				if _special == "spit" and state_timer < 0.25:
 					turn = 0.0
@@ -5620,19 +7779,25 @@ func _physics_process(delta: float) -> void:
 				elif _special == "incin_jet" or _special == "incin_slag":
 					turn = 3.0
 				rotation.y = lerp_angle(rotation.y, desired_yaw, delta * turn)
-			velocity.x = lerp(velocity.x, 0.0, delta * 10.0) + _knockback_vel.x
-			velocity.z = lerp(velocity.z, 0.0, delta * 10.0) + _knockback_vel.z
+			_bleed_vel(10.0, delta)
 			if planted and anim_player and is_instance_valid(anim_player):
 				anim_player.speed_scale = lerpf(anim_player.speed_scale, 0.06, minf(1.0, delta * 12.0)) # feet planted: no walk cycle
 			var sp_lean := 0.30
 			if _special == "spit":
 				sp_lean = -0.10
-			elif _special == "scream" or _special == "scream_wind" or _special == "slam" or _special == "siege_pound":
+			elif _special == "scream_wind":
+				sp_lean = 0.16 # folded down over its knees for the inhale
+			elif _special == "boss_roar":
+				sp_lean = -0.20
+			elif _special == "scream" or _special == "slam" or _special == "siege_pound":
 				sp_lean = -0.26
 			elif _special.begins_with("cleave"):
 				sp_lean = 0.22 if _special.ends_with("_hit") else -0.12
 			elif _special == "surgeon_dash":
 				sp_lean = 0.46 # deep predatory crouch while the canisters hiss
+			elif _special == "charge":
+				# reared up for the bellow, then dropping into the ram's own lean before it launches
+				sp_lean = lerpf(-0.10, 0.36, smoothstep(0.25, 0.85, 1.0 - state_timer / maxf(_special_dur, 0.01)))
 			elif _special == "surgeon_mist" or _special == "incin_slag":
 				sp_lean = -0.20
 			elif _special.begins_with("incin_jet"):
@@ -5668,6 +7833,7 @@ func _physics_process(delta: float) -> void:
 				state = State.STRIKE
 				state_timer = _strike_dur
 				strike_hit_done = false
+				_attack_landed = false
 				strike_dir = Vector3(sin(rotation.y), 0.0, cos(rotation.y)).normalized()
 			return
 
@@ -5689,13 +7855,23 @@ func _physics_process(delta: float) -> void:
 				state = State.RECOVER
 				state_timer = _recover_dur
 				attack_cd = randf_range(0.95, 1.35)
+				if variant == Variant.RUNNER and not is_crawler and not _attack_landed and _combo_left <= 0 and crippled_side == 0:
+					_begin_skid(0.34)
 			return
 
 		if state == State.RECOVER:
 			state_timer -= delta
-			velocity.x = lerp(velocity.x, 0.0, delta * 11.0) + _knockback_vel.x
-			velocity.z = lerp(velocity.z, 0.0, delta * 11.0) + _knockback_vel.z
-			rig_root.rotation.x = lerp(rig_root.rotation.x, 1.38 if is_crawler else 0.05, delta * 8.0)
+			if _skid_t > 0.0:
+				# Missed: the momentum of the lunge carries it on, feet dug in, body low, coming round to face the prey
+				_skid_vel = _skid_vel.lerp(Vector3.ZERO, minf(1.0, delta * 3.4))
+				velocity.x = _skid_vel.x + _knockback_vel.x
+				velocity.z = _skid_vel.z + _knockback_vel.z
+				rotation.y = lerp_angle(rotation.y, desired_yaw, delta * 4.5 * (1.0 - _skid_t / maxf(_skid_dur, 0.05)))
+				if anim_player and is_instance_valid(anim_player) and not deterministic_pose:
+					anim_player.speed_scale = lerpf(anim_player.speed_scale, 0.08, minf(1.0, delta * 14.0))
+			else:
+				_bleed_vel(11.0, delta)
+			rig_root.rotation.x = lerp(rig_root.rotation.x, 1.38 if is_crawler else (0.34 if _skid_t > 0.0 else 0.05), delta * 8.0)
 			if is_crawler:
 				rig_root.position = rig_root.position.lerp(Vector3(0.0, 0.24, -0.92), delta * 10.0)
 			move_and_slide()
@@ -5730,6 +7906,20 @@ func _physics_process(delta: float) -> void:
 			var effective_speed := (1.15 if is_crawler else move_speed * (0.34 if crippled_side != 0 else 1.0) * enrage_mult) * shock_mult
 			if variant == Variant.RUNNER:
 				effective_speed *= _runner_burst_mult(delta, dist, has_los)
+			if is_crawler:
+				# Legs gone, it does not slow down: a frantic scramble for the first moments, and whenever the prey is
+				# nearly in reach it hauls itself at them twice as fast
+				var near_k := 1.0 - smoothstep(2.4, 4.2, dist)
+				_crawl_eager = move_toward(_crawl_eager, maxf(near_k, 1.0 if _crawl_scramble_t > 0.0 else 0.0), delta * 3.0)
+				effective_speed *= 1.0 + 0.55 * _crawl_eager * (1.0 if _low_grace_t <= 0.0 else 0.0)
+			else:
+				# Rounds landing break the stride; leg damage that has piled up leaves a hitch that slows it for good
+				effective_speed *= 1.0 - HIT_SLOW * _hit_hitch * clampf(_impulse_scale * 1.2, 0.2, 1.0)
+				if crippled_side == 0:
+					effective_speed *= 1.0 - 0.22 * _limp_severity()
+				if _lunge_t > 0.0:
+					# Up off the floor and straight at the prey: the burst a sleeper comes out of its get-up with
+					effective_speed *= 1.0 + 0.50 * sin(_lunge_t / LUNGE_BURST * PI * 0.5)
 
 			if _sidestep_time > 0.0:
 				effective_speed = minf(effective_speed, 1.5)
@@ -5870,6 +8060,10 @@ func _physics_process(delta: float) -> void:
 				_combo_left = 1 if (attack_kind == "swipe" and not _is_heavy() and variant != Variant.EXPLODER and randf() < 0.45) else 0
 				if attack_kind == "grab":
 					state_timer = _windup_dur * 1.25
+				if variant == Variant.EXPLODER:
+					# the gas hissing up through the gut as it swells to burst (the wind-up pose throws the arms wide)
+					_ensure_tele_audio()
+					_play_tele(_sfx_siege_vent, 1.9, -2.0)
 				if growl_player and not _snarl_streams.is_empty():
 					growl_player.stream = _snarl_streams[randi() % _snarl_streams.size()]
 					growl_player.pitch_scale = randf_range(0.92, 1.12) * (1.18 if attack_kind == "grab" else 1.0)
@@ -5889,12 +8083,14 @@ func _physics_process(delta: float) -> void:
 					var sway_amp := 0.14 if crippled_side != 0 else 0.055
 					var cripple_drop := -0.14 if crippled_side != 0 else 0.0
 					# Per-entity asymmetric gait: the favoured leg sways wider and the other side hitches, so no two
-					# bodies in a horde share the same rhythm
-					var sp := sin(anim_phase)
+					# bodies in a horde share the same rhythm. On the planted-foot walk the roll goes over whichever boot
+					# carries the body and the walk's own pelvis sink replaces the bob.
+					var wk := _walk_gait_k()
+					var sp := lerpf(sin(anim_phase), -_walk_gait_stance(), wk)
 					var asym := 1.0 + _gait_asym * signf(sp)
 					var hitch := maxf(0.0, -sp * signf(_gait_asym)) * absf(_gait_asym) * 0.030
 					rig_root.rotation.z = lerpf(rig_root.rotation.z, sp * sway_amp * asym + float(crippled_side) * 0.10 + _gait_asym * 0.025, delta * 8.0)
-					rig_root.position = rig_root.position.lerp(Vector3(0.0, cripple_drop + absf(sin(anim_phase * 2.0)) * 0.032 * asym - hitch, 0.0), delta * 8.0)
+					rig_root.position = rig_root.position.lerp(Vector3(0.0, cripple_drop + absf(sin(anim_phase * 2.0)) * 0.032 * asym * (1.0 - wk) - hitch, 0.0), delta * 8.0)
 
 	move_and_slide()
 	_check_wall_slam()
@@ -5906,7 +8102,12 @@ func _physics_process(delta: float) -> void:
 	elif variant == Variant.HELLHOUND:
 		base_lean = 0.0
 	elif variant == Variant.RUNNER:
-		base_lean = 0.13 + 0.15 * _runner_burst_k # thrown forward over its own feet, further in a burst
+		base_lean = 0.17 + 0.21 * _runner_burst_k # thrown forward over its own feet, further in a burst
+	if _lunge_t > 0.0:
+		base_lean += 0.20 * (_lunge_t / LUNGE_BURST)
+	if _fire_heat > 0.01 and not is_crawler:
+		# Walking into sustained fire: the rounds stand it up and lean it back (from behind they pitch it forward)
+		base_lean -= 0.16 * _fire_heat * clampf(-_react_local.z, -1.0, 1.0) * clampf(_impulse_scale * 1.3, 0.25, 1.0)
 	if _shock_blend > 0.01 and not is_crawler:
 		base_lean = lerpf(base_lean, _shock_rig_lean(), _shock_blend)
 	rig_root.rotation.x = lerp(rig_root.rotation.x, 1.38 if is_crawler else base_lean, delta * (10.0 if is_crawler else 6.0))
@@ -6061,6 +8262,13 @@ func _runner_burst_mult(delta: float, dist: float, has_los: bool) -> float:
 const PROWL_ARRIVE := 0.7
 var _prowl_stuck_t: float = 0.0
 var _prowl_stuck_at: Vector3 = Vector3.ZERO
+# A wall within reach while prowling (+1 on its left, -1 on its right, 0 none): the creep drifts in to hug it and the
+# skeleton modifier lays a hand on it
+var _prowl_wall_side: float = 0.0
+var _prowl_wall_pt: Vector3 = Vector3.ZERO
+var _prowl_wall_n: Vector3 = Vector3.ZERO
+var _prowl_wall_t: float = 0.0
+const PROWL_WALL_GAP := 0.50 # body centre to wall while hugging it
 
 
 ## Sends an upright, awake body walking to `point` at `speed_scale` of its pace. While it prowls it makes no sound,
@@ -6091,6 +8299,7 @@ func end_prowl() -> void:
 		return
 	_prowl_on = false
 	_prowl_hold = false
+	_prowl_wall_side = 0.0
 	_nav_path.clear()
 	_nav_timer = 0.0
 	_stuck_timer = 0.0
@@ -6159,6 +8368,15 @@ func _tick_prowl(delta: float) -> void:
 				_prowl_arrived = true
 	else:
 		_prowl_stuck_t = 0.0
+	# Creeping along a wall: moving along one within 1.5 m it drifts in to arm's length and hugs it (never over the last
+	# stretch to the point, so where and when it arrives is unchanged)
+	_prowl_wall_t -= delta
+	if _prowl_wall_t <= 0.0:
+		_prowl_wall_t = 0.10
+		_probe_prowl_wall()
+	if moving and _prowl_wall_side != 0.0 and to.length() > 1.8 and absf(dir.dot(_prowl_wall_n)) < 0.45:
+		var gap := (global_position - _prowl_wall_pt).dot(_prowl_wall_n)
+		dir = (dir - _prowl_wall_n * clampf((gap - PROWL_WALL_GAP) * 1.1, -0.30, 0.30)).normalized()
 	var pace := (1.15 if is_crawler else move_speed * (0.34 if crippled_side != 0 else 1.0)) * _prowl_speed_k
 	var speed := pace if moving else 0.0
 	var blend := minf(1.0, delta * 7.0)
@@ -6182,12 +8400,45 @@ func _tick_prowl(delta: float) -> void:
 		rig_root.rotation.x = lerp(rig_root.rotation.x, 1.38, delta * 10.0)
 		rig_root.position = rig_root.position.lerp(Vector3(0.0, 0.24, -0.92), delta * 10.0)
 	else:
-		var sway := sin(anim_phase) * 0.05 if moving else 0.0
-		var lift := absf(sin(anim_phase * 2.0)) * 0.03 if moving else 0.0
+		var wk := _walk_gait_k()
+		var sway := lerpf(sin(anim_phase), -_walk_gait_stance(), wk) * 0.05 if moving else 0.0
+		var lift := absf(sin(anim_phase * 2.0)) * 0.03 * (1.0 - wk) if moving else 0.0
 		rig_root.rotation.z = lerpf(rig_root.rotation.z, sway + _gait_asym * 0.025, delta * 8.0)
 		rig_root.position = rig_root.position.lerp(Vector3(0.0, lift, 0.0), delta * 8.0)
 		rig_root.rotation.x = lerp(rig_root.rotation.x, 0.09 if moving else 0.03, delta * 5.0)
 	move_and_slide()
+
+
+## Looks left and right at chest height for a wall within 1.5 m of a prowling body (sticks to the one it is on, so a
+## narrow corridor does not flip it from side to side).
+func _probe_prowl_wall() -> void:
+	if not _prowl_on or is_crawler or variant == Variant.HELLHOUND or not is_inside_tree():
+		_prowl_wall_side = 0.0
+		return
+	var space := get_world_3d().direct_space_state
+	if space == null:
+		return
+	var fwd := Vector3(sin(rotation.y), 0.0, cos(rotation.y))
+	var left := Vector3(fwd.z, 0.0, -fwd.x)
+	var p0 := global_position + Vector3(0.0, 1.05, 0.0)
+	var best := 99.0
+	var side := 0.0
+	for s: float in [1.0, -1.0]:
+		var q := PhysicsRayQueryParameters3D.create(p0, p0 + left * (s * 1.5), 1)
+		q.exclude = [get_rid()]
+		var hit := space.intersect_ray(q)
+		if hit.is_empty():
+			continue
+		var n: Vector3 = hit["normal"]
+		if absf(n.y) > 0.3:
+			continue
+		var dd := p0.distance_to(hit["position"]) - (0.15 if s == _prowl_wall_side else 0.0)
+		if dd < best:
+			best = dd
+			side = s
+			_prowl_wall_pt = hit["position"]
+			_prowl_wall_n = Vector3(n.x, 0.0, n.z).normalized()
+	_prowl_wall_side = side
 
 
 func _has_clear_los_to_player() -> bool:
@@ -6213,6 +8464,7 @@ func _attempt_melee_hit(raw_to: Vector3, dist_xz: float, dy_player: float) -> vo
 		return
 	if not _has_clear_los_to_player():
 		return
+	_attack_landed = true # in reach, in front and unobstructed: whatever the guard does with it, the lunge found its mark
 	if variant == Variant.EXPLODER:
 		# Exploder suicide-detonates on close contact!
 		health = 0.0
@@ -6248,6 +8500,108 @@ func _attempt_melee_hit(raw_to: Vector3, dist_xz: float, dy_player: float) -> vo
 		return
 	if is_crawler and target.has_method("apply_slow"):
 		target.apply_slow(0.55, 1.3)
+
+
+## 0..1 how badly the worse leg is torn up (1 = shattered, severed, or one more solid hit from crawling).
+func _limp_severity() -> float:
+	if not _kneecapped.is_empty() or dismembered.has("LEG_L") or dismembered.has("LEG_R"):
+		return 1.0
+	return clampf(maxf(left_leg_dmg, right_leg_dmg) / maxf(max_health * 0.48, 1.0), 0.0, 1.0)
+
+
+## The body-level half of a hit reaction. Every impact breaks the stride (the advance slows and the walk stutters while
+## rounds keep landing) and winds up the sustained-fire lean; a heavy one also shoves the whole body back a step.
+## `k` is how much this body gives, `heavy_k` 0..1 the weight of the blow.
+func _hit_stumble(hd_world: Vector3, k: float, heavy_k: float, zone: String, weapon_idx: int) -> void:
+	if dead:
+		return
+	var give := clampf(k * 1.2, 0.0, 1.0)
+	_fire_heat = minf(1.0, _fire_heat + 0.24)
+	_hit_hitch = minf(1.0, _hit_hitch + (0.16 + 0.42 * heavy_k) * give * (1.35 if zone.begins_with("LEG") else 1.0))
+	# Melee carries its own knockback; a body in the air, charging, down or crawling has no step to lose
+	if weapon_idx == 3 or is_crawler or state == State.KNOCKDOWN or state == State.CHARGE or state == State.LEAP \
+			or state == State.DORMANT or state == State.SPAWNING or variant == Variant.HELLHOUND:
+		return
+	var push := Vector3(hd_world.x, 0.0, hd_world.z)
+	if push.length_squared() < 0.01:
+		return
+	var kick := (0.30 + 1.80 * heavy_k * heavy_k) * give
+	_knockback_vel += push.normalized() * minf(kick, maxf(0.0, HIT_STUMBLE_CAP - _knockback_vel.length()))
+
+
+## Weight of the modifier's planted-foot walk (0 while the clip has the legs). With it on, the rig's roll follows the
+## walk's feet (_walk_gait_stance: +1 the left foot carrying the body) and its pelvis sink replaces the clip-clock bob.
+func _walk_gait_k() -> float:
+	if sk_mod == null or not (sk_mod is ZombieSkeletonModifier):
+		return 0.0
+	var sm := sk_mod as ZombieSkeletonModifier
+	return sm._run_k if sm._walk_on else 0.0
+
+
+func _walk_gait_stance() -> float:
+	if sk_mod == null or not (sk_mod is ZombieSkeletonModifier):
+		return 0.0
+	return (sk_mod as ZombieSkeletonModifier)._run_st
+
+
+## A foot came down (reported by the pose modifier for near bodies). The heavies land every step: the pelvis sinks
+## under the weight, the trunk and head jar, the floor shakes near the camera and a low boot thud carries.
+func _on_footfall(side: int, mv: float) -> void:
+	if dead or is_crawler or not _is_heavy() or sk_mod == null or not (sk_mod is ZombieSkeletonModifier):
+		return
+	var sm := sk_mod as ZombieSkeletonModifier
+	var m := clampf(mv, 0.3, 1.0)
+	var big := 1.0 if (is_boss or variant == Variant.SIEGE_BRUTE) else (0.8 if variant == Variant.BUTCHER else 0.6)
+	sm.add_pelvis_drop(-1.15 * m * big)
+	sm.add_spring_impulse(spine1_bone, Vector3(1.5, 0.0, 2.0 * float(side)) * (m * big))
+	sm.add_spring_impulse(head_bone, Vector3(2.0 * m * big, 0.0, 0.0))
+	sm.add_spring_impulse(l_arm_bone if side > 0 else r_arm_bone, Vector3(1.6 * m * big, 0.0, 0.0))
+	if target == null or not is_instance_valid(target):
+		return
+	var dist := global_position.distance_to(target.global_position)
+	if dist < 7.0 and "trauma" in target:
+		target.trauma = minf(1.0, float(target.trauma) + 0.035 * big * m * (1.0 - dist / 7.0))
+	if dist > 16.0:
+		return
+	if not _heavy_steps_loaded:
+		_heavy_steps_loaded = true
+		for pth: String in ["res://assets/audio/footstep_concrete_a.wav", "res://assets/audio/footstep_concrete_b.wav"]:
+			if ResourceLoader.exists(pth):
+				_sfx_heavy_steps.append(load(pth))
+	if _sfx_heavy_steps.is_empty():
+		return
+	if _step_audio == null:
+		# its own player: a footstep must never cut an armour clank or a cleaver hit off the shared impact player
+		_step_audio = AudioStreamPlayer3D.new()
+		_step_audio.name = "HeavyStep"
+		_step_audio.unit_size = 4.0
+		_step_audio.max_distance = 18.0
+		_step_audio.attenuation_filter_cutoff_hz = 3200.0
+		add_child(_step_audio)
+		_step_audio.position = Vector3(0.0, 0.1, 0.0)
+	_step_audio.stream = _sfx_heavy_steps[(0 if side > 0 else 1) % _sfx_heavy_steps.size()]
+	_step_audio.pitch_scale = randf_range(0.52, 0.60) if big >= 1.0 else randf_range(0.60, 0.70)
+	_step_audio.volume_db = lerpf(-9.0, -4.0, big * m)
+	_step_audio.play()
+
+
+## A lunge or pounce that found nothing: the body lands long and skids out of it (pose in the modifier's RECOVER layer).
+func _begin_skid(dur: float) -> void:
+	_skid_dur = dur
+	_skid_t = dur
+	_skid_side = 1 if randf() < 0.5 else -1
+	_skid_vel = Vector3(velocity.x, 0.0, velocity.z).limit_length(SKID_MAX_SPEED)
+	state_timer = maxf(state_timer, dur + 0.10)
+	if sk_mod and sk_mod is ZombieSkeletonModifier:
+		var sm := sk_mod as ZombieSkeletonModifier
+		sm.add_pelvis_drop(-2.2)
+		sm.add_spring_impulse(head_bone, Vector3(6.0, 0.0, 0.0))
+		sm.add_spring_impulse(spine2_bone, Vector3(3.0, 4.0 * float(_skid_side), 0.0))
+	if impact_audio and _body_fall_stream and not impact_audio.playing:
+		impact_audio.stream = _body_fall_stream
+		impact_audio.pitch_scale = randf_range(1.25, 1.40)
+		impact_audio.volume_db = -7.0
+		impact_audio.play()
 
 
 func _pb_for_zone(zone: String) -> PhysicalBone3D:
@@ -6339,6 +8693,7 @@ func apply_shot(hits: Array, weapon_idx: int) -> Dictionary:
 
 	var any_hs := false
 	var total_dmg := 0.0
+	var raw_dmg := 0.0 # before armour and zone multipliers: the weight of the blow itself
 	var primary_zone := str(hits[0].get("zone", "CHEST"))
 	var avg_pos := Vector3.ZERO
 	var avg_dir := Vector3.ZERO
@@ -6376,6 +8731,7 @@ func apply_shot(hits: Array, weapon_idx: int) -> Dictionary:
 		min_dist = minf(min_dist, hdist)
 		avg_pos += hpos
 		avg_dir += hdir.normalized()
+		raw_dmg += amt
 		if not zone_pos.has(hz):
 			zone_pos[hz] = hpos
 
@@ -6577,47 +8933,29 @@ func apply_shot(hits: Array, weapon_idx: int) -> Dictionary:
 	if butcher_deflect:
 		k *= 0.6
 
+	# How heavy the blow was, from the raw damage of everything that landed in this call: a pistol or rifle round is a
+	# sharp jab, a pattern of buckshot, a magnum, a bolt-action round or a swung axe is a sledgehammer
+	var heavy_k := clampf((raw_dmg - 18.0) / 100.0, 0.18, 1.0)
+	if weapon_idx == 3:
+		heavy_k = maxf(heavy_k, 0.80 if _death_hurl_kind == "heavy_melee" else 0.45)
+	# 0 at the sternum .. 1 at the hips: a low torso hit folds the body, a high one slams it back
+	var low_k := 0.0
+	if skeleton and spine2_bone >= 0 and hips_bone >= 0 and primary_zone == "CHEST":
+		var y_hi := _bone_w(spine2_bone).y
+		var y_lo := _bone_w(hips_bone).y
+		low_k = clampf((y_hi - avg_pos.y) / maxf(y_hi - y_lo, 0.05), 0.0, 1.0)
+	# How much of it doubles the body over the wound: low and heavy, taken from the front (or the flank)
+	var gut_k := clampf(low_k * (0.35 + 0.65 * heavy_k), 0.0, 1.0) * clampf((0.15 - hd_char.z) / 0.5, 0.0, 1.0)
 	if sk_mod and sk_mod is ZombieSkeletonModifier:
 		var sm := sk_mod as ZombieSkeletonModifier
 		var offset_right := (inv_rig * (avg_pos - face_focus_position())).x
 		# -1..1 lateral side of the impact (body-local +x, the same side as ARM_L), for twist / shoulder punch direction
 		var side_k := clampf(offset_right / 0.20, -1.0, 1.0)
-		match primary_zone:
-			"HEAD":
-				sm.add_spring_impulse(head_bone, bend_axis * (13.5 * k) + Vector3(0.0, -signf(offset_right) * 8.5 * k, -side_k * 4.5 * k))
-				sm.add_spring_impulse(neck_bone, bend_axis * (7.5 * k) + Vector3(0.0, -side_k * 3.0 * k, 0.0))
-				sm.add_spring_impulse(spine2_bone, bend_axis * (4.2 * k))
-			"ARM_L":
-				sm.add_spring_impulse(l_arm_bone, Vector3(-11.0 * k, 9.5 * k, -6.5 * k))
-				sm.add_spring_impulse(l_forearm_bone, Vector3(-7.0 * k, 0.0, 0.0))
-				sm.add_spring_impulse(l_shoulder_bone, Vector3(-13.0 * k, 0.0, 7.5 * k))
-				sm.add_spring_impulse(spine2_bone, Vector3(-2.5 * k, -9.5 * k, 3.0 * k))
-				sm.add_spring_impulse(spine1_bone, Vector3(-1.5 * k, -4.5 * k, 0.0))
-			"ARM_R":
-				sm.add_spring_impulse(r_arm_bone, Vector3(-11.0 * k, -9.5 * k, 6.5 * k))
-				sm.add_spring_impulse(r_forearm_bone, Vector3(-7.0 * k, 0.0, 0.0))
-				sm.add_spring_impulse(r_shoulder_bone, Vector3(-13.0 * k, 0.0, -7.5 * k))
-				sm.add_spring_impulse(spine2_bone, Vector3(-2.5 * k, 9.5 * k, -3.0 * k))
-				sm.add_spring_impulse(spine1_bone, Vector3(-1.5 * k, 4.5 * k, 0.0))
-			"LEG_L":
-				sm.add_spring_impulse(l_upleg_bone, bend_axis * (6.5 * k) + Vector3(-5.0 * k, 0.0, 0.0))
-				sm.add_spring_impulse(l_leg_bone, Vector3(13.0 * k, 0.0, 0.0))
-				sm.add_spring_impulse(spine_bone, Vector3(4.5 * k, -3.0 * k, -4.5 * k))
-				sm.add_pelvis_drop(-2.2 * k)
-			"LEG_R":
-				sm.add_spring_impulse(r_upleg_bone, bend_axis * (6.5 * k) + Vector3(-5.0 * k, 0.0, 0.0))
-				sm.add_spring_impulse(r_leg_bone, Vector3(13.0 * k, 0.0, 0.0))
-				sm.add_spring_impulse(spine_bone, Vector3(4.5 * k, 3.0 * k, 4.5 * k))
-				sm.add_pelvis_drop(-2.2 * k)
-			_:
-				sm.add_spring_impulse(spine2_bone, bend_axis * (10.5 * k) + Vector3(0.0, -side_k * 6.5 * k, side_k * 2.2 * k))
-				sm.add_spring_impulse(spine1_bone, bend_axis * (6.2 * k) + Vector3(0.0, -side_k * 3.0 * k, 0.0))
-				# Head whips the opposite way a beat behind the torso (the neck lags the punched chest)
-				sm.add_spring_impulse(head_bone, -bend_axis * (5.5 * k) + Vector3(0.0, side_k * 3.5 * k, 0.0))
-				if absf(side_k) > 0.35:
-					# Off-centre chest hit: the struck shoulder is driven back
-					sm.add_spring_impulse(l_shoulder_bone if side_k > 0.0 else r_shoulder_bone, Vector3(-12.0 * k, 0.0, 7.0 * signf(side_k) * k) * absf(side_k))
-				sm.add_pelvis_drop(-0.8 * k)
+		sm.hit_react(primary_zone, hd_char, side_k, k, heavy_k, low_k)
+	_hit_stumble(hd_world, k, heavy_k, primary_zone, weapon_idx)
+	if variant == Variant.HELLHOUND:
+		# rigid-bodied: the whole trunk is knocked round away from the round and the head thrown with it
+		_hound_flinch_v += Vector3(-hd_char.z * 3.0, -hd_char.x * 7.5, hd_char.x * 5.0) * (k * (0.6 + 0.8 * heavy_k))
 
 	if sk_mod and sk_mod is ZombieSkeletonModifier:
 		var smh := sk_mod as ZombieSkeletonModifier
@@ -6716,6 +9054,10 @@ func apply_shot(hits: Array, weapon_idx: int) -> Dictionary:
 		var shock_lock_left := state_timer if (shock_timer > 0.0 and state == State.STAGGER) else 0.0
 		state = State.TRIPPED if runner_tripped else State.STAGGER
 		state_timer = 0.65 if runner_tripped else (0.34 if any_hs else (0.42 if heavy_break else 0.24))
+		# A gut blow doubles it over instead of throwing it back (see the STAGGER lean and the modifier's reel)
+		_reel_gut = 0.0 if (runner_tripped or any_hs or shock_timer > 0.0) else gut_k
+		if _reel_gut > 0.3 and heavy_break:
+			state_timer = maxf(state_timer, 0.42 + 0.12 * _reel_gut) # folded round the wound for a moment longer
 		if not runner_tripped:
 			state_timer = maxf(state_timer, shock_lock_left) # a flinch never cuts an electrocution lock short
 
@@ -7143,20 +9485,37 @@ func _attach_variant_kit() -> bool:
 	return any
 
 
-func _attach_kit_scene(kp: String, attach_by_bone: Dictionary) -> bool:
-	if not _kit_cache.has(kp):
-		if not ResourceLoader.exists(kp):
-			return false
-		_kit_cache[kp] = load(kp)
-	var packed := _kit_cache[kp] as PackedScene
-	if packed == null:
-		return false
+static var _skinned_kit_cache: Dictionary = {} # "kp|variant" -> {skinned_mesh, skin, skinned_names, dynamic}
+
+const _DYNAMIC_KIT_PARTS := {
+	"Head__Visor": true, "Head__WelderVisor": true, "Head__Helmet": true,
+	"Head__IronCage": true, "Head__BallisticHelmet": true, "Head__WelderMask": true,
+	"Head__HazmatHelm": true, "Head__SurgeonVisor": true,
+	"Spine2__ChestPlate": true, "Spine2__BoilerArmor": true, "Spine1__BellyGuard": true,
+	"Spine2__BackTank": true, "Spine2__TankHarness": true, "Spine2__DorsalSacs": true,
+	"Spine2__FuelBackpack": true, "Spine2__TacticalPlate": true, "Spine2__SerumTanks": true,
+	"LeftForeArm__RiotShield": true, "RightHand__FlameNozzle": true,
+	"RightHand__BoneCleaver": true, "RightHand__SurgicalSaw": true,
+	"LeftShoulder__HookPauldron": true, "LeftArm__Pauldron": true, "RightArm__Pauldron": true,
+	"Neck__GoitreSac": true, "Neck__GoitreSmall": true,
+}
+
+static func _is_dynamic_kit_part(nm: String) -> bool:
+	if _DYNAMIC_KIT_PARTS.has(nm):
+		return true
+	if "Sac" in nm or "Belly" in nm:
+		return true
+	return nm.ends_with("__Shackle") or nm.ends_with("__BoneScythe") or nm.ends_with("__RavagerCrest") or nm.ends_with("__SpikeRidge")
+
+
+func _build_skinned_kit_entry(kp: String, packed: PackedScene) -> Dictionary:
 	var kit := packed.instantiate() as Node3D
 	if kit == null:
-		return false
+		return {"skinned_mesh": null, "skin": null, "skinned_names": [], "dynamic": []}
 	var sk_rel := _accum_local_to(skeleton, rig_root)
 	var sk_rel_inv := sk_rel.affine_inverse()
-	var any := false
+	var static_pieces: Array = []
+	var dynamic_pieces: Array = []
 	for mn in kit.find_children("*", "MeshInstance3D", true, false):
 		var mi := mn as MeshInstance3D
 		var nm := str(mi.name)
@@ -7166,8 +9525,204 @@ func _attach_kit_scene(kp: String, attach_by_bone: Dictionary) -> bool:
 		var b := _bone_for_kit_key(nm.substr(0, sep))
 		if b < 0:
 			continue
-		var node_xf := _accum_local_to(mi, kit)
-		node_xf = kit.transform * node_xf
+		var node_xf := kit.transform * _accum_local_to(mi, kit)
+		var mats: Array = []
+		var sc := mi.mesh.get_surface_count()
+		for si in sc:
+			mats.append(_tune_kit_material(mi.get_active_material(si)))
+		var rec := {"name": nm, "bone": b, "mesh": mi.mesh, "node_xf": node_xf, "mats": mats}
+		if _is_dynamic_kit_part(nm):
+			dynamic_pieces.append(rec)
+		else:
+			static_pieces.append(rec)
+	kit.free()
+	if static_pieces.size() < 2:
+		for sp in static_pieces:
+			dynamic_pieces.append(sp)
+		static_pieces.clear()
+	var out_mesh: ArrayMesh = null
+	var out_skin: Skin = null
+	var skinned_names: Array[String] = []
+	if not static_pieces.is_empty():
+		out_skin = Skin.new()
+		var bone_to_bind: Dictionary = {}
+		var buckets: Dictionary = {} # mat_key -> {mat, entries: [{rec, si, bind_idx}]}
+		for rec in static_pieces:
+			var b: int = int(rec["bone"])
+			if not bone_to_bind.has(b):
+				var bidx := out_skin.get_bind_count()
+				out_skin.add_named_bind(skeleton.get_bone_name(b), skeleton.get_bone_global_rest(b).affine_inverse())
+				bone_to_bind[b] = bidx
+			var bind_idx: int = int(bone_to_bind[b])
+			skinned_names.append(str(rec["name"]))
+			var msh := rec["mesh"] as Mesh
+			var mats: Array = rec["mats"]
+			for si in msh.get_surface_count():
+				if msh.surface_get_primitive_type(si) != Mesh.PRIMITIVE_TRIANGLES:
+					continue
+				var mat: Material = mats[si] if si < mats.size() else null
+				var mkey: int = mat.get_instance_id() if mat != null else 0
+				if not buckets.has(mkey):
+					buckets[mkey] = {"mat": mat, "entries": []}
+				(buckets[mkey]["entries"] as Array).append({"rec": rec, "si": si, "bind_idx": bind_idx})
+		out_mesh = ArrayMesh.new()
+		for mkey in buckets.keys():
+			var bucket: Dictionary = buckets[mkey]
+			var entries: Array = bucket["entries"]
+			var has_nrm := true
+			var has_tan := true
+			var has_uv := true
+			var has_uv2 := true
+			var has_col := true
+			var src_list: Array = []
+			for ent in entries:
+				var msh := ent["rec"]["mesh"] as Mesh
+				var arr := msh.surface_get_arrays(int(ent["si"]))
+				if arr.is_empty() or arr[Mesh.ARRAY_VERTEX] == null or (arr[Mesh.ARRAY_VERTEX] as PackedVector3Array).is_empty():
+					continue
+				src_list.append({"ent": ent, "arr": arr})
+				if arr[Mesh.ARRAY_NORMAL] == null or (arr[Mesh.ARRAY_NORMAL] as PackedVector3Array).is_empty(): has_nrm = false
+				if arr[Mesh.ARRAY_TANGENT] == null or (arr[Mesh.ARRAY_TANGENT] as PackedFloat32Array).is_empty(): has_tan = false
+				if arr[Mesh.ARRAY_TEX_UV] == null or (arr[Mesh.ARRAY_TEX_UV] as PackedVector2Array).is_empty(): has_uv = false
+				if arr[Mesh.ARRAY_TEX_UV2] == null or (arr[Mesh.ARRAY_TEX_UV2] as PackedVector2Array).is_empty(): has_uv2 = false
+				if arr[Mesh.ARRAY_COLOR] == null or (arr[Mesh.ARRAY_COLOR] as PackedColorArray).is_empty(): has_col = false
+			if src_list.is_empty():
+				continue
+			var total_v := 0
+			var total_i := 0
+			for item in src_list:
+				var sa: Array = item["arr"]
+				var vc := (sa[Mesh.ARRAY_VERTEX] as PackedVector3Array).size()
+				total_v += vc
+				var idxs = sa[Mesh.ARRAY_INDEX]
+				total_i += (idxs as PackedInt32Array).size() if (idxs != null and not (idxs as PackedInt32Array).is_empty()) else vc
+			var verts := PackedVector3Array(); verts.resize(total_v)
+			var nrms := PackedVector3Array(); if has_nrm: nrms.resize(total_v)
+			var tans := PackedFloat32Array(); if has_tan: tans.resize(total_v * 4)
+			var uvs := PackedVector2Array(); if has_uv: uvs.resize(total_v)
+			var uv2s := PackedVector2Array(); if has_uv2: uv2s.resize(total_v)
+			var cols := PackedColorArray(); if has_col: cols.resize(total_v)
+			var bones := PackedInt32Array(); bones.resize(total_v * 4)
+			var weights := PackedFloat32Array(); weights.resize(total_v * 4)
+			var indices := PackedInt32Array(); indices.resize(total_i)
+			var v_off := 0
+			var i_off := 0
+			for item in src_list:
+				var ent: Dictionary = item["ent"]
+				var sa: Array = item["arr"]
+				var local_xf: Transform3D = sk_rel_inv * (ent["rec"]["node_xf"] as Transform3D)
+				var n_basis: Basis = local_xf.basis.inverse().transposed()
+				var t_basis: Basis = local_xf.basis
+				var flip_t := -1.0 if t_basis.determinant() < 0.0 else 1.0
+				var bind_idx: int = int(ent["bind_idx"])
+				var sv: PackedVector3Array = sa[Mesh.ARRAY_VERTEX]
+				var vc := sv.size()
+				var sn: PackedVector3Array = sa[Mesh.ARRAY_NORMAL] if has_nrm else PackedVector3Array()
+				var st: PackedFloat32Array = sa[Mesh.ARRAY_TANGENT] if has_tan else PackedFloat32Array()
+				var suv: PackedVector2Array = sa[Mesh.ARRAY_TEX_UV] if has_uv else PackedVector2Array()
+				var suv2: PackedVector2Array = sa[Mesh.ARRAY_TEX_UV2] if has_uv2 else PackedVector2Array()
+				var scol: PackedColorArray = sa[Mesh.ARRAY_COLOR] if has_col else PackedColorArray()
+				for vi in vc:
+					var dv := v_off + vi
+					verts[dv] = local_xf * sv[vi]
+					if has_nrm:
+						nrms[dv] = (n_basis * sn[vi]).normalized()
+					if has_tan:
+						var ti := vi * 4
+						var dti := dv * 4
+						var tv := (t_basis * Vector3(st[ti], st[ti + 1], st[ti + 2])).normalized()
+						tans[dti] = tv.x
+						tans[dti + 1] = tv.y
+						tans[dti + 2] = tv.z
+						tans[dti + 3] = st[ti + 3] * flip_t
+					if has_uv:
+						uvs[dv] = suv[vi]
+					if has_uv2:
+						uv2s[dv] = suv2[vi]
+					if has_col:
+						cols[dv] = scol[vi]
+					var b4 := dv * 4
+					bones[b4] = bind_idx
+					bones[b4 + 1] = 0
+					bones[b4 + 2] = 0
+					bones[b4 + 3] = 0
+					weights[b4] = 1.0
+					weights[b4 + 1] = 0.0
+					weights[b4 + 2] = 0.0
+					weights[b4 + 3] = 0.0
+				var sidx = sa[Mesh.ARRAY_INDEX]
+				if sidx != null and not (sidx as PackedInt32Array).is_empty():
+					var si_arr: PackedInt32Array = sidx
+					for k in si_arr.size():
+						indices[i_off + k] = si_arr[k] + v_off
+					i_off += si_arr.size()
+				else:
+					for k in vc:
+						indices[i_off + k] = v_off + k
+					i_off += vc
+				v_off += vc
+			var out_arr := []
+			out_arr.resize(Mesh.ARRAY_MAX)
+			out_arr[Mesh.ARRAY_VERTEX] = verts
+			if has_nrm: out_arr[Mesh.ARRAY_NORMAL] = nrms
+			if has_tan: out_arr[Mesh.ARRAY_TANGENT] = tans
+			if has_uv: out_arr[Mesh.ARRAY_TEX_UV] = uvs
+			if has_uv2: out_arr[Mesh.ARRAY_TEX_UV2] = uv2s
+			if has_col: out_arr[Mesh.ARRAY_COLOR] = cols
+			out_arr[Mesh.ARRAY_BONES] = bones
+			out_arr[Mesh.ARRAY_WEIGHTS] = weights
+			out_arr[Mesh.ARRAY_INDEX] = indices
+			var s_idx := out_mesh.get_surface_count()
+			out_mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, out_arr)
+			if bucket["mat"] != null:
+				out_mesh.surface_set_material(s_idx, bucket["mat"] as Material)
+	# Pre-compute bone-local transforms for dynamic pieces so repeat spawns skip kit.instantiate() completely!
+	var dyn_out: Array = []
+	for drec in dynamic_pieces:
+		var db: int = int(drec["bone"])
+		dyn_out.append({
+			"name": drec["name"],
+			"bone": db,
+			"mesh": drec["mesh"],
+			"xf": skeleton.get_bone_global_rest(db).affine_inverse() * sk_rel_inv * (drec["node_xf"] as Transform3D),
+			"mats": drec["mats"],
+		})
+	return {"skinned_mesh": out_mesh, "skin": out_skin, "skinned_names": skinned_names, "dynamic": dyn_out}
+
+
+func _attach_kit_scene(kp: String, attach_by_bone: Dictionary) -> bool:
+	if not _kit_cache.has(kp):
+		if not ResourceLoader.exists(kp):
+			return false
+		_kit_cache[kp] = load(kp)
+	var packed := _kit_cache[kp] as PackedScene
+	if packed == null:
+		return false
+	var cache_key := "%s|%d" % [kp, variant]
+	var entry: Dictionary
+	if _skinned_kit_cache.has(cache_key):
+		entry = _skinned_kit_cache[cache_key]
+	else:
+		entry = _build_skinned_kit_entry(kp, packed)
+		_skinned_kit_cache[cache_key] = entry
+	var any := false
+	var smesh := entry["skinned_mesh"] as ArrayMesh
+	if smesh != null and smesh.get_surface_count() > 0:
+		var smi := MeshInstance3D.new()
+		smi.name = "KitSkinned_" + kp.get_file().get_basename()
+		smi.mesh = smesh
+		smi.skin = entry["skin"] as Skin
+		smi.layers = 8
+		smi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		smi.extra_cull_margin = 0.6
+		skeleton.add_child(smi)
+		smi.skeleton = NodePath("..")
+		_kit_skinned.append(smi)
+		for spn in entry["skinned_names"]:
+			_kit_parts[str(spn)] = smi
+		any = true
+	for drec in entry["dynamic"]:
+		var b: int = int(drec["bone"])
 		if not attach_by_bone.has(b):
 			var ba := BoneAttachment3D.new()
 			ba.name = "Kit_%d" % b
@@ -7178,21 +9733,21 @@ func _attach_kit_scene(kp: String, attach_by_bone: Dictionary) -> bool:
 			_kit_attachments.append(ba)
 		var holder := attach_by_bone[b] as BoneAttachment3D
 		var piece := MeshInstance3D.new()
+		var nm := str(drec["name"])
 		piece.name = nm
-		piece.mesh = mi.mesh
-		piece.transform = skeleton.get_bone_global_rest(b).affine_inverse() * sk_rel_inv * node_xf
+		piece.mesh = drec["mesh"] as Mesh
+		piece.transform = drec["xf"] as Transform3D
 		piece.layers = 8
 		piece.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		piece.extra_cull_margin = 0.6
-		for si in mi.mesh.get_surface_count():
-			var src := mi.get_active_material(si)
-			var tuned := _tune_kit_material(src)
-			if tuned != src:
+		var mats: Array = drec["mats"]
+		for si in range(mats.size()):
+			var tuned: Material = mats[si]
+			if tuned != null:
 				piece.set_surface_override_material(si, tuned)
 		holder.add_child(piece)
 		_kit_parts[nm] = piece
 		any = true
-	kit.free()
 	return any
 
 
@@ -7314,12 +9869,15 @@ static func _tune_kit_material(mat: Material) -> Material:
 		var ra := src.duplicate() as BaseMaterial3D
 		ra.albedo_color = Color(0.62, 0.63, 0.66)
 		out = ra
+	TextureDedup.dedup_material(out)
 	_kit_mat_cache[key] = out
 	return out
 
 
 func _setup_variant_identity() -> void:
 	# Runs once the body exists: bolt on the Blender-built kit for this variant and set up armour / tints / posture.
+	if model_inst:
+		TextureDedup.dedup_subtree(model_inst)
 	_ensure_extra_audio()
 	var has_kit := _attach_variant_kit()
 	match variant:
@@ -7388,10 +9946,15 @@ func _setup_variant_identity() -> void:
 ## Per-instance copies of the Bloater's translucent gas-sac material (only the sac surfaces, not the ulcer flesh) so each
 ## body's sacs pulse on their own clock, faster and hotter as it is shot up or overcharged.
 func _setup_bloater_sac_glow() -> void:
+	var seen_mi: Dictionary = {}
 	for pn in _kit_parts.keys():
 		var mi := _kit_parts[pn] as MeshInstance3D
 		if mi == null or mi.mesh == null:
 			continue
+		var iid := mi.get_instance_id()
+		if seen_mi.has(iid):
+			continue
+		seen_mi[iid] = true
 		for si in mi.mesh.get_surface_count():
 			var src := mi.get_active_material(si) as BaseMaterial3D
 			if src == null or not ("pustulesac" in str(src.resource_name).to_lower()):
@@ -7404,18 +9967,25 @@ func _setup_bloater_sac_glow() -> void:
 			_glow_mats.append(m)
 
 
+## How far the Bloater's gut has swollen toward bursting (0 at rest, 1 through the lunge), from the body-shape pass.
+func _volatile_swell() -> float:
+	var m := sk_mod as ZombieSkeletonModifier
+	return m._swell if m != null else 0.0
+
+
 func _tick_bloater_glow() -> void:
 	if _glow_mats.is_empty():
 		return
 	var t := float(Time.get_ticks_msec()) * 0.001 + anim_phase * 0.31
 	var dmg_k := 1.0 - clampf(health / maxf(max_health, 1.0), 0.0, 1.0)
 	var over := clampf(_shock_accum / 2.2, 0.0, 1.0) * _shock_blend
-	var rate := 1.1 + 5.5 * dmg_k * dmg_k + 9.0 * over
+	var sw := _volatile_swell()
+	var rate := 1.1 + 5.5 * dmg_k * dmg_k + 9.0 * over + 4.5 * sw
 	var beat := 0.5 + 0.5 * sin(t * TAU * rate)
 	beat = beat * beat
-	var e := 0.10 + 0.16 * beat + (0.55 * beat + 0.15) * dmg_k + 1.4 * over * beat
+	var e := 0.10 + 0.16 * beat + (0.55 * beat + 0.15) * dmg_k + 1.4 * over * beat + (0.20 + 0.85 * beat) * sw
 	# Toxic amber at rest, souring to a sickly green-yellow as the gas builds toward detonation
-	var col := Color(1.0, 0.56, 0.12).lerp(Color(0.70, 1.0, 0.22), clampf(dmg_k * 0.8 + over, 0.0, 1.0))
+	var col := Color(1.0, 0.56, 0.12).lerp(Color(0.70, 1.0, 0.22), clampf(dmg_k * 0.8 + over + 0.55 * sw, 0.0, 1.0))
 	for m in _glow_mats:
 		if m:
 			m.emission = col
@@ -8258,6 +10828,7 @@ func _finish_special(dir_to_player: Vector3, dist: float) -> void:
 		"leap":
 			state = State.LEAP
 			state_timer = 0.95
+			_leap_dur = 0.95
 			strike_hit_done = false
 			strike_dir = dir_to_player
 			var sp := clampf(dist / 0.52, 5.0, 10.5)
@@ -8413,6 +10984,8 @@ func _tick_leap(delta: float, dist: float, dy_player: float) -> void:
 	state_timer -= delta
 	if variant != Variant.HELLHOUND:
 		rig_root.rotation.x = lerpf(rig_root.rotation.x, 0.55 if boss_archetype != "ravager" else 0.30, delta * 10.0)
+		if anim_player and is_instance_valid(anim_player) and not deterministic_pose:
+			anim_player.speed_scale = lerpf(anim_player.speed_scale, 0.10, minf(1.0, delta * 16.0)) # no pedalling in the air
 	move_and_slide()
 	if variant == Variant.HELLHOUND or boss_archetype == "ravager":
 		_smash_props(strike_dir)
@@ -8444,6 +11017,8 @@ func _tick_leap(delta: float, dist: float, dy_player: float) -> void:
 		if _ravager_leap_slam:
 			_ravager_leap_slam = false
 			_ravager_landing()
+		elif variant == Variant.RUNNER and not strike_hit_done and not is_crawler:
+			_begin_skid(0.58) # the pounce found nothing: it lands long and skids out, wide open
 
 
 func _nav_waypoint(tp: Vector3) -> Variant:
@@ -9263,6 +11838,7 @@ func make_boss_surgeon() -> void:
 		if old and is_instance_valid(old):
 			old.queue_free()
 	_kit_parts.clear()
+	_kit_skinned.clear()
 	_attach_boss_kit(SURGEON_KIT_PATH)
 	_setup_wp_glow("Spine2__SerumTanks", "surgeonglass", SERUM_TEAL, 0.45)
 	_ensure_tele_audio()
@@ -9303,6 +11879,7 @@ func make_boss_incinerator() -> void:
 		if old and is_instance_valid(old):
 			old.queue_free()
 	_kit_parts.clear()
+	_kit_skinned.clear()
 	for bmi in _body_meshes:
 		if is_instance_valid(bmi):
 			var ln := str(bmi.name).to_lower()
@@ -9496,18 +12073,84 @@ func _enter_boss_phase2() -> void:
 			attack_damage *= 1.12
 			_boss_alt_cd = minf(_boss_alt_cd, 2.0)
 	_ensure_tele_audio()
-	if boss_archetype == "ravager" or boss_archetype == "warden":
-		_play_tele(_sfx_stalker_roar if _sfx_stalker_roar else _sfx_butcher_roar, 0.86 if boss_archetype == "warden" else 1.08, 8.0)
-	elif boss_archetype == "surgeon":
-		_play_tele(_sfx_scream if _sfx_scream else _sfx_butcher_roar, 0.58, 8.0)
+	if boss_archetype == "warden":
+		_warden_rage_roar()
+		_play_tele(_sfx_stalker_roar if _sfx_stalker_roar else _sfx_butcher_roar, 0.86, 8.0)
 	else:
-		_play_tele(_sfx_butcher_roar if _sfx_butcher_roar else _sfx_siege_vent, 0.66, 8.0)
+		_boss_rage_roar() # (voices the roar itself when it really roars: after the stagger window, if it is reeling)
 	if VFXManager.instance:
 		var chest := global_position + Vector3(0.0, 1.5 * (rig_root.scale.x if rig_root else 1.0), 0.0)
 		for k in range(3):
 			VFXManager.instance.spawn_parry_sparks(chest + Vector3(randf_range(-0.3, 0.3), randf_range(-0.2, 0.3), randf_range(-0.3, 0.3)), Vector3.UP)
 	if target and is_instance_valid(target) and "trauma" in target and global_position.distance_to(target.global_position) < 16.0:
 		target.trauma = minf(1.0, float(target.trauma) + 0.28)
+
+
+## Warden phase 2: he plants his boots and roars, and the riot visor bursts off his face with it. The helmet shell stays
+## on (it still has to be knocked off); only the glass goes. Planted for the length of the roar, as open as any special.
+func _warden_rage_roar() -> void:
+	if dead or is_crawler:
+		return
+	var free := state == State.CHASE or state == State.WINDUP or state == State.RECOVER or state == State.STRIKE
+	if free or (state == State.SPECIAL and (_special == "slam" or _special == "charge")):
+		_drop_grab()
+		_release_token()
+		if CombatDirector.instance:
+			CombatDirector.instance.cancel_slam_telegraph(self)
+		_combo_left = 0
+		strike_hit_done = true
+		_start_special("boss_roar", 1.35)
+	var glass := _kit_parts.get("Head__Visor") as MeshInstance3D
+	if glass != null and is_instance_valid(glass) and glass.visible and not _helmet_knocked:
+		var fwd := Vector3(sin(rotation.y), 0.0, cos(rotation.y))
+		_spawn_debris([glass], fwd * 3.2 + Vector3.UP * 2.4 + global_transform.basis.x * randf_range(-1.0, 1.0), 0.5)
+		glass.visible = false
+		var at := face_focus_position()
+		if VFXManager.instance:
+			VFXManager.instance.spawn_tinted_mist(at + fwd * 0.12, fwd, Color(0.80, 0.86, 0.90, 0.55), 0.9)
+			VFXManager.instance.spawn_parry_sparks(at + fwd * 0.10, (fwd + Vector3.UP * 0.4).normalized())
+		if impact_audio and _sfx_visor:
+			impact_audio.stream = _sfx_visor
+			impact_audio.pitch_scale = randf_range(0.86, 0.94)
+			impact_audio.volume_db = 3.0
+			impact_audio.play()
+	if sk_mod and sk_mod is ZombieSkeletonModifier:
+		var sm := sk_mod as ZombieSkeletonModifier
+		sm.add_pelvis_drop(-2.0)
+		sm.add_spring_impulse(head_bone, Vector3(-8.0, 0.0, 0.0))
+		sm.add_spring_impulse(spine2_bone, Vector3(-4.0, 0.0, 0.0))
+
+
+## Phase 2 for the Ravager, Surgeon and Incinerator: planted, chest heaved out and roaring for the length of the special
+## (as open as any of them). One in the middle of a dash, leap or jet finishes it first; one knocked reeling by its own
+## weak point rupturing roars as soon as it has its feet back (the stagger window comes first).
+func _boss_rage_roar() -> void:
+	if dead or is_crawler:
+		return
+	var free := state == State.CHASE or state == State.WINDUP or state == State.RECOVER or state == State.STRIKE
+	if not free:
+		_boss_roar_pending = true # (_tick_boss_systems fires it the moment it is back on the hunt)
+		return
+	_boss_roar_pending = false
+	_drop_grab()
+	_release_token()
+	if CombatDirector.instance:
+		CombatDirector.instance.cancel_slam_telegraph(self)
+	_combo_left = 0
+	strike_hit_done = true
+	_start_special("boss_roar", 1.2)
+	_ensure_tele_audio()
+	if boss_archetype == "ravager":
+		_play_tele(_sfx_stalker_roar if _sfx_stalker_roar else _sfx_butcher_roar, 1.08, 8.0)
+	elif boss_archetype == "surgeon":
+		_play_tele(_sfx_scream if _sfx_scream else _sfx_butcher_roar, 0.58, 8.0)
+	else:
+		_play_tele(_sfx_butcher_roar if _sfx_butcher_roar else _sfx_siege_vent, 0.66, 8.0)
+	if sk_mod and sk_mod is ZombieSkeletonModifier:
+		var sm := sk_mod as ZombieSkeletonModifier
+		sm.add_pelvis_drop(-1.6)
+		sm.add_spring_impulse(head_bone, Vector3(-7.0, 0.0, 0.0))
+		sm.add_spring_impulse(spine2_bone, Vector3(-3.5, 0.0, 0.0))
 
 
 ## Boss / high-value-target per-frame upkeep (runs before the dead early-out so a lobbed slag glob still lands).
@@ -9524,6 +12167,8 @@ func _tick_boss_systems(delta: float) -> void:
 		_boss_alt_cd -= delta
 	if boss_phase == 1 and health < max_health * float(BOSS_PHASE2_AT.get(boss_archetype, 0.5)):
 		_enter_boss_phase2()
+	elif _boss_roar_pending and state == State.CHASE and _rise_t < 0.0:
+		_boss_rage_roar()
 	var t := float(Time.get_ticks_msec()) * 0.001 + anim_phase
 	if not boss_wp_broken and not _boss_wp_mats.is_empty():
 		var dmg_k := 1.0 - boss_weakpoint_frac()
@@ -9998,6 +12643,12 @@ func _hound_set(nm: String, rot: Vector3, offset: Vector3 = Vector3.ZERO) -> voi
 		return
 	var rest: Transform3D = _hound_rest[nm]
 	n.transform = Transform3D(rest.basis * Basis.from_euler(rot), rest.origin + offset)
+	_hound_pose[nm] = rot
+	_hound_pose_off[nm] = offset
+
+
+var _hound_pose: Dictionary = {} # the rotation each articulated node was last posed at (over its rest), by name
+var _hound_pose_off: Dictionary = {} # and its offset
 
 
 func _tick_hound_anim(delta: float) -> void:
@@ -10024,12 +12675,40 @@ func _tick_hound_anim(delta: float) -> void:
 		var ph := g + float(offs[lg])
 		legs[lg] = -sin(ph) * amp
 		lows[lg + "_Lower"] = maxf(0.0, cos(ph)) * amp * (1.15 if str(lg).begins_with("LegF") else 0.85)
+	# Flat out it stops trotting and bounds. The model is one rigid trunk, so the spine's arch-and-extend is carried by
+	# what a dog's back drives: GATHERED, the hind feet reach forward under the belly as the fore feet sweep back to
+	# meet them, the rump tucks under and the back rounds (nose down); EXTENDED, the hind legs fire out behind, the
+	# fore legs reach out ahead, the trunk flattens long and lifts off the floor, head and tail streaming level.
+	var bound := smoothstep(0.55, 0.92, sn) if (state == State.CHASE or state == State.CHARGE) else 0.0
+	if bound > 0.001:
+		var ext := sin(g) # +1 stretched out in the air, -1 gathered under itself
+		var ext_k := maxf(ext, 0.0)
+		var gat_k := maxf(-ext, 0.0)
+		var lead := 0.16 * cos(g) # the leading leg of each pair lands a beat after its partner
+		var front := 0.14 - 0.98 * ext_k + 0.80 * gat_k
+		var hind := -0.05 + 0.98 * ext_k - 0.96 * gat_k
+		var front_low := 0.10 + 0.20 * ext_k + 0.84 * gat_k
+		var hind_low := 0.06 + 0.24 * ext_k + 0.76 * gat_k
+		legs["LegFL"] = lerpf(float(legs["LegFL"]), front - lead, bound)
+		legs["LegFR"] = lerpf(float(legs["LegFR"]), front + lead, bound)
+		legs["LegBL"] = lerpf(float(legs["LegBL"]), hind + lead, bound)
+		legs["LegBR"] = lerpf(float(legs["LegBR"]), hind - lead, bound)
+		lows["LegFL_Lower"] = lerpf(float(lows["LegFL_Lower"]), front_low, bound)
+		lows["LegFR_Lower"] = lerpf(float(lows["LegFR_Lower"]), front_low, bound)
+		lows["LegBL_Lower"] = lerpf(float(lows["LegBL_Lower"]), hind_low, bound)
+		lows["LegBR_Lower"] = lerpf(float(lows["LegBR_Lower"]), hind_low, bound)
+		# the trunk rocks through the stride: rump high and nose down as it gathers, level and long in the air
+		body_rot.x = lerpf(body_rot.x, 0.17 * gat_k - 0.09 * ext_k, bound)
+		body_off.y = lerpf(body_off.y, 0.075 * ext_k - 0.035 * gat_k, bound)
+		head.x = lerpf(head.x, 0.04 + 0.10 * gat_k, bound)
+		tail = tail.lerp(Vector3(-0.42 * ext_k + 0.30 * gat_k, tail.y * 0.4, 0.0), bound)
+		jaw = lerpf(jaw, 0.20 + 0.10 * ext_k, bound)
 	var dist := 99.0
 	if target and is_instance_valid(target):
 		dist = global_position.distance_to(target.global_position)
 	if dist < 5.0:
 		jaw = maxf(jaw, 0.26 + 0.06 * sin(_hound_t * 11.0)) # snarling
-		head.x = 0.20
+		head.x = maxf(head.x, 0.20 * (1.0 - bound))
 	match state:
 		State.WINDUP:
 			var wu := clampf(1.0 - state_timer / maxf(_windup_dur, 0.01), 0.0, 1.0)
@@ -10057,10 +12736,19 @@ func _tick_hound_anim(delta: float) -> void:
 			head = Vector3(0.30, sin(_hound_t * 14.0) * 0.32, sin(_hound_t * 11.0) * 0.18)
 			legs = {"LegFL": -0.30, "LegFR": -0.25, "LegBL": 0.55, "LegBR": 0.50}
 		State.SPECIAL:
-			jaw = 0.45
-			head = Vector3(0.25, 0.0, 0.0)
-			for lg in legs.keys():
-				legs[lg] = (-0.40 if str(lg).begins_with("LegF") else 0.35)
+			# The leap is telegraphed: it drops onto its elbows with its rump up, the jaw working open wider and wider in
+			# a snarl and the head sinking between the shoulders, trembling; in the last instant the head snaps up
+			var su := clampf(1.0 - state_timer / maxf(_special_dur, 0.01), 0.0, 1.0)
+			var bow := sin(minf(su / 0.8, 1.0) * PI * 0.5)
+			var snap_up := smoothstep(0.80, 1.0, su)
+			var snarl := sin(_hound_t * 46.0) * 0.035 * bow
+			jaw = lerpf(0.26, 0.74, bow) + snarl
+			head = Vector3(lerpf(0.36 * bow, -0.20, snap_up), snarl * 1.5, 0.0)
+			body_rot.x = 0.20 * bow * (1.0 - snap_up) - 0.10 * snap_up
+			body_off.y = -0.060 * bow
+			legs = {"LegFL": -0.62 * bow, "LegFR": -0.55 * bow, "LegBL": 0.30 * bow, "LegBR": 0.36 * bow}
+			lows = {"LegFL_Lower": 0.82 * bow, "LegFR_Lower": 0.76 * bow, "LegBL_Lower": 0.50 * bow, "LegBR_Lower": 0.55 * bow}
+			tail = Vector3(-0.50 * bow, snarl * 2.0, 0.0)
 		State.KNOCKDOWN, State.STAGGER, State.TRIPPED:
 			# Paws scrabbling for purchase
 			for lg in legs.keys():
@@ -10068,10 +12756,29 @@ func _tick_hound_anim(delta: float) -> void:
 			jaw = 0.40
 		State.RECOVER:
 			jaw = 0.30
+			if not strike_hit_done or _skid_t > 0.0:
+				# overshot: fore legs braced out stiff, haunches dropped, claws raking as it slews round
+				var brace := clampf(state_timer / 0.42, 0.0, 1.0)
+				legs = {"LegFL": -0.70 * brace, "LegFR": -0.60 * brace, "LegBL": -0.45 * brace, "LegBR": -0.55 * brace}
+				lows = {"LegFL_Lower": 0.10, "LegFR_Lower": 0.10, "LegBL_Lower": 0.85 * brace, "LegBR_Lower": 0.90 * brace}
+				body_rot.x = -0.16 * brace
+				body_off.y = -0.05 * brace
+				head = Vector3(0.18, 0.0, 0.0)
 	if crippled_side != 0 and state == State.CHASE:
 		var lame := "LegBL" if crippled_side < 0 else "LegBR"
 		legs[lame] = float(legs[lame]) * 0.25 - 0.25 # holds the shot leg up off the floor
 		lows[lame + "_Lower"] = 0.55
+	# A round landing knocks it off its line: the trunk yaws and rolls away from the hit and the head is thrown round
+	if _hound_flinch.length_squared() > 1e-6 or _hound_flinch_v.length_squared() > 1e-4:
+		_hound_flinch_v += (-260.0 * _hound_flinch - 17.0 * _hound_flinch_v) * delta
+		_hound_flinch += _hound_flinch_v * delta
+		_hound_flinch = _hound_flinch.limit_length(0.5)
+		body_rot += Vector3(_hound_flinch.x * 0.45, _hound_flinch.y * 0.5, _hound_flinch.z)
+		head += Vector3(-_hound_flinch.x * 0.6, _hound_flinch.y, _hound_flinch.z * 0.6)
+		jaw = maxf(jaw, 0.25 + absf(_hound_flinch.y) * 0.8)
+		if _hound_flinch.length_squared() < 1e-6 and _hound_flinch_v.length_squared() < 1e-4:
+			_hound_flinch = Vector3.ZERO
+			_hound_flinch_v = Vector3.ZERO
 	_hound_set("Body", body_rot, body_off)
 	_hound_set("Head", head - Vector3(body_rot.x * 0.8, 0.0, 0.0))
 	_hound_set("Jaw", Vector3(jaw, 0.0, 0.0))
@@ -10080,6 +12787,10 @@ func _tick_hound_anim(delta: float) -> void:
 		_hound_set(str(lg), Vector3(float(legs[lg]), 0.0, 0.0))
 	for lw in lows.keys():
 		_hound_set(str(lw), Vector3(float(lows[lw]), 0.0, 0.0))
+
+
+var _hound_flinch := Vector3.ZERO # sprung body recoil (pitch, yaw, roll)
+var _hound_flinch_v := Vector3.ZERO
 
 
 func _hound_raycast(ray_orig: Vector3, rd: Vector3, max_dist: float) -> Dictionary:
@@ -10120,15 +12831,24 @@ func _enter_hound_death(shot_dir: Vector3, total_dmg: float) -> void:
 		return
 	collision_layer = 0
 	collision_mask = 0
+	# It dies at a gallop and goes straight down: the legs give way under it, the trunk drops onto the floor carrying the
+	# speed it had, the round rolls it a quarter turn onto a flank and it skids out on its side. Nothing throws it up off
+	# the floor: the old 1.8 m/s pop and ~80 rad/s spin bounced the trunk 12 cm up and spun it through upright, so the
+	# splayed legs swung under it and it stood for a few frames mid-roll.
+	var run := Vector3(velocity.x, 0.0, velocity.z).limit_length(7.5)
 	velocity = Vector3.ZERO
 	var rb := RigidBody3D.new()
 	rb.name = "HoundCorpse"
 	rb.mass = 28.0
 	rb.collision_layer = 0
 	rb.collision_mask = 1
-	rb.linear_damp = 0.35
-	rb.angular_damp = 1.4
+	rb.linear_damp = 0.15
+	rb.angular_damp = 2.2
 	rb.top_level = true
+	var pm := PhysicsMaterial.new()
+	pm.friction = 0.32 # (a flank on the floor skids a couple of metres out of a full gallop)
+	pm.bounce = 0.0
+	rb.physics_material_override = pm
 	add_child(rb)
 	rb.global_transform = global_transform
 	var cs := CollisionShape3D.new()
@@ -10147,29 +12867,69 @@ func _enter_hound_death(shot_dir: Vector3, total_dmg: float) -> void:
 	var d := Vector3(shot_dir.x, 0.0, shot_dir.z)
 	d = d.normalized() if d.length_squared() > 1e-4 else -global_transform.basis.z
 	var power := clampf(total_dmg / 55.0, 0.7, 2.2)
-	rb.apply_central_impulse((d * 2.6 * power + Vector3.UP * 1.8) * rb.mass)
-	var roll_sign := 1.0 if d.dot(global_transform.basis.x) > 0.0 else -1.0
-	rb.apply_torque_impulse(global_transform.basis.z.normalized() * (-roll_sign * 7.5 * power) + Vector3.UP * randf_range(-1.5, 1.5))
+	var fwd := global_transform.basis.z.normalized()
+	var side_axis := global_transform.basis.x.normalized()
+	var across := d.dot(side_axis) # which flank the round came through
+	var speed := Vector2(run.x, run.z).length()
+	# Onto the flank the round drives it toward (or the way it was leaning into its turn)
+	var roll_sign := 1.0 if across > 0.0 else -1.0
+	if absf(across) < 0.25:
+		roll_sign = 1.0 if _strafe_sign >= 0.0 else -1.0
+	_hound_roll_sign = roll_sign
+	# carried on along its line and nudged along the round, already dropping as the legs fold
+	rb.linear_velocity = run * 0.92 + d * (0.55 * power) + Vector3.DOWN * 1.1
+	# about a quarter roll by the time it is down (a little more the faster it was going), the rump slewing round past the
+	# head and the chest going down first over the buckled fore legs
+	rb.angular_velocity = fwd * (-roll_sign * (5.2 + 0.30 * speed + 0.6 * (power - 0.7))) \
+			+ Vector3.UP * (roll_sign * 0.22 * speed + randf_range(-0.35, 0.35)) + side_axis * (0.10 * speed)
 	_hound_body = rb
 	_play_voice(_sfx_dog_bark if _sfx_dog_bark else _death_stream, 1.45 if _sfx_dog_bark else 1.3, 0.0)
+
+
+var _hound_roll_sign := 1.0 # the flank a dead hound goes down on (+1 its left)
 
 
 func _tick_hound_corpse(delta: float) -> void:
 	if _hound_body == null or not is_instance_valid(_hound_body):
 		return
+	var b := _hound_body.global_transform.basis.orthonormalized()
+	var level := b.y.dot(Vector3.UP) # 1 belly-down, 0 on a flank
+	if not _hound_body.freeze and dead_age < 3.0:
+		# Keeps the roll to the flank it went down on: a soft keel about the long axis toward lying on that side, never
+		# strong enough to tip a body resting on its belly, and the roll past it damped (no going over onto its back
+		# and round through upright)
+		var f := b.z
+		var lay := Vector3.UP.cross(f)
+		if lay.length_squared() > 1e-4:
+			lay = lay.normalized() * _hound_roll_sign
+			var err := b.y.cross(lay).dot(f)
+			var w_roll := _hound_body.angular_velocity.dot(f)
+			_hound_body.apply_torque(f * (err * 9.0 - w_roll * 1.6))
 	var tw := maxf(0.0, 1.0 - dead_age / 1.8) # dying spasms fade out
+	# The legs give way at once: fore legs buckled back under the chest, hind legs folded up under the belly. Down on a
+	# flank they slacken out limp along the floor; belly-down they stay tucked under it.
+	var fold := minf(1.0, delta * (18.0 if dead_age < 0.35 else 5.0))
+	var slack := smoothstep(0.55, 1.3, dead_age) * smoothstep(0.65, 0.35, level)
 	var offs := {"LegFL": 0.0, "LegFR": 1.7, "LegBL": 3.1, "LegBR": 4.6}
 	for lg in offs.keys():
 		var front := str(lg).begins_with("LegF")
-		var want := (-0.45 if front else 0.55) + sin(dead_age * 21.0 + float(offs[lg])) * 0.45 * tw
-		var n := _hound_nodes.get(lg) as Node3D
-		if n:
-			var cur := n.rotation.x
-			_hound_set(str(lg), Vector3(lerpf(cur, want, minf(1.0, delta * 7.0)), 0.0, 0.0))
-		_hound_set(str(lg) + "_Lower", Vector3(0.35 if front else 0.15, 0.0, 0.0))
-	_hound_set("Jaw", Vector3(0.42, 0.0, 0.0))
-	_hound_set("Head", Vector3(0.30 + sin(dead_age * 15.0) * 0.12 * tw, 0.0, 0.0))
-	_hound_set("Tail", Vector3(0.35, 0.0, 0.0))
+		var twitch := sin(dead_age * 21.0 + float(offs[lg])) * 0.32 * tw * smoothstep(0.30, 0.65, dead_age)
+		var want := lerpf(0.55 if front else -0.38, 0.12 if front else 0.18, slack) + twitch
+		var want_low := lerpf(1.10 if front else 0.95, 0.40 if front else 0.30, slack) + absf(twitch) * 0.4
+		var cur: Vector3 = _hound_pose.get(lg, Vector3.ZERO)
+		var cur_low: Vector3 = _hound_pose.get(str(lg) + "_Lower", Vector3.ZERO)
+		_hound_set(str(lg), Vector3(lerpf(cur.x, want, fold), 0.0, 0.0))
+		_hound_set(str(lg) + "_Lower", Vector3(lerpf(cur_low.x, want_low, fold), 0.0, 0.0))
+	# the gallop's rock and bound let go; the head drops, jaw slack (eased from wherever the gallop had them, no pop)
+	var cur_body: Vector3 = _hound_pose.get("Body", Vector3.ZERO)
+	var cur_body_off: Vector3 = _hound_pose_off.get("Body", Vector3.ZERO)
+	_hound_set("Body", cur_body.lerp(Vector3.ZERO, fold), cur_body_off.lerp(Vector3.ZERO, fold))
+	var cur_jaw: Vector3 = _hound_pose.get("Jaw", Vector3.ZERO)
+	_hound_set("Jaw", cur_jaw.lerp(Vector3(0.42, 0.0, 0.0), fold))
+	var cur_head: Vector3 = _hound_pose.get("Head", Vector3.ZERO)
+	_hound_set("Head", cur_head.lerp(Vector3(0.30 + sin(dead_age * 15.0) * 0.12 * tw, 0.0, 0.0), fold))
+	var cur_tail: Vector3 = _hound_pose.get("Tail", Vector3.ZERO)
+	_hound_set("Tail", cur_tail.lerp(Vector3(0.35, 0.0, 0.0), fold))
 	if not _hound_body.freeze and ((dead_age > 2.6 and _hound_body.linear_velocity.length() < 0.2) or dead_age > 6.0):
 		_hound_body.freeze = true
 		death_settled = true
@@ -10223,6 +12983,44 @@ var _low_from: Dictionary = {}
 var _low_to: Dictionary = {}
 var _low_ceiling := 0.0 # head height limit above the node origin
 var _crawl_w := 1.0 # weight of the modifier's crawl arm / spine layer, eased in after a low crawl transition
+# Staged get-up (see _build_rise_keys): the held pose, one or two composed in-between poses, then the walk frame
+const RISE_KEY_U := {"SEATED": [0.30, 0.61], "FLOOR": [0.26, 0.55], "STANDING": [0.50]}
+const RISE_GROUP_LAG: Array[float] = [0.0, -0.14, 0.12, 0.08, -0.06] # trunk, left arm (leads), right arm, left leg, right leg
+var _dormant_posed := false # the held pose is fully settled, so the staged get-up can be played from it
+var _rise_keys: Array = [] # [[u, pose], ...] (empty: the plain blend straight up to the walk frame)
+var _rise_groups := PackedInt32Array() # per bone: 0 trunk, 1 left arm, 2 right arm, 3 left leg, 4 right leg
+var _rise_adv := 0.0 # metres the body travels along its facing while it gets up
+var _rise_adv_done := 0.0
+# The left palm a staged get-up from the floor / from sitting pushes off: the world spot the first composed pose put it
+# on, and how hard it is held there this tick (see _palm_pin_weight; the skeleton modifier does the holding)
+var _palm_anchor := Vector3.ZERO
+var _palm_anchor_ok := false
+var _palm_released := false
+var _palm_pin_w := 0.0
+# rise progress at which the planted palm started to come off the floor (-1: still down, or not planted yet)
+var _palm_fade_u := -1.0
+const PALM_LIFT_S := 0.12 # the palm peels off the floor over this long (an arm out of length, or the commit)
+var _rise_vel := Vector3.ZERO
+var _rise_clock := 0.0
+var _face_local := Vector3.ZERO # the direction the face points, in the head bone's own frame
+var _tell_side := 1.0 # which shoulder the head cracks over onto
+var _tell_fingers: Array = [] # [bone, held rotation, curl axis in the hand's frame, angle]
+var _tell_cracks := 0
+# Live sleepers breathe (see _process): a few millimetres of ribcage and, now and then, the fingers of one hand.
+# Corpses never do: CampaignZombie.make_corpse() switches the tick off for good.
+const SLEEP_BREATH_RANGE := 9.0
+const SLEEP_CHEST_LIFT := 0.003 # metres the chest rises at the top of a breath
+var _sleep_bones: Array = [] # [bone, held rotation]
+var _sleep_amp := PackedFloat32Array() # breath twist of spine, spine1, spine2, neck at full inhale (_solve_sleep_breath)
+var _sleep_ph := 0.0
+var _sleep_rate := 0.21 # breaths per second
+var _sleep_acc := 0.0
+var _sleep_near := false
+var _sleep_check_t := 0.0
+var _sleep_twitch_t := 6.0 # seconds to the next twitch
+var _sleep_twitch_u := -1.0 # >= 0 while one plays
+var _sleep_twitch_bones: Array = [] # [bone, held rotation, curl axis, angle, delay]
+static var _sfx_neck_crack: AudioStream = null
 
 
 func is_dormant() -> bool:
@@ -10253,6 +13051,7 @@ func enter_dormant(pose_mode: String) -> bool:
 		return false
 	_drop_grab()
 	_release_token()
+	_end_sleep_breath()
 	velocity = Vector3.ZERO
 	_knockback_vel = Vector3.ZERO
 	_wake_t = -1.0
@@ -10324,6 +13123,225 @@ func _finish_dormant_entry() -> void:
 		growl_player.stop()
 	_dim_eyes()
 	set_physics_process(false)
+	_begin_sleep_breath()
+
+
+## Starts the sleeper's breathing tick on the pose it now holds.
+func _begin_sleep_breath() -> void:
+	_dormant_posed = true
+	_sleep_bones = []
+	_sleep_twitch_bones = []
+	if skeleton == null or dead:
+		return
+	for b: int in [spine_bone, spine1_bone, spine2_bone, neck_bone, l_shoulder_bone, r_shoulder_bone]:
+		if b >= 0:
+			_sleep_bones.append([b, skeleton.get_bone_pose_rotation(b)])
+	_solve_sleep_breath()
+	var rng := RandomNumberGenerator.new()
+	rng.seed = hash(int(get_instance_id()) * 31 + 7)
+	_sleep_rate = rng.randf_range(0.17, 0.25) # slow, and not quite at a living rate
+	_sleep_ph = rng.randf()
+	_sleep_twitch_t = rng.randf_range(3.0, 11.0)
+	_sleep_twitch_u = -1.0
+	_sleep_near = false
+	_sleep_acc = 0.0
+	_sleep_check_t = rng.randf_range(0.0, 0.4)
+	set_process(not _sleep_bones.is_empty())
+
+
+## Solves the breath for the pose this sleeper holds: the smallest twists of spine, spine1, spine2 and neck about the
+## body's left-right axis that lift the chest SLEEP_CHEST_LIFT away from what it rests on at the top of a breath while
+## the head keeps both its place and its angle. Fixed angles cannot do that for every pose (on a FLOOR sleeper they
+## moved the head 3.5 mm and the chest 0.5 mm). Small-angle: a twist of a bone by a about axis k moves a point q of
+## its subtree by a * k x (q - bone origin). Leaves _sleep_amp empty (the old fixed angles) if the pose is degenerate.
+func _solve_sleep_breath() -> void:
+	_sleep_amp = PackedFloat32Array()
+	var bones: Array[int] = [spine_bone, spine1_bone, spine2_bone, neck_bone]
+	if bones.has(-1) or head_bone < 0 or l_arm_bone < 0 or r_arm_bone < 0 or skeleton == null:
+		return
+	var across := _bone_w(l_arm_bone) - _bone_w(r_arm_bone)
+	var s2 := _bone_w(spine2_bone)
+	var hd := _bone_w(head_bone)
+	var up_sp := _bone_w(neck_bone) - s2
+	if across.length_squared() < 1e-6 or up_sp.length_squared() < 1e-6:
+		return
+	across = across.normalized()
+	up_sp = up_sp.normalized()
+	# the way the chest swells: its front for an upright body, straight up off the floor for a lying one (a body face
+	# down lifts its back)
+	var t := across.cross(up_sp).normalized()
+	if absf(up_sp.y) < 0.5 and t.y < 0.0:
+		t = -t
+	var jh: Array[Vector3] = []
+	var lift := PackedFloat32Array()
+	for i in 4:
+		var o := _bone_w(bones[i])
+		jh.append(across.cross(hd - o))
+		lift.append(across.cross(s2 - o).dot(t) if i < 2 else 0.0)
+	if jh[0].length_squared() < 1e-6:
+		return
+	var g := jh[0].normalized()
+	# rows: head angle (the twists cancel), head place (along the way it would move), chest lift
+	var rows: Array[PackedFloat32Array] = [PackedFloat32Array([1.0, 1.0, 1.0, 1.0]),
+		PackedFloat32Array([jh[0].dot(g), jh[1].dot(g), jh[2].dot(g), jh[3].dot(g)]), lift]
+	# smallest angles meeting all three: a = R^T (R R^T)^-1 y with y = (0, 0, lift)
+	var m := Basis()
+	for r in 3:
+		for c in 3:
+			var d := 0.0
+			for i in 4:
+				d += rows[r][i] * rows[c][i]
+			m[c][r] = d
+	if absf(m.determinant()) < 1e-9:
+		return
+	var zv := m.inverse() * Vector3(0.0, 0.0, SLEEP_CHEST_LIFT)
+	var amp := PackedFloat32Array()
+	var biggest := 0.0
+	for i in 4:
+		var a := rows[0][i] * zv.x + rows[1][i] * zv.y + rows[2][i] * zv.z
+		if not is_finite(a):
+			return
+		amp.append(a)
+		biggest = maxf(biggest, absf(a))
+	if biggest > 0.06: # a pose that needs more than ~3.4 degrees anywhere gets a shallower breath instead
+		for i in 4:
+			amp[i] *= 0.06 / biggest
+	_sleep_amp = amp
+
+
+## Puts every bone the breathing touched back exactly on the held pose.
+func _rest_sleep_pose() -> void:
+	if skeleton == null:
+		return
+	for e: Array in _sleep_bones:
+		skeleton.set_bone_pose_rotation(int(e[0]), e[1])
+	for e: Array in _sleep_twitch_bones:
+		skeleton.set_bone_pose_rotation(int(e[0]), e[1])
+	_sleep_twitch_bones = []
+	_sleep_twitch_u = -1.0
+
+
+func _end_sleep_breath() -> void:
+	if not _sleep_bones.is_empty() or not _sleep_twitch_bones.is_empty():
+		_rest_sleep_pose()
+	_sleep_bones = []
+	_sleep_near = false
+	set_process(false)
+
+
+## Runs only for a live sleeper holding its pose (every other body has processing switched off): the breath, and the
+## odd twitch of a hand. Near the camera only; a body out of sight or under a shroud is put back on its pose and left.
+func _process(delta: float) -> void:
+	if state != State.DORMANT or dead or _wake_t >= 0.0 or _settle_t >= 0.0 or skeleton == null or _sleep_bones.is_empty():
+		_end_sleep_breath()
+		return
+	_sleep_check_t -= delta
+	if _sleep_check_t <= 0.0:
+		_sleep_check_t = 0.4
+		var near := false
+		if is_visible_in_tree() and not has_meta(&"under_shroud"):
+			var vp := get_viewport()
+			var cam := vp.get_camera_3d() if vp else null
+			near = cam != null and cam.global_position.distance_squared_to(global_position) < SLEEP_BREATH_RANGE * SLEEP_BREATH_RANGE
+		if _sleep_near and not near:
+			_rest_sleep_pose()
+		_sleep_near = near
+	if not _sleep_near:
+		return
+	_sleep_acc += delta
+	if _sleep_acc < 0.033:
+		return
+	var dt := _sleep_acc
+	_sleep_acc = 0.0
+	_sleep_ph = fposmod(_sleep_ph + dt * _sleep_rate, 1.0)
+	# in over two fifths of the cycle, out over the next half, then a held pause
+	var br := smoothstep(0.0, 0.40, _sleep_ph) * (1.0 - smoothstep(0.42, 0.92, _sleep_ph))
+	var across := _bone_w(l_arm_bone) - _bone_w(r_arm_bone)
+	if across.length_squared() < 1e-6:
+		return
+	across = across.normalized()
+	for e: Array in _sleep_bones:
+		skeleton.set_bone_pose_rotation(int(e[0]), e[1])
+	# The ribcage lifts as it fills: a degree or so up the spine, a few millimetres at the chest, and the head stays
+	# where it rests (amplitudes solved for this pose in _solve_sleep_breath)
+	if _sleep_amp.size() == 4:
+		_twist_bone(spine_bone, across, _sleep_amp[0] * br)
+		_twist_bone(spine1_bone, across, _sleep_amp[1] * br)
+		_twist_bone(spine2_bone, across, _sleep_amp[2] * br)
+		_twist_bone(neck_bone, across, _sleep_amp[3] * br)
+		# the shoulders keep their angle, so the arms lie where they were left instead of sweeping with the ribcage
+		var arm := -(_sleep_amp[0] + _sleep_amp[1] + _sleep_amp[2]) * br
+		_twist_bone(l_shoulder_bone, across, arm)
+		_twist_bone(r_shoulder_bone, across, arm)
+	else:
+		_twist_bone(spine_bone, across, 0.004 * br)
+		_twist_bone(spine1_bone, across, -0.011 * br)
+		_twist_bone(spine2_bone, across, -0.008 * br)
+		_twist_bone(neck_bone, across, 0.015 * br)
+	_sleep_twitch_t -= dt
+	if _sleep_twitch_u < 0.0 and _sleep_twitch_t <= 0.0:
+		var right := randf() < 0.5
+		if dismembered.has("ARM_R" if right else "ARM_L"):
+			right = not right
+		_sleep_twitch_bones = []
+		if not dismembered.has("ARM_R" if right else "ARM_L"):
+			var n := 0
+			for f: Array in _finger_curls(r_hand_bone if right else l_hand_bone, right):
+				if randf() < 0.65:
+					_sleep_twitch_bones.append([f[0], f[1], f[2], randf_range(0.16, 0.34), float(n) * randf_range(0.04, 0.10)])
+					n += 1
+		_sleep_twitch_u = 0.0 if not _sleep_twitch_bones.is_empty() else -1.0
+		_sleep_twitch_t = randf_range(4.5, 13.0)
+	if _sleep_twitch_u >= 0.0:
+		_sleep_twitch_u += dt / 0.42
+		for e: Array in _sleep_twitch_bones:
+			var u := clampf(_sleep_twitch_u - float(e[4]), 0.0, 1.0)
+			# a quick curl, a slower letting go
+			var env := sin(minf(u * 2.2, 1.0) * PI * 0.5) * (1.0 - smoothstep(0.45, 1.0, u))
+			skeleton.set_bone_pose_rotation(int(e[0]), Quaternion(e[2] as Vector3, float(e[3]) * env) * (e[1] as Quaternion))
+		if _sleep_twitch_u >= 1.35:
+			for e: Array in _sleep_twitch_bones:
+				skeleton.set_bone_pose_rotation(int(e[0]), e[1])
+			_sleep_twitch_bones = []
+			_sleep_twitch_u = -1.0
+
+
+## The first joint of each finger of `hand` (not the thumb) with the axis that curls it toward the palm, in the hand
+## bone's frame: [[bone, current rotation, axis], ...].
+func _finger_curls(hand: int, right: bool) -> Array:
+	var out: Array = []
+	if hand < 0 or skeleton == null:
+		return out
+	var kids := skeleton.get_bone_children(hand)
+	var index_b := -1
+	var pinky_b := -1
+	var middle_b := -1
+	var fingers: Array[int] = []
+	for c in kids:
+		var nm := skeleton.get_bone_name(c).to_lower()
+		if "thumb" in nm:
+			continue
+		if "index" in nm:
+			index_b = c
+		elif "pinky" in nm:
+			pinky_b = c
+		elif "middle" in nm:
+			middle_b = c
+		fingers.append(c)
+	if index_b < 0 or pinky_b < 0 or middle_b < 0:
+		return out
+	# palm normal from the knuckle line and the finger direction (mirrored for the left hand)
+	var across := _bone_w(index_b) - _bone_w(pinky_b)
+	var along := _bone_w(middle_b) - _bone_w(hand)
+	var palm := across.cross(along) * (1.0 if right else -1.0)
+	var axis_w := along.cross(palm)
+	if axis_w.length_squared() < 1e-10:
+		return out
+	var hand_w := (skeleton.global_basis.orthonormalized() * skeleton.get_bone_global_pose(hand).basis.orthonormalized()).orthonormalized()
+	var axis := (hand_w.inverse() * axis_w.normalized()).normalized()
+	for f in fingers:
+		out.append([f, skeleton.get_bone_pose_rotation(f), axis])
+	return out
 
 
 func _dim_eyes() -> void:
@@ -10340,15 +13358,26 @@ func wake_from_dormant(target_pos: Vector3, tell_delay: float = 0.65, cause: Str
 	if state != State.DORMANT or _wake_t >= 0.0 or dead:
 		return false
 	_settle_t = -1.0 # roused half-way down: the tell plays from where the body is
+	_end_sleep_breath()
 	_wake_delay = maxf(tell_delay, DORMANT_MIN_TELL)
 	_wake_t = 0.0
 	_wake_scraped = false
+	_tell_cracks = 0
 	if neck_bone >= 0:
 		_tell_neck = skeleton.get_bone_pose_rotation(neck_bone)
 	if head_bone >= 0:
 		_tell_head = skeleton.get_bone_pose_rotation(head_bone)
 	var local := global_transform.basis.orthonormalized().inverse() * (target_pos - global_position)
 	_wake_yaw = clampf(atan2(local.x, local.z), -1.05, 1.05)
+	# the head cracks over toward the side it turned to (either, when the noise is dead ahead)
+	_tell_side = (1.0 if _wake_yaw >= 0.0 else -1.0) if absf(_wake_yaw) > 0.15 else (1.0 if randf() < 0.5 else -1.0)
+	# the hand that is on the floor claws at it while the shudder builds
+	_tell_fingers = []
+	if _dormant_posed and dormant_pose != "STANDING":
+		var claw_right := dismembered.has("ARM_L")
+		if not dismembered.has("ARM_R" if claw_right else "ARM_L"):
+			for f: Array in _finger_curls(r_hand_bone if claw_right else l_hand_bone, claw_right):
+				_tell_fingers.append([f[0], f[1], f[2], randf_range(0.30, 0.52)])
 	if growl_player and not _growl_streams.is_empty():
 		growl_player.stream = _growl_streams[randi() % _growl_streams.size()]
 		growl_player.pitch_scale = randf_range(0.62, 0.74)
@@ -10386,6 +13415,8 @@ func settle_to_dormant(pose: String = "SEATED", blend_dur: float = 0.85) -> void
 			or not is_inside_tree() or _vent_timer > 0.0 or (state == State.DORMANT and _wake_t < 0.0):
 		return
 	_calm_for_dormancy()
+	_end_sleep_breath()
+	_dormant_posed = false
 	var from := _capture_pose()
 	if sk_mod and is_instance_valid(sk_mod):
 		sk_mod.active = false
@@ -10495,12 +13526,28 @@ func _calm_for_dormancy() -> void:
 		_tele_drips.emitting = false
 	if CombatDirector.instance:
 		CombatDirector.instance.cancel_slam_telegraph(self)
+	_hit_hitch = 0.0
+	_fire_heat = 0.0
+	_skid_t = 0.0
+	_lunge_t = 0.0
+	_crawl_eager = 0.0
+	_reel_gut = 0.0
 	if sk_mod and sk_mod is ZombieSkeletonModifier:
 		var sm := sk_mod as ZombieSkeletonModifier
 		sm._spring_rot.clear()
 		sm._spring_vel.clear()
 		sm._pelvis_spring_y = 0.0
 		sm._pelvis_vel_y = 0.0
+		sm._jit_rot.clear()
+		sm._jit_vel.clear()
+		sm._jolt_pos = Vector3.ZERO
+		sm._jolt_vel = Vector3.ZERO
+		sm._fl_t.fill(0.0)
+		sm._fl_e.fill(0.0)
+		sm._fl_lag.fill(0.0)
+		sm._fl_live = false
+		sm._reach = 0.0
+		sm._reel = 0.0
 
 
 func _tick_settle(delta: float) -> void:
@@ -10606,6 +13653,77 @@ func _keep_soles_on_floor() -> void:
 		rig_root.global_position.y += global_position.y - low
 
 
+## A staged get-up blends its composed poses bone by bone, and a leg swinging forward under a body that is still low
+## passes its knee and foot down through the floor. _keep_soles_on_floor alone hoisted the whole rig clear of it: the
+## body floated up to 0.37 m in mid heave and dropped back, tearing the planted palm off the floor. Instead the leg
+## folds on the floor: the knee slides up onto it on the same heading from the hip, the shin keeps its bend round the
+## knee and then turns about the knee hinge (the smallest turn, never past straight or a full fold) until the ankle
+## clears the floor, and the foot keeps the attitude it had. Whatever is left still lifts the rig.
+func _fold_legs_onto_floor() -> void:
+	var t := _thigh_length()
+	var knee_min := global_position.y + t * 0.09
+	var foot_min := global_position.y + t * 0.17
+	for side in 2:
+		var hb := l_upleg_bone if side == 0 else r_upleg_bone
+		var kb := l_leg_bone if side == 0 else r_leg_bone
+		var fb := l_foot_bone if side == 0 else r_foot_bone
+		if hb < 0 or kb < 0 or fb < 0 or dismembered.has("LEG_L" if side == 0 else "LEG_R"):
+			continue
+		var h := _bone_w(hb)
+		var k := _bone_w(kb)
+		var f := _bone_w(fb)
+		if k.y >= knee_min and f.y >= foot_min:
+			continue
+		var thigh := k - h
+		var lt := thigh.length()
+		if lt < 0.01 or k.distance_to(f) < 0.01:
+			continue
+		var k2 := k
+		var dy := knee_min - h.y
+		if k.y < knee_min and absf(dy) < lt:
+			var hz := Vector3(thigh.x, 0.0, thigh.z)
+			if hz.length_squared() < 1e-8:
+				hz = global_transform.basis.z
+			k2 = h + hz.normalized() * sqrt(lt * lt - dy * dy) + Vector3.UP * dy
+		var a := thigh / lt
+		var b := (k2 - h) / lt
+		var rot := Basis.IDENTITY
+		var c := a.cross(b)
+		if c.length_squared() > 1e-10:
+			rot = Basis(c.normalized(), a.angle_to(b))
+		var shin := rot * (f - k)
+		var bend := b.angle_to(shin)
+		var hinge := b.cross(shin)
+		if shin.y + k2.y < foot_min and bend > 0.05 and hinge.length_squared() > 1e-10:
+			hinge = hinge.normalized()
+			var along := hinge * hinge.dot(shin)
+			var pa := along.y
+			var ca := (shin - along).y
+			var sa := hinge.cross(shin).y
+			var rr := sqrt(ca * ca + sa * sa)
+			if rr > 1e-5:
+				var phi := atan2(sa, ca)
+				var want := clampf((foot_min - k2.y - pa) / rr, -1.0, 1.0)
+				var dl := acos(want)
+				var best := 0.0
+				var found := false
+				for cand: float in [wrapf(phi + dl, -PI, PI), wrapf(phi - dl, -PI, PI)]:
+					var nb := bend + cand
+					if nb < 0.02 or nb > 2.6:
+						continue
+					if not found or absf(cand) < absf(best):
+						best = cand
+						found = true
+				if found:
+					shin = Basis(hinge, best) * shin
+		var f2 := k2 + shin
+		var foot_par := skeleton.get_bone_parent(fb)
+		var fq := skeleton.get_bone_global_pose(fb).basis.get_rotation_quaternion()
+		_ik_limb(hb, kb, fb, f2, k2 - (h + f2) * 0.5)
+		if foot_par >= 0:
+			skeleton.set_bone_pose_rotation(fb, skeleton.get_bone_global_pose(foot_par).basis.get_rotation_quaternion().inverse() * fq)
+
+
 ## A SEATED / FLOOR sleeper that has been roused but is not yet on its feet.
 func _is_low_sleeper_rising() -> bool:
 	return not dead and _rise_t >= 0.0 and (dormant_pose == "SEATED" or dormant_pose == "FLOOR") \
@@ -10686,48 +13804,68 @@ func _tick_low_crawl(delta: float) -> void:
 		_low_grace_t = LOW_CRAWL_GRACE
 
 
+## Stage 1 of the wake, the tell. Nothing for a breath; then the head SNAPS round onto whatever woke it (a tenth of a
+## second, overshooting and settling), cracks over onto one shoulder in two ratchet clicks and holds there, while a
+## shudder builds through the neck and the hand on the floor claws at it.
 func _tick_dormant_tell(delta: float) -> void:
 	if _wake_t < 0.0:
 		set_physics_process(false)
 		return
 	_wake_t += delta
 	var u := clampf(_wake_t / _wake_delay, 0.0, 1.0)
-	# The head creaks round toward the noise and lifts: slow at first, a sharp last turn
-	var k := smoothstep(0.0, 1.0, u * u * (2.0 - u))
 	var fwd := global_transform.basis.z.normalized()
 	var nod_axis := Vector3.UP.cross(fwd).normalized()
 	var lift := -0.55 if dormant_pose == "SEATED" else (-0.40 if dormant_pose == "STANDING" else -0.65) # face-down heads peel off the floor
 	var yaw_k := 0.5 if dormant_pose == "FLOOR" else 1.0
-	var jolt := sin(clampf((u - 0.55) / 0.2, 0.0, 1.0) * PI) * 0.16
+	var pre := sin(clampf(u / 0.16, 0.0, 1.0) * PI) * 0.035 # the first sign: a twitch before anything moves
+	var sn := clampf((u - 0.16) / 0.13, 0.0, 1.0) - 1.0
+	var snap := (1.0 + 2.70158 * sn * sn * sn + 1.70158 * sn * sn) if u > 0.16 else 0.0 # ease-out with a 10% overshoot
+	var cant := (smoothstep(0.34, 0.40, u) * 0.55 + smoothstep(0.50, 0.55, u) * 0.45) * 0.34 * _tell_side
+	var shud := smoothstep(0.58, 1.0, u)
+	var tremor := (sin(_wake_t * 41.0) * 0.030 + sin(_wake_t * 67.0) * 0.014) * shud
 	if neck_bone >= 0:
 		skeleton.set_bone_pose_rotation(neck_bone, _tell_neck)
-		_twist_bone(neck_bone, Vector3.UP, _wake_yaw * yaw_k * 0.45 * k)
-		_twist_bone(neck_bone, nod_axis, lift * 0.4 * k)
+		_twist_bone(neck_bone, Vector3.UP, _wake_yaw * yaw_k * 0.45 * snap)
+		_twist_bone(neck_bone, nod_axis, lift * 0.4 * snap + pre)
+		_twist_bone(neck_bone, fwd, cant * 0.45)
 	if head_bone >= 0:
 		skeleton.set_bone_pose_rotation(head_bone, _tell_head)
-		_twist_bone(head_bone, Vector3.UP, _wake_yaw * yaw_k * 0.55 * k)
-		_twist_bone(head_bone, nod_axis, lift * 0.6 * k)
-		_twist_bone(head_bone, fwd, jolt)
-	if not _wake_scraped and u >= 0.35:
-		_wake_scraped = true
-		if _sfx_dormant_scrape == null and ResourceLoader.exists("res://assets/audio/reload_cloth.wav"):
-			_sfx_dormant_scrape = load("res://assets/audio/reload_cloth.wav")
-		if impact_audio and _sfx_dormant_scrape:
-			impact_audio.stream = _sfx_dormant_scrape
-			impact_audio.pitch_scale = randf_range(0.55, 0.68)
-			impact_audio.volume_db = 2.0
+		_twist_bone(head_bone, Vector3.UP, _wake_yaw * yaw_k * 0.55 * snap + tremor)
+		_twist_bone(head_bone, nod_axis, lift * 0.6 * snap + tremor * 0.6)
+		_twist_bone(head_bone, fwd, cant * 0.55)
+	if not _tell_fingers.is_empty():
+		var claw := smoothstep(0.30, 0.52, u)
+		for i in _tell_fingers.size():
+			var e: Array = _tell_fingers[i]
+			var grip := claw * (0.78 + 0.22 * sin(_wake_t * 23.0 + float(i) * 1.9) * shud)
+			skeleton.set_bone_pose_rotation(int(e[0]), Quaternion(e[2] as Vector3, float(e[3]) * grip) * (e[1] as Quaternion))
+	# each ratchet of the neck is a dry crack
+	var cracks := (1 if u >= 0.36 else 0) + (1 if u >= 0.52 else 0)
+	if cracks > _tell_cracks:
+		_tell_cracks = cracks
+		if _sfx_neck_crack == null and ResourceLoader.exists("res://assets/audio/melee_bone_crack.wav"):
+			_sfx_neck_crack = load("res://assets/audio/melee_bone_crack.wav")
+		if impact_audio and _sfx_neck_crack:
+			impact_audio.stream = _sfx_neck_crack
+			impact_audio.pitch_scale = randf_range(1.30, 1.45) if cracks == 1 else randf_range(1.08, 1.18)
+			impact_audio.volume_db = -9.0
 			impact_audio.play()
 	if _wake_t >= _wake_delay:
 		_begin_dormant_rise(false)
 
 
-func _begin_dormant_rise(from_damage: bool) -> void:
+## Stages 2 and 3 of the wake: the heave up off the floor / wall through the composed in-between poses, and the commit
+## into the walk frame. `staged` false (or a pose that never finished settling) gives the plain blend straight up.
+func _begin_dormant_rise(from_damage: bool, staged: bool = true) -> void:
 	set_physics_process(true)
+	_end_sleep_breath()
 	_wake_t = -1.0
 	_settle_t = -1.0
 	_low_mode = 0
 	_rise_dur = float(DORMANT_RISE.get(dormant_pose, 0.8)) * (0.6 if from_damage else 1.0)
 	_rise_t = 0.0
+	_rise_clock = 0.0
+	_rise_vel = Vector3.ZERO
 	_rise_from = []
 	for i in skeleton.get_bone_count():
 		_rise_from.append([skeleton.get_bone_pose_position(i), skeleton.get_bone_pose_rotation(i)])
@@ -10737,6 +13875,16 @@ func _begin_dormant_rise(from_damage: bool) -> void:
 		_apply_dismembered_local_scales()
 	_rise_root_pos = rig_root.position
 	_rise_root_rot = rig_root.rotation
+	_rise_keys = []
+	_rise_adv = 0.0
+	_rise_adv_done = 0.0
+	_palm_anchor_ok = false
+	_palm_released = false
+	_palm_pin_w = 0.0
+	_palm_fade_u = -1.0
+	if staged and _dormant_posed and RISE_KEY_U.has(dormant_pose) and not dismembered.has("LEG_L") and not dismembered.has("LEG_R"):
+		_build_rise_keys()
+	_dormant_posed = false
 	if sk_mod and is_instance_valid(sk_mod):
 		sk_mod.active = true
 	state = State.CHASE
@@ -10748,34 +13896,376 @@ func _begin_dormant_rise(from_damage: bool) -> void:
 		_runner_wake_shriek_t = 0.12 if from_damage else 0.05
 		_runner_wake_tries = 0
 		_runner_telegraphed = true
+	if not _rise_keys.is_empty():
+		# the drag of cloth and hands on concrete as the body starts to come up
+		if _sfx_dormant_scrape == null and ResourceLoader.exists("res://assets/audio/reload_cloth.wav"):
+			_sfx_dormant_scrape = load("res://assets/audio/reload_cloth.wav")
+		if impact_audio and _sfx_dormant_scrape:
+			impact_audio.stream = _sfx_dormant_scrape
+			impact_audio.pitch_scale = randf_range(0.55, 0.68)
+			impact_audio.volume_db = 2.0
+			impact_audio.play()
+			_wake_scraped = true
+
+
+## How far along its facing the body may travel while it gets up: clear of the world and short of the prey.
+func _rise_room(want: float) -> float:
+	if want <= 0.0 or not is_inside_tree():
+		return 0.0
+	var fwd := global_transform.basis.z.normalized()
+	var room := want
+	var space := get_world_3d().direct_space_state
+	if space:
+		for h: float in [0.35, 1.0]:
+			var from := global_position + Vector3.UP * h
+			var q := PhysicsRayQueryParameters3D.create(from, from + fwd * (want + 0.55), 1)
+			q.exclude = [get_rid()]
+			var hit := space.intersect_ray(q)
+			if not hit.is_empty():
+				room = minf(room, from.distance_to(hit["position"]) - 0.55)
+	if target != null and is_instance_valid(target):
+		var to := target.global_position - global_position
+		to.y = 0.0
+		var along := to.dot(fwd)
+		if along > 0.0 and (to - fwd * along).length() < 0.9:
+			room = minf(room, along - 0.95)
+	return clampf(room, 0.0, want)
+
+
+## Composes the in-between poses of the get-up on the walk frame (the body is left exactly as it was) and lines the
+## track up: [0, held pose] .. [1, walk frame standing `_rise_adv` further along its facing].
+func _build_rise_keys() -> void:
+	var held := _capture_pose()
+	var t := _thigh_length()
+	var want := t * 2.3 if dormant_pose == "FLOOR" else (t * 0.95 if dormant_pose == "SEATED" else t * 0.40)
+	_rise_adv = _rise_room(want)
+	var us: Array = RISE_KEY_U[dormant_pose]
+	var mode := dormant_pose
+	var keys: Array = [[0.0, held]]
+	var was := state
+	state = State.DORMANT
+	for stage in us.size():
+		_blend_pose(_rest_pose_at(Vector3.ZERO, Vector3.ZERO), _rest_pose_at(Vector3.ZERO, Vector3.ZERO), 0.0, true)
+		match mode:
+			"SEATED":
+				_pose_rise_seated(stage)
+			"FLOOR":
+				_pose_rise_floor(stage)
+			_:
+				_pose_rise_standing()
+		if stage == 0 and (mode == "SEATED" or mode == "FLOOR") and l_hand_bone >= 0 and not dismembered.has("ARM_L"):
+			_palm_anchor = _bone_w(l_hand_bone)
+			_palm_anchor_ok = true
+		keys.append([float(us[stage]), _capture_pose()])
+	state = was
+	_blend_pose(held, held, 0.0, true)
+	for i in skeleton.get_bone_count():
+		skeleton.set_bone_pose_scale(i, _rest_pose[i][2])
+	if not dismembered.is_empty():
+		_apply_dismembered_local_scales()
+	var fwd_l := Vector3(0.0, 0.0, _rise_adv)
+	keys.append([1.0, _rest_pose_at(fwd_l, Vector3.ZERO)])
+	_rise_keys = keys
+	# which limb each bone belongs to: the limbs run a little ahead of or behind the trunk, so nothing rises in step
+	var n := skeleton.get_bone_count()
+	_rise_groups.resize(n)
+	for b in n:
+		var g := 0
+		var c := b
+		while c >= 0 and g == 0:
+			if c == l_shoulder_bone:
+				g = 1
+			elif c == r_shoulder_bone:
+				g = 2
+			elif c == l_upleg_bone:
+				g = 3
+			elif c == r_upleg_bone:
+				g = 4
+			c = skeleton.get_bone_parent(c)
+		_rise_groups[b] = g
+	if _face_local == Vector3.ZERO and head_bone >= 0:
+		# the face points along the rig's +Z in the rest pose
+		var to_sk := _accum_local_to(skeleton, rig_root).basis.inverse()
+		_face_local = (skeleton.get_bone_global_rest(head_bone).basis.orthonormalized().inverse() * (to_sk * Vector3(0.0, 0.0, 1.0))).normalized()
+
+
+## SEATED get-up. Stage 0: both heels dragged in, the trunk rocked forward off the wall onto a planted left palm, the
+## right hand gripping its knee. Stage 1: up onto its haunches over those feet, back hunched, hands off the floor.
+func _pose_rise_seated(stage: int) -> void:
+	var fwd := global_transform.basis.z.normalized()
+	var up := Vector3.UP
+	var o := global_position
+	var floor_y := o.y
+	var t := _thigh_length()
+	var out_ll := _limb_out(l_upleg_bone)
+	var out_rl := _limb_out(r_upleg_bone)
+	var out_la := _limb_out(l_arm_bone)
+	var out_ra := _limb_out(r_arm_bone)
+	var ankle_y := floor_y + t * 0.19
+	# the feet are planted at the same two spots through both stages (the body comes up over them)
+	var reach := minf(1.0, 0.45 + _rise_adv / maxf(t * 0.95, 0.01) * 0.55)
+	var foot_l := Vector3(o.x, ankle_y, o.z) + fwd * (t * 1.05 * reach) + out_ll * (t * 0.42)
+	var foot_r := Vector3(o.x, ankle_y, o.z) + fwd * (t * 0.90 * reach) + out_rl * (t * 0.42)
+	if stage == 0:
+		rig_root.global_position += up * ((floor_y + t * 0.42) - _bone_w(hips_bone).y) + fwd * (t * 0.10)
+		_point_bone(spine_bone, spine1_bone, up * 0.92 + fwd * 0.30)
+		_point_bone(spine1_bone, spine2_bone, up * 0.82 + fwd * 0.52 + out_la * 0.06)
+		_point_bone(spine2_bone, neck_bone, up * 0.74 + fwd * 0.62 + out_la * 0.10)
+		# the trunk sinks forward onto the palm until the arm is bent under it: hung off a straight arm (or reaching for
+		# a floor it cannot touch, the soldier's vest) it has nothing to push with and the plant lasts a few frames
+		var lean_ax := up.cross(fwd + out_la * 0.35).normalized()
+		for _i in 10:
+			var s0 := _bone_w(l_arm_bone)
+			var e0 := _bone_w(l_forearm_bone)
+			var arm := s0.distance_to(e0) + e0.distance_to(_bone_w(l_hand_bone))
+			if s0.distance_to(Vector3(s0.x, floor_y + t * 0.18, s0.z) + out_la * (t * 0.30) - fwd * (t * 0.10)) <= 0.80 * arm:
+				break
+			# from the small of the back up (a rig whose upper spine bones sit just under the shoulders barely lowers them)
+			_twist_bone(spine_bone, lean_ax, 0.04)
+			_twist_bone(spine1_bone, lean_ax, 0.04)
+			_twist_bone(spine2_bone, lean_ax, 0.04)
+		_point_bone(neck_bone, head_bone, up * 0.85 + fwd * 0.45)
+		_ik_limb(l_upleg_bone, l_leg_bone, l_foot_bone, foot_l, up + out_ll * 0.35)
+		_ik_limb(r_upleg_bone, r_leg_bone, r_foot_bone, foot_r, up + out_rl * 0.35)
+		_point_bone(l_foot_bone, _end_child(l_foot_bone, "toe"), fwd - up * 0.22 + out_ll * 0.18)
+		_point_bone(r_foot_bone, _end_child(r_foot_bone, "toe"), fwd - up * 0.22 + out_rl * 0.15)
+		var sl := _bone_w(l_arm_bone)
+		_ik_limb(l_arm_bone, l_forearm_bone, l_hand_bone, Vector3(sl.x, floor_y + t * 0.18, sl.z) + out_la * (t * 0.30) - fwd * (t * 0.10), out_la - fwd * 0.8)
+		_flatten_hand(l_hand_bone)
+		_ik_limb(r_arm_bone, r_forearm_bone, r_hand_bone, _bone_w(r_leg_bone) + up * (t * 0.12) - fwd * (t * 0.04), out_ra - up * 0.5)
+	else:
+		rig_root.rotation = Vector3(0.55, 0.0, 0.0)
+		var hips_at := Vector3(o.x, floor_y + t * 1.12, o.z) + fwd * (t * 0.50 * reach)
+		rig_root.global_position += hips_at - _bone_w(hips_bone)
+		_point_bone(spine_bone, spine1_bone, up * 0.74 + fwd * 0.67)
+		_point_bone(spine1_bone, spine2_bone, up * 0.58 + fwd * 0.81 - out_la * 0.05)
+		_point_bone(spine2_bone, neck_bone, up * 0.48 + fwd * 0.88 - out_la * 0.08)
+		_point_bone(neck_bone, head_bone, up * 0.88 + fwd * 0.48)
+		_ik_limb(l_upleg_bone, l_leg_bone, l_foot_bone, foot_l, fwd + up * 0.5 + out_ll * 0.45)
+		_ik_limb(r_upleg_bone, r_leg_bone, r_foot_bone, foot_r, fwd + up * 0.5 + out_rl * 0.45)
+		_point_bone(l_foot_bone, _end_child(l_foot_bone, "toe"), fwd - up * 0.20 + out_ll * 0.20)
+		_point_bone(r_foot_bone, _end_child(r_foot_bone, "toe"), fwd - up * 0.20 + out_rl * 0.16)
+		# arms off the floor and hanging forward, clawed: the left low (it has only just let go), the right already reaching
+		_point_bone(l_arm_bone, l_forearm_bone, -up + fwd * 0.40 + out_la * 0.22)
+		_point_bone(l_forearm_bone, l_hand_bone, -up * 0.75 + fwd * 0.66)
+		_point_bone(r_arm_bone, r_forearm_bone, -up * 0.70 + fwd * 0.70 + out_ra * 0.20)
+		_point_bone(r_forearm_bone, r_hand_bone, fwd + up * 0.12)
+
+
+## FLOOR get-up. Stage 0: the chest peeled up off the floor on a straightening left arm, the right forearm still down,
+## the hips and legs still flat. Stage 1: a sprinter's crouch, the right foot planted under the chest, the left leg
+## trailing on its toes, the left hand down beside the foot and the right already off the floor.
+func _pose_rise_floor(stage: int) -> void:
+	var up := Vector3.UP
+	var o := global_position
+	var floor_y := o.y
+	var t := _thigh_length()
+	var fwd := global_transform.basis.z.normalized()
+	if stage == 0:
+		_pose_floor()
+		var out_la := _limb_out(l_arm_bone)
+		var out_ra := _limb_out(r_arm_bone)
+		_point_bone(spine_bone, spine1_bone, fwd + up * 0.30)
+		_point_bone(spine1_bone, spine2_bone, fwd * 0.90 + up * 0.60 + out_ra * 0.06)
+		_point_bone(spine2_bone, neck_bone, fwd * 0.76 + up * 0.78 + out_ra * 0.10)
+		_point_bone(neck_bone, head_bone, fwd * 0.55 + up * 0.90)
+		var sl := _bone_w(l_arm_bone)
+		var sr := _bone_w(r_arm_bone)
+		var hand_y := floor_y + t * 0.16
+		_ik_limb(l_arm_bone, l_forearm_bone, l_hand_bone, Vector3(sl.x, hand_y, sl.z) + out_la * (t * 0.24) + fwd * (t * 0.02), out_la + up * 0.35 - fwd * 0.35)
+		_ik_limb(r_arm_bone, r_forearm_bone, r_hand_bone, Vector3(sr.x, hand_y, sr.z) + fwd * (t * 0.62) + out_ra * (t * 0.20), out_ra - up * 0.45 - fwd * 0.2)
+		_flatten_hand(l_hand_bone)
+		_flatten_hand(r_hand_bone)
+		return
+	rig_root.rotation = Vector3(0.92, 0.0, 0.0)
+	var out_ll := _limb_out(l_upleg_bone)
+	var out_rl := _limb_out(r_upleg_bone)
+	var out_la2 := _limb_out(l_arm_bone)
+	var out_ra2 := _limb_out(r_arm_bone)
+	var ankle_y := floor_y + t * 0.19
+	# everything is laid out round the spot the body will stand on
+	var stand := Vector3(o.x, floor_y, o.z) + fwd * _rise_adv
+	var hips_at := stand - fwd * (t * 0.30) + up * (t * 1.12)
+	rig_root.global_position += hips_at - _bone_w(hips_bone)
+	_point_bone(spine_bone, spine1_bone, fwd * 0.90 + up * 0.40)
+	_point_bone(spine1_bone, spine2_bone, fwd * 0.95 + up * 0.28 + out_la2 * 0.05)
+	_point_bone(spine2_bone, neck_bone, fwd + up * 0.16 + out_la2 * 0.08)
+	_point_bone(neck_bone, head_bone, fwd * 0.62 + up * 0.80)
+	var foot_r := stand + fwd * (t * 0.28) + out_rl * (t * 0.36) + up * (t * 0.19)
+	var foot_l := stand - fwd * (t * 1.22) + out_ll * (t * 0.36) + up * (t * 0.36)
+	_ik_limb(r_upleg_bone, r_leg_bone, r_foot_bone, foot_r, fwd + up * 0.8 + out_rl * 0.35)
+	_ik_limb(l_upleg_bone, l_leg_bone, l_foot_bone, foot_l, fwd * 0.7 - up * 0.6 + out_ll * 0.2)
+	_point_bone(r_foot_bone, _end_child(r_foot_bone, "toe"), fwd - up * 0.20 + out_rl * 0.16)
+	_point_bone(l_foot_bone, _end_child(l_foot_bone, "toe"), fwd * 0.45 - up * 0.90) # up on the ball of the foot
+	var sl2 := _bone_w(l_arm_bone)
+	_ik_limb(l_arm_bone, l_forearm_bone, l_hand_bone, Vector3(sl2.x, floor_y + t * 0.16, sl2.z) + fwd * (t * 0.10) + out_la2 * (t * 0.18), out_la2 - fwd * 0.6 + up * 0.2)
+	_flatten_hand(l_hand_bone)
+	_point_bone(r_arm_bone, r_forearm_bone, fwd * 0.72 - up * 0.62 + out_ra2 * 0.22)
+	_point_bone(r_forearm_bone, r_hand_bone, fwd + up * 0.10)
+
+
+## STANDING get-up: the slumped figure jolts upright past straight, knees still slack, arms flaring off its sides.
+func _pose_rise_standing() -> void:
+	var fwd := global_transform.basis.z.normalized()
+	var up := Vector3.UP
+	var t := _thigh_length()
+	var out_la := _limb_out(l_arm_bone)
+	var out_ra := _limb_out(r_arm_bone)
+	var fl := _bone_w(l_foot_bone)
+	var fr := _bone_w(r_foot_bone)
+	rig_root.global_position.y -= t * 0.13
+	_ik_limb(l_upleg_bone, l_leg_bone, l_foot_bone, fl, fwd)
+	_ik_limb(r_upleg_bone, r_leg_bone, r_foot_bone, fr, fwd)
+	_point_bone(spine1_bone, spine2_bone, up - fwd * 0.06)
+	_point_bone(spine2_bone, neck_bone, up - fwd * 0.14)
+	_point_bone(neck_bone, head_bone, up + fwd * 0.10)
+	_point_bone(l_arm_bone, l_forearm_bone, -up + out_la * 0.50 + fwd * 0.10)
+	_point_bone(l_forearm_bone, l_hand_bone, -up * 0.70 + fwd * 0.62 + out_la * 0.10)
+	_point_bone(r_arm_bone, r_forearm_bone, -up + out_ra * 0.42 + fwd * 0.18)
+	_point_bone(r_forearm_bone, r_hand_bone, -up * 0.55 + fwd * 0.80)
+
+
+## Turns the head (and, for a share of it, the neck) so the face points along `dir_w`; never further than `max_ang`.
+func _aim_face(dir_w: Vector3, w: float, max_ang: float = 1.0) -> void:
+	if head_bone < 0 or w <= 0.001 or _face_local == Vector3.ZERO or dir_w.length_squared() < 1e-8:
+		return
+	var want := dir_w.normalized()
+	for pass_i in 2:
+		var b := neck_bone if pass_i == 0 else head_bone
+		if b < 0:
+			continue
+		var face := (skeleton.global_basis.orthonormalized() * skeleton.get_bone_global_pose(head_bone).basis.orthonormalized() * _face_local).normalized()
+		var axis := face.cross(want)
+		if axis.length_squared() < 1e-8:
+			continue
+		var ang := minf(face.angle_to(want), max_ang) * w * (0.40 if pass_i == 0 else 1.0)
+		_twist_bone(b, axis, ang)
 
 
 func _tick_dormant_rise(delta: float) -> void:
+	_rise_vel = Vector3.ZERO
 	if dead or skeleton == null or _rise_from.size() != skeleton.get_bone_count():
 		_rise_t = -1.0
 		return
 	_rise_t += delta
+	_rise_clock += delta
 	var u := clampf(_rise_t / _rise_dur, 0.0, 1.0)
 	if u >= 1.0:
-		_finish_dormant_rise()
+		_finish_dormant_rise(true)
 		return
-	var k := smoothstep(0.0, 1.0, u)
-	for i in skeleton.get_bone_count():
-		skeleton.set_bone_pose_position(i, (_rise_from[i][0] as Vector3).lerp(_rest_pose[i][0], k))
-		skeleton.set_bone_pose_rotation(i, (_rise_from[i][1] as Quaternion).slerp(_rest_pose[i][1], k))
+	if _rise_keys.size() < 2:
+		var k := smoothstep(0.0, 1.0, u)
+		for i in skeleton.get_bone_count():
+			skeleton.set_bone_pose_position(i, (_rise_from[i][0] as Vector3).lerp(_rest_pose[i][0], k))
+			skeleton.set_bone_pose_rotation(i, (_rise_from[i][1] as Quaternion).slerp(_rest_pose[i][1], k))
+		if not dismembered.is_empty():
+			_apply_dismembered_local_scales()
+		# The same root motion as the knockdown get-up: tilt and lift unwind together
+		rig_root.position = _rise_root_pos * (1.0 - k)
+		rig_root.rotation = _rise_root_rot * (1.0 - k)
+		# Keep the soles on the floor while the legs unfold
+		_keep_soles_on_floor()
+		return
+	# which pair of poses, and how far between them
+	var seg := 0
+	while seg < _rise_keys.size() - 2 and u >= float(_rise_keys[seg + 1][0]):
+		seg += 1
+	var u0 := float(_rise_keys[seg][0])
+	var u1 := float(_rise_keys[seg + 1][0])
+	var x := clampf((u - u0) / maxf(u1 - u0, 0.001), 0.0, 1.0)
+	var last := seg == _rise_keys.size() - 2
+	var a: Dictionary = _rise_keys[seg][1]
+	var b: Dictionary = _rise_keys[seg + 1][1]
+	var ab: Array = a["bones"]
+	var bb: Array = b["bones"]
+	for i in ab.size():
+		# the limbs run ahead of or behind the trunk; the commit (last pair) goes off like a spring, everything at once
+		var lag := 0.0 if last else RISE_GROUP_LAG[_rise_groups[i]]
+		var xi := x
+		if lag > 0.0:
+			xi = clampf((x - lag) / (1.0 - lag), 0.0, 1.0)
+		elif lag < 0.0:
+			xi = clampf(x / (1.0 + lag), 0.0, 1.0)
+		var ki := (1.0 - pow(1.0 - xi, 2.4)) if last else smoothstep(0.0, 1.0, xi)
+		skeleton.set_bone_pose_position(i, (ab[i][0] as Vector3).lerp(bb[i][0], ki))
+		skeleton.set_bone_pose_rotation(i, (ab[i][1] as Quaternion).slerp(bb[i][1], ki))
 	if not dismembered.is_empty():
 		_apply_dismembered_local_scales()
-	# The same root motion as the knockdown get-up: tilt and lift unwind together
-	rig_root.position = _rise_root_pos * (1.0 - k)
-	rig_root.rotation = _rise_root_rot * (1.0 - k)
-	# Keep the soles on the floor while the legs unfold
+	var kt := (1.0 - pow(1.0 - x, 2.4)) if last else smoothstep(0.0, 1.0, x)
+	# The body travels along its facing as it comes up. The poses are laid out from where it lay, so whatever the
+	# node has already covered comes back off the rig.
+	var done_l := Vector3(0.0, 0.0, _rise_adv_done)
+	rig_root.position = (a["pos"] as Vector3).lerp(b["pos"], kt) - done_l
+	rig_root.rotation = (a["rot"] as Vector3).lerp(b["rot"], kt)
+	# straining: a tremor through the back and head while the weight is on the arms, gone once it is on its feet
+	var strain := sin(clampf(u / maxf(u0 if last else u1, 0.05), 0.0, 1.0) * PI) * (0.0 if last else 1.0)
+	if strain > 0.01:
+		var across := _bone_w(l_arm_bone) - _bone_w(r_arm_bone)
+		if across.length_squared() > 1e-6:
+			var q := sin(_rise_clock * 37.0) * 0.016 + sin(_rise_clock * 61.0) * 0.009
+			_twist_bone(spine2_bone, across.normalized(), q * strain)
+			_twist_bone(head_bone, Vector3.UP, q * 1.6 * strain)
+	# the eyes never leave what woke it
+	if target != null and is_instance_valid(target):
+		var aim_w := smoothstep(0.0, 0.25, u) * (1.0 - smoothstep(0.86, 1.0, u))
+		_aim_face(target.global_position + Vector3(0.0, 1.45, 0.0) - _bone_w(head_bone), aim_w * 0.85, 1.1)
+	_fold_legs_onto_floor()
 	_keep_soles_on_floor()
+	_palm_pin_w = _palm_pin_weight(u, last)
+	if last and target != null and is_instance_valid(target):
+		# the commit: the whole body comes round onto the prey as it leaves the floor
+		var to_t := target.global_position - global_position
+		if to_t.x * to_t.x + to_t.z * to_t.z > 0.04:
+			rotation.y = lerp_angle(rotation.y, atan2(to_t.x, to_t.z), minf(1.0, delta * 7.0) * kt)
+	if _rise_adv > 0.001 and delta > 0.0:
+		var want := _rise_adv * smoothstep(0.22, 0.96, u)
+		var fwd := global_transform.basis.z.normalized()
+		_rise_vel = fwd * clampf((want - _rise_adv_done) / delta, 0.0, 5.0)
 
 
-func _finish_dormant_rise() -> void:
+## How hard the left palm is held on its spot this tick of a staged get-up (1 = planted). It comes down onto the spot the
+## first composed pose put it on and stays there while the body comes up over it. Once the arm runs out of length, or
+## the body commits to standing, it peels off over PALM_LIFT_S (the arm, still aimed at the spot, lifts it straight off
+## the floor while the hold blends out) and lets go for good. (Blending the composed poses bone by bone would skate it
+## across the floor between them.)
+func _palm_pin_weight(u: float, last: bool) -> float:
+	if not _palm_anchor_ok or _palm_released or dismembered.has("ARM_L") or not RISE_KEY_U.has(dormant_pose):
+		return 0.0
+	var u_plant := float((RISE_KEY_U[dormant_pose] as Array)[0])
+	var down := smoothstep(u_plant * 0.55, u_plant, u)
+	if down <= 0.0:
+		return 0.0
+	if _palm_fade_u < 0.0:
+		var sh := _bone_w(l_arm_bone)
+		var el := _bone_w(l_forearm_bone)
+		var reach := sh.distance_to(el) + el.distance_to(_bone_w(l_hand_bone))
+		var d := sh.distance_to(_palm_anchor)
+		if last or (u > u_plant and d > 0.99 * reach):
+			_palm_fade_u = u
+		else:
+			# still reaching down for the spot: never yank a straight arm at a spot it cannot touch yet
+			return down * (1.0 - smoothstep(0.99 * reach, 1.08 * reach, d))
+	var f := 1.0 - smoothstep(0.0, PALM_LIFT_S / maxf(_rise_dur, 0.05), u - _palm_fade_u)
+	if f <= 0.0:
+		_palm_released = true
+		return 0.0
+	return down * f
+
+
+## True while a staged get-up has its left palm planted on the floor.
+func rise_palm_planted() -> bool:
+	return _rise_t >= 0.0 and _palm_pin_w > 0.95 and _palm_fade_u < 0.0
+
+
+## `completed` is true only when the staged get-up ran to its end: then it comes off the floor straight into a burst.
+func _finish_dormant_rise(completed: bool = false) -> void:
+	var staged := not _rise_keys.is_empty()
 	_rise_t = -1.0
 	_wake_t = -1.0
 	_low_mode = 0
+	_rise_vel = Vector3.ZERO
+	_rise_keys = []
+	_dormant_posed = false
 	dormant_pose = ""
 	if skeleton and _rest_pose.size() == skeleton.get_bone_count():
 		for i in skeleton.get_bone_count():
@@ -10785,8 +14275,16 @@ func _finish_dormant_rise() -> void:
 		if not dismembered.is_empty():
 			_apply_dismembered_local_scales()
 	if rig_root:
-		rig_root.position = Vector3.ZERO
+		# whatever of the forward travel the node could not make (something in the way) is left on the rig for a
+		# moment: the chase eases it back over the capsule instead of snapping
+		var left_over := clampf(_rise_adv - _rise_adv_done, 0.0, 0.45) if (staged and completed) else 0.0
+		rig_root.position = Vector3(0.0, 0.0, left_over)
 		rig_root.rotation = Vector3.ZERO
+	_rise_adv = 0.0
+	_rise_adv_done = 0.0
+	_palm_pin_w = 0.0
+	_palm_fade_u = -1.0
+	_palm_anchor_ok = false
 	_restore_dormant_aabbs()
 	_rest_pose = []
 	_rise_from = []
@@ -10796,6 +14294,16 @@ func _finish_dormant_rise() -> void:
 		anim_player.active = true
 		anim_player.speed_scale = 1.0
 		_play_horror_anim("walk", _dormant_anim_time)
+	if completed and not dead and not is_crawler:
+		# Stage 3, the commit: off the floor and straight at the prey
+		_lunge_t = LUNGE_BURST
+		if sk_mod and sk_mod is ZombieSkeletonModifier:
+			var sm := sk_mod as ZombieSkeletonModifier
+			sm.add_pelvis_drop(-1.6)
+			sm.add_spring_impulse(spine2_bone, Vector3(5.0, 0.0, 0.0))
+			sm.add_spring_impulse(head_bone, Vector3(-5.5, 0.0, 0.0))
+			sm.add_spring_impulse(l_arm_bone, Vector3(-7.0, 2.0, -3.0))
+			sm.add_spring_impulse(r_arm_bone, Vector3(-7.0, -2.0, 3.0))
 
 
 func _restore_dormant_aabbs() -> void:

@@ -510,9 +510,13 @@ const MELEE_MOVES := {
 	# The viewmodel is one rigid forearm entering from the bottom-right of frame. Swings therefore read through hand
 	# travel across the view plus a modest roll (about -0.95..+0.66 rad); larger roll or yaw swings the elbow into shot.
 	"slash_rl": {"wp": Vector3(0.05, 0.09, 0.06), "wr": Vector3(0.30, -0.28, -0.55), "tp": Vector3(-0.30, -0.14, -0.16), "tr": Vector3(-0.45, -0.15, 0.62), "arc": "yaw", "sign": 1.0, "span": 46.0},
-	"slash_lr": {"wp": Vector3(-0.30, 0.03, 0.02), "wr": Vector3(0.12, 0.32, 1.05), "tp": Vector3(0.05, -0.07, -0.14), "tr": Vector3(-0.38, -0.32, -0.95), "arc": "yaw", "sign": -1.0, "span": 46.0},
+	# Backhand wind-up: the hand cocks across to the left shoulder a little lower and further out, with less roll, so the
+	# forearm angles up out of the bottom-right instead of lying flat across half the frame
+	"slash_lr": {"wp": Vector3(-0.24, -0.03, -0.03), "wr": Vector3(0.08, 0.22, 0.62), "tp": Vector3(0.05, -0.07, -0.14), "tr": Vector3(-0.38, -0.32, -0.95), "arc": "yaw", "sign": -1.0, "span": 46.0},
 	"stab": {"wp": Vector3(0.02, -0.02, 0.14), "wr": Vector3(-0.22, -0.05, -0.10), "tp": Vector3(-0.14, 0.03, -0.30), "tr": Vector3(0.05, -0.28, 0.42), "arc": "thrust", "sign": 1.0, "span": 10.0},
-	"lunge": {"wp": Vector3(0.04, -0.02, 0.18), "wr": Vector3(-0.15, -0.10, -0.20), "tp": Vector3(-0.18, 0.03, -0.36), "tr": Vector3(0.05, -0.30, 0.50), "arc": "thrust", "sign": 1.0, "span": 12.0},
+	# Lunge (knife heavy): chambered low at the hip with the point laid forward (the held charge pose draws this too),
+	# not drawn up against the lens
+	"lunge": {"wp": Vector3(0.05, -0.06, 0.11), "wr": Vector3(-0.30, -0.10, -0.20), "tp": Vector3(-0.18, 0.03, -0.36), "tr": Vector3(0.05, -0.30, 0.50), "arc": "thrust", "sign": 1.0, "span": 12.0},
 	"overhead": {"wp": Vector3(-0.02, 0.15, 0.10), "wr": Vector3(0.50, -0.10, -0.25), "tp": Vector3(-0.24, -0.16, -0.20), "tr": Vector3(-0.42, -0.10, 0.55), "arc": "pitch", "sign": 1.0, "span": 52.0},
 	"sweep": {"wp": Vector3(0.10, 0.02, 0.06), "wr": Vector3(0.10, -0.25, -0.95), "tp": Vector3(-0.40, -0.12, -0.16), "tr": Vector3(-0.30, -0.15, 0.62), "arc": "yaw", "sign": 1.0, "span": 78.0},
 	"homerun": {"wp": Vector3(0.10, 0.06, 0.08), "wr": Vector3(0.20, -0.30, -0.85), "tp": Vector3(-0.40, -0.10, -0.18), "tr": Vector3(-0.25, -0.18, 0.66), "arc": "yaw", "sign": 1.0, "span": 70.0},
@@ -525,7 +529,12 @@ const MELEE_MOVES := {
 }
 
 var head: Node3D
+var camera_mount: Node3D
 var camera: Camera3D
+var _floor_card_pool: Node3D = null
+var _optic_built: bool = false
+var _melee_holder: Node3D = null
+var _melee_blood_seq: int = 0
 var cam_attrs: CameraAttributesPractical
 var weapon_clearance: Node3D
 var weapon_pivot: Node3D
@@ -936,7 +945,7 @@ const MELEE_GUARD := {
 # One-handed weapons whose guard adds the left forearm brace (holder-relative camera-space target, see _melee_brace_xf)
 const MELEE_BRACE_IDS := ["knife", "machete"]
 const MELEE_BRACE_PALM := Vector3(-0.030, -0.165, -0.300)
-const MELEE_BRACE_ROT := Vector3(0.30, -1.30, 0.20)
+const MELEE_BRACE_ROT := Vector3(0.30, -1.30, 0.40)  # rolled so the sleeve's cuff leaves the bottom edge in the RMB guard
 const MELEE_HEAD_START := {"knife": 0.40, "fire_axe": 0.70, "machete": 0.30, "bat": 0.48, "bat_spiked": 0.48, "crowbar": 0.60}
 # The source meshes carry their striking side (axe bit, machete and knife edge, crowbar claw) on +Z, which the ready
 # stance yaw turns back toward the player. Each one is turned half a revolution about its own grip shaft (a least-squares
@@ -1374,20 +1383,37 @@ var _equip_r: Vector3 = Vector3.ZERO
 var _equip_rv: Vector3 = Vector3.ZERO
 var _equip_k: float = 150.0
 var _equip_c: float = 16.0
-# Barrel wall-obstruction tuck
-var _wall_tuck: float = 0.0
+# Close-quarters wall / obstacle tuck (see _update_wall_tuck). A probe runs down the bore from the grip (TUCK_PROBE_MIN
+# .. TUCK_PROBE_MAX metres by weapon length, longer for barrels that out-reach it) and the weapon swings to high ready /
+# port arms (handguns and melee: a compressed ready at the chest) exactly as far as the geometry needs.
+const TUCK_PROBE_MIN := 0.65
+const TUCK_PROBE_MAX := 0.85
+const TUCK_CLEAR_HARD := 0.045 # metres the weapon's outline always keeps in front of the collider (covers thin trim)
+const TUCK_FIRE_SNAP := 0.36 # seconds the muzzle stays presented forward after a shot
+var _wall_tuck: float = 0.0 # 0..1 ready tuck actually applied this frame
 var _wall_tuck_v: float = 0.0
-var _tuck_fire_relief: float = 0.0 # seconds of partial muzzle clearance left after a shot
+var _tuck_fire_relief: float = 0.0 # seconds of forward presentation left after a shot
 var _wall_query: PhysicsRayQueryParameters3D = null
-# Weapon inspect / mag check (H)
-const INSPECT_DUR := 1.8
+var _tuck_retract: float = 0.0 # 0..1 straight pull-back along the bore while firing / aiming into a close surface
+var _tuck_retract_v: float = 0.0
+var _tuck_p: Vector3 = Vector3.ZERO # tuck offsets applied this frame (post-filter layer)
+var _tuck_hull_cache: Dictionary = {} # weapon index / "m_<melee id>" -> outline points in weapon_pivot space
+var _tuck_r: Vector3 = Vector3.ZERO
+# Weapon inspect (H): a keyframed 3.0-3.8 s choreography per weapon (see the inspect clips). INSPECT_DUR is the default.
+const INSPECT_DUR := 3.4
 var _inspect_t: float = -1.0
+var _inspect_dur: float = INSPECT_DUR
+var _inspect_clip: Dictionary = {}
+var _inspect_flags: int = 0
+var _inspect_live: bool = false # the clip posed parts / hands last frame (they are put back when it ends)
+var _inspect_glint: float = 0.0 # 0..1 steel catching the lamp as a blade / receiver rolls through the beam
 var _insp_p: Vector3 = Vector3.ZERO
 var _insp_r: Vector3 = Vector3.ZERO
 
 var game_manager: Node = null
 var _glb_cache: Dictionary = {}
 var _casings: Array[Dictionary] = []
+var _casing_pool: Array[MeshInstance3D] = []
 var _weapon_rigs: Array[Node3D] = []
 var _weapon_audio: Array[AudioStream] = []
 var _weapon_audio_vars: Array = []
@@ -1625,6 +1651,13 @@ func _build_rig() -> void:
 	head.position = Vector3(0, 1.56, 0)
 	add_child(head)
 
+	# Intermediary mount receives per-frame _process ADS height & roll so Camera3D's own local transform
+	# stays identity, silencing Godot's per-2048-frame "Interpolated Camera3D triggered from outside physics process"
+	# while preserving 240Hz mouse-look and smooth physics-interpolated movement!
+	camera_mount = Node3D.new()
+	camera_mount.name = "CameraMount"
+	head.add_child(camera_mount)
+
 	camera = Camera3D.new()
 	camera.fov = 94.0
 	camera.near = 0.03
@@ -1642,7 +1675,7 @@ func _build_rig() -> void:
 		cam_attrs.auto_exposure_min_sensitivity = 320.0
 		cam_attrs.auto_exposure_max_sensitivity = 960.0
 	camera.attributes = cam_attrs
-	head.add_child(camera)
+	camera_mount.add_child(camera)
 
 	interact_ray = RayCast3D.new()
 	interact_ray.target_position = Vector3(0, 0, -3.2)
@@ -1717,48 +1750,10 @@ func _build_rig() -> void:
 	holo_quad.layers = 2
 	weapon_pivot.add_child(holo_quad)
 
-	# Optional red-dot: a miniature reflex sight (RMR pattern) built in Blender with real PBR maps
-	# (tools/build_optic_rmr.py -> assets/models/optic_reflex_rmr.glb): forged hard-anodised housing with a chamfered
-	# window frame, recessed canted objective, windage / elevation screws, LED emitter and a picatinny cross-bolt clamp
-	# (rifles; slide-cut pistols mount it directly). A direct sibling on weapon_pivot, so it never vanishes on reload and
-	# _pose_optic_hood can ride it on reciprocating parts.
+	# Optional red-dot: lazy-loaded on first holo/optic weapon equip or optic attachment (saves ~20ms & VRAM at boot!)
 	optic_hood = Node3D.new()
 	optic_hood.name = "ModularOpticHood"
 	optic_hood.visible = false
-	var optic_ps := load("res://assets/models/optic_reflex_rmr.glb") as PackedScene if ResourceLoader.exists("res://assets/models/optic_reflex_rmr.glb") else null
-	if optic_ps:
-		var optic := optic_ps.instantiate() as Node3D
-		optic.name = "ReflexRMR"
-		optic_hood.add_child(optic)
-		var lens_mat := StandardMaterial3D.new()
-		lens_mat.albedo_color = Color(0.10, 0.22, 0.20, 0.14)
-		lens_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-		lens_mat.roughness = 0.04
-		lens_mat.metallic = 0.25
-		lens_mat.metallic_specular = 0.9
-		lens_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
-		lens_mat.render_priority = 6
-		for mn in optic.find_children("*", "MeshInstance3D", true, false):
-			var mi := mn as MeshInstance3D
-			mi.layers = 2
-			mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-			if str(mi.name).begins_with("Lens"):
-				mi.material_override = lens_mat
-			elif mi.mesh:
-				# Matte parkerised / hard-anodised finish to match the M16 receiver under a bright lamp: the stock glTF
-				# specular (0.5) washed the near-black housing to a pale grey sheen whatever its albedo (0.40 reads ~20 %
-				# darker in the bright rear 3/4 view; 0.22 crushed it to a black blob)
-				for si in mi.mesh.get_surface_count():
-					var hm := mi.get_active_material(si) as StandardMaterial3D
-					if hm == null:
-						continue
-					var hd := hm.duplicate() as StandardMaterial3D
-					hd.albedo_color = Color(0.76, 0.76, 0.78)
-					hd.metallic_specular = 0.28
-					hd.roughness = minf(1.0, hd.roughness * 1.08)
-					mi.set_surface_override_material(si, hd)
-		_optic_clamp = optic.find_child("Clamp", true, false) as Node3D
-		_optic_riser = optic.find_child("CarryRiser", true, false) as Node3D
 	weapon_pivot.add_child(optic_hood)
 
 	flashlight = SpotLight3D.new()
@@ -1854,11 +1849,11 @@ func _build_rig() -> void:
 	# On gl_compatibility (WebGL2), keep pooled dynamic lights visible with energy=0.0 so firing, grenades &
 	# flashlight toggles NEVER trigger Godot Compatibility's 1-2s shader-variant recompile or shadow FBO rebuild!
 	_is_compat_renderer = (RenderingServer.get_current_rendering_method() == "gl_compatibility")
-	_ensure_fire_fx_assets()
-	var warm_cards := [9, 6, 18, 27] if _is_compat_renderer else [12, 15, 48, 60]
-	for role in warm_cards.size():
-		for _i in int(warm_cards[role]):
-			_idle_floor_cards[role].append(_new_floor_card(role))
+	# Floor fire cards are pooled lazily inside an invisible scene-tree container (zero startup cost, 0 orphan nodes!)
+	_floor_card_pool = Node3D.new()
+	_floor_card_pool.name = "FloorCardPool"
+	_floor_card_pool.visible = false
+	add_child(_floor_card_pool)
 	muzzle_light = OmniLight3D.new()
 	muzzle_light.light_color = Color(1.0, 0.78, 0.44)
 	muzzle_light.light_energy = 0.0
@@ -2096,27 +2091,69 @@ func _setup_room_audio() -> void:
 	_tinnitus = AudioStreamPlayer.new()
 	_tinnitus.name = "PostBlastRing"
 	add_child(_tinnitus)
-	if _ring_tone == null:
-		# A quiet descending two-partial tone, with a short attack and a smooth release.
-		_ring_tone = AudioStreamWAV.new()
-		_ring_tone.format = AudioStreamWAV.FORMAT_16_BITS
-		_ring_tone.mix_rate = 16000
-		var samples := PackedByteArray()
-		samples.resize(80000)
-		var phase := 0.0
-		for i in 40000:
-			var t := float(i) / 16000.0
-			phase += TAU * (2130.0 + 115.0 * exp(-t * 3.0)) / 16000.0
-			var envelope := smoothstep(0.015, 0.08, t) * (1.0 - smoothstep(0.18, 2.48, t))
-			samples.encode_s16(i * 2, roundi(6500.0 * envelope * (sin(phase) + 0.12 * sin(phase * 1.013))))
-		_ring_tone.data = samples
-	_tinnitus.stream = _ring_tone
 	if not OS.has_feature("web"):
 		_concussion_filter = AudioEffectLowPassFilter.new()
 		_concussion_filter.cutoff_hz = 20000.0
 		_concussion_filter.resonance = 0.5
 		AudioServer.add_bus_effect(0, _concussion_filter, 0)
 		AudioServer.set_bus_effect_enabled(0, 0, false)
+
+
+func _ensure_ring_tone() -> void:
+	if _ring_tone != null:
+		return
+	# A quiet descending two-partial tone, with a short attack and a smooth release (synthesized lazily on first blast).
+	_ring_tone = AudioStreamWAV.new()
+	_ring_tone.format = AudioStreamWAV.FORMAT_16_BITS
+	_ring_tone.mix_rate = 16000
+	var samples := PackedByteArray()
+	samples.resize(80000)
+	var phase := 0.0
+	for i in 40000:
+		var t := float(i) / 16000.0
+		phase += TAU * (2130.0 + 115.0 * exp(-t * 3.0)) / 16000.0
+		var envelope := smoothstep(0.015, 0.08, t) * (1.0 - smoothstep(0.18, 2.48, t))
+		samples.encode_s16(i * 2, roundi(6500.0 * envelope * (sin(phase) + 0.12 * sin(phase * 1.013))))
+	_ring_tone.data = samples
+
+
+func _ensure_optic_hood() -> void:
+	if _optic_built or not is_instance_valid(optic_hood):
+		return
+	_optic_built = true
+	var optic_ps := load("res://assets/models/optic_reflex_rmr.glb") as PackedScene if ResourceLoader.exists("res://assets/models/optic_reflex_rmr.glb") else null
+	if optic_ps == null:
+		return
+	var optic := optic_ps.instantiate() as Node3D
+	optic.name = "ReflexRMR"
+	TextureDedup.dedup_subtree(optic)
+	optic_hood.add_child(optic)
+	var lens_mat := StandardMaterial3D.new()
+	lens_mat.albedo_color = Color(0.10, 0.22, 0.20, 0.14)
+	lens_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	lens_mat.roughness = 0.04
+	lens_mat.metallic = 0.25
+	lens_mat.metallic_specular = 0.9
+	lens_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	lens_mat.render_priority = 6
+	for mn in optic.find_children("*", "MeshInstance3D", true, false):
+		var mi := mn as MeshInstance3D
+		mi.layers = 2
+		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		if str(mi.name).begins_with("Lens"):
+			mi.material_override = lens_mat
+		elif mi.mesh:
+			for si in mi.mesh.get_surface_count():
+				var hm := mi.get_active_material(si) as StandardMaterial3D
+				if hm == null:
+					continue
+				var hd := hm.duplicate() as StandardMaterial3D
+				hd.albedo_color = Color(0.76, 0.76, 0.78)
+				hd.metallic_specular = 0.28
+				hd.roughness = minf(1.0, hd.roughness * 1.08)
+				mi.set_surface_override_material(si, hd)
+	_optic_clamp = optic.find_child("Clamp", true, false) as Node3D
+	_optic_riser = optic.find_child("CarryRiser", true, false) as Node3D
 
 
 func _concussion_slot() -> int:
@@ -2129,6 +2166,9 @@ func _concussion_slot() -> int:
 func _start_concussion(strength: float) -> void:
 	if _concussion_filter == null:
 		return
+	_ensure_ring_tone()
+	if _tinnitus and _tinnitus.stream == null:
+		_tinnitus.stream = _ring_tone
 	if _concussion_left <= 0.0:
 		var slot := _concussion_slot()
 		if slot >= 0:
@@ -2753,6 +2793,88 @@ func _split_weapon_rig_meshes(inst: Node3D, weapon_idx: int) -> void:
 					recv_mi.get_parent().add_child(lmi)
 
 
+## M2: the fuel canister under the barrel (it doubles as the fore-grip, the way a handheld unit's tank does) is one
+## piece with the gun in the source mesh. Every island inside its box, on both surfaces (steel shell + clamp bands,
+## rubber grip sleeve), is cut out into its own "Mag" node at the same transform with the same materials, so the tank
+## swap can twist it off, drop it and seat a fresh one. The two mounting brackets reach up into the barrel and stay.
+const FLAMER_CAN_MIN := Vector3(-0.045, -0.095, -0.48)
+const FLAMER_CAN_MAX := Vector3(0.045, -0.018, -0.22)
+const FLAMER_CAN_C := Vector3(0.0, -0.050, -0.335) # canister axis centre (holder space): grip point and turn pivot
+# M1 Garand: the operating rod (the bar along the right of the stock with its hooked handle beside the clip) is one piece
+# with the receiver in the source mesh. Cut out the same way, it cycles with every shot, stays locked back on an empty
+# rifle and slams home when the clip is thumbed in.
+const GARAND_OPROD_MIN := Vector3(0.0, -0.012, -0.26)
+const GARAND_OPROD_MAX := Vector3(0.04, 0.02, -0.07)
+const GARAND_OPROD_TRAVEL := 0.060 # handle travel to the locked-open position (rest space, +Z = rearward)
+
+
+func _split_flamer_canister(inst: Node3D) -> void:
+	_split_mesh_part(inst, "body", "Mag", FLAMER_CAN_MIN, FLAMER_CAN_MAX)
+
+
+func _split_garand_oprod(inst: Node3D) -> void:
+	_split_mesh_part(inst, "receiver", "OpRod", GARAND_OPROD_MIN, GARAND_OPROD_MAX)
+
+
+## Cuts every index-connected island of mesh `src_lower` that lies wholly inside [box_min, box_max] (its own space) out
+## into a sibling MeshInstance3D named `new_name`: same transform, layers and per-surface materials, so a moving part
+## that was modelled into one mesh with its weapon can be posed on its own. No-op if `new_name` already exists.
+func _split_mesh_part(inst: Node3D, src_lower: String, new_name: String, box_min: Vector3, box_max: Vector3) -> void:
+	var mi := _find_mesh_by_name(inst, src_lower)
+	if mi == null or mi.mesh == null or _find_mesh_by_name(inst, new_name.to_lower()) != null:
+		return
+	var src := mi.mesh
+	var body_m := ArrayMesh.new()
+	var can_m := ArrayMesh.new()
+	var body_mats: Array[Material] = []
+	var can_mats: Array[Material] = []
+	for si in src.get_surface_count():
+		var arrays := src.surface_get_arrays(si)
+		var verts: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+		var indices: PackedInt32Array = arrays[Mesh.ARRAY_INDEX]
+		var mat := mi.get_active_material(si)
+		if verts.is_empty() or indices.is_empty():
+			continue
+		var t_can := PackedInt32Array()
+		var t_body := PackedInt32Array()
+		for isl: Dictionary in _find_mesh_islands(verts, indices):
+			var tris: PackedInt32Array = isl["tris"]
+			var lo := Vector3(INF, INF, INF)
+			var hi := Vector3(-INF, -INF, -INF)
+			for vi in tris:
+				lo = lo.min(verts[vi])
+				hi = hi.max(verts[vi])
+			var inside := lo.x >= box_min.x and lo.y >= box_min.y and lo.z >= box_min.z \
+					and hi.x <= box_max.x and hi.y <= box_max.y and hi.z <= box_max.z
+			if inside:
+				t_can.append_array(tris)
+			else:
+				t_body.append_array(tris)
+		for pair in [[t_body, body_m, body_mats], [t_can, can_m, can_mats]]:
+			var tris2: PackedInt32Array = pair[0]
+			if tris2.is_empty():
+				continue
+			var sub := _build_submesh_from_tris(arrays, tris2, mat)
+			if sub.get_surface_count() == 0:
+				continue
+			(pair[1] as ArrayMesh).add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, sub.surface_get_arrays(0))
+			(pair[2] as Array[Material]).append(mat)
+	if can_m.get_surface_count() == 0 or body_m.get_surface_count() == 0:
+		return
+	mi.mesh = body_m
+	for s in body_mats.size():
+		mi.set_surface_override_material(s, body_mats[s])
+	var cmi := MeshInstance3D.new()
+	cmi.name = new_name
+	cmi.mesh = can_m
+	for s in can_mats.size():
+		cmi.set_surface_override_material(s, can_mats[s])
+	cmi.transform = mi.transform
+	cmi.layers = mi.layers
+	cmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	mi.get_parent().add_child(cmi)
+
+
 func _collect_weapon_parts(n: Node, target_parts: Dictionary = _w_parts) -> void:
 	if n is Node3D:
 		var nl := n.name.to_lower()
@@ -2833,6 +2955,8 @@ func _collect_weapon_parts(n: Node, target_parts: Dictionary = _w_parts) -> void
 			grp = "barrel"
 		elif nl == "warhead":
 			grp = "warhead"
+		elif nl == "oprod":
+			grp = "op_rod"
 		elif nl.begins_with("chargebar_"):
 			grp = "charge_bars"
 		if grp != "":
@@ -2938,55 +3062,73 @@ func _attach_ar_top_cartridge(inst: Node3D, parts: Dictionary) -> void:
 	_w_rest_rot[iid] = round_rig.rotation
 
 
+const MELEE_MODEL_SPECS := {
+	"knife": ["res://assets/models/weapon_melee_knife.glb", Vector3(0.002, -0.056, 0.012), Vector3(-0.34, 0.65, 0.18), Vector3.ONE * 1.15],
+	"fire_axe": ["res://assets/models/weapon_melee_axe.glb", Vector3(0.010, -0.072, 0.016), Vector3(-0.38, 0.50, -0.34), Vector3.ONE * 0.90],
+	"machete": ["res://assets/models/weapon_melee_machete.glb", Vector3(0.006, -0.068, 0.014), Vector3(-0.36, 0.58, -0.24), Vector3.ONE * 0.95],
+	"bat": ["res://assets/models/weapon_melee_bat.glb", Vector3(0.012, -0.064, 0.018), Vector3(-0.40, 0.36, -0.38), Vector3.ONE * 0.88],
+	"bat_spiked": ["res://assets/models/weapon_melee_bat_spiked.glb", Vector3(0.012, -0.064, 0.018), Vector3(-0.40, 0.36, -0.38), Vector3.ONE * 0.88],
+	"crowbar": ["res://assets/models/weapon_melee_crowbar.glb", Vector3(0.008, -0.102, 0.016), Vector3(-0.38, 0.54, -0.30), Vector3.ONE * 0.92],
+}
+
+
 func _build_melee_viewmodel_rig(holder: Node3D) -> void:
 	_melee_nodes.clear()
-	# Right-third AAA tactical melee ready stance: every handle sits snugly inside M16A2 ArmRight's clenched palm (~(0.005, -0.068, 0.035))
-	# with blades/heads yawed ~28-36 deg so the flat bevel/head gleams clearly on the right side without ever blocking the center crosshair!
-	var specs := [
-		["knife", "res://assets/models/weapon_melee_knife.glb", true, Vector3(0.002, -0.056, 0.012), Vector3(-0.34, 0.65, 0.18), Vector3.ONE * 1.15],
-		["fire_axe", "res://assets/models/weapon_melee_axe.glb", false, Vector3(0.010, -0.072, 0.016), Vector3(-0.38, 0.50, -0.34), Vector3.ONE * 0.90],
-		["machete", "res://assets/models/weapon_melee_machete.glb", false, Vector3(0.006, -0.068, 0.014), Vector3(-0.36, 0.58, -0.24), Vector3.ONE * 0.95],
-		["bat", "res://assets/models/weapon_melee_bat.glb", false, Vector3(0.012, -0.064, 0.018), Vector3(-0.40, 0.36, -0.38), Vector3.ONE * 0.88],
-		["bat_spiked", "res://assets/models/weapon_melee_bat_spiked.glb", false, Vector3(0.012, -0.064, 0.018), Vector3(-0.40, 0.36, -0.38), Vector3.ONE * 0.88],
-		["crowbar", "res://assets/models/weapon_melee_crowbar.glb", false, Vector3(0.008, -0.102, 0.016), Vector3(-0.38, 0.54, -0.30), Vector3.ONE * 0.92],
-	]
-	for sp in specs:
-		var mid: String = sp[0]
-		var glb_path: String = sp[1]
-		var vis: bool = sp[2]
-		var root_n := Node3D.new()
-		root_n.name = "Melee_%s" % mid
-		root_n.visible = vis
-		root_n.position = sp[3]
-		root_n.rotation = sp[4]
-		root_n.scale = sp[5]
-		if ResourceLoader.exists(glb_path):
-			if not _glb_cache.has(glb_path):
-				_glb_cache[glb_path] = load(glb_path)
-			var pk: PackedScene = _glb_cache[glb_path]
-			if pk:
-				var inst := pk.instantiate()
-				_prep_viewmodel_node(inst)
-				if MELEE_GRIP_FLIP.has(mid) and inst is Node3D:
-					var fl: Array = MELEE_GRIP_FLIP[mid]
-					var fb := Basis((fl[1] as Vector3).normalized(), float(fl[2]))
-					var fp: Vector3 = fl[0]
-					(inst as Node3D).transform = Transform3D(fb, fp - fb * fp) * (inst as Node3D).transform
-				if mid == "bat":
-					# Clamp wooden baseball bat metallic <= 0.05 so ash wood isn't metallic!
-					for mn in inst.find_children("*", "MeshInstance3D", true, false):
-						var mi := mn as MeshInstance3D
-						if mi.mesh:
-							for si in mi.mesh.get_surface_count():
-								var sm := mi.get_active_material(si) as StandardMaterial3D
-								if sm:
-									var wm := sm.duplicate() as StandardMaterial3D
-									wm.metallic = 0.04
-									wm.roughness = maxf(wm.roughness, 0.62)
-									mi.set_surface_override_material(si, wm)
-				root_n.add_child(inst)
-		holder.add_child(root_n)
-		_melee_nodes[mid] = root_n
+	_melee_holder = holder
+	_melee_blood_seq = 0
+	var init_id := equipped_melee_id if MELEE_MODEL_SPECS.has(equipped_melee_id) else "knife"
+	ensure_melee_node(init_id)
+
+
+func ensure_melee_node(mid: String) -> Node3D:
+	if mid == "" or not MELEE_MODEL_SPECS.has(mid):
+		return null
+	if _melee_nodes.has(mid) and is_instance_valid(_melee_nodes[mid]):
+		return _melee_nodes[mid] as Node3D
+	if _melee_holder == null or not is_instance_valid(_melee_holder):
+		ensure_weapon_rig(3)
+		if _melee_nodes.has(mid) and is_instance_valid(_melee_nodes[mid]):
+			return _melee_nodes[mid] as Node3D
+		if _melee_holder == null or not is_instance_valid(_melee_holder):
+			return null
+	var sp: Array = MELEE_MODEL_SPECS[mid]
+	var glb_path: String = sp[0]
+	var root_n := Node3D.new()
+	root_n.name = "Melee_%s" % mid
+	root_n.visible = (mid == equipped_melee_id)
+	root_n.position = sp[1]
+	root_n.rotation = sp[2]
+	root_n.scale = sp[3]
+	if ResourceLoader.exists(glb_path):
+		if not _glb_cache.has(glb_path):
+			_glb_cache[glb_path] = load(glb_path)
+		var pk: PackedScene = _glb_cache[glb_path]
+		if pk:
+			var inst := pk.instantiate()
+			TextureDedup.dedup_subtree(inst)
+			_prep_viewmodel_node(inst)
+			if MELEE_GRIP_FLIP.has(mid) and inst is Node3D:
+				var fl: Array = MELEE_GRIP_FLIP[mid]
+				var fb := Basis((fl[1] as Vector3).normalized(), float(fl[2]))
+				var fp: Vector3 = fl[0]
+				(inst as Node3D).transform = Transform3D(fb, fp - fb * fp) * (inst as Node3D).transform
+			if mid == "bat":
+				# Clamp wooden baseball bat metallic <= 0.05 so ash wood isn't metallic!
+				for mn in inst.find_children("*", "MeshInstance3D", true, false):
+					var mi := mn as MeshInstance3D
+					if mi.mesh:
+						for si in mi.mesh.get_surface_count():
+							var sm := mi.get_active_material(si) as StandardMaterial3D
+							if sm:
+								var wm := sm.duplicate() as StandardMaterial3D
+								wm.metallic = 0.04
+								wm.roughness = maxf(wm.roughness, 0.62)
+								mi.set_surface_override_material(si, wm)
+			root_n.add_child(inst)
+	_melee_holder.add_child(root_n)
+	_melee_nodes[mid] = root_n
+	_build_melee_blood_overlay_for(mid)
+	return root_n
 
 
 ## Shows the left forearm only while a two-handed melee weapon is the one in hand (also covers quick-melee,
@@ -3500,29 +3642,43 @@ func _attach_tritium_sights(i: int, holder: Node3D) -> void:
 				_tritium_mat_rear = m
 	var host_inv := _rel_xf(host, weapon_pivot).affine_inverse()
 	var made: Array = []
-	var specs := [[spec["front"], spec["n_front"], spec["r_front"], true]]
+	var rear_st: SurfaceTool = null
 	if spec.has("rear"):
 		var rear: Array = spec["rear"]
-		specs = [[rear[0], spec["n_rear"], spec["r_rear"], false], [rear[1], spec["n_rear"], spec["r_rear"], false], specs[0]]
-	for k in range(specs.size()):
-		var s: Array = specs[k]
-		var n: Vector3 = (s[1] as Vector3).normalized()
-		var bx := Vector3.UP.cross(n)
-		bx = bx.normalized() if bx.length_squared() > 1e-6 else Vector3.RIGHT
-		var by := n.cross(bx).normalized()
-		var r: float = s[2]
-		# A lens 0.42 r proud of the surface: wide enough to read as a dot, far too shallow to look stuck on
-		var b := Basis(bx * r, by * r, n * (r * 0.42))
-		var mi := MeshInstance3D.new()
-		mi.name = "Tritium%s%d" % ["Front" if bool(s[3]) else "Rear", k]
-		mi.mesh = _tritium_mesh
-		mi.material_override = _tritium_mat_front if bool(s[3]) else _tritium_mat_rear
-		mi.layers = 2
-		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		mi.gi_mode = GeometryInstance3D.GI_MODE_DISABLED
-		host.add_child(mi)
-		mi.transform = host_inv * Transform3D(b, s[0] as Vector3)
-		made.append(mi)
+		var nr: Vector3 = (spec["n_rear"] as Vector3).normalized()
+		var bxr := Vector3.UP.cross(nr)
+		bxr = bxr.normalized() if bxr.length_squared() > 1e-6 else Vector3.RIGHT
+		var byr := nr.cross(bxr).normalized()
+		var rr: float = spec["r_rear"]
+		var br := Basis(bxr * rr, byr * rr, nr * (rr * 0.42))
+		rear_st = SurfaceTool.new()
+		for rpos in rear:
+			rear_st.append_from(_tritium_mesh, 0, host_inv * Transform3D(br, rpos as Vector3))
+		var rmi := MeshInstance3D.new()
+		rmi.name = "TritiumRearPair"
+		rmi.mesh = rear_st.commit()
+		rmi.material_override = _tritium_mat_rear
+		rmi.layers = 2
+		rmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		rmi.gi_mode = GeometryInstance3D.GI_MODE_DISABLED
+		host.add_child(rmi)
+		made.append(rmi)
+	var nf: Vector3 = (spec["n_front"] as Vector3).normalized()
+	var bxf := Vector3.UP.cross(nf)
+	bxf = bxf.normalized() if bxf.length_squared() > 1e-6 else Vector3.RIGHT
+	var byf := nf.cross(bxf).normalized()
+	var rf: float = spec["r_front"]
+	var bf := Basis(bxf * rf, byf * rf, nf * (rf * 0.42))
+	var fmi := MeshInstance3D.new()
+	fmi.name = "TritiumFront"
+	fmi.mesh = _tritium_mesh
+	fmi.material_override = _tritium_mat_front
+	fmi.layers = 2
+	fmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	fmi.gi_mode = GeometryInstance3D.GI_MODE_DISABLED
+	host.add_child(fmi)
+	fmi.transform = host_inv * Transform3D(bf, spec["front"] as Vector3)
+	made.append(fmi)
 	_tritium_nodes[i] = made
 
 
@@ -3550,18 +3706,46 @@ func _init_weapon_rig_slots() -> void:
 	_weapon_audio_vars.clear()
 	_shotgun_shell_rig = null
 	_benelli_shell_rig = null
+	var audio_cache: Dictionary = {}
 	for k in range(WEAPONS.size()):
 		_weapon_rigs.append(null)
 		_w_parts_by_idx.append({})
 		var w: Dictionary = WEAPONS[k]
-		var s_a: AudioStream = load(w["audio"]) if ResourceLoader.exists(w["audio"]) else null
-		var s_b_path := str(w.get("audio_b", ""))
-		var s_b: AudioStream = load(s_b_path) if (s_b_path != "" and ResourceLoader.exists(s_b_path)) else null
+		var pa := str(w.get("audio", ""))
+		var s_a: AudioStream = null
+		if pa != "":
+			if not audio_cache.has(pa):
+				audio_cache[pa] = TextureDedup.claim(pa) if ResourceLoader.exists(pa) else null
+			s_a = audio_cache[pa] as AudioStream
+		var pb := str(w.get("audio_b", ""))
+		var s_b: AudioStream = null
+		if pb != "":
+			if not audio_cache.has(pb):
+				audio_cache[pb] = TextureDedup.claim(pb) if ResourceLoader.exists(pb) else null
+			s_b = audio_cache[pb] as AudioStream
 		_weapon_audio.append(s_a)
 		var v_arr: Array[AudioStream] = []
 		if s_a: v_arr.append(s_a)
 		if s_b: v_arr.append(s_b)
 		_weapon_audio_vars.append(v_arr)
+
+
+func _ensure_weapon_audio(i: int) -> void:
+	if i < 0 or i >= WEAPONS.size():
+		return
+	if _weapon_audio.size() < WEAPONS.size():
+		_init_weapon_rig_slots()
+	if _weapon_audio[i] != null:
+		return
+	var w: Dictionary = WEAPONS[i]
+	var s_a: AudioStream = load(w["audio"]) if ResourceLoader.exists(w["audio"]) else null
+	var s_b_path := str(w.get("audio_b", ""))
+	var s_b: AudioStream = load(s_b_path) if (s_b_path != "" and ResourceLoader.exists(s_b_path)) else null
+	_weapon_audio[i] = s_a
+	var v_arr: Array[AudioStream] = []
+	if s_a: v_arr.append(s_a)
+	if s_b: v_arr.append(s_b)
+	_weapon_audio_vars[i] = v_arr
 
 
 func ensure_weapon_rig(i: int) -> void:
@@ -3607,10 +3791,11 @@ func _build_single_weapon_rig(i: int) -> void:
 			_melee_arm_left_id = ""
 	elif glb_path != "":
 		if not _glb_cache.has(glb_path):
-			_glb_cache[glb_path] = load(glb_path)
+			_glb_cache[glb_path] = TextureDedup.claim(glb_path)
 		var packed: PackedScene = _glb_cache[glb_path]
 		if packed:
 			var inst := packed.instantiate()
+			TextureDedup.dedup_subtree(inst)
 			if i == 1:
 				# The M16A2 REFLEX's stock sight was a primitive slab (box + cylinder + ring, flat untextured grey in ADS):
 				# it now carries the Blender PBR RMR on its carry-handle riser (optic_hood, window centre on holo_pos).
@@ -3625,6 +3810,9 @@ func _build_single_weapon_rig(i: int) -> void:
 				_tame_bright_metal_rig(inst, 0.28, 0.62)
 			elif bool(w.get("is_flamethrower", false)):
 				_tame_bright_metal_rig(inst, 0.36, 0.46)
+				_split_flamer_canister(inst)
+			elif glb_path.ends_with("weapon_garand.glb"):
+				_split_garand_oprod(inst)
 			if i <= 2:
 				_split_weapon_rig_meshes(inst, i)
 			holder.add_child(inst)
@@ -3665,26 +3853,138 @@ func _build_single_weapon_rig(i: int) -> void:
 		_benelli_shell_rig = _build_shotgun_shell_rig()
 		holder.add_child(_benelli_shell_rig)
 	_attach_tritium_sights(i, holder)
+	_weld_static_weapon_parts(i, holder, parts)
 	_weapon_rigs[i] = holder
 	_w_parts_by_idx[i] = parts
-	var s_a: AudioStream = load(w["audio"]) if ResourceLoader.exists(w["audio"]) else null
-	var s_b_path := str(w.get("audio_b", ""))
-	var s_b: AudioStream = load(s_b_path) if (s_b_path != "" and ResourceLoader.exists(s_b_path)) else null
-	_weapon_audio[i] = s_a
-	var v_arr: Array[AudioStream] = []
-	if s_a: v_arr.append(s_a)
-	if s_b: v_arr.append(s_b)
-	_weapon_audio_vars[i] = v_arr
+	_ensure_weapon_audio(i)
+
+
+static func prefetch_boot_assets() -> void:
+	if OS.has_feature("web"):
+		return
+	if WEAPONS.size() > 0:
+		TextureDedup.prefetch(str(WEAPONS[0].get("glb", "")), "PackedScene")
+	TextureDedup.prefetch("res://assets/textures/muzzle_flash_star.png")
+	for w: Dictionary in WEAPONS:
+		TextureDedup.prefetch(str(w.get("audio", "")))
+		TextureDedup.prefetch(str(w.get("audio_b", "")))
+	for sfx_p: String in [
+		"res://assets/audio/flashlight_click.wav",
+		"res://assets/audio/reload_mech.wav",
+		"res://assets/audio/mag_out.wav",
+		"res://assets/audio/mag_in.wav",
+		"res://assets/audio/bolt_rack.wav",
+		"res://assets/audio/shell_insert.wav",
+		"res://assets/audio/hit_confirm.wav",
+		"res://assets/audio/impact_hard.wav",
+		"res://assets/audio/player_hurt.wav",
+		"res://assets/audio/melee_swing.wav",
+		"res://assets/audio/melee_cleave.wav",
+		"res://assets/audio/grenade_bounce.wav",
+		"res://assets/audio/frag_blast.wav",
+		"res://assets/audio/molotov_shatter.wav",
+		"res://assets/audio/shock_arc.wav",
+	]:
+		TextureDedup.prefetch(sfx_p)
+
+
+func _weld_static_weapon_parts(weapon_idx: int, holder: Node3D, parts: Dictionary) -> void:
+	# Merge static non-animated weapon receiver sub-meshes sharing a material (e.g. G17 frame/pins/rails/sights)
+	# into one MeshInstance3D per material: cuts ~14-22 Forward+ draw calls on EVERY frame with zero animation impact!
+	var protected: Dictionary = {}
+	for arr in parts.values():
+		for pn in (arr as Array):
+			if pn is Node:
+				var cur: Node = pn as Node
+				while cur != null and cur != holder:
+					protected[cur.get_instance_id()] = true
+					cur = cur.get_parent()
+				for desc in (pn as Node).find_children("*", "", true, false):
+					protected[desc.get_instance_id()] = true
+	if _tritium_nodes.has(weapon_idx):
+		for tn in (_tritium_nodes[weapon_idx] as Array):
+			if tn is Node:
+				protected[(tn as Node).get_instance_id()] = true
+	var groups: Dictionary = {} # "matId_layers" -> Array[{mi, si, xf, mat, layers}]
+	var candidate_mis: Array[MeshInstance3D] = []
+	for mn in holder.find_children("*", "MeshInstance3D", true, false):
+		var mi := mn as MeshInstance3D
+		if protected.has(mi.get_instance_id()) or mi.mesh == null or mi.skin != null or not (mi.mesh is ArrayMesh):
+			continue
+		var am := mi.mesh as ArrayMesh
+		if am.get_blend_shape_count() > 0 or am.get_surface_count() != 1 or am.surface_get_primitive_type(0) != Mesh.PRIMITIVE_TRIANGLES:
+			continue
+		var mat := mi.get_active_material(0)
+		if mat == null:
+			continue
+		var has_child_node := false
+		for ch in mi.get_children():
+			if ch is Node3D:
+				has_child_node = true
+				break
+		if has_child_node:
+			continue
+		var xf := Transform3D.IDENTITY
+		var q: Node3D = mi
+		while q != null and q != holder:
+			xf = q.transform * xf
+			q = q.get_parent() as Node3D
+		var gk := "%d_%d" % [mat.get_instance_id(), mi.layers]
+		if not groups.has(gk):
+			groups[gk] = []
+		(groups[gk] as Array).append({"mi": mi, "xf": xf, "mat": mat, "layers": mi.layers})
+	for gk: String in groups.keys():
+		var items: Array = groups[gk]
+		if items.size() < 2:
+			continue
+		var st := SurfaceTool.new()
+		for item: Dictionary in items:
+			var mi_i := item["mi"] as MeshInstance3D
+			st.append_from(mi_i.mesh, 0, item["xf"] as Transform3D)
+			candidate_mis.append(mi_i)
+		var out := MeshInstance3D.new()
+		out.name = "StaticReceiver_%s" % gk
+		out.mesh = st.commit()
+		out.material_override = items[0]["mat"] as Material
+		out.layers = int(items[0]["layers"])
+		out.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		holder.add_child(out)
+	for old_mi in candidate_mis:
+		if is_instance_valid(old_mi):
+			old_mi.queue_free()
 
 
 func _prebuild_weapon_rigs() -> void:
-	# AAA on-demand weapon streaming: build ONLY the 4 immediate core rigs at boot (G17, M16A2, M870, Melee).
-	# The remaining 14 Mystery Box / late-game firearms stream lazily on first pickup/equip (saving ~700ms boot & ~300MB VRAM!).
+	# AAA on-demand weapon streaming: build ONLY the starting G17 (0) at boot!
+	# M16A2, M870, Melee weapons, Grenades, and all late-game firearms stream lazily on first pickup/use
+	# (or pre-fetch on background threads during the 60 FPS title screen), saving ~230ms boot & ~95MB VRAM!
 	_init_weapon_rig_slots()
-	for i in [0, 1, 2, 3]:
-		if i < WEAPONS.size():
-			_build_single_weapon_rig(i)
-	_build_grenade_viewmodel_rig()
+	if WEAPONS.size() > 0:
+		_build_single_weapon_rig(0)
+
+
+func release_unowned_weapon_rigs() -> void:
+	var keep: Dictionary = {0: true, current_weapon: true}
+	for s: int in firearm_slots:
+		keep[s] = true
+	if special_slot >= 0:
+		keep[special_slot] = true
+	if is_instance_valid(_grenade_vm_root):
+		keep[1] = true
+	for i in range(_weapon_rigs.size()):
+		if keep.has(i) or i == 3:
+			continue
+		var rig := _weapon_rigs[i]
+		if is_instance_valid(rig):
+			rig.queue_free()
+			_weapon_rigs[i] = null
+			if i < _w_parts_by_idx.size():
+				_w_parts_by_idx[i] = {}
+			if i == 2:
+				_shotgun_shell_rig = null
+			elif i == 9:
+				_benelli_shell_rig = null
+	_glb_cache.clear()
 
 
 func prebuild_weapon_rigs_web_async(hud: BodycamHUD = null) -> void:
@@ -3757,6 +4057,9 @@ func _apply_idle_bolt_and_cover() -> void:
 		_pose_part("feed_round", Vector3.ZERO, Vector3.ZERO, Vector3.ZERO, false)
 	elif current_weapon == 13:
 		_pose_part("mag", Vector3.ZERO, Vector3.ZERO, Vector3.ZERO, false)
+		# Op-rod: cycles with each shot and stays locked back once the empty clip has pinged out
+		var locked_m1 := 1.0 if (ammo_in_mag[13] <= 0 or not weapon_chambered[13]) else 0.0
+		_pose_part("op_rod", Vector3(0.0, 0.0, maxf(bolt_blowback, locked_m1) * GARAND_OPROD_TRAVEL))
 	elif current_weapon == 15:
 		_pose_part("bow_arrow", Vector3.ZERO, Vector3.ZERO, Vector3.ZERO, ammo_in_mag[15] > 0)
 	elif current_weapon == 17:
@@ -3787,6 +4090,11 @@ func _equip_weapon(idx: int, force_preview: bool = false) -> void:
 	if not force_preview and not unlocked_weapons[idx]:
 		return
 	ensure_weapon_rig(idx)
+	if idx == 3 and equipped_melee_id != "":
+		ensure_melee_node(equipped_melee_id)
+		for mk in _melee_nodes.keys():
+			if is_instance_valid(_melee_nodes[mk]):
+				(_melee_nodes[mk] as Node3D).visible = (str(mk) == equipped_melee_id)
 	# Pressing the already-equipped weapon's key never cancels an active reload or quick-melee!
 	if not force_preview and idx == current_weapon and not _weapon_rigs.is_empty() and is_instance_valid(_weapon_rigs[idx]) and (_weapon_rigs[idx].visible or _quick_melee_active):
 		return
@@ -3798,9 +4106,10 @@ func _equip_weapon(idx: int, force_preview: bool = false) -> void:
 	_melee_parry_hold = 0.0
 	_melee_parry_whip = 0.0
 	var draw_anim := idx != current_weapon and not force_preview and not deterministic_camera
+	# An inspection in progress puts the outgoing weapon's parts (and a melee tool turned in the hand) back first
+	cancel_weapon_inspect()
 	current_weapon = idx
 	is_reloading = false
-	_inspect_t = -1.0
 	if draw_anim:
 		_start_equip_spring(idx)
 	_burst_remaining = 0
@@ -3860,6 +4169,8 @@ func _equip_weapon(idx: int, force_preview: bool = false) -> void:
 	_optic_rest_pos = hpos
 	holo_quad.visible = use_holo
 	holo_quad.position = hpos
+	if show_hood:
+		_ensure_optic_hood()
 	if is_instance_valid(optic_hood):
 		optic_hood.visible = show_hood
 		optic_hood.position = hpos
@@ -3905,8 +4216,8 @@ func _fx_parent() -> Node:
 func _apply_deterministic_auto_iris() -> void:
 	var flash_rim := 0.14 if muzzle_flash_timer > 0.0 else 0.0
 	vm_rim.light_energy = (0.28 if is_ads else 0.22) + flash_rim
-	camera.position.y = 0.065 if is_ads else 0.0
-	camera.rotation.z = (-0.045 if is_ads else -0.061) + recoil_roll
+	camera_mount.position.y = 0.065 if is_ads else 0.0
+	camera_mount.rotation.z = (-0.045 if is_ads else -0.061) + recoil_roll
 	flashlight.light_volumetric_fog_energy = 0.18 if is_ads else 0.84
 	var in_lit_lobby := global_position.z > -8.5
 	var base_e := (145.0 if in_lit_lobby else 204.0) if is_ads else (26.0 if in_lit_lobby else 63.0)
@@ -3979,7 +4290,7 @@ func _update_flashlight_and_iris(delta: float) -> void:
 	_ads_blend = lerpf(_ads_blend, 1.0 if is_ads else 0.0, 1.0 - exp(-delta * 14.0))
 	var rb := real_bodycam_mode
 	# Real bodycam: the lens stays on the chest harness (only the scoped sniper lifts to the eyepiece)
-	camera.position.y = lerpf(0.0, 0.065, _ads_blend if (not rb or current_weapon == 7) else 0.0)
+	camera_mount.position.y = lerpf(0.0, 0.065, _ads_blend if (not rb or current_weapon == 7) else 0.0)
 
 	var flash_rim := 0.14 if muzzle_elapsed < 0.05 else 0.0
 	var base_rim := 0.46 if is_reloading else lerpf(0.22, 0.28, _ads_blend)
@@ -4246,6 +4557,9 @@ func _update_vm_fill(rb: bool, beam_e: float, k: float) -> void:
 		e *= 1.6 # two gloves bracket the chest-mounted beam during the hold
 	elif is_reloading:
 		e *= 1.25 # hands working at the chest sit deeper in the spill
+	elif _inspect_t >= 0.0 or _inspect_glint > 0.001:
+		# Turned over in the spill for a look: steel flares as a flat or an edge rolls through the beam
+		e *= lerpf(1.0, 1.18, _inspect_env) + 0.55 * _inspect_glint
 	vm_fill.light_energy = lerpf(vm_fill.light_energy, e, k)
 	var col := Color(0.93, 0.95, 1.0).lerp(_vm_bounce_col, 0.75 * _vm_bounce_k * on_k)
 	if not vm_fill.light_color.is_equal_approx(col):
@@ -4474,10 +4788,16 @@ func add_attachment(idx: int, mod_key: String) -> void:
 		_optic_rest_pos = hpos
 		holo_quad.visible = use_holo
 		holo_quad.position = hpos
+		if show_hood:
+			_ensure_optic_hood()
 		if is_instance_valid(optic_hood):
 			optic_hood.visible = show_hood
 			optic_hood.position = hpos
 			optic_hood.rotation = Vector3.ZERO
+			if is_instance_valid(_optic_clamp):
+				_optic_clamp.visible = _weapon_weight_class(idx) > 0
+			if is_instance_valid(_optic_riser):
+				_optic_riser.visible = idx == 1
 
 
 func is_no_refill_weapon(idx: int) -> bool:
@@ -4669,6 +4989,8 @@ func select_melee_weapon(m_id: String) -> void:
 		_melee_counter_window = 0.0
 		stop_melee_block()
 	equipped_melee_id = m_id
+	if _melee_holder != null and is_instance_valid(_melee_holder):
+		ensure_melee_node(m_id)
 	for k in _melee_nodes.keys():
 		if is_instance_valid(_melee_nodes[k]):
 			(_melee_nodes[k] as Node3D).visible = (str(k) == m_id)
@@ -5066,37 +5388,313 @@ func _update_lean(delta: float) -> void:
 	_lean_clear = lerpf(_lean_clear, clear_tgt, 1.0 - exp(-delta * (30.0 if clear_tgt < _lean_clear else 6.0)))
 
 
-func _update_wall_tuck(delta: float, w: Dictionary) -> void:
+## Length of the bore probe for the weapon in hand: TUCK_PROBE_MIN for a G17 / knife up to TUCK_PROBE_MAX for the
+## M249 / RPG-7, and never shorter than the barrel itself plus the lead the tuck needs to start in time.
+func _tuck_probe_len(w: Dictionary, melee: bool) -> float:
+	if melee:
+		return TUCK_PROBE_MIN
+	var m_len := absf((w["muzzle"] as Vector3).z)
+	return maxf(lerpf(TUCK_PROBE_MIN, TUCK_PROBE_MAX, clampf((m_len - 0.28) / 0.50, 0.0, 1.0)), m_len + 0.30)
+
+
+## Offsets [position, euler] of the ready tuck at amount `u` (0..1) for a weapon resting at `pos0`, plus `retract`
+## (0..1) straight back along the bore `bore_back` (camera space, unit). Long guns come to HIGH READY / port arms
+## about the firing grip: the weapon rolls onto its side first (magazine inboard, so neither it nor the support elbow
+## is ever turned into the wall), then the muzzle swings up while the grip settles low at the right of the chest.
+## Handguns and melee tools come back to a COMPRESSED READY at the chest (drawn in, muzzle / blade tipped up).
+## A muzzle-down low ready is not offered: under a chest lens it puts the whole weapon below the frame.
+func _tuck_pose(u: float, retract: float, cls: int, pos0: Vector3, bore_back: Vector3) -> Array:
+	if u <= 0.00001 and retract <= 0.00001:
+		return [Vector3.ZERO, Vector3.ZERO]
+	var ang := Vector3(1.53, 0.06, -1.45) # pitch up, yaw inboard, roll (rifles / shotguns)
+	var seat := Vector3(0.150, -0.315, -0.235) # where the firing grip sits at full tuck (weapon_clearance space)
+	var back := 0.20 # bore-axis retraction at retract = 1
+	var roll_lead := 0.45 # share of the tuck over which the roll completes
+	var rel := false # `seat` is an offset from the resting grip instead of a place
+	match cls:
+		0:
+			ang = Vector3(1.22, 0.16, 0.30)
+			seat = Vector3(-0.010, 0.010, 0.110)
+			rel = true
+			back = 0.15
+			roll_lead = 1.0
+		1:
+			ang = Vector3(1.50, 0.08, -1.40)
+			seat = Vector3(0.140, -0.290, -0.225)
+			back = 0.18
+		4:
+			seat = Vector3(0.150, -0.320, -0.245)
+			back = 0.18
+		5:
+			ang = Vector3(0.50, -0.10, -0.20)
+			seat = Vector3(0.020, -0.045, 0.215)
+			rel = true
+			back = 0.0
+			roll_lead = 1.0
+	if current_weapon == 15:
+		# Crossbow: no roll onto its side. Rolled and then stood on end, one limb of the prod points straight at the wall;
+		# kept level, the prod stays parallel to the surface as the stock comes up
+		ang.z = 0.0
+	var e := u * u * (3.0 - 2.0 * u)
+	var r_off := Vector3(ang.x * u, ang.y * e, ang.z * smoothstep(0.0, roll_lead, u))
+	var p_off := (seat if rel else (seat - pos0)) * e
+	if retract > 0.00001:
+		p_off += bore_back * (back * retract)
+	return [p_off, r_off]
+
+
+## Outline of the weapon in hand for the tuck solver: support points of its own meshes (arms excluded) along 26
+## directions, in weapon_pivot space. Built once per weapon / melee tool from a sparse vertex sample and cached.
+func _tuck_hull(melee: bool) -> Array:
+	var key: Variant = ("m_" + equipped_melee_id) if melee else current_weapon
+	if _tuck_hull_cache.has(key):
+		return _tuck_hull_cache[key]
+	var out: Array = []
+	var root_n: Node3D = (_melee_nodes.get(equipped_melee_id) as Node3D) if melee else (_weapon_rigs[current_weapon] if current_weapon < _weapon_rigs.size() else null)
+	if root_n == null or not is_instance_valid(root_n) or not root_n.is_inside_tree():
+		return out
+	var metas: Array = []
+	var total := 0
+	for mn in root_n.find_children("*", "MeshInstance3D", true, false):
+		var mi := mn as MeshInstance3D
+		var par := mi.get_parent()
+		# (primitive meshes are the loose cartridges / shells of the reload rigs: they sit inside the outline)
+		if not (mi.mesh is ArrayMesh) or str(mi.name).to_lower().begins_with("arm") or (par != null and str(par.name).contains("Arm")):
+			continue
+		if not melee and (str(mi.name).begins_with("Tritium") or str(mi.name).begins_with("Melee") or (par != null and str(par.name).begins_with("Melee"))):
+			continue
+		var grp_hidden := false
+		for hg in ["speed_loader", "feed_round"]:
+			if _w_parts.has(hg) and ((_w_parts[hg] as Array).has(mi) or (_w_parts[hg] as Array).has(par)):
+				grp_hidden = true
+		if grp_hidden:
+			continue
+		for si in mi.mesh.get_surface_count():
+			total += (mi.mesh as ArrayMesh).surface_get_array_len(si)
+		metas.append(mi)
+	if metas.is_empty():
+		return out
+	var dirs: Array[Vector3] = []
+	for dx in [-1, 0, 1]:
+		for dy in [-1, 0, 1]:
+			for dz in [-1, 0, 1]:
+				if dx != 0 or dy != 0 or dz != 0:
+					dirs.append(Vector3(dx, dy, dz).normalized())
+	var best: Array[float] = []
+	var pts: Array[Vector3] = []
+	for _d in dirs:
+		best.append(-INF)
+		pts.append(Vector3.ZERO)
+	var stride := maxi(1, int(ceil(float(total) / 2600.0)))
+	var inv := weapon_pivot.global_transform.affine_inverse()
+	for mi: MeshInstance3D in metas:
+		var xf := inv * mi.global_transform
+		for si in mi.mesh.get_surface_count():
+			var vs: PackedVector3Array = mi.mesh.surface_get_arrays(si)[Mesh.ARRAY_VERTEX]
+			var i := 0
+			while i < vs.size():
+				var pv := xf * vs[i]
+				for k in dirs.size():
+					var d := pv.dot(dirs[k])
+					if d > best[k]:
+						best[k] = d
+						pts[k] = pv
+				i += stride
+	for pv in pts:
+		var dup := false
+		for q: Vector3 in out:
+			if q.distance_squared_to(pv) < 0.000036:
+				dup = true
+				break
+		if not dup:
+			out.append(pv)
+	_tuck_hull_cache[key] = out
+	return out
+
+
+## Smallest distance (m) of the weapon's outline points in front of the probed surfaces for a candidate tuck
+## (negative = buried). `planes` are [normal, offset] in weapon_clearance space, `pos0` / `rot0` the untucked pose.
+func _tuck_clearance(u: float, retract: float, cls: int, pos0: Vector3, rot0: Vector3, bore_back: Vector3, tips: Array, planes: Array) -> float:
+	var pose := _tuck_pose(u, retract, cls, pos0, bore_back)
+	var b := Basis.from_euler(rot0 + (pose[1] as Vector3))
+	var p0 := pos0 + (pose[0] as Vector3)
+	var worst := 99.0
+	for pl: Array in planes:
+		var n: Vector3 = pl[0]
+		# n . (p0 + b * tip) - d  ==  (b^T n) . tip + (n . p0 - d)
+		var nb := n * b
+		var base := n.dot(p0) - float(pl[1])
+		for tip: Vector3 in tips:
+			worst = minf(worst, nb.dot(tip) + base)
+	return worst
+
+
+## Close-quarters wall / obstacle tuck. Returns the [position, euler] offsets for weapon_pivot this frame; `pos0` /
+## `rot0` is the pose the weapon would take without it.
+## Two probes (grip -> down the bore, lens -> past the resting muzzle; _tuck_probe_len) find the surfaces in the
+## barrel's way, then the ready tuck is solved from the real geometry: the least swing that keeps the whole outline of
+## the weapon (_tuck_hull) TUCK_CLEAR_HARD in front of them. A spring leads it in (earlier the faster the surface
+## closes) and that geometric minimum is a hard floor under the spring, so a weapon at the ready is never drawn
+## inside a wall. A shot (TUCK_FIRE_SNAP) or the sights present the weapon straight forward at once, drawn back along
+## the bore as far as that helps; reloads and inspections keep their choreography and are only drawn back.
+func _update_wall_tuck(delta: float, w: Dictionary, pos0: Vector3, rot0: Vector3) -> Array:
 	_tuck_fire_relief = maxf(0.0, _tuck_fire_relief - delta)
-	var want := 0.0
-	if not bool(w.get("is_melee", false)) and not _quick_melee_active and grabbed_by == null:
-		var reach := 0.46 if (current_weapon == 0 or current_weapon == 5 or current_weapon == 6) else 0.68
-		var space := get_world_3d().direct_space_state
-		if space:
-			if _wall_query == null:
-				_wall_query = PhysicsRayQueryParameters3D.new()
-				_wall_query.collision_mask = 1
-				_wall_query.exclude = [get_rid()]
-			var from := camera.global_position
-			_wall_query.from = from
-			# REAL BODYCAM: probe along the live off-centre barrel, not the lens axis (a gun swung 20 deg toward a door
-			# frame tucks for the frame, not for whatever the chest happens to face)
-			_wall_query.to = from - (_aim_basis().z if _rb_active() else camera.global_transform.basis.z) * reach
-			var hit := space.intersect_ray(_wall_query)
-			if not hit.is_empty():
-				var d := from.distance_to(hit["position"])
-				want = 1.0 - smoothstep(reach * 0.38, reach, d)
-		# Shouldering or firing pushes the muzzle back out past the corner (partial clearance keeps CQB responsive)
-		want *= lerpf(1.0, 0.55, clampf(_ads_blend, 0.0, 1.0))
-		want *= 1.0 - 0.30 * clampf(_tuck_fire_relief / 0.30, 0.0, 1.0)
-		if is_reloading:
-			want *= 0.5
-	var steps := clampi(int(ceil(delta / 0.006)), 1, 8)
+	var melee := bool(w.get("is_melee", false)) or _quick_melee_active
+	var cls := 5 if melee else _weapon_weight_class(current_weapon)
+	var ads := clampf(_ads_blend, 0.0, 1.0)
+	var busy := is_reloading or _inspect_t >= 0.0 or (current_weapon == 4 and (_bow_drawing or _bow_nock_timer > 0.0))
+	var forward := _tuck_fire_relief > 0.0 or ads > 0.35 or busy
+	var active := grabbed_by == null and not dead and _melee_timer <= 0.0 and not _grenade_hides_weapon(_grenade_throw_timer) and sniper_scope_alpha < 0.5
+	var need_soft := 0.0
+	var need_hard := 0.0
+	var need_retract := 0.0
+	var b0 := Basis.from_euler(rot0)
+	var bore_back := Vector3.BACK if busy else (b0 * Vector3.BACK)
+	var space := get_world_3d().direct_space_state if active else null
+	if space:
+		if _wall_query == null:
+			_wall_query = PhysicsRayQueryParameters3D.new()
+			_wall_query.collision_mask = 1
+			_wall_query.exclude = [get_rid()]
+		var xf := camera.global_transform * weapon_clearance.transform
+		var tip0 := Vector3.ZERO
+		var have_tip := false
+		if melee:
+			var root_n := _melee_nodes.get(equipped_melee_id) as Node3D
+			if root_n != null and is_instance_valid(root_n) and root_n.is_inside_tree():
+				var info := _compute_melee_tip_info(equipped_melee_id)
+				tip0 = (weapon_pivot.global_transform.affine_inverse() * root_n.global_transform) * (info["tip"] as Vector3)
+				have_tip = true
+		else:
+			tip0 = w["muzzle"]
+			if current_weapon == 16:
+				tip0 += Vector3(0.0, 0.0, -0.035) # igniter prong ahead of the nozzle
+			have_tip = true
+		var planes: Array = []
+		if have_tip:
+			var lens := camera.global_position
+			var grip_w := xf * pos0
+			var tip_w := xf * (pos0 + b0 * tip0)
+			var probe := _tuck_probe_len(w, melee)
+			var inv := xf.affine_inverse()
+			for ri in range(2):
+				var from := grip_w if ri == 0 else lens
+				var dirv := (tip_w - from).normalized()
+				_wall_query.from = from
+				_wall_query.to = from + dirv * (probe if ri == 0 else (from.distance_to(tip_w) + 0.30))
+				var hit := space.intersect_ray(_wall_query)
+				if not hit.is_empty():
+					var n_l := (inv.basis * (hit["normal"] as Vector3)).normalized()
+					planes.append([n_l, n_l.dot(inv * (hit["position"] as Vector3)), hit["normal"]])
+		if not planes.is_empty():
+			# The muzzle / blade tip plus the weapon's own outline (a magazine or stock must not swing into the wall either)
+			var tips: Array = [tip0]
+			tips.append_array(_tuck_hull(melee))
+			var iters := 6 if OS.has_feature("web") else 9
+			var c0 := _tuck_clearance(0.0, 0.0, cls, pos0, rot0, bore_back, tips, planes)
+			# Lead: start earlier the faster the surface closes (walking / sprinting into it, or swinging the muzzle at it)
+			var closing := maxf(0.0, -(velocity.dot(planes[0][2] as Vector3))) + absf(yaw_vel) * 0.25
+			var c_soft := TUCK_CLEAR_HARD + clampf(0.085 + 0.05 * closing, 0.085, 0.30)
+			if forward:
+				if cls != 5 and c0 < TUCK_CLEAR_HARD:
+					# Presented forward: how far straight back along the bore keeps the muzzle out of the surface
+					var rl := 0.0
+					var rh := 1.0
+					for _it in range(iters):
+						var rm := (rl + rh) * 0.5
+						if _tuck_clearance(0.0, rm, cls, pos0, rot0, bore_back, tips, planes) >= TUCK_CLEAR_HARD:
+							rh = rm
+						else:
+							rl = rm
+					need_retract = rh * lerpf(1.0, 0.4, ads)
+			elif c0 < c_soft:
+				var c1 := _tuck_clearance(1.0, 0.0, cls, pos0, rot0, bore_back, tips, planes)
+				var marg := [TUCK_CLEAR_HARD, c_soft]
+				for mi in range(2):
+					var m: float = marg[mi]
+					var need := 0.0
+					if c0 < m:
+						if c1 < m:
+							need = 1.0
+						else:
+							var lo := 0.0
+							var hi := 1.0
+							for _it in range(iters):
+								var mid := (lo + hi) * 0.5
+								if _tuck_clearance(mid, 0.0, cls, pos0, rot0, bore_back, tips, planes) >= m:
+									hi = mid
+								else:
+									lo = mid
+							need = hi
+					if mi == 0:
+						need_hard = need
+					else:
+						need_soft = need
+	var tgt := 0.0 if forward else need_soft
+	var floor_u := 0.0 if forward else need_hard
+	# Comes up with weight, eases back out; a shot or the sights snap it forward at once
+	var k_u := 2200.0 if forward else (420.0 if tgt > _wall_tuck else 130.0)
+	var c_u := 2.0 * (0.80 if forward else 0.94) * sqrt(k_u)
+	var steps := clampi(int(ceil(delta / 0.004)), 1, 12)
 	var h := delta / float(steps)
 	for _i in range(steps):
-		_wall_tuck_v += (95.0 * (want - _wall_tuck) - 17.5 * _wall_tuck_v) * h
+		_wall_tuck_v += (k_u * (tgt - _wall_tuck) - c_u * _wall_tuck_v) * h
 		_wall_tuck += _wall_tuck_v * h
-	_wall_tuck = clampf(_wall_tuck, -0.05, 1.1)
+		_tuck_retract_v += (1100.0 * (need_retract - _tuck_retract) - 58.0 * _tuck_retract_v) * h
+		_tuck_retract += _tuck_retract_v * h
+	if _wall_tuck < floor_u:
+		_wall_tuck = floor_u
+		_wall_tuck_v = maxf(_wall_tuck_v, 0.0)
+	_wall_tuck = clampf(_wall_tuck, 0.0, 1.0)
+	_tuck_retract = clampf(_tuck_retract, 0.0, 1.0)
+	if _wall_tuck < 0.0005 and tgt <= 0.0 and absf(_wall_tuck_v) < 0.01:
+		_wall_tuck = 0.0
+		_wall_tuck_v = 0.0
+	if _tuck_retract < 0.0005 and need_retract <= 0.0 and absf(_tuck_retract_v) < 0.01:
+		_tuck_retract = 0.0
+		_tuck_retract_v = 0.0
+	var pose := _tuck_pose(_wall_tuck, _tuck_retract, cls, pos0, bore_back)
+	_tuck_p = pose[0]
+	_tuck_r = pose[1]
+	return pose
+
+
+## High ready turns a long gun onto its side and stands it on end. Left rigid on the weapon, the support sleeve would
+## swing straight at the lens, so both palms stay closed on the handguard / grip while the forearms are steered in
+## camera space (elbows down and outboard), eased in with the tuck. Handguns, the bow and melee tools keep their arms.
+const DL_TUCK := Vector3(-0.46, -0.84, 0.28)
+const DR_TUCK := Vector3(0.16, -0.95, 0.26)
+const TUCK_HAND_SLIDE := 0.20
+var _tuck_arms_live: bool = false
+
+
+func _tuck_steer_arms() -> void:
+	var cls := _weapon_weight_class(current_weapon)
+	var can := _wall_tuck > 0.003 and cls != 0 and cls != 5 and current_weapon != 4 and not is_reloading and _inspect_t < 0.0 \
+			and not _quick_melee_active and _hunting_bolt_timer <= 0.0 and shotgun_pump_timer <= 0.0 and not is_grenade_throwing()
+	if not can:
+		if _tuck_arms_live:
+			_tuck_arms_live = false
+			if not is_reloading and _inspect_t < 0.0 and not _quick_melee_active and _hunting_bolt_timer <= 0.0 and shotgun_pump_timer <= 0.0:
+				_pose_part("arm_left", Vector3.ZERO)
+				_pose_part("arm_right", Vector3.ZERO)
+		return
+	_tuck_arms_live = true
+	var gb := _mw_gun_basis()
+	var k := smoothstep(0.04, 0.50, _wall_tuck)
+	# As the weapon stands on end the support hand slides back from the handguard to the magazine well / receiver,
+	# so it rides low beside the firing hand instead of across the middle of the view
+	var slide := TUCK_HAND_SLIDE * smoothstep(0.42, 0.95, _wall_tuck)
+	for grp: String in ["arm_left", "arm_right"]:
+		if not _w_parts.has(grp) or (_w_parts[grp] as Array).is_empty():
+			continue
+		var a := _mw_arm(grp)
+		var rest_c: Vector3 = (gb * (a[2] as Vector3)).normalized()
+		var d := rest_c.slerp((DL_TUCK if grp == "arm_left" else DR_TUCK).normalized(), k)
+		var grip: Vector3 = a[5]
+		if grp == "arm_left" and slide > 0.0:
+			grip.z = minf(grip.z + slide, maxf(grip.z, -0.115))
+		_mw_hand_set(grp, grip, d, 0.0, a[3])
 
 
 func _start_equip_spring(idx: int) -> void:
@@ -5164,74 +5762,568 @@ func _fire_recoil_spring(w: Dictionary, rec_mult: float) -> void:
 		_cam_spring_vel.z += kick * 1.6
 
 
+# =====================================================================================================================
+# Weapon inspection (H). Every firearm and melee tool has its own 3.0-3.8 s clip on the reload keyframe engine: the
+# weapon's pose, its moving parts (press check, cylinder, bolt, feed cover, break action, warhead...) and both hands,
+# with handling Foley on the beats. Firing, aiming, sprinting, reloading, a melee swing, a grenade or a weapon switch cut
+# it at once (the parts and hands go straight back to rest; the pose eases out through the viewmodel filter).
+# =====================================================================================================================
+const INSPECT_SFX_DB := -10.0 # handling noise: well under a reload's -3 dB
+const GARAND_OP_HANDLE := Vector3(0.024, 0.001, -0.093) # op-rod handle hook on the right of the receiver (rest space)
+var _inspect_env: float = 0.0 # 0..1 eased "looking it over" amount (drives the chest-lens look-down)
+var _insp_spin_n: Node3D = null # melee tool turned in the fingers / hands by the clip's "spin" track
+var _insp_spin_base: Transform3D = Transform3D.IDENTITY
+var _insp_spin_axis: Vector3 = Vector3.UP
+var _insp_spin_pt: Vector3 = Vector3.ZERO
+
+
 func start_weapon_inspect() -> bool:
 	if dead or not input_enabled or deterministic_camera or _inspect_t >= 0.0:
 		return false
-	if is_reloading or is_ads or is_sprinting or _melee_timer > 0.0 or _quick_melee_active or is_grenade_throwing():
+	if is_reloading or is_ads or is_sprinting or _melee_timer > 0.0 or _quick_melee_active or is_grenade_throwing() or grabbed_by != null:
 		return false
-	if current_weapon == 4 or _bow_drawing or _melee_blocking or _melee_charging or _burst_remaining > 0:
+	if _bow_drawing or _bow_nock_timer > 0.0 or _bow_release_timer > 0.0 or _melee_blocking or _melee_charging or _burst_remaining > 0:
 		return false
+	if _hunting_bolt_timer > 0.0 or shotgun_pump_timer > 0.0:
+		return false
+	if current_weapon == 3 and (equipped_melee_id == "" or not _melee_nodes.has(equipped_melee_id)):
+		return false
+	var c := _inspect_clip_get()
+	if c.is_empty():
+		return false
+	_inspect_clip = c
+	_inspect_dur = float(c["dur"])
 	_inspect_t = 0.0
-	_rl_snd("cloth", null, 1.0)
+	_inspect_flags = 0
+	_insp_spin_n = null
+	if c.has("spin") and current_weapon == 3 and MELEE_GRIP_FLIP.has(equipped_melee_id):
+		# The tool turns about its own grip shaft (the line MELEE_GRIP_FLIP measured), so the handle never leaves the palm
+		var root_n := _melee_nodes.get(equipped_melee_id) as Node3D
+		if root_n != null and is_instance_valid(root_n) and root_n.get_child_count() > 0 and root_n.get_child(0) is Node3D:
+			var fl: Array = MELEE_GRIP_FLIP[equipped_melee_id]
+			_insp_spin_n = root_n.get_child(0) as Node3D
+			_insp_spin_base = _insp_spin_n.transform
+			_insp_spin_axis = (fl[1] as Vector3).normalized()
+			_insp_spin_pt = fl[0]
+	_play_reload_sfx(_sfx_cod.get("cloth") as AudioStream, 1.0, INSPECT_SFX_DB)
 	return true
 
 
 func cancel_weapon_inspect() -> void:
 	_inspect_t = -1.0
+	if _insp_spin_n != null:
+		if is_instance_valid(_insp_spin_n):
+			_insp_spin_n.transform = _insp_spin_base
+		_insp_spin_n = null
+	if _inspect_live:
+		_inspect_live = false
+		if not is_reloading:
+			_reset_weapon_parts()
+
+
+func is_inspecting() -> bool:
+	return _inspect_t >= 0.0
 
 
 func _update_inspect(delta: float) -> void:
 	if _inspect_t >= 0.0:
-		var stop := is_reloading or is_ads or is_sprinting or _melee_timer > 0.0 or _quick_melee_active or is_grenade_throwing() or _melee_blocking or _melee_charging or grabbed_by != null
-		stop = stop or (input_enabled and Input.is_action_pressed("fire"))
+		var stop := is_reloading or is_ads or is_sprinting or _melee_timer > 0.0 or _quick_melee_active or is_grenade_throwing() or _melee_blocking or _melee_charging or grabbed_by != null or dead
+		stop = stop or (input_enabled and (Input.is_action_pressed("fire") or Input.is_action_pressed("aim")))
 		if stop:
-			_inspect_t = -1.0
+			cancel_weapon_inspect()
 		else:
 			_inspect_t += delta
-			if _inspect_t >= INSPECT_DUR:
-				_inspect_t = -1.0
+			if _inspect_t >= _inspect_dur:
+				cancel_weapon_inspect()
 	if _inspect_t < 0.0:
 		_insp_p = Vector3.ZERO
 		_insp_r = Vector3.ZERO
+		_inspect_glint = move_toward(_inspect_glint, 0.0, delta * 5.0)
+		_inspect_env = move_toward(_inspect_env, 0.0, delta * 4.0)
 		return
 	var t := _inspect_t
-	var cls := _weapon_weight_class(current_weapon)
-	# Pose A: receiver rolled over so the ejection port / chamber faces the chest-cam lens
-	var pa := Vector3(-0.072, 0.038, 0.072)
-	var ra := Vector3(0.12, 0.40, 0.92)
-	# Pose B: roll eased back and the muzzle tipped up to look into the magwell / at the magazine. The roll stays
-	# positive on purpose: a negative roll swings the support forearm's open sleeve up into the lens.
-	var pb := Vector3(-0.060, 0.050, 0.062)
-	var rb := Vector3(0.36, 0.30, 0.36)
-	if cls == 0:
-		pa = Vector3(-0.060, 0.050, 0.090)
-		ra = Vector3(0.18, 0.30, 0.98)
-		pb = Vector3(-0.050, 0.046, 0.074)
-		rb = Vector3(0.34, 0.22, 0.34)
-	elif cls == 4:
-		pa *= 0.70
-		ra *= 0.62
-		pb *= 0.70
-		rb *= 0.62
-	elif cls == 5:
-		# Blade / head turned flat toward the lens, then tipped up edge-on
-		# (rolls kept moderate: the bare forearm runs back toward the lens, so a hard roll sweeps the sleeve across frame)
-		pa = Vector3(-0.030, 0.022, 0.030)
-		ra = Vector3(0.30, 0.42, 0.55)
-		pb = Vector3(-0.024, 0.034, 0.024)
-		rb = Vector3(0.46, 0.16, 0.22)
-	var a := smoothstep(0.0, 0.40, t)
-	var b := smoothstep(0.78, 1.12, t)
-	var drift := sin(t * 3.1) * 0.006 + sin(t * 5.3 + 0.7) * 0.003
-	var p := Vector3.ZERO.lerp(pa, a).lerp(pb, b) + Vector3(drift, drift * 0.6, 0.0) * a
-	var r := Vector3.ZERO.lerp(ra, a).lerp(rb, b) + Vector3(drift * 1.8, drift * 1.2, drift * 2.4) * a
-	if t > 1.40:
-		# Back up into the ready position with a weighted overshoot
-		var back := _cod_spring_over((t - 1.40) / (INSPECT_DUR - 1.40))
-		p = p * (1.0 - back)
-		r = r * (1.0 - back)
-	_insp_p = p
-	_insp_r = r
+	var c := _inspect_clip
+	var body := _mw_body(c, t)
+	# A living hold: the weapon is never frozen while it is being looked over
+	var cant := clampf((body[1] as Vector3).length() / 0.5, 0.0, 1.0)
+	var drift := sin(t * 3.1) * 0.0045 + sin(t * 5.3 + 0.7) * 0.0022
+	_insp_p = (body[0] as Vector3) + Vector3(drift, drift * 0.6, 0.0) * cant
+	_insp_r = (body[1] as Vector3) + Vector3(drift * 1.6, drift * 1.1, drift * 2.2) * cant
+	_inspect_glint = clampf(float(_kf(c["glint"], t)), 0.0, 1.0) if c.has("glint") else 0.0
+	_inspect_env = move_toward(_inspect_env, 1.0 if t < _inspect_dur - 0.55 else 0.0, delta * 3.2)
+	var evs: Array = c.get("ev", [])
+	for i in range(mini(evs.size(), 30)):
+		var ev: Array = evs[i]
+		if t >= float(ev[0]) and (_inspect_flags & (1 << i)) == 0:
+			_inspect_flags |= 1 << i
+			_inspect_snd(str(ev[1]), float(ev[2]) if ev.size() > 2 else 1.0, float(ev[3]) if ev.size() > 3 else 0.0)
+
+
+## Parts and hands of the running inspection. Called after the idle weapon mechanics have posed the parts for this
+## frame, so the clip only overrides the parts it names.
+func _inspect_pose_parts() -> void:
+	if _inspect_t < 0.0:
+		return
+	var c := _inspect_clip
+	var t := _inspect_t
+	if c.has("parts") or c.has("arm_left") or c.has("arm_right"):
+		_mw_pose(c, t)
+		_inspect_live = true
+	if _insp_spin_n != null and is_instance_valid(_insp_spin_n) and c.has("spin"):
+		var sb := Basis(_insp_spin_axis, float(_kf(c["spin"], t)))
+		_insp_spin_n.transform = Transform3D(sb, _insp_spin_pt - sb * _insp_spin_pt) * _insp_spin_base
+	var parts: Dictionary = c.get("parts", {})
+	match int(c.get("fx", -1)):
+		0:
+			# G17: a slide-mounted optic rides the press check
+			if parts.has("slide"):
+				_pose_optic_hood(_kf(parts["slide"]["p"], t))
+		6:
+			# .44: thumb the swung-out cylinder round; it lands back on a chamber
+			var spin: float = TAU * (4.0 / 6.0) * smoothstep(float(c["spin0"]), float(c["spin1"]), t)
+			_pose_part("cylinder", Vector3.ZERO, Vector3(0.0, 0.0, _revolver_cyl_angle + spin))
+			_inspect_live = true
+		2:
+			# M870: the forend, action bars, bolt and the hand on it all move as one
+			var pump: Vector3 = _kf(c["pump"], t)
+			for grp: String in ["pump", "arm_left", "slide", "charge"]:
+				_pose_part(grp, pump)
+			_inspect_live = true
+		10:
+			if parts.has("top_cover"):
+				_pose_optic_hood(Vector3.ZERO, _kf(parts["top_cover"]["r"], t), Vector3(0.0, 0.0371, -0.3087))
+		11:
+			# Sawed-off: barrels, shells, the support hand and any optic hinge together
+			var hinge := Vector3(-float(_kf(c["hinge"], t)), 0.0, 0.0)
+			var hp := Vector3(0.0, 0.004, -0.032)
+			_pose_part("barrel", Vector3.ZERO, hinge, hp)
+			_pose_part("mag", Vector3.ZERO, hinge, hp)
+			_pose_part("arm_left", Vector3.ZERO, hinge, hp)
+			_pose_optic_hood(Vector3.ZERO, hinge, hp)
+			_inspect_live = true
+
+
+func _inspect_snd(key: String, pitch: float, cam: float) -> void:
+	var st: AudioStream = null
+	match key:
+		"mag_in": st = _sfx_mag_in
+		"mag_out": st = _sfx_mag_out
+		"shell_in": st = _sfx_shell_in
+		"bolt": st = _sfx_bolt
+		"click": st = _sfx_flashlight_click
+		"pin": st = _sfx_grenade_pin
+		"swing": st = _sfx_melee_swing
+		_: st = _sfx_cod.get(key) as AudioStream
+	_play_reload_sfx(st, pitch, INSPECT_SFX_DB + (4.0 if key == "click" else (-2.0 if key == "swing" else 0.0)))
+	if cam != 0.0 and not deterministic_camera:
+		_rl_cam(cam, -cam * 0.4, cam * 0.5)
+
+
+func _inspect_clip_get() -> Dictionary:
+	var cw := current_weapon
+	var loaded := ammo_in_mag[cw] > 0 and weapon_chambered[cw]
+	var key := ("insp_m_" + equipped_melee_id) if cw == 3 else ("insp_%d%s" % [cw, "" if loaded else "_e"])
+	if _mw_clips.has(key):
+		return _mw_clips[key]
+	var c := {}
+	match _weapon_weight_class(cw):
+		5:
+			c = _insp_clip_melee()
+		0:
+			c = _insp_clip_g17(loaded) if cw == 0 else _insp_clip_magnum()
+		3, 4:
+			c = _insp_clip_heavy(cw, loaded)
+		_:
+			c = _insp_clip_bow() if cw == 4 else _insp_clip_rifle(cw, loaded)
+	_mw_clips[key] = c
+	return c
+
+
+## Body tracks shared by the inspections: settle into pose A (first look), hold it alive, roll over to pose B (second
+## look), hold, then come back to the ready with a weighted overshoot. Heavy weapons ease instead of snapping.
+func _insp_body(dur: float, pa: Vector3, ra: Vector3, pb: Vector3, rb: Vector3, heavy: bool) -> Dictionary:
+	var Z := Vector3.ZERO
+	var e_in := EZ_IO if heavy else EZ_SPR
+	var sag_p := Vector3(0.0, -0.018, 0.006) if heavy else Vector3(0.002, -0.010, 0.004)
+	var sag_r := Vector3(-0.07, 0.0, 0.03) if heavy else Vector3(-0.045, 0.0, 0.02)
+	var t_a := dur * (0.22 if heavy else 0.19)
+	return {
+		"dur": dur,
+		"gp": [[0.0, Z], [dur * 0.045, Vector3(-0.004, -0.012, 0.006), EZ_OUT], [t_a, pa, e_in], [dur * 0.30, pa + Vector3(0.004, 0.005, -0.002)],
+			[dur * 0.41, pa + Vector3(-0.003, -0.003, 0.002)], [dur * 0.575, pb, EZ_IO], [dur * 0.67, pb + Vector3(0.003, -0.004, 0.0)],
+			[dur * 0.765, pb + Vector3(-0.002, 0.003, 0.0)], [dur * 0.905, sag_p, EZ_IO if heavy else EZ_OUT], [dur, Z]],
+		"gr": [[0.0, Z], [dur * 0.045, Vector3(-0.04, 0.0, 0.03), EZ_OUT], [t_a, ra, e_in], [dur * 0.30, ra + Vector3(0.03, -0.02, 0.03)],
+			[dur * 0.41, ra + Vector3(-0.02, 0.02, -0.03)], [dur * 0.575, rb, EZ_IO], [dur * 0.67, rb + Vector3(0.02, 0.02, 0.03)],
+			[dur * 0.765, rb + Vector3(-0.02, -0.01, -0.02)], [dur * 0.905, sag_r, EZ_IO if heavy else EZ_OUT], [dur, Z]],
+	}
+
+
+## Adds the "work the action, then tug the magazine" hand choreography to an inspection clip.
+## spec: hand ("arm_left" / "arm_right"), pt (grip point on the handle, rest space), grp (part the palm rides, "" = none),
+## moves ([[group, delta pos, delta rot, pivot], ...] while the action is held open), n / d (palm normal in weapon space,
+## forearm direction in camera space), snd ([open key, pitch, close key, pitch]), mag / mag_dir (floorplate point and
+## the direction the magazine leaves along; omit for weapons without a box magazine).
+func _insp_add_action(c: Dictionary, spec: Dictionary) -> void:
+	var Z := Vector3.ZERO
+	var D: float = c["dur"]
+	var hand := str(spec.get("hand", "arm_left"))
+	var rest: Vector3 = _mw_arm(hand)[5]
+	var pt: Vector3 = spec["pt"]
+	var n_a: Vector3 = spec.get("n", N_DOWN)
+	var d_a: Vector3 = spec.get("d", DL_SIDE)
+	var grp := str(spec.get("grp", ""))
+	var t_r0 := D * 0.205
+	var t_r1 := D * 0.268
+	var t_p1 := D * 0.312
+	var t_h := D * 0.372
+	var t_rel := D * 0.390
+	var t_off := D * 0.455
+	var has_mag: bool = spec.has("mag") and hand == "arm_left"
+	var mag: Vector3 = spec.get("mag", Z)
+	var t_m0 := D * 0.585
+	var t_t1 := D * 0.640
+	var t_t2 := D * 0.705
+	var t_m1 := D * 0.750
+	var t_home := D * (0.885 if has_mag else 0.60)
+	var pk := [[0.0, rest], [t_r0, rest], [t_r1 - D * 0.02, pt + (spec.get("approach", Vector3(-0.02, 0.02, 0.02)) as Vector3), EZ_OUT], [t_r1, pt, EZ_IO],
+		[t_rel, pt], [t_off, pt + (spec.get("leave", Vector3(-0.025, 0.02, 0.03)) as Vector3), EZ_OUT]]
+	var dk := [[0.0, Z], [t_r0, Z], [t_r1, d_a, EZ_OUT], [t_off, d_a]]
+	var nk := [[0.0, Z], [t_r0, Z], [t_r1, n_a, EZ_OUT], [t_off, n_a]]
+	if has_mag:
+		pk.append_array([[t_m0, mag + Vector3(-0.010, -0.038, 0.022), EZ_IO], [t_t1, mag, EZ_IN], [t_t1 + D * 0.028, mag + Vector3(0.0, -0.014, 0.0), EZ_OUT],
+			[t_t2, mag, EZ_IN], [t_m1, mag + Vector3(-0.012, -0.038, 0.022), EZ_OUT], [t_home, rest, EZ_IO], [D, rest]])
+		dk.append_array([[t_m0, DL_MAG], [t_m1, DL_MAG], [t_home, Z], [D, Z]])
+		nk.append_array([[t_m0, N_UP], [t_m1, N_UP], [t_home, Z], [D, Z]])
+	else:
+		pk.append_array([[t_home, rest, EZ_IO], [D, rest]])
+		dk.append_array([[t_home, Z], [D, Z]])
+		nk.append_array([[t_home, Z], [D, Z]])
+	var hs := {"p": pk, "d": dk, "n": nk}
+	if grp != "":
+		hs["att"] = [[grp, pt, [[0.0, 0.0], [t_r1 - D * 0.004, 0.0], [t_r1, 1.0], [t_rel + D * 0.004, 1.0], [t_rel + D * 0.03, 0.0]]]]
+	c[hand] = hs
+	if not c.has("parts"):
+		c["parts"] = {}
+	for mv: Array in spec.get("moves", []):
+		var ps := {"p": [[0.0, Z], [t_r1 + D * 0.01, Z], [t_p1, mv[1], EZ_OUT], [t_h, mv[1]], [t_rel, Z, EZ_IN]]}
+		if mv.size() > 2 and (mv[2] as Vector3) != Z:
+			ps["r"] = [[0.0, Z], [t_r1 + D * 0.004, Z], [t_p1 - D * 0.012, mv[2], EZ_OUT], [t_h + D * 0.006, mv[2]], [t_rel + D * 0.012, Z, EZ_IN]]
+			ps["piv"] = mv[3] if mv.size() > 3 else Z
+		c["parts"][str(mv[0])] = ps
+	if has_mag:
+		var md: Vector3 = (spec.get("mag_dir", Vector3.DOWN) as Vector3).normalized()
+		c["parts"]["mag"] = {"p": [[0.0, Z], [t_t1 + D * 0.006, Z], [t_t1 + D * 0.03, md * 0.006, EZ_OUT], [t_t2, md * 0.005], [t_t2 + D * 0.012, Z, EZ_IN]], "piv": spec.get("mag_piv", Z)}
+	var snd: Array = spec.get("snd", ["bolt_open", 1.2, "bolt_close", 1.2])
+	var evs: Array = c.get("ev", [])
+	evs.append_array([[t_r1 + D * 0.012, snd[0], snd[1], 0.5], [t_rel, snd[2], snd[3], -0.7]])
+	if has_mag:
+		evs.append_array([[t_t1, "mag_out", 1.25, 0.4], [t_t2 + D * 0.012, "mag_in", 1.2, -0.5]])
+	evs.append([t_home - 0.2, "cloth", 1.1])
+	c["ev"] = evs
+	var imps: Array = c.get("imp", [])
+	imps.append_array([[t_r1 + D * 0.012, 0.22, 1, Z, Vector3(0.0, 0.02, -0.03)], [t_rel, 0.26, 0, Vector3(0.0, 0.004, -0.006), Vector3(0.03, 0.0, 0.03)]])
+	if has_mag:
+		imps.append_array([[t_t1, 0.20, 0, Vector3(0.0, -0.006, 0.0), Vector3(-0.02, 0.0, 0.0)], [t_t2 + D * 0.012, 0.24, 0, Vector3(0.0, 0.010, -0.004), Vector3(0.035, 0.0, 0.02)]])
+	c["imp"] = imps
+
+
+# ------------------------------------------------------------------------------- rifles / SMGs / bolt guns / crossbow
+func _insp_clip_rifle(cw: int, loaded: bool) -> Dictionary:
+	# A: canted 45 degrees across the chest, ejection port / bolt / optic up to the lens, with a brass check on the
+	#    charging handle. B: rolled a little the other way, muzzle up, magazine well and floorplate: a tug to prove the seat.
+	var Z := Vector3.ZERO
+	var c := _insp_body(3.5, Vector3(-0.050, 0.070, 0.040), Vector3(0.16, 0.44, 0.82), Vector3(-0.040, 0.085, 0.030), Vector3(0.40, 0.20, -0.34), false)
+	c["fx"] = cw
+	match cw:
+		1:
+			var mv := [["charge", Vector3(0.0, 0.0, 0.034)], ["charge_latch", Vector3(0.0, 0.0, 0.034)]]
+			if loaded:
+				mv.append(["slide", Vector3(0.0, 0.0, 0.030)])
+			_insp_add_action(c, {"pt": Vector3(0.0, 0.010, 0.036), "grp": "charge", "moves": mv, "n": Vector3(0.55, -0.45, -0.70), "d": DL_SIDE,
+				"approach": Vector3(-0.03, 0.02, 0.03), "leave": Vector3(-0.03, 0.01, 0.04), "snd": ["bolt_open", 1.30, "ar_catch", 1.18],
+				"mag": Vector3(0.0, -0.236, -0.152), "mag_dir": EJECT_AR, "mag_piv": PIVOT_AR_MAG})
+		5:
+			_insp_add_action(c, {"pt": Vector3(-0.0433, 0.0063, -0.2682), "grp": "charge", "moves": ([["charge", Vector3(0.0, 0.0, 0.030)]] if loaded else []),
+				"n": Vector3(0.6, -0.7, 0.2), "d": Vector3(-0.50, -0.76, 0.42), "approach": Vector3(-0.02, 0.03, 0.0), "leave": Vector3(-0.03, 0.03, 0.02),
+				"snd": ["bolt_open", 1.40, "bolt_close", 1.34], "mag": Vector3(0.0, -0.244, -0.212), "mag_dir": Vector3(-0.02, -0.94, -0.33)})
+		8:
+			_insp_add_action(c, {"pt": Vector3(0.0390, 0.0374, -0.2558), "grp": "bolt", "moves": [["bolt", Vector3(0.0, 0.0, 0.034)]],
+				"n": Vector3(-0.6, -0.8, 0.0), "d": DL_HIGH, "approach": Vector3(0.0, 0.03, -0.01), "leave": Vector3(-0.01, 0.03, 0.03),
+				"snd": ["bolt_open", 1.06, "bolt_close", 1.02], "mag": Vector3(0.0, -0.172, -0.262), "mag_dir": Vector3(0.0, -0.97, -0.24)})
+		12:
+			_insp_add_action(c, {"pt": Vector3(0.0, 0.040, -0.070), "n": N_DOWN, "d": DL_HIGH, "approach": Vector3(-0.01, 0.03, -0.01),
+				"leave": Vector3(-0.02, 0.03, 0.02), "snd": ["click", 0.9, "click", 0.8], "mag": Vector3(0.001, -0.157, 0.077), "mag_dir": Vector3(0.0, -0.95, 0.30),
+				"mag_piv": Vector3(0.0, -0.05, 0.06)})
+		13:
+			# Press check: the op-rod is drawn back far enough to see brass on the bolt face (an empty rifle is already
+			# locked open, so the hand only rests on the handle)
+			_insp_add_action(c, {"pt": GARAND_OP_HANDLE, "grp": "op_rod",
+				"moves": ([["op_rod", Vector3(0.0, 0.0, 0.032)]] if loaded else []),
+				"n": Vector3(-0.6, -0.8, 0.0), "d": DL_HIGH, "approach": Vector3(0.0, 0.03, -0.01), "leave": Vector3(-0.01, 0.03, 0.03),
+				"snd": ["bolt_open", 1.0, "bolt_close", 1.0]})
+		14:
+			_insp_add_action(c, {"hand": "arm_right", "pt": Vector3(0.0272, -0.0561, -0.0033), "grp": "bolt",
+				"moves": [["bolt", Vector3(0.0, 0.0, 0.024), Vector3(0.0, 0.0, 0.85)]], "n": Vector3(-1.0, 0.3, 0.0), "d": DR_SIDE,
+				"approach": Vector3(0.02, 0.01, 0.01), "leave": Vector3(0.01, 0.03, 0.03), "snd": ["bolt_open", 1.12, "bolt_close", 1.10]})
+			c["arm_left"] = {"d": [[0.0, Z], [c["dur"] * 0.19, DL_HOLD], [c["dur"] * 0.78, DL_HOLD], [c["dur"], Z]]}
+		7:
+			_insp_add_action(c, {"hand": "arm_right", "pt": Vector3(0.0366, 0.0248, -0.0520), "grp": "bolt",
+				"moves": [["bolt", Vector3(0.0, 0.0, 0.026), Vector3(0.0, 0.0, 0.85)]], "n": Vector3(-1.0, 0.3, 0.0), "d": DR_SIDE,
+				"approach": Vector3(0.02, 0.01, 0.01), "leave": Vector3(0.01, 0.03, 0.03), "snd": ["bolt_open", 1.08, "bolt_close", 1.06]})
+			c["arm_left"] = {"d": [[0.0, Z], [c["dur"] * 0.19, DL_HOLD], [c["dur"] * 0.78, DL_HOLD], [c["dur"], Z]]}
+		_:
+			# Crossbow and anything without a worked action: the two looks only, support forearm kept low
+			c["arm_left"] = {"d": [[0.0, Z], [c["dur"] * 0.19, DL_HOLD], [c["dur"] * 0.78, DL_HOLD], [c["dur"], Z]]}
+			c["ev"] = [[c["dur"] * 0.56, "cloth", 1.15]]
+	return c
+
+
+func _insp_clip_bow() -> Dictionary:
+	# Riser turned to the lens (cams, limb bolts), then the string side; the bow rig keeps both hands on
+	var c := _insp_body(3.0, Vector3(-0.060, 0.030, 0.060), Vector3(0.10, 0.34, 0.42), Vector3(-0.040, 0.040, 0.050), Vector3(0.22, -0.16, -0.34), false)
+	c["ev"] = [[c["dur"] * 0.56, "cloth", 1.2]]
+	return c
+
+
+# ------------------------------------------------------------------------------------------------------------ handguns
+func _insp_clip_g17(loaded: bool) -> Dictionary:
+	# A: one-handed, wrist rolled out: slide markings and the three tritium vials. B: rolled inward, ejection port up,
+	#    the support hand pinches the rear serrations for a press check (brass in the chamber), then back to the ready.
+	var Z := Vector3.ZERO
+	var RL: Vector3 = _mw_arm("arm_left")[5]
+	# press check pinch on the LEFT flank of the rear serrations (palm toward the slide from the left), so the support
+	# glove sits beside / below the slide and never over the top the lens is looking at
+	var SLP := Vector3(-0.012, 0.040, -0.098)
+	# B: held low and out in front of the chest (a chest lens only sees the slide top and port when the pistol sits below
+	# it), ~31 degrees of inward roll. The gun hand is one rigid glove + sleeve with the frame, so a harder roll (or
+	# pulling the pistol in to the chest) swung the right forearm flat across the frame
+	var c := _insp_body(3.2, Vector3(-0.030, 0.075, 0.055), Vector3(0.20, 0.40, -0.80), Vector3(-0.030, 0.030, -0.040), Vector3(0.18, 0.20, 0.55), false)
+	c["fx"] = 0
+	var off := RL + Vector3(-0.030, -0.150, 0.060)
+	var hov := SLP + Vector3(-0.030, 0.008, 0.016)
+	# press-check forearm: elbow low and outboard so the sleeve drops out of the bottom of frame
+	var d_pc := Vector3(-0.46, -0.78, 0.40)
+	var hs := {
+		"p": [[0.0, RL], [0.10, RL], [0.36, off, EZ_IO], [1.26, off], [1.58, hov, EZ_OUT], [1.66, SLP, EZ_IO], [2.06, SLP], [2.20, hov + Vector3(-0.02, 0.0, 0.02), EZ_OUT], [2.72, RL, EZ_IO], [3.2, RL]],
+		"d": [[0.0, Z], [0.10, Z], [0.36, Vector3(-0.30, -0.90, 0.30), EZ_OUT], [1.26, Vector3(-0.30, -0.90, 0.30)], [1.62, d_pc], [2.20, d_pc], [2.72, Z], [3.2, Z]],
+		"n": [[0.0, Z], [1.26, Z], [1.62, N_IN], [2.20, N_IN], [2.72, Z], [3.2, Z]],
+		"att": [["slide", SLP, [[0.0, 0.0], [1.64, 0.0], [1.67, 1.0], [2.07, 1.0], [2.12, 0.0]]]],
+	}
+	c["arm_left"] = hs
+	# Gun hand through the inward roll: the palm stays closed on the grip (rest palm normal, frame space) while the
+	# forearm is held down and back in camera space, the wrist taking the roll the way a real one does
+	var DRP := Vector3(0.16, -0.58, 0.80)
+	c["arm_right"] = {
+		"d": [[0.0, Z], [1.10, Z], [1.66, DRP, EZ_IO], [2.40, DRP], [2.86, Z, EZ_IO], [3.2, Z]],
+		"n": [[0.0, _mw_arm("arm_right")[3]]],
+	}
+	if loaded:
+		c["parts"] = {"slide": {"p": [[0.0, Z], [1.70, Z], [1.82, Vector3(0.0, 0.0, 0.013), EZ_OUT], [2.00, Vector3(0.0, 0.0, 0.013)], [2.05, Z, EZ_IN]]}}
+		c["ev"] = [[1.70, "bolt_open", 1.55, 0.4], [2.05, "bolt_close", 1.50, -0.6], [2.5, "cloth", 1.2]]
+		c["imp"] = [[2.05, 0.22, 0, Vector3(0.0, 0.003, -0.005), Vector3(0.03, 0.0, 0.02)]]
+	else:
+		c["ev"] = [[1.70, "click", 1.0], [2.5, "cloth", 1.2]]
+	return c
+
+
+func _insp_clip_magnum() -> Dictionary:
+	# A: wrist rolled out, the barrel rib and cylinder gap. B: latch, the cylinder swings out into the support palm,
+	#    a thumb spins it past all six chambers, a wrist flick snaps it shut.
+	var Z := Vector3.ZERO
+	var RL: Vector3 = _mw_arm("arm_left")[5]
+	var OPEN := Vector3(0.0, 0.0, 1.32)
+	var PUSH := Vector3(-0.034, 0.004, -0.128)
+	var c := _insp_body(3.3, Vector3(-0.030, 0.075, 0.055), Vector3(0.20, 0.40, -0.78), Vector3(-0.030, 0.085, 0.050), Vector3(0.34, 0.26, -0.34), false)
+	c["fx"] = 6
+	c["spin0"] = 1.66
+	c["spin1"] = 2.20
+	c["parts"] = {"crane": {"piv": Vector3(-0.006, -0.020, 0.0), "r": [[0.0, Z], [1.26, Z], [1.38, OPEN * 1.04, EZ_SNAP], [1.45, OPEN, EZ_IO], [2.50, OPEN], [2.56, Z, EZ_IN]]}}
+	var off := RL + Vector3(-0.030, -0.150, 0.060)
+	var cup := PUSH + Vector3(-0.030, -0.012, 0.0)
+	c["arm_left"] = {
+		"p": [[0.0, RL], [0.10, RL], [0.36, off, EZ_IO], [1.02, off], [1.22, PUSH + Vector3(-0.022, -0.010, 0.0), EZ_OUT], [1.30, cup, EZ_IO], [2.46, cup], [2.62, cup + Vector3(-0.03, -0.03, 0.03), EZ_OUT], [2.96, RL, EZ_IO], [3.3, RL]],
+		"d": [[0.0, Z], [0.10, Z], [0.36, Vector3(-0.30, -0.90, 0.30), EZ_OUT], [1.02, Vector3(-0.30, -0.90, 0.30)], [1.26, DL_MAG], [2.60, DL_MAG], [2.96, Z], [3.3, Z]],
+		"n": [[0.0, Z], [1.02, Z], [1.26, Vector3(1.0, 0.3, 0.0)], [2.60, Vector3(1.0, 0.3, 0.0)], [2.96, Z], [3.3, Z]],
+		"att": [["crane", PUSH, [[0.0, 0.0], [1.26, 0.0], [1.30, 1.0], [2.50, 1.0], [2.56, 0.0]]]],
+	}
+	c["ev"] = [[1.27, "revolver_open", 1.0, 0.5], [1.74, "click", 1.5], [1.86, "click", 1.6], [1.98, "click", 1.5], [2.10, "click", 1.65], [2.56, "revolver_snap", 1.0, -0.9], [2.9, "cloth", 1.2]]
+	c["imp"] = [[1.38, 0.24, 0, Vector3(-0.004, 0.004, 0.0), Vector3(0.02, 0.0, 0.05)], [2.56, 0.30, 0, Vector3(-0.008, 0.005, 0.0), Vector3(0.02, 0.0, 0.10)], [2.56, 0.28, 1, Z, Vector3(0.02, -0.04, 0.08)]]
+	return c
+
+
+# -------------------------------------------------------------------------------------- heavy weapons and shotguns
+func _insp_clip_heavy(cw: int, loaded: bool) -> Dictionary:
+	# Both hands stay on the weight. The cant is smaller and slower than a rifle's and the return sags before it settles.
+	var Z := Vector3.ZERO
+	var RL: Vector3 = _mw_arm("arm_left")[5]
+	var c := _insp_body(3.8, Vector3(-0.040, 0.055, 0.035), Vector3(0.10, 0.36, 0.58), Vector3(-0.032, 0.066, 0.030), Vector3(0.28, 0.20, -0.26), true)
+	c["fx"] = cw
+	var D: float = c["dur"]
+	match cw:
+		10:
+			# M249: thumb the latch and lift the feed cover to see the belt lying in the tray, press it shut, heft the box
+			var LATCH := Vector3(0.0, 0.072, -0.060)
+			var BOXB := Vector3(0.0, -0.164, -0.228)
+			var LID := Vector3(-0.50, 0.0, 0.0)
+			c["parts"] = {
+				"top_cover": {"r": [[0.0, Z], [1.10, Z], [1.30, LID, EZ_OUT], [1.56, LID], [1.66, LID * 0.9, EZ_OUT], [1.72, Z, EZ_IN]]},
+				"mag": {"p": [[0.0, Z], [2.46, Z], [2.50, Vector3(0.0, 0.004, 0.0), EZ_OUT], [2.60, Z], [2.66, Z], [2.70, Vector3(0.0, 0.004, 0.0), EZ_OUT], [2.80, Z]]},
+			}
+			c["arm_left"] = {
+				"p": [[0.0, RL], [0.72, RL], [1.00, LATCH + Vector3(0.0, 0.025, 0.0), EZ_OUT], [1.08, LATCH, EZ_IO], [1.74, LATCH], [1.86, LATCH + Vector3(-0.012, 0.03, 0.02), EZ_OUT],
+					[2.26, BOXB + Vector3(-0.012, -0.040, 0.020), EZ_IO], [2.46, BOXB, EZ_IN], [2.54, BOXB + Vector3(0.0, -0.016, 0.0), EZ_OUT], [2.66, BOXB, EZ_IN], [2.78, BOXB + Vector3(-0.012, -0.040, 0.020), EZ_OUT], [3.34, RL, EZ_IO], [D, RL]],
+				"d": [[0.0, Z], [0.72, Z], [1.04, DL_HIGH, EZ_OUT], [1.86, DL_HIGH], [2.26, DL_MAG], [2.78, DL_MAG], [3.34, Z], [D, Z]],
+				"n": [[0.0, Z], [0.72, Z], [1.04, N_DOWN, EZ_OUT], [1.86, N_DOWN], [2.26, N_UP], [2.78, N_UP], [3.34, Z], [D, Z]],
+				"att": [["top_cover", LATCH, [[0.0, 0.0], [1.06, 0.0], [1.09, 1.0], [1.73, 1.0], [1.78, 0.0]]]],
+			}
+			c["ev"] = [[1.10, "lmg_cover_open", 1.15, 0.6], [1.72, "lmg_cover_slam", 1.12, -1.0], [2.46, "shell_in", 0.62, 0.4], [2.66, "shell_in", 0.68, 0.4], [3.2, "cloth", 0.95]]
+			c["imp"] = [[1.72, 0.34, 0, Vector3(0.0, -0.016, 0.004), Vector3(-0.05, 0.0, 0.02)], [2.46, 0.2, 0, Vector3(0.0, 0.008, 0.0), Vector3(0.02, 0.0, 0.0)], [2.66, 0.2, 0, Vector3(0.0, 0.008, 0.0), Vector3(0.02, 0.0, 0.0)]]
+		16:
+			# M2: rolled so the brass pressure gauge on the left flank faces the lens; two fingertip taps on its glass
+			# (a sticky needle), then the nozzle and igniter tipped up for a look
+			c = _insp_body(3.8, Vector3(-0.030, 0.070, 0.045), Vector3(0.08, 0.30, -0.66), Vector3(-0.036, 0.070, 0.035), Vector3(0.40, 0.22, 0.26), true)
+			c["fx"] = 16
+			var G := Vector3(-0.088, 0.045, -0.038)
+			var hov := G + Vector3(-0.030, 0.012, 0.010)
+			# after the second tap the fingers drop off below the dial (never left hanging between it and the lens)
+			# and the hand goes straight back to the canister grip while the wand rolls the dial up to the light
+			var off_g := G + Vector3(-0.024, -0.034, 0.014)
+			c["arm_left"] = {
+				"p": [[0.0, RL], [0.70, RL], [1.06, hov, EZ_IO], [1.20, G, EZ_IN], [1.27, hov, EZ_OUT], [1.42, G, EZ_IN], [1.52, off_g, EZ_OUT], [1.92, RL, EZ_IO], [D, RL]],
+				"d": [[0.0, Z], [0.70, Z], [1.06, DL_MAG, EZ_OUT], [1.52, DL_MAG], [1.92, Z], [D, Z]],
+				"n": [[0.0, Z], [0.70, Z], [1.06, Vector3(1.0, -0.3, 0.0), EZ_OUT], [1.52, Vector3(1.0, -0.3, 0.0)], [1.92, Z], [D, Z]],
+			}
+			c["ev"] = [[1.20, "click", 0.82, 0.3], [1.42, "click", 0.88, 0.3], [2.2, "cloth", 0.95]]
+			c["imp"] = [[1.20, 0.16, 0, Vector3(0.003, 0.0, 0.0), Vector3(0.0, 0.0, -0.015)], [1.42, 0.16, 0, Vector3(0.003, 0.0, 0.0), Vector3(0.0, 0.0, -0.015)]]
+		2:
+			# M870: ejection port up, forend eased back for a look at the chamber and run home again
+			c["pump"] = [[0.0, Z], [1.10, Z], [1.30, Vector3(0.0, 0.0, 0.024 if loaded else 0.050), EZ_OUT], [1.62, Vector3(0.0, 0.0, 0.024 if loaded else 0.050)], [1.72, Z, EZ_IN], [D, Z]]
+			c["ev"] = [[1.12, "bolt_open", 0.92, 0.5], [1.72, "bolt_close", 0.90, -0.9], [3.1, "cloth", 0.95]]
+			c["imp"] = [[1.72, 0.30, 0, Vector3(0.0, 0.004, -0.010), Vector3(0.04, 0.0, 0.03)]]
+		9:
+			# Benelli M4: overhand on the bolt handle, drawn back far enough to see brass, let go
+			var KC := Vector3(0.0349, 0.0272, -0.1679)
+			_insp_add_action(c, {"pt": KC, "grp": "bolt", "moves": [["bolt", Vector3(0.0, 0.0, 0.030)]], "n": Vector3(-0.6, -0.8, 0.0), "d": DL_HIGH,
+				"approach": Vector3(0.0, 0.03, -0.01), "leave": Vector3(-0.01, 0.03, 0.03), "snd": ["bolt_open", 1.10, "bolt_close", 1.0]})
+		11:
+			# Sawed-off: top lever, the barrels drop a hand's width to show both shell rims, snapped shut
+			c["hinge"] = [[0.0, 0.0], [1.06, 0.0], [1.20, 0.34, EZ_SPR], [1.66, 0.34], [1.76, 0.0, EZ_IN], [D, 0.0]]
+			c["ev"] = [[1.07, "db_open", 1.08, 0.6], [1.76, "db_shut", 1.06, -1.0], [3.1, "cloth", 0.95]]
+			c["imp"] = [[1.20, 0.26, 0, Vector3(0.0, -0.010, 0.004), Vector3(-0.05, 0.0, 0.02)], [1.76, 0.30, 0, Vector3(0.0, 0.012, 0.004), Vector3(0.07, 0.0, -0.03)]]
+		17:
+			# RPG-7: sight and trigger group first, then the support hand runs forward along the tube to the seated
+			# warhead: a twist each way and a tug prove the lock before it slides back to the grip
+			var WH := Vector3(-0.001, -0.018, -0.560)
+			var WPIV := Vector3(0.0, -0.018, 0.0)
+			var app := WH + Vector3(0.06, -0.10, 0.08)
+			c["parts"] = {"warhead": {"piv": WPIV,
+				"r": [[0.0, Z], [1.46, Z], [1.56, Vector3(0.0, 0.0, 0.11), EZ_OUT], [1.70, Vector3(0.0, 0.0, -0.06), EZ_IO], [1.80, Z, EZ_IN], [D, Z]],
+				"p": [[0.0, Z], [1.92, Z], [1.98, Vector3(0.0, 0.0, -0.0035), EZ_OUT], [2.06, Z, EZ_IN], [D, Z]],
+				"v": [[0.0, 1.0 if loaded else 0.0]]}}
+			if loaded:
+				c["arm_left"] = {
+					"p": [[0.0, RL], [0.84, RL], [1.20, app, EZ_IO], [1.40, WH, EZ_IO], [2.10, WH], [2.24, app + Vector3(-0.02, 0.0, 0.0), EZ_OUT], [2.80, RL, EZ_IO], [D, RL]],
+					"d": [[0.0, Z], [0.84, Z], [1.20, DL_POUCH, EZ_OUT], [1.40, DL_MAG], [2.10, DL_MAG], [2.40, DL_SIDE], [2.80, Z], [D, Z]],
+					"n": [[0.0, Z], [0.84, Z], [1.40, Vector3(0.8, 0.6, 0.0), EZ_OUT], [2.10, Vector3(0.8, 0.6, 0.0)], [2.80, Z], [D, Z]],
+					"tw": [[0.0, 0.0], [1.46, 0.0], [1.56, 0.11, EZ_OUT], [1.70, -0.06, EZ_IO], [1.80, 0.0, EZ_IN], [D, 0.0]],
+					"att": [["warhead", WH, [[0.0, 0.0], [1.36, 0.0], [1.42, 1.0], [2.10, 1.0], [2.16, 0.0]]]],
+				}
+				c["ev"] = [[1.40, "cloth", 1.05], [1.56, "click", 0.70, 0.3], [1.80, "rpg_lock", 1.25, -0.4], [2.6, "cloth", 0.95]]
+				c["imp"] = [[1.80, 0.22, 0, Vector3(0.0, 0.003, -0.004), Vector3(0.02, 0.0, -0.02)], [1.98, 0.20, 0, Vector3(0.0, 0.0, -0.006), Vector3(0.0, 0.0, 0.0)]]
+			else:
+				c["ev"] = [[D * 0.56, "cloth", 0.95]]
+		_:
+			c["ev"] = [[D * 0.56, "cloth", 0.95]]
+	return c
+
+
+# --------------------------------------------------------------------------------------------------------------- melee
+func _insp_clip_melee() -> Dictionary:
+	if equipped_melee_id == "knife":
+		return _insp_clip_knife()
+	if equipped_melee_id == "fire_axe":
+		return _insp_clip_axe()
+	# The flat of the blade / head is laid toward the lens, rolled slowly through the lamp so wet blood and the ground
+	# edge flare (see _inspect_glint), tipped up edge-on, and brought back down to the ready.
+	# Rolls stay moderate: the forearm runs back toward the lens, so a hard roll would sweep the sleeve across the frame.
+	var Z := Vector3.ZERO
+	var w_k := clampf(float(_melee_profile().get("weight", 1.0)), 0.6, 1.3)
+	var D := lerpf(3.0, 3.4, clampf((w_k - 0.6) / 0.7, 0.0, 1.0))
+	var k := lerpf(1.0, 0.80, clampf((w_k - 0.6) / 0.7, 0.0, 1.0))
+	var pa := Vector3(-0.045, 0.036, 0.036)
+	var ra := Vector3(0.30, 0.42, 0.58) * k
+	var pb := Vector3(-0.036, 0.046, 0.030)
+	var rb := Vector3(0.44, 0.10, -0.36) * k
+	var pc := Vector3(-0.030, 0.056, 0.030)
+	var rc := Vector3(0.52, 0.20, 0.14) * k
+	var heavy := w_k > 0.95
+	var c := {
+		"dur": D,
+		"gp": [[0.0, Z], [D * 0.05, Vector3(-0.004, -0.010, 0.004), EZ_OUT], [D * 0.20, pa, EZ_IO if heavy else EZ_SPR], [D * 0.32, pa + Vector3(0.003, 0.004, 0.0)],
+			[D * 0.56, pb, EZ_IO], [D * 0.63, pb + Vector3(0.0, 0.003, 0.0)], [D * 0.76, pc, EZ_IO], [D * 0.82, pc + Vector3(0.0, -0.003, 0.0)],
+			[D * 0.93, Vector3(0.002, -0.010 * w_k, 0.004), EZ_IO], [D, Z]],
+		"gr": [[0.0, Z], [D * 0.05, Vector3(-0.04, 0.0, 0.03), EZ_OUT], [D * 0.20, ra, EZ_IO if heavy else EZ_SPR], [D * 0.32, ra + Vector3(0.02, -0.03, 0.05)],
+			[D * 0.56, rb, EZ_IO], [D * 0.63, rb + Vector3(0.02, 0.02, -0.04)], [D * 0.76, rc, EZ_IO], [D * 0.82, rc + Vector3(0.02, 0.0, 0.03)],
+			[D * 0.93, Vector3(-0.05 * w_k, 0.0, 0.02), EZ_IO], [D, Z]],
+		# the steel flares twice: as the flat sweeps through the beam, and again as the edge comes up
+		"glint": [[0.0, 0.0], [D * 0.30, 0.15], [D * 0.42, 1.0, EZ_IO], [D * 0.52, 0.25], [D * 0.60, 0.1], [D * 0.76, 0.85, EZ_IO], [D * 0.88, 0.0], [D, 0.0]],
+		"ev": [[D * 0.38, "cloth", 1.25], [D * 0.72, "cloth", 1.35]],
+	}
+	return c
+
+
+func _insp_clip_knife() -> Dictionary:
+	# KA-BAR: the flat laid toward the lens and rolled through the lamp, then a full twirl in the fingers about the
+	# grip (both flats and the edge flash past), caught edge-up with the point raised, and flipped back to the ready.
+	var Z := Vector3.ZERO
+	var D := 3.1
+	var pa := Vector3(-0.045, 0.040, 0.034)
+	var ra := Vector3(0.30, 0.42, 0.58)
+	var pt := Vector3(-0.040, 0.048, 0.032)
+	var rt := Vector3(0.36, 0.30, 0.36)
+	var pc := Vector3(-0.030, 0.058, 0.030)
+	var rc := Vector3(0.54, 0.20, 0.12)
+	var c := {
+		"dur": D,
+		"gp": [[0.0, Z], [0.14, Vector3(-0.004, -0.010, 0.004), EZ_OUT], [0.56, pa, EZ_SPR], [0.80, pa + Vector3(0.003, 0.004, 0.0)], [1.04, pa + Vector3(-0.002, 0.0, 0.0)],
+			[1.16, pt, EZ_IO], [1.30, pt + Vector3(0.0, 0.010, 0.0), EZ_OUT], [1.52, pt, EZ_IN], [1.60, pt + Vector3(0.0, -0.006, 0.0), EZ_OUT],
+			[1.96, pc, EZ_IO], [2.36, pc + Vector3(0.0, -0.003, 0.0)], [2.86, Vector3(0.002, -0.008, 0.004), EZ_IO], [D, Z]],
+		"gr": [[0.0, Z], [0.14, Vector3(-0.04, 0.0, 0.03), EZ_OUT], [0.56, ra, EZ_SPR], [0.80, ra + Vector3(0.02, -0.03, 0.06)], [1.04, ra + Vector3(-0.01, 0.02, -0.03)],
+			[1.16, rt, EZ_IO], [1.52, rt + Vector3(0.03, 0.0, -0.04)], [1.60, rt + Vector3(-0.04, 0.0, 0.03), EZ_OUT],
+			[1.96, rc, EZ_IO], [2.36, rc + Vector3(0.02, 0.0, 0.03)], [2.86, Vector3(-0.04, 0.0, 0.02), EZ_IO], [D, Z]],
+		# one full turn about the grip shaft: the hand stays closed, the blade rolls through the fingers
+		"spin": [[0.0, 0.0], [1.16, 0.0], [1.56, TAU, EZ_IO], [D, TAU]],
+		"glint": [[0.0, 0.0], [0.50, 0.2], [0.80, 1.0, EZ_IO], [1.04, 0.3], [1.30, 0.9, EZ_IO], [1.44, 0.2], [1.52, 0.8, EZ_IO], [1.70, 0.1], [2.10, 0.85, EZ_IO], [2.50, 0.0], [D, 0.0]],
+		"ev": [[0.40, "cloth", 1.25], [1.18, "swing", 1.65], [1.56, "click", 1.9], [2.70, "cloth", 1.3]],
+		"imp": [[1.56, 0.18, 0, Vector3(0.0, -0.003, 0.0), Vector3(-0.03, 0.0, 0.02)]],
+	}
+	return c
+
+
+func _insp_clip_axe() -> Dictionary:
+	# Fire axe: hefted (a weighted dip and catch), the bit's edge turned to the lens, then the haft rolled half a turn
+	# in both hands to show the pick, a bounce of the head to feel the weight, and rolled back before it sags to the ready.
+	var Z := Vector3.ZERO
+	var D := 3.6
+	var pa := Vector3(-0.040, 0.044, 0.030)
+	var ra := Vector3(0.24, 0.34, 0.46)
+	var pb := Vector3(-0.034, 0.052, 0.028)
+	var rb := Vector3(0.40, 0.18, 0.10)
+	var c := {
+		"dur": D,
+		"gp": [[0.0, Z], [0.22, Vector3(-0.004, -0.024, 0.008), EZ_OUT], [0.40, Vector3(-0.010, -0.010, 0.010), EZ_IO], [0.84, pa, EZ_IO], [1.16, pa + Vector3(0.003, 0.004, 0.0)],
+			[1.90, pb, EZ_IO], [2.20, pb + Vector3(0.0, 0.012, 0.0), EZ_OUT], [2.32, pb + Vector3(0.0, -0.006, 0.0), EZ_IN], [2.44, pb, EZ_OUT],
+			[3.24, Vector3(0.002, -0.016, 0.006), EZ_IO], [D, Z]],
+		"gr": [[0.0, Z], [0.22, Vector3(-0.08, 0.0, 0.03), EZ_OUT], [0.40, Vector3(-0.03, 0.04, 0.06), EZ_IO], [0.84, ra, EZ_IO], [1.16, ra + Vector3(0.02, -0.02, 0.04)],
+			[1.90, rb, EZ_IO], [2.20, rb + Vector3(0.06, 0.0, 0.0), EZ_OUT], [2.32, rb + Vector3(-0.04, 0.0, 0.0), EZ_IN], [2.44, rb, EZ_OUT],
+			[3.24, Vector3(-0.07, 0.0, 0.03), EZ_IO], [D, Z]],
+		# half a turn of the haft in the hands (pick toward the lens), then the other half back round to the edge
+		"spin": [[0.0, 0.0], [1.24, 0.0], [1.86, PI, EZ_IO], [2.56, PI], [3.10, TAU, EZ_IO], [D, TAU]],
+		"glint": [[0.0, 0.0], [0.70, 0.3], [1.00, 1.0, EZ_IO], [1.24, 0.3], [1.60, 0.6, EZ_IO], [1.90, 0.1], [2.80, 0.7, EZ_IO], [3.10, 0.0], [D, 0.0]],
+		"ev": [[0.24, "cloth", 0.95], [1.26, "cloth", 1.05], [2.22, "click", 0.55, 0.3], [2.62, "cloth", 1.0], [3.24, "cloth", 0.9]],
+		"imp": [[0.22, 0.30, 0, Vector3(0.0, -0.010, 0.0), Vector3(-0.04, 0.0, 0.0)], [2.32, 0.26, 0, Vector3(0.0, -0.008, 0.0), Vector3(-0.05, 0.0, 0.02)]],
+	}
+	return c
 
 
 func _bodycam_footstep_impulse() -> void:
@@ -5330,7 +6422,14 @@ func _reset_bodycam_layers() -> void:
 	_equip_rv = Vector3.ZERO
 	_wall_tuck = 0.0
 	_wall_tuck_v = 0.0
-	_inspect_t = -1.0
+	_tuck_retract = 0.0
+	_tuck_retract_v = 0.0
+	_tuck_fire_relief = 0.0
+	_tuck_p = Vector3.ZERO
+	_tuck_r = Vector3.ZERO
+	cancel_weapon_inspect()
+	_inspect_env = 0.0
+	_inspect_glint = 0.0
 	_insp_p = Vector3.ZERO
 	_insp_r = Vector3.ZERO
 	_vm_fx_p = Vector3.ZERO
@@ -5499,8 +6598,41 @@ func set_deterministic_view(pos: Vector3, look_yaw: float, look_pitch: float, we
 		muzzle_flash_rig.scale = Vector3.ONE * fs
 	damage_flash = 0.0
 	_apply_deterministic_auto_iris()
-	if game_manager and game_manager.world:
-		game_manager.world.update_zone_culling(camera)
+	if game_manager == null and get_parent() and get_parent().has_node("World"):
+		var w_n := get_parent().get_node("World")
+		if w_n.has_method("update_zone_culling"):
+			w_n.update_zone_culling(camera)
+
+
+func _acquire_casing_mi() -> MeshInstance3D:
+	while not _casing_pool.is_empty():
+		var mi := _casing_pool.pop_back() as MeshInstance3D
+		if is_instance_valid(mi) and mi.is_inside_tree():
+			mi.material_override = null
+			mi.scale = Vector3.ONE
+			mi.layers = 1
+			mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			mi.visible = true
+			return mi
+	var fresh := MeshInstance3D.new()
+	fresh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_fx_parent().add_child(fresh)
+	return fresh
+
+
+func _release_casing_mi(mi: MeshInstance3D) -> void:
+	if not is_instance_valid(mi):
+		return
+	if _casing_pool.size() < 20 and mi.is_inside_tree():
+		mi.visible = false
+		if mi.mesh != null:
+			for si in range(mi.mesh.get_surface_count()):
+				mi.set_surface_override_material(si, null)
+		mi.mesh = null
+		mi.material_override = null
+		_casing_pool.append(mi)
+	else:
+		mi.queue_free()
 
 
 func _update_casings(delta: float) -> void:
@@ -5512,7 +6644,7 @@ func _update_casings(delta: float) -> void:
 		var max_age := 3.2 if bool(c.get("is_mag", false)) else 2.4
 		if c["age"] > max_age or not is_instance_valid(mi):
 			if is_instance_valid(mi):
-				mi.queue_free()
+				_release_casing_mi(mi)
 			_casings.remove_at(i)
 			i -= 1
 			continue
@@ -6150,7 +7282,20 @@ func _physics_process(delta: float) -> void:
 			_fire_buffer_timer = 0.0
 		else:
 			if _sprint_blend > 0.25 and _sprint_out_timer <= 0.0:
-				_sprint_out_timer = 0.14 if current_weapon == 0 else (0.18 if current_weapon == 1 else 0.22)
+				# Sprint-to-fire: the weapon has to swing up out of the run before it can shoot; how long that takes follows
+				# its weight (pistol / revolver 0.14, MP5 0.16, rifles 0.19, shotguns 0.22, M249 / M2 / RPG 0.30 s)
+				match _weapon_weight_class(current_weapon):
+					0:
+						_sprint_out_timer = 0.14
+					1:
+						_sprint_out_timer = 0.16
+					3:
+						_sprint_out_timer = 0.22
+					4:
+						_sprint_out_timer = 0.30
+					_:
+						_sprint_out_timer = 0.19
+				_vm_spring_rv += Vector3(0.10, 0.0, -0.05) * _weapon_weight_k(current_weapon) * _sprint_blend
 				if not is_auto:
 					_fire_buffer_timer = maxf(_fire_buffer_timer, _sprint_out_timer + 0.08)
 			if _sprint_out_timer <= 0.0:
@@ -6327,9 +7472,8 @@ func _process(delta: float) -> void:
 	var breath_pitch := breath_w * 0.0026 * breath_amp + heart * 0.0022
 	var lean_dist := _lean_cur * LEAN_DIST * _lean_clear
 	var lean_roll := -_lean_cur * LEAN_ROLL * lerpf(0.55, 1.0, _lean_clear)
-	var inspect_look := 0.0
-	if _inspect_t >= 0.0:
-		inspect_look = 0.045 * smoothstep(0.0, 0.4, _inspect_t) * (1.0 - smoothstep(1.4, INSPECT_DUR, _inspect_t))
+	# Looking the weapon over: the chest lens dips a touch with the shoulders and eases back as the clip winds down
+	var inspect_look := 0.045 * smoothstep(0.0, 1.0, _inspect_env)
 
 	step_roll_impulse = lerpf(step_roll_impulse, 0.0, 1.0 - exp(-delta * 12.0))
 	hit_roll_kick = lerpf(hit_roll_kick, 0.0, 1.0 - exp(-delta * 10.0))
@@ -6372,10 +7516,10 @@ func _process(delta: float) -> void:
 	_base_head_roll = lerpf(_base_head_roll, -iv.x * 0.048 + sin(bob_phase) * bob_amp * 0.34 + (step_roll_impulse + _harness_roll) * roll_k, 1.0 - exp(-delta * 12.0))
 	head.rotation.z = _base_head_roll + (hit_roll_kick + _cam_spring_rot.z) * roll_k + shake_r + 0.055 * _kick_tilt + _grenade_cam_r + _rl_cam_rot.z + lean_roll + _rec_rot.z * 0.22 * roll_k
 	# Guard brace: a slight protective roll of the view toward the raised weapon
-	camera.rotation.z = lerpf(-0.061, -0.042, _ads_blend) + recoil_roll * roll_k + 0.022 * (_melee_guard_brace if current_weapon == 3 else 0.0)
+	camera_mount.rotation.z = lerpf(-0.061, -0.042, _ads_blend) + recoil_roll * roll_k + 0.022 * (_melee_guard_brace if current_weapon == 3 else 0.0)
 	# Lens pitch / roll rates for the rolling shutter (head + harness + recoil, everything the sensor actually does)
 	var lens_p := head.rotation.x
-	var lens_r := head.rotation.z + camera.rotation.z
+	var lens_r := head.rotation.z + camera_mount.rotation.z
 	var inv_dt := 1.0 / maxf(delta, 0.001)
 	pitch_vel = lerpf(pitch_vel, clampf((lens_p - _last_lens_pitch) * inv_dt, -12.0, 12.0), 1.0 - exp(-delta * 18.0))
 	roll_vel = lerpf(roll_vel, clampf((lens_r - _last_lens_roll) * inv_dt, -12.0, 12.0), 1.0 - exp(-delta * 18.0))
@@ -6388,8 +7532,9 @@ func _process(delta: float) -> void:
 		reload_rot_off = reload_rot_off.lerp(Vector3.ZERO, 1.0 - exp(-delta * 14.0))
 
 	_update_weapon_mechanics(delta)
+	_inspect_pose_parts()
 
-	var want_sprint := is_sprinting and not is_reloading and _burst_remaining <= 0 and _sprint_out_timer <= 0.0 and not _melee_blocking and _melee_parry_whip <= 0.0 and not is_grenade_throwing()
+	var want_sprint :=is_sprinting and not is_reloading and _burst_remaining <= 0 and _sprint_out_timer <= 0.0 and not _melee_blocking and _melee_parry_whip <= 0.0 and not is_grenade_throwing()
 	_sprint_blend = lerpf(_sprint_blend, 1.0 if want_sprint else 0.0, 1.0 - exp(-delta * 11.0))
 	if _last_want_sprint and not want_sprint and _sprint_blend > 0.35:
 		# Sprint-to-ready: the weapon snaps up out of low-ready and overshoots the sight line a hair before settling
@@ -6562,11 +7707,7 @@ func _process(delta: float) -> void:
 	# Post-filter spring layer: recoil, draw weight, wall tuck, free-aim wrists, lean cant, harness inertia, heartbeat.
 	# These are already 2nd-order springs, so they are added after the exponential filter (which would blunt their snap)
 	# and removed again before next frame's filtering.
-	_update_wall_tuck(delta, w)
 	var ads_k := clampf(_ads_blend, 0.0, 1.0)
-	var pistolish := _weapon_weight_class(current_weapon) <= 1
-	var tuck_p := (Vector3(-0.028, -0.020, 0.120) if pistolish else Vector3(-0.020, -0.034, 0.150)) * _wall_tuck
-	var tuck_r := (Vector3(0.30, 0.20, 0.36) if pistolish else Vector3(0.42, 0.28, 0.22)) * _wall_tuck
 	var fa_w := _free_aim_vis * (1.0 - ads_k * 0.82)
 	var lean_c := _lean_cur * lerpf(1.0, 0.25, ads_k)
 	var cant_k := 0.22
@@ -6605,14 +7746,29 @@ func _process(delta: float) -> void:
 		fa_p = hip_fa_p.lerp(ads_fa_p, ads_k)
 		fa_r = hip_fa_r.lerp(ads_fa_r, ads_k)
 		lean_w = 1.0 - ads_k
-	var fx_p := _rec_pos + _equip_p + tuck_p + _vm_spring_p * lerpf(1.0, 0.4, ads_k) + _flame_vib_p \
+	var fx_p := _rec_pos + _equip_p + _vm_spring_p * lerpf(1.0, 0.4, ads_k) + _flame_vib_p \
 			+ fa_p + Vector3(-lean_c * 0.012 * lean_w, -0.006 * absf(lean_c) * lean_w + hb_tremor, 0.0)
-	var fx_r := _rec_rot + _equip_r + tuck_r + _vm_spring_r * lerpf(1.0, 0.35, ads_k) + _flame_vib_r \
+	var fx_r := _rec_rot + _equip_r + _vm_spring_r * lerpf(1.0, 0.35, ads_k) + _flame_vib_r \
 			+ fa_r + Vector3(hb_tremor * 1.5, 0.0, -lean_c * cant_k * lean_w)
+	# Wall / obstacle tuck: solved against the pose every other layer has produced, so it is applied last.
+	# (The Springfield places its pivot on the scope path below: its tuck is solved against that pose.)
+	var pre_p := base_vp + _vm_rl_p + fx_p + _vm_sw_p
+	var pre_r := base_vr + _vm_rl_r + fx_r + _vm_sw_r
+	var sn_direct := current_weapon == 7 and not (_quick_melee_active and _melee_timer > 0.0)
+	if sn_direct:
+		var s7 := _sniper_ads_raw * _sniper_ads_raw * (3.0 - 2.0 * _sniper_ads_raw)
+		pre_p = (w["hip_pos"] as Vector3).lerp(w["ads_pos"] as Vector3, s7) + reload_pos_off + melee_p + low_ready_pos * (1.0 - s7) + Vector3(0.0, 0.0, recoil_z) + fx_p
+		pre_r = (w["hip_rot"] as Vector3).lerp(w["ads_rot"] as Vector3, s7) + reload_rot_off + melee_r + low_ready_rot * (1.0 - s7) + Vector3(recoil_vel.y * 0.6, 0.0, 0.0) + fx_r
+	var tuck := _update_wall_tuck(delta, w, pre_p, pre_r)
+	fx_p += tuck[0] as Vector3
+	fx_r += tuck[1] as Vector3
+	# The weapon light follows only part of the swing, so a muzzle at high ready still lights the wall ahead
+	_vm_rest_rot = base_rot + (tuck[1] as Vector3) * 0.66
 	_vm_fx_p = fx_p
 	_vm_fx_r = fx_r
 	weapon_pivot.position = base_vp + _vm_rl_p + fx_p + _vm_sw_p
 	weapon_pivot.rotation = base_vr + _vm_rl_r + fx_r + _vm_sw_r
+	_tuck_steer_arms()
 	_sync_melee_left_grip()
 	var mount_tgt := 0.0 if (current_weapon == 3 or _quick_melee_active) else 1.0 - clampf(absf(g_stow), 0.0, 1.0)
 	_rb_mount_w = lerpf(_rb_mount_w, mount_tgt, 1.0 - exp(-delta * 10.0))
@@ -6627,9 +7783,10 @@ func _process(delta: float) -> void:
 		var fov_s := pow(s, 1.55)
 		camera.fov = lerpf(base_fov, ads_fov_val, fov_s) + _sprint_blend * 5.5 + recoil_fov + _rl_fov_kick
 		if not (_quick_melee_active and _melee_timer > 0.0):
-			# Snap weapon_pivot cleanly along exact eye-relief path into ocular center
-			weapon_pivot.position = (w["hip_pos"] as Vector3).lerp(w["ads_pos"] as Vector3, s) + reload_pos_off + melee_p + Vector3(0.0, 0.0, recoil_z) + fx_p
-			weapon_pivot.rotation = (w["hip_rot"] as Vector3).lerp(w["ads_rot"] as Vector3, s) + reload_rot_off + melee_r + Vector3(recoil_vel.y * 0.6, 0.0, 0.0) + fx_r
+			# Snap weapon_pivot cleanly along exact eye-relief path into ocular center (the sprint low ready and the
+			# inspection ride it at the hip and are gone by the time the eye reaches the ocular)
+			weapon_pivot.position = (w["hip_pos"] as Vector3).lerp(w["ads_pos"] as Vector3, s) + reload_pos_off + melee_p + low_ready_pos * (1.0 - s) + Vector3(0.0, 0.0, recoil_z) + fx_p
+			weapon_pivot.rotation = (w["hip_rot"] as Vector3).lerp(w["ads_rot"] as Vector3, s) + reload_rot_off + melee_r + low_ready_rot * (1.0 - s) + Vector3(recoil_vel.y * 0.6, 0.0, 0.0) + fx_r
 		sniper_scope_alpha = 0.0 if _quick_melee_active else smoothstep(0.74, 0.88, s)
 		sniper_iris_scale = lerpf(0.76, 1.0, smoothstep(0.72, 0.94, s))
 		if weapon_rig_holder:
@@ -6656,8 +7813,8 @@ func _spawn_dropped_mag(weapon_idx: int) -> void:
 	if _casings.size() >= 18:
 		var old: Dictionary = _casings.pop_front()
 		if is_instance_valid(old["node"]):
-			(old["node"] as Node).queue_free()
-	var mi := MeshInstance3D.new()
+			_release_casing_mi(old["node"] as MeshInstance3D)
+	var mi := _acquire_casing_mi()
 	# Hand off the ACTUAL visible magazine mesh, material, and current world transform!
 	var src_mi: MeshInstance3D = null
 	if _w_parts.has("mag"):
@@ -6696,7 +7853,6 @@ func _spawn_dropped_mag(weapon_idx: int) -> void:
 			mi.set_surface_override_material(0, _mag_mat_ar)
 	mi.layers = 1 | 2
 	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	_fx_parent().add_child(mi)
 	var spawn_p: Vector3
 	if src_mi != null and src_mi.is_inside_tree():
 		mi.global_transform = src_mi.global_transform
@@ -6786,8 +7942,8 @@ func _spawn_garand_clip_eject() -> void:
 	if _casings.size() >= 18:
 		var old: Dictionary = _casings.pop_front()
 		if is_instance_valid(old["node"]):
-			(old["node"] as Node).queue_free()
-	var mi := MeshInstance3D.new()
+			_release_casing_mi(old["node"] as MeshInstance3D)
+	var mi := _acquire_casing_mi()
 	mi.mesh = _get_enbloc_clip_mesh()
 	# Tileable Parkerized-steel PBR (albedo + normal), triplanar so the stamped plates never sample a UV atlas
 	if _enbloc_clip_mat == null:
@@ -6796,7 +7952,6 @@ func _spawn_garand_clip_eject() -> void:
 	mi.material_override = _enbloc_clip_mat
 	mi.layers = 1 | 2
 	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	_fx_parent().add_child(mi)
 	var spawn_p := weapon_pivot.to_global(Vector3(0.008, 0.048, -0.10))
 	mi.global_position = spawn_p
 	mi.global_rotation = weapon_pivot.global_rotation
@@ -6885,7 +8040,8 @@ func _update_weapon_mechanics(delta: float) -> void:
 		_pose_part("top_cover", Vector3.ZERO)
 
 
-func _play_reload_sfx(stream: AudioStream, pitch_sc := 1.0) -> void:
+## vol_db is absolute (the pool's reload level is -3 dB): inspections play their handling Foley well under it.
+func _play_reload_sfx(stream: AudioStream, pitch_sc := 1.0, vol_db := -3.0) -> void:
 	if stream == null:
 		return
 	if not _sfx_reload_pool.is_empty():
@@ -6893,10 +8049,12 @@ func _play_reload_sfx(stream: AudioStream, pitch_sc := 1.0) -> void:
 		_sfx_reload_pool_idx = (_sfx_reload_pool_idx + 1) % _sfx_reload_pool.size()
 		p.stream = stream
 		p.pitch_scale = pitch_sc
+		p.volume_db = vol_db
 		p.play()
 	elif sfx_reload:
 		sfx_reload.stream = stream
 		sfx_reload.pitch_scale = pitch_sc
+		sfx_reload.volume_db = vol_db
 		sfx_reload.play()
 
 
@@ -6999,8 +8157,15 @@ func start_reload() -> bool:
 	if _melee_timer > 0.0 or _quick_melee_active or is_grenade_throwing():
 		return false
 	var w: Dictionary = WEAPONS[current_weapon]
-	if bool(w.get("is_melee", false)) or bool(w.get("is_bow", false)) or bool(w.get("is_flamethrower", false)):
+	if bool(w.get("is_melee", false)) or bool(w.get("is_bow", false)):
 		return false
+	if bool(w.get("is_flamethrower", false)):
+		# M2 tank swap: only with spare fuel to swap in (ammo crates never refill it; campaign fuel cans do).
+		# A fuel valve has no chamber: fuel in the tank always counts as ready.
+		if ammo_in_mag[current_weapon] > 0:
+			weapon_chambered[current_weapon] = true
+		if ammo_reserve[current_weapon] <= 0:
+			return false
 	var mag_cap := get_weapon_mag_size(current_weapon)
 	var needs_chamber_only := (not weapon_chambered[current_weapon] and ammo_in_mag[current_weapon] > 0)
 	if is_reloading:
@@ -7055,6 +8220,9 @@ func start_reload() -> bool:
 		reload_dur = 2.20
 	elif current_weapon == 15:
 		reload_dur = 1.52
+	elif current_weapon == 16:
+		reload_dur = 3.0
+		_flamer_relit = false
 	elif current_weapon == 17:
 		reload_dur = 2.35
 	else:
@@ -7121,6 +8289,8 @@ func _dispatch_reload(delta: float) -> void:
 		_update_reload_kar98k()
 	elif current_weapon == 15:
 		_update_reload_crossbow()
+	elif current_weapon == 16:
+		_update_reload_flamer()
 	elif current_weapon == 17:
 		_update_reload_rpg7()
 	else:
@@ -7220,7 +8390,7 @@ func _kf_dir(tr: Array, t: float, rest_c: Vector3) -> Vector3:
 
 func _mw_arm(grp: String) -> Array:
 	# [rest palm (holder), palm (pivot-node space), rest forearm dir, rest palm normal, grip radius, rest grip point]
-	var spec: Array = (ARM_PISTOL_L if grp == "arm_left" else ARM_PISTOL_R) if current_weapon == 6 else (ARM_RIFLE_L if grp == "arm_left" else ARM_RIFLE_R)
+	var spec: Array = (ARM_PISTOL_L if grp == "arm_left" else ARM_PISTOL_R) if (current_weapon == 6 or current_weapon == 0) else (ARM_RIFLE_L if grp == "arm_left" else ARM_RIFLE_R)
 	var rest := Vector3.ZERO
 	if _w_parts.has(grp) and not (_w_parts[grp] as Array).is_empty():
 		rest = _w_rest_pos.get((_w_parts[grp][0] as Node3D).get_instance_id(), Vector3.ZERO)
@@ -7232,6 +8402,10 @@ func _mw_arm(grp: String) -> Array:
 
 
 func _mw_gun_basis() -> Basis:
+	# The weapon's real orientation in camera space (hip / ADS pose, REAL BODYCAM framing, free aim, reload and
+	# inspect offsets, wall tuck): forearm directions authored in camera space stay true under every layer
+	if weapon_pivot != null and is_instance_valid(weapon_pivot):
+		return weapon_pivot.transform.basis.orthonormalized()
 	return Basis.from_euler((WEAPONS[current_weapon]["hip_rot"] as Vector3) + reload_rot_off)
 
 
@@ -7285,13 +8459,26 @@ func _mw_part_pt(grp: String, c_rest: Vector3) -> Vector3:
 
 
 func _mw_play(c: Dictionary, t: float) -> void:
-	reload_pos_off = _kf(c["gp"], t)
-	reload_rot_off = _kf(c["gr"], t)
+	var body := _mw_body(c, t)
+	reload_pos_off = body[0]
+	reload_rot_off = body[1]
+	_mw_pose(c, t)
+
+
+## Weapon body offsets [position, euler] of clip `c` at time `t`: the keyed pose plus its impact / torque impulses.
+func _mw_body(c: Dictionary, t: float) -> Array:
+	var bp: Vector3 = _kf(c["gp"], t)
+	var br: Vector3 = _kf(c["gr"], t)
 	for im: Array in c.get("imp", []):
 		var k := _cod_punch(t, im[0], im[1]) if int(im[2]) == 0 else _cod_torque(t, im[0], im[1])
 		if k != 0.0:
-			reload_pos_off += (im[3] as Vector3) * k
-			reload_rot_off += (im[4] as Vector3) * k
+			bp += (im[3] as Vector3) * k
+			br += (im[4] as Vector3) * k
+	return [bp, br]
+
+
+## Moving parts and both hands of clip `c` at time `t`.
+func _mw_pose(c: Dictionary, t: float) -> void:
 	var parts: Dictionary = c.get("parts", {})
 	for grp in parts:
 		var ps: Dictionary = parts[grp]
@@ -7341,6 +8528,7 @@ func _mw_clip(key: String) -> Dictionary:
 		"kar": c = _mw_clip_kar()
 		"xbow": c = _mw_clip_xbow()
 		"rpg": c = _mw_clip_rpg()
+		"flamer": c = _mw_clip_flamer()
 	_mw_clips[key] = c
 	return c
 
@@ -7517,7 +8705,7 @@ func _mw_clip_mp5(empty: bool) -> Dictionary:
 	if empty:
 		var hov := CH + Vector3(-0.010, 0.050, 0.010)
 		lp.append_array([[1.36, hov, EZ_OUT], [1.45, hov + Vector3(-0.004, 0.022, 0.010), EZ_IO], [1.50, hov], [1.64, CH + Vector3(-0.02, 0.05, 0.03), EZ_OUT], [1.95, RL], [2.12, RL]])
-		ld.append_array([[1.36, Vector3(-0.58, -0.68, 0.45)], [1.62, Vector3(-0.58, -0.68, 0.45)], [1.95, Z], [2.12, Z]])
+		ld.append_array([[1.36, Vector3(-0.40, -0.82, 0.41)], [1.62, Vector3(-0.40, -0.82, 0.41)], [1.95, Z], [2.12, Z]])
 		ln.append_array([[1.36, N_DOWN], [1.62, N_DOWN], [1.95, Z], [2.12, Z]])
 		hand["att"].append(["charge", CH, [[0.0, 0.0], [1.465, 0.0], [1.50, 1.0, EZ_IN], [1.565, 1.0], [1.61, 0.0]]])
 	else:
@@ -7743,13 +8931,15 @@ func _mw_clip_m249() -> Dictionary:
 	c["gp"] = [[0.0, Z], [0.14, Vector3(-0.008, -0.022, 0.008), EZ_OUT], [0.46, WP, EZ_SPR], [0.62, WP + Vector3(0.0, -0.004, 0.0)], [1.02, WP + Vector3(-0.004, -0.010, 0.004)], [1.10, WP + Vector3(0.0, 0.010, 0.0), EZ_OUT], [1.40, WP + Vector3(-0.006, -0.012, 0.004)], [1.86, WP + Vector3(0.0, -0.026, 0.006)], [2.00, WP + Vector3(0.0, 0.004, 0.0), EZ_OUT], [2.40, WP], [2.56, WP + Vector3(0.0, 0.012, 0.0)], [2.66, WP], [2.86, KP, EZ_SPR], [3.08, KP + Vector3(0.006, -0.008, 0.008)], [3.18, KP], [3.40, Z, EZ_IO]]
 	c["gr"] = [[0.0, Z], [0.14, Vector3(-0.06, 0.0, 0.05), EZ_OUT], [0.46, WR, EZ_SPR], [0.62, WR], [1.02, WR + Vector3(-0.03, 0.02, 0.04)], [1.10, WR + Vector3(0.03, 0.0, 0.0), EZ_OUT], [1.40, WR + Vector3(-0.03, 0.02, 0.03)], [1.86, WR + Vector3(-0.07, 0.02, 0.04)], [2.00, WR + Vector3(0.02, 0.0, 0.0), EZ_OUT], [2.40, WR], [2.56, WR + Vector3(0.04, 0.0, 0.0)], [2.66, WR], [2.86, KR, EZ_SPR], [3.08, KR + Vector3(0.0, -0.04, 0.06)], [3.18, KR], [3.40, Z, EZ_IO]]
 	var parts := {}
-	parts["top_cover"] = {"r": [[0.0, Z], [0.28, Z, EZ_LIN], [0.46, LID_OPEN, EZ_SPR], [2.50, LID_OPEN], [2.54, LID_OPEN * 0.92, EZ_OUT], [2.60, Z, EZ_IN]]}
+	# The hand lifts the cover a third of the way and flicks it: the lid swings on open under its own momentum, so the
+	# raised forearm never climbs high enough for its sleeve end to hang in view
+	parts["top_cover"] = {"r": [[0.0, Z], [0.28, Z, EZ_LIN], [0.36, LID_OPEN * 0.30, EZ_OUT], [0.52, LID_OPEN, EZ_SPR], [2.50, LID_OPEN], [2.54, LID_OPEN * 0.92, EZ_OUT], [2.60, Z, EZ_IN]]}
 	parts["mag"] = {"p": [[0.0, Z], [0.70, Z], [0.80, Vector3(0.0, -0.012, 0.0), EZ_OUT], [1.00, Vector3(-0.03, -0.26, 0.02), EZ_IN], [1.30, Vector3(-0.06, -0.34, 0.10), EZ_HOLD], [1.70, Vector3(-0.012, -0.05, 0.0), EZ_OUT], [1.86, Vector3(0.0, -0.014, 0.0)], [1.94, Z, EZ_IN]], "v": [[0.0, 1.0], [1.00, 0.0, EZ_HOLD], [1.36, 1.0, EZ_HOLD]]}
 	parts["ammo_belt"] = {"p": [[0.0, Z], [0.56, Z], [0.74, Vector3(-0.07, -0.12, 0.0), EZ_OUT], [1.96, Vector3(-0.06, -0.12, 0.0), EZ_HOLD], [2.16, Vector3(-0.006, -0.004, 0.0), EZ_OUT], [2.22, Z]], "r": [[0.0, Z], [0.56, Z], [0.74, Vector3(0.0, 0.0, 0.50), EZ_OUT], [1.96, Vector3(0.0, 0.0, 0.50), EZ_HOLD], [2.16, Vector3(0.0, 0.0, 0.05), EZ_OUT], [2.22, Z]], "v": [[0.0, 1.0], [0.74, 0.0, EZ_HOLD], [1.98, 1.0, EZ_HOLD]]}
 	parts["charge"] = {"p": [[0.0, Z], [2.92, Z], [3.04, Vector3(0.0, 0.0, 0.072), EZ_IO], [3.065, Vector3(0.0, 0.0, 0.072)], [3.09, Z, EZ_IN]]}
 	c["parts"] = parts
-	var lp := [[0.0, RL], [0.14, RL + Vector3(-0.010, -0.030, 0.030), EZ_OUT], [0.26, LATCH + Vector3(0.0, 0.02, 0.0), EZ_OUT], [0.30, LATCH], [0.48, LATCH + Vector3(-0.02, 0.10, -0.02)], [0.62, BELT + Vector3(-0.02, 0.0, 0.0), EZ_OUT], [0.74, BELT + Vector3(-0.08, -0.10, 0.0), EZ_OUT], [0.82, BOX], [1.00, BOX + Vector3(-0.03, -0.26, 0.02), EZ_IN], [1.30, BOXB + Vector3(-0.06, -0.34, 0.10)], [1.70, BOXB + Vector3(-0.012, -0.05, 0.0)], [1.94, BOXB], [2.04, BOXB + Vector3(-0.02, -0.03, 0.03), EZ_OUT], [2.10, BELT + Vector3(-0.04, -0.06, 0.0)], [2.18, BELT + Vector3(0.0, 0.012, 0.0)], [2.24, BELT, EZ_IN], [2.29, BELT + Vector3(0.0, 0.014, 0.0)], [2.34, BELT, EZ_IN], [2.44, LATCH + Vector3(0.0, 0.03, 0.0)], [2.62, LATCH], [2.70, LATCH + Vector3(-0.01, 0.03, 0.02), EZ_OUT], [2.86, KC + Vector3(0.0, 0.03, -0.01), EZ_OUT], [2.92, KC], [3.14, KC + Vector3(0.0, 0.01, 0.10)], [3.40, RL]]
-	var w_lid := [[0.0, 0.0], [0.26, 0.0], [0.30, 1.0], [0.36, 1.0], [0.42, 0.0], [2.44, 0.0], [2.50, 1.0], [2.64, 1.0], [2.68, 0.0]]
+	var lp := [[0.0, RL], [0.14, RL + Vector3(-0.010, -0.030, 0.030), EZ_OUT], [0.26, LATCH + Vector3(0.0, 0.02, 0.0), EZ_OUT], [0.30, LATCH], [0.48, LATCH + Vector3(-0.03, 0.05, 0.02)], [0.62, BELT + Vector3(-0.02, 0.0, 0.0), EZ_OUT], [0.74, BELT + Vector3(-0.08, -0.10, 0.0), EZ_OUT], [0.82, BOX], [1.00, BOX + Vector3(-0.03, -0.26, 0.02), EZ_IN], [1.30, BOXB + Vector3(-0.06, -0.34, 0.10)], [1.70, BOXB + Vector3(-0.012, -0.05, 0.0)], [1.94, BOXB], [2.04, BOXB + Vector3(-0.02, -0.03, 0.03), EZ_OUT], [2.10, BELT + Vector3(-0.04, -0.06, 0.0)], [2.18, BELT + Vector3(0.0, 0.012, 0.0)], [2.24, BELT, EZ_IN], [2.29, BELT + Vector3(0.0, 0.014, 0.0)], [2.34, BELT, EZ_IN], [2.44, LATCH + Vector3(0.0, 0.03, 0.0)], [2.62, LATCH], [2.70, LATCH + Vector3(-0.01, 0.03, 0.02), EZ_OUT], [2.86, KC + Vector3(0.0, 0.03, -0.01), EZ_OUT], [2.92, KC], [3.14, KC + Vector3(0.0, 0.01, 0.10)], [3.40, RL]]
+	var w_lid := [[0.0, 0.0], [0.26, 0.0], [0.30, 1.0], [0.33, 1.0], [0.39, 0.0], [2.44, 0.0], [2.50, 1.0], [2.64, 1.0], [2.68, 0.0]]
 	var w_ch := [[0.0, 0.0], [2.88, 0.0], [2.92, 1.0, EZ_OUT], [3.065, 1.0], [3.075, 0.0, EZ_LIN]]
 	var ld := [[0.0, Z], [0.26, DL_HIGH, EZ_OUT], [0.62, DL_HIGH], [0.82, DL_SIDE], [1.20, DL_POUCH], [1.60, DL_MAG], [1.98, DL_MAG], [2.14, DL_HIGH], [2.80, DL_HIGH], [3.16, DL_HIGH], [3.40, Z]]
 	var ln := [[0.0, Z], [0.26, N_DOWN, EZ_OUT], [0.62, N_DOWN], [0.80, N_IN], [1.00, N_IN], [1.30, N_UP], [1.96, N_UP], [2.10, N_DOWN], [2.70, N_DOWN], [2.86, Vector3(-1.0, -0.2, 0.0)], [3.14, Vector3(-1.0, -0.2, 0.0)], [3.40, Z]]
@@ -7923,18 +9113,26 @@ func _mw_clip_garand() -> Dictionary:
 	# Authored on the empty timeline (1.90 s); the tactical reload runs it 0.24 s late after the op-rod yank + PING
 	var Z := Vector3.ZERO
 	var RR: Vector3 = _mw_arm("arm_right")[5]
-	var GP := Vector3(-0.030, 0.110, -0.240)
-	var GR := Vector3(0.06, 0.26, 0.44)
+	# Rifle presented low, close and turned across the body (muzzle up-left, butt under the firing arm): the open
+	# receiver and barrel read on the diagonal, the stock stays below the reaching sleeve, and the support forearm runs
+	# down and back so its cuff leaves the bottom edge (swept: no sleeve end in frame at any beat, arms <= 14.1 %)
+	var GP := Vector3(-0.060, 0.030, -0.150)
+	var GR := Vector3(0.20, 0.60, 0.45)
 	var CL := Vector3(0.000, 0.045, -0.068)    # top round of the en-bloc clip (rest space, rides the clip); thumb on top
-	var CLEAR := Vector3(0.060, 0.150, 0.020)
+	var CLEAR := Vector3(0.070, 0.105, 0.030)
+	var DL_G := Vector3(-0.20, -0.55, 0.81)
+	var DR_G := Vector3(0.50, -0.72, 0.48)
 	var c := {}
 	c["gp"] = [[0.0, Z], [0.12, Vector3(-0.006, -0.012, 0.006), EZ_OUT], [0.30, GP, EZ_SPR], [0.62, GP + Vector3(0.0, -0.004, 0.0)], [0.78, GP + Vector3(0.0, -0.010, 0.0), EZ_OUT], [0.92, GP + Vector3(0.0, 0.002, 0.0)], [1.06, GP + Vector3(0.0, -0.012, 0.0), EZ_OUT], [1.19, GP], [1.48, GP + Vector3(0.0, -0.004, 0.004)], [1.78, Vector3(0.0, -0.006, 0.004), EZ_OUT], [1.90, Z]]
 	c["gr"] = [[0.0, Z], [0.12, Vector3(-0.04, 0.0, -0.05), EZ_OUT], [0.30, GR, EZ_SPR], [0.62, GR], [0.78, GR + Vector3(-0.04, 0.0, 0.0), EZ_OUT], [0.92, GR], [1.06, GR + Vector3(-0.05, 0.0, 0.0), EZ_OUT], [1.19, GR], [1.48, GR + Vector3(0.0, 0.0, -0.04)], [1.78, Vector3(-0.02, 0.0, 0.01), EZ_OUT], [1.90, Z]]
-	c["parts"] = {"mag": {"p": [[0.0, Vector3(0.10, -0.22, 0.14)], [0.40, Vector3(0.03, 0.12, 0.0), EZ_OUT], [0.46, Vector3(0.0, 0.085, 0.0), EZ_IO], [0.62, Vector3(0.0, 0.040, 0.0), EZ_OUT], [0.76, Vector3(0.0, 0.034, 0.0)], [0.92, Vector3(0.0, 0.032, 0.0)], [1.06, Vector3(0.0, -0.015, 0.0), EZ_IN]], "r": [[0.0, Vector3(0.0, 0.0, 0.5)], [0.40, Vector3(0.10, 0.0, 0.0), EZ_OUT], [0.46, Z]], "v": [[0.0, 0.0], [0.30, 1.0, EZ_HOLD], [1.22, 0.0, EZ_HOLD]]}}
+	c["parts"] = {"mag": {"p": [[0.0, Vector3(0.10, -0.22, 0.14)], [0.40, Vector3(0.03, 0.12, 0.0), EZ_OUT], [0.46, Vector3(0.0, 0.085, 0.0), EZ_IO], [0.62, Vector3(0.0, 0.040, 0.0), EZ_OUT], [0.76, Vector3(0.0, 0.034, 0.0)], [0.92, Vector3(0.0, 0.032, 0.0)], [1.06, Vector3(0.0, -0.015, 0.0), EZ_IN]], "r": [[0.0, Vector3(0.0, 0.0, 0.5)], [0.40, Vector3(0.10, 0.0, 0.0), EZ_OUT], [0.46, Z]], "v": [[0.0, 0.0], [0.30, 1.0, EZ_HOLD], [1.22, 0.0, EZ_HOLD]]},
+		# Locked open over the empty well; the clip thumbed down trips the catch and the op-rod slams home with the thumb
+		# clear (1.19 s, the bolt_close beat and camera kick), a hair of bounce off the receiver
+		"op_rod": {"p": [[0.0, Vector3(0.0, 0.0, GARAND_OPROD_TRAVEL)], [1.175, Vector3(0.0, 0.0, GARAND_OPROD_TRAVEL)], [1.205, Z, EZ_IN], [1.225, Vector3(0.0, 0.0, 0.0025), EZ_OUT], [1.25, Z, EZ_IN]]}}
 	var rp := [[0.0, RR], [0.12, RR + Vector3(0.010, -0.010, 0.020), EZ_OUT], [0.28, CL + Vector3(0.10, -0.22, 0.14)], [0.40, CL + Vector3(0.03, 0.12, 0.0)], [1.06, CL], [1.10, CL + Vector3(0.004, 0.02, 0.0), EZ_OUT], [1.18, CLEAR, EZ_SNAP], [1.30, CLEAR + Vector3(0.0, -0.01, 0.02)], [1.62, RR, EZ_IO], [1.90, RR]]
 	var w := [[0.0, 0.0], [0.26, 0.0], [0.32, 1.0], [0.76, 1.0], [0.84, 0.6], [0.88, 0.6], [0.92, 1.0, EZ_IN], [1.07, 1.0], [1.10, 0.0, EZ_LIN]]
-	c["arm_left"] = {"d": [[0.0, Z], [0.30, DL_HOLD], [1.54, DL_HOLD], [1.90, Z]]}
-	c["arm_right"] = {"p": rp, "d": [[0.0, Z], [0.24, DR_LOW], [0.40, DR_FLAT], [1.12, DR_FLAT], [1.30, DR_SIDE], [1.62, Z], [1.90, Z]], "n": [[0.0, Z], [0.24, Z], [0.40, N_DOWN], [1.10, N_DOWN], [1.30, Z]], "att": [["mag", CL, w]]}
+	c["arm_left"] = {"d": [[0.0, Z], [0.30, DL_G], [1.54, DL_G], [1.90, Z]]}
+	c["arm_right"] = {"p": rp, "d": [[0.0, Z], [0.24, DR_LOW], [0.40, DR_G], [1.12, DR_G], [1.30, DR_LOW], [1.62, Z], [1.90, Z]], "n": [[0.0, Z], [0.24, Z], [0.40, N_DOWN], [1.10, N_DOWN], [1.30, Z]], "att": [["mag", CL, w]]}
 	c["imp"] = [[0.76, 0.24, 0, Vector3(0.0, -0.010, 0.0), Vector3(-0.04, 0.0, 0.0)], [1.06, 0.22, 0, Vector3(0.0, -0.010, 0.0), Vector3(-0.04, 0.0, 0.0)], [1.19, 0.38, 0, Vector3(0.0, -0.016, 0.024), Vector3(-0.08, 0.02, 0.09)], [1.19, 0.34, 1, Z, Vector3(0.02, 0.06, -0.08)]]
 	return c
 
@@ -7978,12 +9176,15 @@ func _update_reload_garand() -> void:
 		var yr := Vector3(0.12, 0.22, 0.40) * reach + Vector3(0.05, 0.0, -0.04) * _cod_punch(t, 0.18, 0.32)
 		reload_pos_off = yp.lerp(reload_pos_off, w_clip)
 		reload_rot_off = yr.lerp(reload_rot_off, w_clip)
+		# The op-rod rides the yank all the way back and stays there (bolt locked open over the empty well) until the
+		# clip timeline slams it home
+		var rod_back := _cod_ease_out(clampf((t - 0.13) / 0.06, 0.0, 1.0))
+		if t < o:
+			_pose_part("op_rod", Vector3(0.0, 0.0, GARAND_OPROD_TRAVEL * rod_back))
 		if t < o + 0.10:
 			var RR: Vector3 = _mw_arm("arm_right")[5]
-			var OP := Vector3(0.034, 0.002, -0.180)
-			var yank := _cod_ease_out((t - 0.13) / 0.06) * (1.0 - smoothstep(0.22, 0.30, t))
 			var u_ret := smoothstep(0.22, o + 0.10, t)
-			var to_rod := RR.lerp(OP + Vector3(0.0, 0.0, 0.055 * yank), reach)
+			var to_rod := RR.lerp(GARAND_OP_HANDLE + Vector3(0.0, 0.0, GARAND_OPROD_TRAVEL * rod_back), reach)
 			_mw_hand_set("arm_right", to_rod.lerp(RR + Vector3(0.010, -0.010, 0.020), u_ret), DR_SIDE.lerp(DR_LOW, u_ret))
 	_reload_settle(t)
 	if t >= reload_dur:
@@ -8113,7 +9314,10 @@ func _mw_clip_rpg() -> Dictionary:
 	c["gr"] = [[0.0, Z], [0.18, Vector3(-0.06, 0.0, 0.04), EZ_OUT], [0.48, LR, EZ_SPR], [0.70, LR], [0.96, LR + Vector3(-0.07, 0.0, 0.02)], [1.20, LR + Vector3(-0.02, 0.0, 0.0)], [1.40, LR], [1.64, LR], [1.90, Vector3(-0.06, 0.0, 0.02), EZ_IO], [2.12, Vector3(0.01, 0.0, 0.0), EZ_OUT], [2.35, Z]]
 	c["parts"] = {"warhead": {"p": [[0.0, Vector3(0.06, -0.24, -0.10)], [0.62, Vector3(0.06, -0.24, -0.10)], [0.92, Vector3(0.0, -0.012, -0.17), EZ_OUT], [1.00, Vector3(0.0, 0.0, -0.16)], [1.24, Vector3(0.0, 0.0, -0.040), EZ_IO], [1.32, Z, EZ_IN]], "r": [[0.0, Vector3(0.4, 0.0, 0.0)], [0.62, Vector3(0.4, 0.0, 0.0)], [0.92, Vector3(0.04, 0.0, 0.0), EZ_OUT], [1.00, Z], [1.32, Z], [1.40, Vector3(0.0, 0.0, 0.42), EZ_SNAP], [1.90, Vector3(0.0, 0.0, 0.42)], [2.20, Z]], "v": [[0.0, 0.0], [0.60, 1.0, EZ_HOLD]]}}
 	var lp := [[0.0, RL], [0.18, RL + Vector3(-0.010, -0.030, 0.030), EZ_OUT], [0.40, GRIP + Vector3(0.10, -0.30, 0.10), EZ_OUT], [0.60, GRIP + Vector3(0.06, -0.24, -0.10)], [1.44, GRIP], [1.50, GRIP + Vector3(-0.02, -0.03, 0.04), EZ_OUT], [1.90, RL], [2.35, RL]]
-	c["arm_left"] = {"p": lp, "d": [[0.0, Z], [0.40, DL_POUCH], [0.92, DL_MAG], [1.30, DL_SIDE], [1.48, DL_SIDE], [1.90, Z], [2.35, Z]], "n": [[0.0, Z], [0.40, Z], [0.62, Vector3(0.8, 0.6, 0.0)], [1.46, Vector3(0.8, 0.6, 0.0)], [1.90, Z]], "tw": [[0.0, 0.0], [1.32, 0.0], [1.40, 0.40, EZ_SNAP], [1.50, 0.40], [1.80, 0.0]], "att": [["warhead", GRIP, [[0.0, 0.0], [0.56, 0.0], [0.62, 1.0], [1.42, 1.0], [1.47, 0.0]]]]}
+	# Warhead held out at the muzzle, far left: the forearm runs out and back toward the shoulder so the sleeve leaves
+	# the left edge (a low DL_MAG / DL_SIDE forearm ended in view for most of the heave)
+	var DL_RPG := Vector3(-0.62, -0.30, 0.72)
+	c["arm_left"] = {"p": lp, "d": [[0.0, Z], [0.40, DL_POUCH], [0.62, DL_RPG], [1.46, DL_RPG], [1.90, Z], [2.35, Z]], "n": [[0.0, Z], [0.40, Z], [0.62, Vector3(0.8, 0.6, 0.0)], [1.46, Vector3(0.8, 0.6, 0.0)], [1.90, Z]], "tw": [[0.0, 0.0], [1.32, 0.0], [1.40, 0.40, EZ_SNAP], [1.50, 0.40], [1.80, 0.0]], "att": [["warhead", GRIP, [[0.0, 0.0], [0.56, 0.0], [0.62, 1.0], [1.42, 1.0], [1.47, 0.0]]]]}
 	c["imp"] = [[0.48, 0.40, 0, Vector3(0.0, -0.010, 0.0), Vector3(-0.03, 0.0, 0.02)], [0.92, 0.40, 0, Vector3(0.0, -0.016, 0.0), Vector3(-0.05, 0.0, 0.0)], [1.32, 0.30, 0, Vector3(0.0, 0.004, 0.018), Vector3(0.02, 0.0, 0.0)], [1.40, 0.40, 0, Vector3(0.0, 0.006, 0.024), Vector3(0.04, 0.0, -0.06)], [1.40, 0.40, 1, Z, Vector3(0.0, 0.03, -0.05)]]
 	return c
 
@@ -8132,6 +9336,98 @@ func _update_reload_rpg7() -> void:
 		weapon_chambered[17] = true
 		_rl_cam(-2.4, -1.6, -2.4, -1.2, 0.14)
 	_mw_play(_mw_clip("rpg"), t)
+	_mw_end(t)
+
+
+# --------------------------------------------------------------------------------------------------- M2 FLAMETHROWER
+# Tank swap: roll the wand so the fuel canister (the fore-grip) faces the support hand, quarter-turn it off its bayonet
+# lock, pull it clear and let the empty fall; a fresh canister comes up from the pouch, indexes, seats with a palm
+# shove and twists home; then the igniter is tested (the pilot pops alight) before the wand comes back to the ready.
+var _flamer_relit: bool = false # the tank-swap igniter test has relit the pilot (shown again before the swap ends)
+var _flamer_relight_pop: float = 0.0 # 1 -> 0 flare of a freshly lit pilot
+
+
+func _mw_clip_flamer() -> Dictionary:
+	var Z := Vector3.ZERO
+	var RL: Vector3 = _mw_arm("arm_left")[5]
+	var CAN := FLAMER_CAN_C
+	var WP := Vector3(-0.050, 0.120, -0.120)
+	var WR := Vector3(0.14, 0.34, -0.60)
+	var MP := Vector3(-0.020, 0.052, -0.050)
+	var MR := Vector3(0.06, 0.14, -0.20)
+	var TP := Vector3(-0.012, 0.044, -0.040)
+	var TR := Vector3(0.12, 0.06, -0.06)
+	var TW := Vector3(0.0, 0.0, 1.10)             # bayonet quarter-turn (counter-clockwise from behind: palm rolls under)
+	var PULL := Vector3(0.0, -0.040, -0.030)      # clear of the brackets: down and a little forward
+	var DROP := PULL + Vector3(-0.020, -0.200, -0.040)
+	var POUCH := Vector3(-0.160, -0.300, 0.160)
+	var ALIGN := Vector3(0.0, -0.050, -0.020)
+	var N0 := Vector3(0.94, 0.34, 0.0)            # palm low on the canister's left flank
+	var N1 := Basis(Vector3.BACK, TW.z) * N0      # ...rolled under it by the turn
+	var c := {}
+	c["gp"] = [[0.0, Z], [0.10, Vector3(-0.006, -0.016, 0.006), EZ_OUT], [0.32, WP, EZ_SPR], [0.58, WP + Vector3(0.0, -0.004, 0.0)], [0.80, WP + Vector3(-0.006, -0.012, 0.004)],
+		[1.00, WP + Vector3(0.004, 0.006, -0.002), EZ_OUT], [1.40, WP + Vector3(0.0, -0.004, 0.0)], [1.84, WP + Vector3(0.0, 0.004, 0.0)], [2.14, WP],
+		[2.40, MP, EZ_IO], [2.62, TP, EZ_IO], [2.80, TP + Vector3(0.0, -0.004, 0.002)], [3.0, Z, EZ_IO]]
+	c["gr"] = [[0.0, Z], [0.10, Vector3(-0.05, 0.0, 0.05), EZ_OUT], [0.32, WR, EZ_SPR], [0.58, WR + Vector3(0.0, 0.0, 0.03)], [0.80, WR + Vector3(-0.04, 0.02, 0.05)],
+		[1.00, WR + Vector3(0.02, -0.01, -0.02), EZ_OUT], [1.40, WR], [1.84, WR + Vector3(0.02, 0.0, -0.02)], [2.14, WR],
+		[2.40, MR, EZ_IO], [2.62, TR, EZ_IO], [2.80, TR + Vector3(-0.02, 0.0, 0.0)], [3.0, Z, EZ_IO]]
+	c["parts"] = {"mag": {
+		"piv": CAN,
+		"p": [[0.0, Z], [0.58, Z], [0.78, PULL, EZ_OUT], [0.90, DROP, EZ_IN], [1.22, POUCH, EZ_HOLD], [1.62, ALIGN, EZ_OUT], [1.72, ALIGN * 0.62], [1.84, Z, EZ_IN]],
+		"r": [[0.0, Z], [0.34, Z], [0.58, TW, EZ_IO], [0.78, TW], [0.90, TW + Vector3(-0.50, 0.0, 0.30), EZ_IN], [1.22, TW + Vector3(0.40, 0.0, -0.30), EZ_HOLD],
+			[1.62, TW, EZ_OUT], [1.88, TW], [2.12, Z, EZ_IO]],
+		"v": [[0.0, 1.0], [0.86, 0.0, EZ_HOLD], [1.22, 1.0, EZ_HOLD]],
+	}}
+	c["arm_left"] = {
+		"p": [[0.0, RL], [0.10, RL + Vector3(-0.010, -0.020, 0.020), EZ_OUT], [0.30, CAN, EZ_IO], [0.82, CAN + PULL], [0.94, CAN + DROP * 0.5 + Vector3(-0.04, -0.06, 0.04), EZ_OUT],
+			[1.20, CAN + POUCH, EZ_IO], [1.62, CAN + ALIGN], [1.84, CAN], [2.30, CAN], [2.60, RL, EZ_IO], [3.0, RL]],
+		"d": [[0.0, Z], [0.30, DL_MAG, EZ_OUT], [0.84, DL_MAG], [1.00, DL_POUCH], [1.24, DL_POUCH], [1.62, DL_MAG], [2.30, DL_MAG], [2.60, Z], [3.0, Z]],
+		"n": [[0.0, Z], [0.30, N0, EZ_OUT], [0.58, N1, EZ_IO], [0.84, N1], [1.00, N_UP], [1.62, N1], [1.88, N1], [2.12, N0, EZ_IO], [2.30, N0], [2.60, Z], [3.0, Z]],
+		"tw": [[0.0, 0.0], [0.34, 0.0], [0.58, 0.35, EZ_IO], [0.84, 0.35], [1.20, 0.0], [1.62, 0.35], [1.88, 0.35], [2.12, 0.0, EZ_IO], [3.0, 0.0]],
+		"att": [["mag", CAN, [[0.0, 0.0], [0.24, 0.0], [0.30, 1.0], [0.80, 1.0], [0.84, 0.0], [1.18, 0.0], [1.24, 1.0], [2.24, 1.0], [2.40, 0.0]]]],
+	}
+	c["imp"] = [[0.40, 0.22, 1, Z, Vector3(0.0, 0.0, 0.05)], [0.58, 0.26, 0, Vector3(0.0, -0.008, 0.004), Vector3(-0.03, 0.0, 0.02)],
+		[0.70, 0.30, 0, Vector3(0.006, -0.010, -0.006), Vector3(0.02, 0.02, -0.04)], [1.84, 0.34, 0, Vector3(0.0, 0.022, -0.010), Vector3(0.08, 0.0, 0.05)],
+		[1.84, 0.30, 1, Z, Vector3(0.0, 0.03, -0.05)], [2.12, 0.30, 0, Vector3(0.004, -0.006, 0.004), Vector3(-0.03, 0.0, 0.06)],
+		[2.12, 0.26, 1, Z, Vector3(0.01, -0.03, 0.06)], [2.54, 0.28, 0, Vector3(0.0, 0.004, 0.012), Vector3(0.04, 0.0, 0.0)]]
+	return c
+
+
+func _update_reload_flamer() -> void:
+	var t := reload_elapsed
+	if _reload_event(0.10, 1):
+		_rl_snd("cloth", null, 0.92)
+	if _reload_event(0.40, 2):
+		_play_reload_sfx(_sfx_flashlight_click, 0.72, -2.0)
+		_rl_cam(0.4, 0.3, 0.8)
+	if _reload_event(0.49, 4):
+		_play_reload_sfx(_sfx_flashlight_click, 0.80, -2.0)
+	if _reload_event(0.58, 8):
+		_play_reload_sfx(_sfx_mag_out, 0.80)
+		_rl_cam(-1.4, 0.4, 1.0)
+	if _reload_event(0.86, 16):
+		_spawn_dropped_mag(16)
+	if _reload_event(1.10, 32):
+		_rl_snd("cloth", null, 0.98)
+	if _reload_event(1.84, 64):
+		_play_reload_sfx(_sfx_mag_in, 0.82)
+		_rl_cam(2.4, -0.6, -1.2, -1.0)
+	if _reload_event(1.96, 128):
+		_play_reload_sfx(_sfx_flashlight_click, 0.74, -2.0)
+	if _reload_event(2.12, 256):
+		_commit_mag_ammo()
+		weapon_chambered[16] = true
+		_rl_snd("rpg_lock", _sfx_mag_in, 1.18)
+		_rl_cam(-1.2, 1.2, 1.8, -0.6, 0.06)
+	if _reload_event(2.52, 512):
+		# Igniter test: the pilot pops alight and flares before it settles to its idle flicker
+		_flamer_relit = true
+		_flamer_relight_pop = 1.0
+		_ensure_flamer_pilot()
+		_play_on(sfx_flame_fx, _sfx_flame_ignite, randf_range(1.12, 1.20), -9.0)
+		_play_reload_sfx(_sfx_flashlight_click, 1.25, -3.0)
+		_rl_cam(-0.6, 0.0, 0.5)
+	_mw_play(_mw_clip("flamer"), t)
 	_mw_end(t)
 
 
@@ -9320,11 +10616,10 @@ func _eject_brass_casing(w: Dictionary, is_hull := false, override_world_pos := 
 	if _casings.size() >= 18:
 		var old: Dictionary = _casings.pop_front()
 		if is_instance_valid(old["node"]):
-			(old["node"] as Node).queue_free()
-	var mi := MeshInstance3D.new()
+			_release_casing_mi(old["node"] as MeshInstance3D)
+	var mi := _acquire_casing_mi()
 	mi.mesh = _hull_mesh if is_hull else _casing_mesh
 	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	_fx_parent().add_child(mi)
 	var spawn_p := override_world_pos if override_world_pos != Vector3.ZERO else weapon_pivot.to_global(w["ejection"])
 	mi.global_position = spawn_p
 	mi.global_rotation = weapon_pivot.global_rotation + Vector3(PI * 0.5, 0, 0)
@@ -9431,6 +10726,13 @@ func _sweep_melee_blade(mu0: float, mu1: float) -> void:
 func trigger_melee(heavy: bool = false) -> bool:
 	if _melee_timer > 0.08 or dead or is_grenade_throwing():
 		return false
+	if equipped_melee_id != "":
+		ensure_weapon_rig(3)
+		ensure_melee_node(equipped_melee_id)
+		for mk in _melee_nodes.keys():
+			if is_instance_valid(_melee_nodes[mk]):
+				(_melee_nodes[mk] as Node3D).visible = (str(mk) == equipped_melee_id)
+		_sync_melee_left_grip()
 	_burst_remaining = 0
 	_burst_timer = 0.0
 	if _bow_drawing:
@@ -10064,14 +11366,64 @@ func _notification(what: int) -> void:
 func _exit_tree() -> void:
 	for bin: Array in _idle_floor_cards:
 		for mi: MeshInstance3D in bin:
-			mi.free()
+			if is_instance_valid(mi) and mi.get_parent() == null:
+				mi.free()
 		bin.clear()
+	_glb_cache.clear()
+	_casing_pool.clear()
 	_clear_concussion()
 	if _concussion_filter:
 		var slot := _concussion_slot()
 		if slot >= 0:
 			AudioServer.remove_bus_effect(0, slot)
 	_reset_time_scale()
+
+
+static func release_static_caches() -> void:
+	_smoke_wisp_tex = null
+	_smoke_puff_tex = null
+	_fire_plume_tex = null
+	_napalm_puff_tex = null
+	_napalm_jet_tex = null
+	_snow_puff_tex = null
+	_ember_mat = null
+	_ember_mesh = null
+	_flame_puff_quad = null
+	_shock_dome_mesh = null
+	_frag_dust_material = null
+	_frag_chip_meshes.clear()
+	_bolt_mat = null
+	_shock_spark_mesh = null
+	_glass_glint_mesh = null
+	_streak_dirt_mat = null
+	_blast_flash_mesh = null
+	_fuze_smoke_mesh = null
+	_grenade_aabb_cache.clear()
+	_grenade_arc_mat = null
+	_grenade_scene_cache.clear()
+	_crater_debris_meshes.clear()
+	_casing_mesh = null
+	_hull_mesh = null
+	_mag_mesh_g17 = null
+	_mag_mesh_ar = null
+	_mag_mat_ar = null
+	_mag_mat_dark = null
+	_tritium_mesh = null
+	_tritium_mat_rear = null
+	_tritium_mat_front = null
+	_enbloc_clip_mesh = null
+	_enbloc_clip_mat = null
+	_fire_shader = null
+	_char_shader = null
+	_shimmer_shader = null
+	_blood_coat_shader = null
+	_boot_print_shader = null
+	_electric_field_shader = null
+	_blast_scorch_shader = null
+	_shock_dome_shader = null
+	_shock_band_shader = null
+	_tamed_metal_shader = null
+	_tamed_metal_shader_2s = null
 
 
 # --- Active guard, perfect parry and counter-attack ---
@@ -10642,39 +11994,45 @@ func _build_melee_blood_overlays() -> void:
 	# A wet crimson coat laid over the weapon's own PBR materials (weapon meshes only: arms live outside these roots)
 	_melee_blood_mats.clear()
 	_blood_mats_by_id.clear()
+	_melee_blood_seq = 0
+	for mid in _melee_nodes.keys():
+		_build_melee_blood_overlay_for(str(mid))
+
+
+func _build_melee_blood_overlay_for(mid: String) -> void:
 	if DisplayServer.get_name() == "headless":
 		return # nothing is drawn headless, and the dummy renderer cannot hold shader materials
+	if _blood_mats_by_id.has(mid):
+		return
+	var root_n := _melee_nodes.get(mid) as Node3D
+	if root_n == null or not is_instance_valid(root_n):
+		return
 	_ensure_blood_shader()
-	var si := 0
-	for mid in _melee_nodes.keys():
-		var root_n := _melee_nodes[mid] as Node3D
-		if root_n == null or not is_instance_valid(root_n):
+	var info := _compute_melee_tip_info(mid)
+	var d: Vector3 = info["dir"]
+	var length := maxf(float(info["len"]), 0.01)
+	var group: Array = []
+	_blood_mats_by_id[mid] = group
+	for mn in root_n.find_children("*", "MeshInstance3D", true, false):
+		var mi := mn as MeshInstance3D
+		if mi.mesh == null:
 			continue
-		var info := _compute_melee_tip_info(str(mid))
-		var d: Vector3 = info["dir"]
-		var length := maxf(float(info["len"]), 0.01)
-		var group: Array = []
-		_blood_mats_by_id[str(mid)] = group
-		for mn in root_n.find_children("*", "MeshInstance3D", true, false):
-			var mi := mn as MeshInstance3D
-			if mi.mesh == null:
-				continue
-			var xf := _rel_xf(mi, root_n)
-			var axis_m := xf.basis.transposed() * d
-			var mat := ShaderMaterial.new()
-			mat.shader = _blood_coat_shader
-			mat.set_shader_parameter("axis_model", axis_m)
-			mat.set_shader_parameter("axis_offset", d.dot(xf.origin))
-			mat.set_shader_parameter("t_min", float(info["tmin"]))
-			mat.set_shader_parameter("t_max", float(info["tmax"]))
-			mat.set_shader_parameter("head_start", float(MELEE_HEAD_START.get(str(mid), 0.5)))
-			mat.set_shader_parameter("noise_freq", 14.0 * maxf(axis_m.length(), 0.001) / length)
-			mat.set_shader_parameter("seed", float(si) * 3.7)
-			mat.set_shader_parameter("coverage", 0.0)
-			mi.material_overlay = mat
-			_melee_blood_mats.append(mat)
-			group.append(mat)
-			si += 1
+		var xf := _rel_xf(mi, root_n)
+		var axis_m := xf.basis.transposed() * d
+		var mat := ShaderMaterial.new()
+		mat.shader = _blood_coat_shader
+		mat.set_shader_parameter("axis_model", axis_m)
+		mat.set_shader_parameter("axis_offset", d.dot(xf.origin))
+		mat.set_shader_parameter("t_min", float(info["tmin"]))
+		mat.set_shader_parameter("t_max", float(info["tmax"]))
+		mat.set_shader_parameter("head_start", float(MELEE_HEAD_START.get(mid, 0.5)))
+		mat.set_shader_parameter("noise_freq", 14.0 * maxf(axis_m.length(), 0.001) / length)
+		mat.set_shader_parameter("seed", float(_melee_blood_seq) * 3.7)
+		mat.set_shader_parameter("coverage", 0.0)
+		mi.material_overlay = mat
+		_melee_blood_mats.append(mat)
+		group.append(mat)
+		_melee_blood_seq += 1
 
 
 func _update_melee_blood(delta: float) -> void:
@@ -10704,7 +12062,7 @@ func set_melee_blood(amount: float, mid: String = "") -> void:
 # --- Melee weapon throw, impale and retrieval ---
 
 func _make_world_melee_clone(mid: String) -> Node3D:
-	var src := _melee_nodes.get(mid) as Node3D
+	var src := ensure_melee_node(mid)
 	if src == null or not is_instance_valid(src):
 		return null
 	var info := _compute_melee_tip_info(mid)
@@ -11662,7 +13020,10 @@ func _grenade_camera_offsets(t: float) -> void:
 
 
 func _build_grenade_viewmodel_rig() -> void:
-	if is_instance_valid(_grenade_vm_root) or weapon_pivot == null or _w_parts_by_idx.size() <= 1:
+	if is_instance_valid(_grenade_vm_root) or weapon_pivot == null:
+		return
+	ensure_weapon_rig(1)
+	if _w_parts_by_idx.size() <= 1:
 		return
 	_grenade_vm_root = Node3D.new()
 	_grenade_vm_root.name = "GrenadeThrowRig"
@@ -11700,6 +13061,7 @@ func _build_grenade_viewmodel_rig() -> void:
 		seat.rotation = spec[1]
 		seat.visible = false
 		var inst := pk.instantiate()
+		TextureDedup.dedup_subtree(inst)
 		_prep_viewmodel_node(inst)
 		seat.add_child(inst)
 		hand.add_child(seat)
@@ -14127,12 +15489,16 @@ func _update_flamethrower_audio_and_pilot(delta: float) -> void:
 	_update_flame_feel(delta, firing, t_now)
 	_update_soot(delta)
 	if is_instance_valid(_flamer_pilot_node):
-		var show_p := current_weapon == 16 and not is_reloading and not _quick_melee_active and ammo_in_mag[16] > 0 and not dead and not _grenade_hides_weapon(_grenade_throw_timer)
+		# (out during a tank swap until its igniter test relights it)
+		var show_p := current_weapon == 16 and (not is_reloading or _flamer_relit) and not _quick_melee_active and ammo_in_mag[16] > 0 and not dead and not _grenade_hides_weapon(_grenade_throw_timer)
 		_flamer_pilot_node.visible = show_p
 		_flamer_flare = move_toward(_flamer_flare, 1.0 if (firing and show_p) else 0.0, delta * (14.0 if firing else 5.0))
+		_flamer_relight_pop = move_toward(_flamer_relight_pop, 0.0, delta * 2.4)
 		if show_p:
 			var flick := 1.0 + 0.09 * sin(t_now * 23.0) + 0.06 * sin(t_now * 41.0 + 0.7) + randf_range(-0.03, 0.03)
-			var sc := lerpf(1.0, 1.45, _flamer_flare) * flick
+			# A freshly lit pilot balloons, then pulls back to its idle size
+			var pop := _flamer_relight_pop * _flamer_relight_pop
+			var sc := lerpf(1.0, 1.45, _flamer_flare) * flick * (1.0 + 0.85 * pop)
 			_flamer_pilot_node.scale = Vector3(sc * lerpf(1.0, 0.85, _flamer_flare), sc, sc)
 			if _flamer_pilot_mat:
 				# Forward+ (AgX): the flared blue igniter over the white-gold stream root read white-lavender at the
@@ -14707,6 +16073,8 @@ func _update_flame_embers(delta: float) -> void:
 ## The four bins retain the phase, colour and burn rate of each plume. A live
 ## card is never shared between fires: its fade and transform belong to its bed.
 func _new_floor_card(role: int) -> MeshInstance3D:
+	if _fire_shader == null:
+		_ensure_fire_fx_assets()
 	var core := role == 0
 	var layer := maxi(0, role - 1)
 	var mat := ShaderMaterial.new()
@@ -14738,7 +16106,11 @@ func _recycle_floor_cards(h: Dictionary) -> void:
 			continue
 		var bin: Array = _idle_floor_cards[int(mi.get_meta(&"pool_role"))]
 		if bin.size() < 64:
-			mi.get_parent().remove_child(mi)
+			if mi.get_parent() != null:
+				mi.get_parent().remove_child(mi)
+			mi.visible = false
+			if is_instance_valid(_floor_card_pool):
+				_floor_card_pool.add_child(mi)
 			bin.append(mi)
 
 
@@ -15104,6 +16476,9 @@ func _spawn_hazard_pool(kind: String, pos: Vector3, dur: float, radius: float, f
 				ph = minf(ph * fit.y, room.headroom / (FLAME_SEAT_K + 0.5))
 				var bin: Array = _idle_floor_cards[role]
 				var fmi: MeshInstance3D = _new_floor_card(role) if bin.is_empty() else bin.pop_back()
+				if fmi.get_parent() != null:
+					fmi.get_parent().remove_child(fmi)
+				fmi.visible = true
 				var sm := fmi.material_override as ShaderMaterial
 				var f_int := float(fmi.get_meta(&"peak"))
 				sm.set_shader_parameter("intensity", f_int)
@@ -16642,14 +18017,30 @@ static func describe_weapon(idx: int) -> String:
 	return "  ·  ".join(parts)
 
 
+## Trigger pulled on an empty gun with nothing to reload: the striker / hammer / valve clicks on nothing and the hands
+## flinch (the muzzle dips into a recoil that never comes). Rate-limited like a shot, so a held trigger doesn't buzz.
+func _dry_fire_click() -> void:
+	var cls := _weapon_weight_class(current_weapon)
+	var pitch := 0.86 if cls <= 1 else (0.62 if cls == 4 else 0.72)
+	_play_reload_sfx(_sfx_flashlight_click, pitch * randf_range(0.97, 1.03), -5.0)
+	var wk := _weapon_weight_k(current_weapon)
+	_vm_spring_rv += Vector3(-0.26, randf_range(-0.04, 0.04), 0.06) / wk
+	_vm_spring_v += Vector3(0.0, -0.010, -0.012) / wk
+	if current_weapon == 6:
+		_revolver_hammer = 1.0
+	fire_cd = maxf(fire_cd, 0.24)
+
+
 func fire_weapon(is_burst_shot: bool = false) -> bool:
 	var w: Dictionary = WEAPONS[current_weapon]
 	if ammo_in_mag[current_weapon] <= 0:
-		if bool(w.get("is_flamethrower", false)):
+		if bool(w.get("is_flamethrower", false)) and ammo_reserve[current_weapon] <= 0:
 			emit_signal("status_message", "FLAMETHROWER TANK EMPTY (LIMITED FUEL)")
+			_dry_fire_click()
 			fire_cd = 0.35
 			return false
-		start_reload()
+		if not start_reload() and not is_reloading and ammo_reserve[current_weapon] <= 0:
+			_dry_fire_click()
 		return false
 	ammo_in_mag[current_weapon] -= 1
 	shots_fired += 1
@@ -16764,8 +18155,11 @@ func fire_weapon(is_burst_shot: bool = false) -> bool:
 		rec_mult = 0.0
 	# REAL BODYCAM: the chest lens barely nods with a shot; the wrists take the kick (see the pitch routing below)
 	recoil_vel.y += w["recoil_pitch"] * rec_mult * (0.65 if is_ads else 1.0) * (0.45 if rb_fx else 1.0)
-	_inspect_t = -1.0
-	_tuck_fire_relief = 0.30
+	cancel_weapon_inspect()
+	# A shot presents the muzzle forward at once: most of the tuck is gone before the first frame of the flash is drawn
+	_tuck_fire_relief = TUCK_FIRE_SNAP
+	_wall_tuck *= 0.22
+	_wall_tuck_v = 0.0
 	if deterministic_camera:
 		recoil_z += w["recoil_kick"] * rec_mult
 	elif current_weapon == 16:

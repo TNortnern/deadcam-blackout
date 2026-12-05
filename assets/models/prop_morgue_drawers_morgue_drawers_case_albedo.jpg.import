@@ -3,9 +3,11 @@
 importer="texture"
 type="CompressedTexture2D"
 uid="uid://diher2o4dgxud"
-path="res://.godot/imported/prop_morgue_drawers_morgue_drawers_case_albedo.jpg-7c5c472c3f983f776a2f07b514a48501.ctex"
+path.s3tc="res://.godot/imported/prop_morgue_drawers_morgue_drawers_case_albedo.jpg-7c5c472c3f983f776a2f07b514a48501.s3tc.ctex"
+path.etc2="res://.godot/imported/prop_morgue_drawers_morgue_drawers_case_albedo.jpg-7c5c472c3f983f776a2f07b514a48501.etc2.ctex"
 metadata={
-"vram_texture": false
+"imported_formats": ["s3tc_bptc", "etc2_astc"],
+"vram_texture": true
 }
 generator_parameters={
 "md5": "44c00216e13c4dd0384df0b6444d46fe"
@@ -14,7 +16,7 @@ generator_parameters={
 [deps]
 
 source_file="res://assets/models/prop_morgue_drawers_morgue_drawers_case_albedo.jpg"
-dest_files=["res://.godot/imported/prop_morgue_drawers_morgue_drawers_case_albedo.jpg-7c5c472c3f983f776a2f07b514a48501.ctex"]
+dest_files=["res://.godot/imported/prop_morgue_drawers_morgue_drawers_case_albedo.jpg-7c5c472c3f983f776a2f07b514a48501.s3tc.ctex", "res://.godot/imported/prop_morgue_drawers_morgue_drawers_case_albedo.jpg-7c5c472c3f983f776a2f07b514a48501.etc2.ctex"]
 
 [params]
 

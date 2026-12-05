@@ -40,6 +40,11 @@ const NICHE_DOOR_Z := -21.0
 
 ## The winch's crank wheel, shown on the spindle once the handle has been fitted
 var _winch_crank: Node3D = null
+## The winch's chain drum, geared 4:1 off the crank: it turns the other way at a quarter of the crank's rate
+var _winch_drum: Node3D = null
+var _winch_drum_rest := Transform3D.IDENTITY
+var _winch_drum_angle := 0.0
+var _winch_crank_angle := 0.0
 
 
 func id() -> String:
@@ -422,6 +427,14 @@ func on_item_used(director: Node, item_id: String) -> void:
 			d.set_flag("pried")
 
 
+## The turnkey's log is on his own reel-to-reel, not a bodycam.
+func item_prompt(_director: Node, item: Node) -> Variant:
+	var it := item as CampaignInteractable
+	if it != null and it.item_id == "i_clip_c" and it.hero != null:
+		return "[E] PLAY THE TURNKEY'S TAPE"
+	return null
+
+
 ## The first time the knife could take a sleeper, say so out loud.
 func on_takedown_offer(director: Node, _sleeper_id: String) -> void:
 	var d := director as CampaignDirector
@@ -434,6 +447,7 @@ func on_takedown_offer(director: Node, _sleeper_id: String) -> void:
 ## round the blind corner of the passage.
 func on_tick(director: Node, _delta: float) -> void:
 	var d := director as CampaignDirector
+	_turn_winch_drum()
 	if d.flag("took_crowbar") and not d.flag("fifth_moved") and not d.flag("scare_void"):
 		if not d.sleeper_dormant("s_fifth"):
 			d.set_flag("scare_void") # it was woken or killed where it sat
@@ -450,6 +464,21 @@ func on_tick(director: Node, _delta: float) -> void:
 	if d.crank_progress() > 0.2 and d.awake_count() > 0 and not d.flag("behind_said"):
 		d.set_flag("behind_said")
 		d.say("c1_behind", true)
+
+
+## The drum follows whatever the crank actually turned since the last tick, so it stops, resumes and stays in mesh with
+## the gearing however the crank is driven.
+func _turn_winch_drum() -> void:
+	if not is_instance_valid(_winch_crank) or not is_instance_valid(_winch_drum):
+		return
+	var spoke := _winch_crank.transform.basis.x # the crank turns about its own z
+	var angle := atan2(spoke.y, spoke.x)
+	var step := wrapf(angle - _winch_crank_angle, -PI, PI)
+	if absf(step) < 0.00001:
+		return
+	_winch_crank_angle = angle
+	_winch_drum_angle = fposmod(_winch_drum_angle - step * 0.25, TAU)
+	_winch_drum.transform = _winch_drum_rest * Transform3D(Basis(Vector3.BACK, _winch_drum_angle), Vector3.ZERO)
 
 
 ## The director saves where it went, so a restored checkpoint puts it back there.
@@ -790,9 +819,17 @@ func _build_cistern(w: Node3D) -> void:
 		w.rod(g, Vector3(-21.50, 2.27, z0 - 1.75), 3.5, 0.04, w.mats["iron"], Vector3.BACK)
 	for i in 7:
 		w.box(g, Vector3(-21.54, 2.40, -39.9 - 1.1 * i), Vector3(0.12, 0.40, 0.07), w.mats["iron"])
-	w.rod(g, Vector3(-21.47, 1.26, -45.2), 2.52, 0.065, w.mats["rust"])
-	for yk: float in [0.5, 1.9]:
-		w.box(g, Vector3(-21.53, yk, -45.2), Vector3(0.14, 0.08, 0.18), w.mats["iron"])
+	# The rising main, its gate valve at hand height (north of the crates so the wheel clears them), backed onto the wall.
+	# Its box covers only the pipe, deep inside the band the navigation bake keeps clear of the wall
+	var valve: Node3D = w.hero_prop(g, "valve", Vector3(-21.6, 0.0, -44.75), PI * 0.5,
+			{"id": "c1_cistern_valve", "collider": [[Vector3(0.0, 0.82, 0.095), Vector3(0.4, 1.64, 0.19)]]})
+	if valve != null:
+		w.rod(g, Vector3(-21.435, 2.08, -44.75), 0.88, 0.08, w.mats["rust"])
+		w.box(g, Vector3(-21.53, 1.95, -44.75), Vector3(0.14, 0.08, 0.2), w.mats["iron"])
+	else:
+		w.rod(g, Vector3(-21.47, 1.26, -45.2), 2.52, 0.065, w.mats["rust"])
+		for yk: float in [0.5, 1.9]:
+			w.box(g, Vector3(-21.53, yk, -45.2), Vector3(0.14, 0.08, 0.18), w.mats["iron"])
 	# The maintenance grate somebody failed to lever open: a framed iron lattice over a black recess
 	w.box(g, Vector3(-21.592, 1.02, -43.0), Vector3(0.012, 1.24, 1.02), w.mats["iron"])
 	for sy: float in [0.38, 1.66]:
@@ -898,7 +935,12 @@ func _build_lodge(w: Node3D) -> void:
 	w.prop(g, "folding_wooden_stool", Vector3(-8.55, 0.0, -18.45), 0.2, Vector3.ONE, Vector3(0.45, 0.44, 0.45))
 	# Cot, stores and the crate by the sleeping man
 	w.prop(g, "prop_gurney", Vector3(-4.55, 0.0, -23.92), 0.0, Vector3.ONE, Vector3(1.96, 0.86, 0.75))
+	# the turnkey's medkit, thrown open on the cot: dressings, bottles and shears catch the torch
+	if w.hero_prop(g, "medkit", Vector3(-4.12, 0.806, -23.93), 0.22, {"id": "c1_lodge_medkit"}) == null:
+		w.prop(g, "medical_box", Vector3(-4.12, 0.806, -23.93), 0.22)
 	w.prop(g, "wooden_crate", Vector3(-6.45, 0.0, -24.14), 0.04, Vector3.ONE, Vector3(0.82, 0.33, 0.4))
+	# The turnkey's reel-to-reel on the crate, his last log still threaded (it plays i_clip_c; see _item_visual)
+	w.hero_prop(g, "tape_deck", Vector3(-6.45, 0.331, -24.10), 0.06, {"id": "c1_turnkey_tape", "item": "i_clip_c"})
 	w.prop(g, "wine_barrel", Vector3(-3.9, 0.0, -18.45), 2.3, Vector3.ONE, Vector3(0.7, 0.88, 0.7))
 	w.decal(g, Vector3(-7.7, 1.05, -24.4), Vector3.BACK, Vector2(0.9, 1.0), "res://assets/textures/blood_decal.png",
 			Color(0.28, 0.035, 0.025, 0.85), 1.4, 0.4)
@@ -973,6 +1015,14 @@ func _build_gatehouse(w: Node3D) -> void:
 	g.add_child(winch)
 	_winch_crank = winch.find_child("Crank", true, false) as Node3D
 	_winch_crank.visible = false
+	_winch_drum = winch.find_child("Drum", true, false) as Node3D
+	_winch_drum_angle = 0.0
+	_winch_crank_angle = 0.0
+	if _winch_drum != null:
+		_winch_drum_rest = _winch_drum.transform
+		for turning: Node3D in [_winch_crank, _winch_drum]:
+			turning.set_meta(&"moving_part", true)
+			turning.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF
 	w.collider(g, Vector3(-3.875, 0.675, -44.6), Vector3(0.65, 1.35, 0.6), "metal")
 	var links: Array = []
 	_chain(links, Vector3(-3.968, 1.25, -44.6), Vector3(-3.968, 3.08, -44.6))
@@ -1067,6 +1117,12 @@ func _build_vestibule(w: Node3D) -> void:
 	w.omni(g, Vector3(0.0, 2.25, -53.1), Color(1.0, 0.62, 0.28), 1.1, 1.4, 3.1)
 	w.prop(g, "wooden_crate", Vector3(-1.75, 0.0, -47.2), 1.2, Vector3.ONE, Vector3(0.82, 0.35, 0.4))
 	w.decal(g, Vector3(2.2, 1.2, -49.6), Vector3.LEFT, Vector2(0.7, 0.9), "res://assets/textures/blood_decal.png", Color(0.26, 0.035, 0.025, 0.8), 1.9, 0.4)
+	# The lift's isolator on the west wall, thrown on: its red pilot lamp marks the way out. Door folded back north,
+	# clear of the lift wall; conduit up from its gland to the vault
+	var iso: Node3D = w.hero_prop(g, "breaker", Vector3(-2.2, 1.35, -50.6), PI * 0.5,
+			{"id": "c1_lift_isolator", "active": true, "collider": [[Vector3(0.015, 0.03, 0.1), Vector3(0.66, 1.12, 0.2)]]})
+	if iso != null:
+		w.rod(g, Vector3(-2.14, 2.465, -50.6), 1.07, 0.035, w.mats["iron"])
 
 
 ## What makes the car read as a service lift from across the room: hand rails, corner posts, kick plates, a ribbed
@@ -1421,9 +1477,15 @@ func _item_visual(w: Node3D, it: CampaignInteractable) -> void:
 			holder.add_child(wheel)
 			spare.free()
 		"lore":
-			holder.position = Vector3(0.0, -0.045, 0.0)
-			holder.rotation = Vector3(-1.38, 0.5, 0.0)
-			_bodycam(w, holder)
+			if it.hero != null:
+				# Played on the turnkey's own deck, which stays where it is
+				holder.queue_free()
+				holder = null
+				it.spec["toast"] = "TURNKEY'S TAPE RECOVERED"
+			else:
+				holder.position = Vector3(0.0, -0.045, 0.0)
+				holder.rotation = Vector3(-1.38, 0.5, 0.0)
+				_bodycam(w, holder)
 		_:
 			holder.queue_free()
 			holder = null

@@ -2,6 +2,36 @@ class_name VFXManager
 extends Node3D
 
 static var instance: VFXManager = null
+static var _cached_gore_drop: ImageTexture = null
+static var _cached_gore_streak: ImageTexture = null
+
+const _PREFETCH_PATHS := [
+	"res://assets/textures/blood_decal.png",
+	"res://assets/textures/blood_decal_normal.png",
+	"res://assets/textures/blood_decal_orm.png",
+	"res://assets/textures/blood_mist.png",
+	"res://assets/textures/blood_arrival_noise.png",
+	"res://assets/textures/bullet_hole.png",
+	"res://assets/textures/bullet_hole_normal.png",
+	"res://assets/textures/bullet_hole_orm.png",
+	"res://assets/textures/wood_hole_albedo.png",
+	"res://assets/textures/wood_hole_normal.png",
+	"res://assets/textures/smoke_puff.png",
+	"res://assets/textures/spark_streak.png",
+	"res://assets/audio/impact_hard.wav",
+	"res://shaders/soft_lit_particle.gdshader",
+	"res://shaders/blood_pool.gdshader",
+]
+
+static func prefetch_resources() -> void:
+	if OS.has_feature("web"):
+		return
+	for p: String in _PREFETCH_PATHS:
+		TextureDedup.prefetch(p)
+
+static func release_static_caches() -> void:
+	_cached_gore_drop = null
+	_cached_gore_streak = null
 
 const MAX_BLOOD_DECALS := 56
 const MAX_BLOOD_POOLS := 20
@@ -73,6 +103,55 @@ var _burners: Dictionary = {} # instance id -> [world centre of the flames, stre
 var burn_light_energy := 22.0 # fitted at 2.4 m in the lobby against the Forward+ per-body omni (frame / floor means)
 var burn_light_range := 7.0
 
+# ---- Atmosphere & impact layers (beam dust, hot embers, lingering dust / gunsmoke, pool ageing) ----
+const BEAM_MOTES_DESKTOP := 900
+const BEAM_MOTES_WEB := 300 # WebGL2: a third of the specks, same look per speck
+const MOTE_FIELD_HALF := 2.2 # metres: the speck field wraps round a box this far each side of a point ahead of the lens
+## Weapon-light energy at which the beam dust and haze are fully lit: the lamp runs 21-34 in the campaign and 28-52 in
+## horde tunnels, so this is "lamp on"; sputter, battery dips and the iris wall-dim fall below it
+const LAMP_ENERGY_REF := 22.0
+## Speck brightness (calibrated on both renderers in the Ch1 crypt: a sparse glitter in the beam, never snow)
+const MOTE_GAIN := 20.0
+const EMBERS_DESKTOP := 72
+const EMBERS_WEB := 22
+const POOL_AGE_SECONDS := 150.0 # a fresh pool skins over in about two and a half minutes
+const POOL_AGE_DELAY := 12.0 # and stays fully wet this long first
+const BEAM_CLIP_RAYS := 5
+var _is_web := false
+var _is_compat := false
+var _player_ref: Node3D = null
+var _motes_mmi: MultiMeshInstance3D = null
+var _motes_mat: ShaderMaterial = null
+var _ember_mmi: MultiMeshInstance3D = null
+var _ember_mm: MultiMesh = null
+var _ember_cap := 0
+## Live embers: {p: Vector3, v: Vector3, age, life, floor, drift (rising fire ember instead of a bouncing fragment),
+## size, seed}
+var _embers: Array[Dictionary] = []
+var _haze_pool: Array[GPUParticles3D] = [] # slow lingering plaster / concrete dust after a hit
+var _haze_idx := 0
+var _gunsmoke_pool: Array[GPUParticles3D] = [] # the cloud a long burst leaves hanging in the beam
+var _gunsmoke_idx := 0
+var _blood_puff_pool: Array[GPUParticles3D] = [] # the soft crimson aerosol a hit throws back toward the shooter
+var _blood_puff_idx := 0
+var _last_shots := -1
+var _shot_stamps: Array[float] = []
+var _burst_heat := 0.0
+var _smoke_cd := 0.0
+var _hz_seen: Dictionary = {} # hazard key -> seconds since it was seen (new frag blasts / fires throw embers)
+var _hz_scan_t := 0.0
+var _fire_ember_t := 0.0
+var _pool_age_t := 0.0
+var _beam_steps_set := false
+var _motes_warm_frames := 0
+var _clip_planes := PackedVector4Array()
+var _air := 1.0
+var _lamp_k := 0.0
+var _air_t := 0.0
+var _thin_beam: MeshInstance3D = null # desktop campaign: the haze cone drawn where the engine fog is too thin to show a shaft
+var _thin_air := 0.0
+var _thin_air_t := 0.0
+
 func _enter_tree() -> void:
 	instance = self
 
@@ -83,25 +162,30 @@ func _exit_tree() -> void:
 func _ready() -> void:
 	_load_resources()
 	_allocate_pools()
+	_allocate_atmosphere()
 
 func _load_resources() -> void:
-	_tex_blood_decal = load("res://assets/textures/blood_decal.png")
-	_tex_blood_decal_n = load("res://assets/textures/blood_decal_normal.png")
-	_tex_blood_decal_orm = load("res://assets/textures/blood_decal_orm.png")
-	_tex_blood_mist = load("res://assets/textures/blood_mist.png")
-	_tex_blood_arrival = load("res://assets/textures/blood_arrival_noise.png")
-	_tex_bullet_hole = load("res://assets/textures/bullet_hole.png")
-	_tex_bullet_hole_n = load("res://assets/textures/bullet_hole_normal.png")
-	_tex_bullet_hole_orm = load("res://assets/textures/bullet_hole_orm.png")
-	_tex_wood_hole = load("res://assets/textures/wood_hole_albedo.png")
-	_tex_wood_hole_n = load("res://assets/textures/wood_hole_normal.png")
-	_tex_smoke_puff = load("res://assets/textures/smoke_puff.png")
-	_tex_spark_streak = load("res://assets/textures/spark_streak.png")
-	_sfx_impact_hard = load("res://assets/audio/impact_hard.wav")
-	_soft_lit_shader = load("res://shaders/soft_lit_particle.gdshader")
-	_tex_gore_drop = _make_gore_texture(64, 64, false)
-	_tex_gore_streak = _make_gore_texture(32, 128, true)
-	_blood_pool_shader = load("res://shaders/blood_pool.gdshader")
+	_tex_blood_decal = TextureDedup.claim("res://assets/textures/blood_decal.png")
+	_tex_blood_decal_n = TextureDedup.claim("res://assets/textures/blood_decal_normal.png")
+	_tex_blood_decal_orm = TextureDedup.claim("res://assets/textures/blood_decal_orm.png")
+	_tex_blood_mist = TextureDedup.claim("res://assets/textures/blood_mist.png")
+	_tex_blood_arrival = TextureDedup.claim("res://assets/textures/blood_arrival_noise.png")
+	_tex_bullet_hole = TextureDedup.claim("res://assets/textures/bullet_hole.png")
+	_tex_bullet_hole_n = TextureDedup.claim("res://assets/textures/bullet_hole_normal.png")
+	_tex_bullet_hole_orm = TextureDedup.claim("res://assets/textures/bullet_hole_orm.png")
+	_tex_wood_hole = TextureDedup.claim("res://assets/textures/wood_hole_albedo.png")
+	_tex_wood_hole_n = TextureDedup.claim("res://assets/textures/wood_hole_normal.png")
+	_tex_smoke_puff = TextureDedup.claim("res://assets/textures/smoke_puff.png")
+	_tex_spark_streak = TextureDedup.claim("res://assets/textures/spark_streak.png")
+	_sfx_impact_hard = TextureDedup.claim("res://assets/audio/impact_hard.wav")
+	_soft_lit_shader = TextureDedup.claim("res://shaders/soft_lit_particle.gdshader")
+	if _cached_gore_drop == null:
+		_cached_gore_drop = _make_gore_texture(64, 64, false)
+	if _cached_gore_streak == null:
+		_cached_gore_streak = _make_gore_texture(32, 128, true)
+	_tex_gore_drop = _cached_gore_drop
+	_tex_gore_streak = _cached_gore_streak
+	_blood_pool_shader = TextureDedup.claim("res://shaders/blood_pool.gdshader")
 
 func _allocate_pools() -> void:
 	var is_web := OS.has_feature("web")
@@ -218,8 +302,9 @@ func _allocate_pools() -> void:
 	var n_mist := 4 if is_web else POOL_BLOOD_MIST
 	for i in n_mist:
 		_mist_pool.append(_make_soft_lit_emitter(
+			# soft fade 7 cm: the spray starts a hand's width off the body, and a 20 cm fade erased it on Forward+
 			"BloodMist_%d" % i, _tex_blood_mist, Color(0.34, 0.012, 0.016, 0.76),
-			16, 0.41, Vector2(0.33, 0.28), 2.2, 4.8, 30.0, -1.9, 0.20, 0.45, 0.62
+			16, 0.41, Vector2(0.33, 0.28), 2.2, 4.8, 30.0, -1.9, 0.07, 0.45, 0.62
 		))
 
 	var n_streak := 4 if is_web else POOL_BLOOD_STREAKS
@@ -402,38 +487,57 @@ func _allocate_pools() -> void:
 ## Procedural wet blood texture (white-ish body for the material tint, alpha = shape). Round mode: an irregular
 ## droplet with a soft rim and a bright wet highlight; streak mode: a teardrop with a round head thinning into a tail.
 static func _make_gore_texture(w: int, h: int, streak: bool) -> ImageTexture:
-	var img := Image.create_empty(w, h, false, Image.FORMAT_RGBA8)
+	var buf := PackedByteArray()
+	buf.resize(w * h * 4)
+	var inv_w := 2.0 / float(w)
+	var inv_h := 2.0 / float(h)
+	var idx := 0
 	for y in range(h):
+		var v := (float(y) + 0.5) * inv_h - 1.0
+		var st_t := clampf((v + 0.62) / 1.55, 0.0, 1.0)
+		var st_rad := 0.0
+		var st_wob := 1.0
+		var st_fade := 1.0
+		var st_off := 0.0
+		if streak:
+			st_rad = lerpf(0.95, 0.10, pow(st_t, 0.75)) if v > -0.62 else sqrt(maxf(0.0, 1.0 - pow((v + 0.62) / 0.36, 2.0))) * 0.95
+			st_wob = 1.0 + 0.20 * sin(v * 11.0 + 1.3) + 0.09 * sin(v * 18.0)
+			st_fade = 1.0 - smoothstep(0.88, 1.0, v)
+			st_off = 0.19 * st_t * sin(v * 5.0)
+		var st_denom := maxf(st_rad * st_wob, 0.001)
+		var st_hl_y := -pow((v + 0.66) / 0.14, 2.0)
+		var rd_hl1_y := -pow((v + 0.28) / 0.13, 2.0)
+		var rd_hl2_y := -pow((v - 0.34) / 0.10, 2.0)
 		for x in range(w):
-			var u := (float(x) + 0.5) / float(w) * 2.0 - 1.0
-			var v := (float(y) + 0.5) / float(h) * 2.0 - 1.0
+			var u := (float(x) + 0.5) * inv_w - 1.0
 			var a := 0.0
 			var shade := 1.0
 			if streak:
-				# head near the top (v = -0.62), tapering tail toward the bottom
-				var t := clampf((v + 0.62) / 1.55, 0.0, 1.0)
-				var rad := lerpf(0.95, 0.10, pow(t, 0.75)) if v > -0.62 else sqrt(maxf(0.0, 1.0 - pow((v + 0.62) / 0.36, 2.0))) * 0.95
-				var wob := 1.0 + 0.20 * sin(v * 11.0 + 1.3) + 0.09 * sin(v * 18.0)
-				var d := absf(u + 0.19 * t * sin(v * 5.0)) / maxf(rad * wob, 0.001)
-				a = clampf((1.0 - d) * 3.2, 0.0, 1.0) * (1.0 - smoothstep(0.88, 1.0, v))
-				shade = 0.78 + 0.22 * (1.0 - absf(u))
-				var hl := exp(-pow((u + 0.28) / 0.18, 2.0) - pow((v + 0.66) / 0.14, 2.0))
-				shade += hl * 0.9
+				var d := absf(u + st_off) / st_denom
+				a = clampf((1.0 - d) * 3.2, 0.0, 1.0) * st_fade
+				shade = 0.78 + 0.22 * (1.0 - absf(u)) + exp(-pow((u + 0.28) / 0.18, 2.0) + st_hl_y) * 0.9
 			else:
 				var ang := atan2(v, u)
 				var rr := sqrt(u * u + v * v)
 				var edge := 0.62 + 0.09 * sin(ang * 3.0 + 0.7) + 0.06 * sin(ang * 5.0 + 2.1) + 0.04 * sin(ang * 9.0) + 0.025 * sin(ang * 17.0 + 1.1)
 				a = clampf((edge - rr) * 7.0, 0.0, 1.0)
-				# satellite droplets flung off the splash (rounded, wet, never square confetti)
-				for sd: Vector3 in [Vector3(0.70, -0.38, 0.13), Vector3(-0.58, 0.62, 0.09), Vector3(0.20, 0.82, 0.07)]:
-					var dd := Vector2(u - sd.x, v - sd.y).length()
-					a = maxf(a, clampf((sd.z - dd) * 14.0, 0.0, 1.0))
-				# domed liquid body: darker rim, glossy highlight up-left, faint caustic down-right
+				if rr > 0.45:
+					var d0 := sqrt((u - 0.70) * (u - 0.70) + (v + 0.38) * (v + 0.38))
+					var d1 := sqrt((u + 0.58) * (u + 0.58) + (v - 0.62) * (v - 0.62))
+					var d2 := sqrt((u - 0.20) * (u - 0.20) + (v - 0.82) * (v - 0.82))
+					a = maxf(a, clampf((0.13 - d0) * 14.0, 0.0, 1.0))
+					a = maxf(a, clampf((0.09 - d1) * 14.0, 0.0, 1.0))
+					a = maxf(a, clampf((0.07 - d2) * 14.0, 0.0, 1.0))
 				shade = 0.62 + 0.38 * sqrt(clampf(1.0 - rr / edge, 0.0, 1.0))
-				shade += exp(-pow((u + 0.26) / 0.16, 2.0) - pow((v + 0.28) / 0.13, 2.0)) * 1.1
-				shade += exp(-pow((u - 0.30) / 0.22, 2.0) - pow((v - 0.34) / 0.10, 2.0)) * 0.25
-			var c := clampf(shade, 0.0, 1.0)
-			img.set_pixel(x, y, Color(c, c, c, a))
+				shade += exp(-pow((u + 0.26) / 0.16, 2.0) + rd_hl1_y) * 1.1
+				shade += exp(-pow((u - 0.30) / 0.22, 2.0) + rd_hl2_y) * 0.25
+			var cb := int(clampf(shade, 0.0, 1.0) * 255.0 + 0.5)
+			buf[idx] = cb
+			buf[idx + 1] = cb
+			buf[idx + 2] = cb
+			buf[idx + 3] = int(clampf(a, 0.0, 1.0) * 255.0 + 0.5)
+			idx += 4
+	var img := Image.create_from_data(w, h, false, Image.FORMAT_RGBA8, buf)
 	img.generate_mipmaps()
 	return ImageTexture.create_from_image(img)
 
@@ -524,7 +628,7 @@ func _make_spark_emitter(ename: String, amount: int, lifetime: float, v_min: flo
 
 func prewarm() -> void:
 	var hide_pos := Vector3(0.0, -45.0, 0.0)
-	for list in [_mist_pool, _streak_pool, _chunk_pool, _dust_pool, _chip_pool, _spark_pool, _muzzle_spark_pool]:
+	for list in [_mist_pool, _streak_pool, _chunk_pool, _dust_pool, _chip_pool, _spark_pool, _muzzle_spark_pool, _haze_pool, _gunsmoke_pool, _blood_puff_pool]:
 		if list.is_empty():
 			continue
 		var p: GPUParticles3D = list[0]
@@ -535,6 +639,7 @@ func prewarm() -> void:
 func _process(delta: float) -> void:
 	if not _burn_lights.is_empty():
 		_update_compat_burn_lights(delta)
+	_update_atmosphere(delta)
 	var i := _active_pool_growths.size() - 1
 	while i >= 0:
 		var entry: Dictionary = _active_pool_growths[i]
@@ -618,6 +723,9 @@ func spawn_blood_impact(pos: Vector3, shot_dir: Vector3, intensity: float = 1.0,
 		m_mat.set_shader_parameter("tint_color", Color(0.26, 0.008, 0.013, 0.89 if is_headshot else 0.76))
 	mist.restart()
 	mist.emitting = true
+
+	# 1c. Crimson aerosol cloud on the shooter's side of the wound
+	_spawn_blood_puff(pos - dir * 0.10, -dir, intensity * (1.25 if is_headshot else 1.0))
 
 	# 2. High-velocity arterial droplet streaks (exit cone)
 	var st := _streak_pool[_streak_idx % _streak_pool.size()]
@@ -778,8 +886,11 @@ func spawn_blood_pool(floor_pos: Vector3, normal: Vector3 = Vector3.UP, target_s
 		mi.scale = Vector3(target_size, target_size, 1.0)
 	entry["growth"] = 0.14
 	entry["speed"] = speed
+	entry["born"] = Time.get_ticks_msec()
+	entry["age"] = 0.0
 	sm.set_shader_parameter("growth", 0.14)
 	sm.set_shader_parameter("seed", randf() * 10.0)
+	sm.set_shader_parameter("age", 0.0)
 	mi.visible = true
 	if not _active_pool_growths.has(entry):
 		_active_pool_growths.append(entry)
@@ -1059,6 +1170,16 @@ func spawn_surface_impact(pos: Vector3, normal: Vector3, incident_dir: Vector3, 
 			d_pm.initial_velocity_min = 1.4; d_pm.initial_velocity_max = 3.8
 	dust.restart()
 	dust.emitting = true
+	# 1b. The fine fraction of the puff hangs in the air and drifts for a couple of seconds (lit by the beam)
+	if surface != "metal" and surface != "snow":
+		var hz_tint := Color(0.70, 0.67, 0.62, 0.20)
+		if surface == "brick":
+			hz_tint = Color(0.60, 0.40, 0.31, 0.20)
+		elif surface == "wood":
+			hz_tint = Color(0.62, 0.52, 0.40, 0.14)
+		elif surface == "stone" or surface == "tile":
+			hz_tint = Color(0.58, 0.59, 0.61, 0.18)
+		_spawn_haze(pos + normal * 0.08, (normal + Vector3.UP * 0.35).normalized(), hz_tint)
 
 	# 2. Tumbling 3D chips / wood splinters (no chips on snow or metal)
 	if surface != "snow" and surface != "metal":
@@ -1081,6 +1202,8 @@ func spawn_surface_impact(pos: Vector3, normal: Vector3, incident_dir: Vector3, 
 		sp.global_transform = Transform3D(_orient_along_dir(refl), pos + normal * 0.02)
 		sp.restart()
 		sp.emitting = true
+		# ...and a few hot fragments that fall, bounce on the floor and cool from yellow-white to dull red
+		_spawn_hot_fragments(pos + normal * 0.03, normal, refl, 7 if not _is_web else 3)
 
 	# 4. Normal+ORM Crater Decal (omitted cleanly on loose snow)
 	if surface != "snow" and not _impact_decals.is_empty():
@@ -1177,6 +1300,19 @@ func run_pipeline_warmup(cam_pos: Vector3, cam_fwd: Vector3) -> void:
 	dummy_wood.free()
 	dummy_metal.free()
 	spawn_blood_pool(Vector3(target_pos.x, 0.01, target_pos.z), Vector3.UP, 1.1, 1.5)
+	# Atmosphere layers draw once here too, so their programs link behind the loading screen (WebGL2)
+	for p in _haze_pool:
+		p.global_transform = xf; p.restart(); p.emitting = true
+	for p in _gunsmoke_pool:
+		p.global_transform = xf; p.restart(); p.emitting = true
+	for p in _blood_puff_pool:
+		p.global_transform = xf; p.restart(); p.emitting = true
+	_spawn_hot_fragments(target_pos, -cam_fwd, cam_fwd, 3)
+	_spawn_drift_embers(target_pos, 3, 0.3)
+	if _motes_mmi:
+		_motes_mmi.visible = true
+		_motes_mmi.global_position = target_pos
+		_motes_warm_frames = 4
 
 ## Decal / pool ring length at the current performance tier (the whole pool at FULL).
 func _ring(size: int) -> int:
@@ -1207,3 +1343,668 @@ func clear_warmup_effects() -> void:
 	_blood_decal_idx = 0
 	_impact_decal_idx = 0
 	_blood_pool_idx = 0
+	_embers.clear()
+	if _ember_mm:
+		_ember_mm.visible_instance_count = 0
+	for p in _haze_pool + _gunsmoke_pool:
+		p.emitting = false
+	_burst_heat = 0.0
+	_shot_stamps.clear()
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Atmosphere: beam dust, hot fragments and embers, lingering dust and gunsmoke, Compatibility beam clipping, pool age
+# ---------------------------------------------------------------------------------------------------------------------
+
+const _MOTE_SHADER := """
+shader_type spatial;
+render_mode blend_add, unshaded, cull_disabled, depth_draw_never, shadows_disabled, fog_disabled, skip_vertex_transform;
+// Dust in the weapon light: world-anchored specks that wrap round a box ahead of the lens (an endless field from a fixed
+// instance count), drifting on slow air and twinkling as flakes turn. Only specks inside the beam get any light.
+uniform vec3 field_center;
+uniform float field_half = 2.2;
+uniform vec3 lamp_pos;
+uniform vec3 lamp_dir = vec3(0.0, 0.0, -1.0);
+uniform float lamp_cos_outer = 0.86;
+uniform float lamp_cos_inner = 0.96;
+uniform float lamp_range = 9.0;
+uniform float lamp_energy = 0.0;
+uniform vec3 mote_color : source_color = vec3(1.0, 0.95, 0.86);
+uniform float gain = 1.0;
+uniform float mote_size = 0.0034;
+uniform float min_px = 1.5;
+varying vec2 v_q;
+varying float v_a;
+
+void vertex() {
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+	// Compatibility / WebGL2: no auto-exposure lifts the dark frame and the post FXAA smears one-pixel specks, so each
+	// speck is drawn a little larger and carries more light
+	const float R_MIN = 1.6;
+	const float R_GAIN = 2.4;
+#else
+	const float R_MIN = 1.0;
+	const float R_GAIN = 1.0;
+#endif
+	v_q = VERTEX.xy * 2.0;
+	vec4 sd = INSTANCE_CUSTOM;
+	float t = TIME;
+	vec3 base = (sd.xyz * 2.0 - 1.0) * field_half;
+	vec3 wob = vec3(sin(t * 0.21 + sd.w * 6.283), 0.7 * sin(t * 0.17 + sd.x * 6.283), cos(t * 0.19 + sd.y * 6.283)) * 0.3;
+	vec3 creep = vec3(0.012, -0.005, 0.009) * t;
+	vec3 rel = mod(base + wob + creep - field_center + vec3(field_half), vec3(2.0 * field_half)) - vec3(field_half);
+	vec3 wp = field_center + rel;
+	vec3 ef = vec3(1.0) - smoothstep(vec3(field_half * 0.72), vec3(field_half), abs(rel));
+	float a = ef.x * ef.y * ef.z;
+	vec3 tl = wp - lamp_pos;
+	float dl = max(length(tl), 1e-3);
+	a *= smoothstep(lamp_cos_outer, lamp_cos_inner, dot(tl / dl, lamp_dir));
+	a *= (1.0 - smoothstep(lamp_range * 0.55, lamp_range, dl)) / (1.0 + dl * dl * 0.22);
+	float tw = sin(t * (1.7 + sd.w * 3.1) + sd.x * 37.0);
+	a *= (0.25 + 0.75 * tw * tw) * lamp_energy * gain * R_GAIN;
+	vec3 vc = (VIEW_MATRIX * vec4(wp, 1.0)).xyz;
+	float depth = -vc.z;
+	a *= smoothstep(0.25, 0.65, depth);
+	float px_per_m = PROJECTION_MATRIX[1][1] * VIEWPORT_SIZE.y * 0.5 / max(depth, 0.05);
+	float px = mote_size * (0.55 + 0.9 * sd.z) * px_per_m;
+	float draw_px = max(px, min_px * R_MIN);
+	a *= min(1.0, (px * px) / (draw_px * draw_px) * 2.6);
+	if (a < 0.003) {
+		vc = vec3(0.0, 0.0, 10.0);
+	}
+	v_a = a;
+	VERTEX = vc + vec3(VERTEX.xy * (draw_px / px_per_m), 0.0);
+}
+
+void fragment() {
+	float s = 1.0 - smoothstep(0.3, 1.0, length(v_q));
+	ALBEDO = mote_color;
+	ALPHA = clamp(s * v_a, 0.0, 1.0);
+}
+"""
+
+const _EMBER_SHADER := """
+shader_type spatial;
+render_mode blend_add, unshaded, cull_disabled, depth_draw_never, shadows_disabled, fog_disabled, skip_vertex_transform;
+// Hot metal fragments and fire embers: a glowing streak along the instance's +Y (its velocity, length = motion blur),
+// turned to face the lens. INSTANCE_CUSTOM.x = heat 0..1 (white-yellow -> orange -> dull red), .y = opacity.
+varying vec2 v_q;
+varying vec2 v_c;
+
+void vertex() {
+	v_q = VERTEX.xy * 2.0;
+	v_c = INSTANCE_CUSTOM.xy;
+	vec3 wp = (MODEL_MATRIX * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+	vec3 ax = MODEL_MATRIX[1].xyz;
+	float len = max(length(ax), 1e-4);
+	ax /= len;
+	float wid = length(MODEL_MATRIX[0].xyz);
+	vec3 to_cam = normalize(CAMERA_POSITION_WORLD - wp);
+	vec3 side = cross(ax, to_cam);
+	float sl = length(side);
+	side = sl > 1e-3 ? side / sl : INV_VIEW_MATRIX[0].xyz;
+	vec3 world = wp + side * VERTEX.x * wid + ax * VERTEX.y * len;
+	VERTEX = (VIEW_MATRIX * vec4(world, 1.0)).xyz;
+}
+
+void fragment() {
+	float across = exp(-v_q.x * v_q.x * 4.5);
+	float along = 1.0 - smoothstep(0.45, 1.0, abs(v_q.y));
+	float h = clamp(v_c.x, 0.0, 1.0);
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+	vec3 hot = mix(mix(vec3(0.42, 0.05, 0.01), vec3(1.0, 0.36, 0.06), smoothstep(0.0, 0.55, h)), vec3(1.25, 1.0, 0.62), smoothstep(0.55, 1.0, h));
+#else
+	vec3 hot = mix(mix(vec3(0.75, 0.08, 0.015), vec3(2.2, 0.62, 0.10), smoothstep(0.0, 0.55, h)), vec3(3.6, 2.5, 1.1), smoothstep(0.55, 1.0, h));
+#endif
+	ALBEDO = hot;
+	ALPHA = clamp(across * along * v_c.y, 0.0, 1.0);
+}
+"""
+
+
+func _allocate_atmosphere() -> void:
+	_is_web = OS.has_feature("web")
+	_is_compat = _is_web or RenderingServer.get_current_rendering_method() == "gl_compatibility"
+	# Beam dust field
+	var mote_n := BEAM_MOTES_WEB if _is_web else BEAM_MOTES_DESKTOP
+	var qm := QuadMesh.new()
+	qm.size = Vector2(1.0, 1.0)
+	var mm := MultiMesh.new()
+	mm.transform_format = MultiMesh.TRANSFORM_3D
+	mm.use_custom_data = true
+	mm.mesh = qm
+	mm.instance_count = mote_n
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 90127
+	for i in mote_n:
+		mm.set_instance_transform(i, Transform3D.IDENTITY)
+		mm.set_instance_custom_data(i, Color(rng.randf(), rng.randf(), rng.randf(), rng.randf()))
+	var msh := Shader.new()
+	msh.code = _MOTE_SHADER
+	_motes_mat = ShaderMaterial.new()
+	_motes_mat.shader = msh
+	_motes_mat.set_shader_parameter("field_half", MOTE_FIELD_HALF)
+	# fewer specks on WebGL2: each carries a little more light so the beam reads the same
+	_motes_mat.set_shader_parameter("gain", MOTE_GAIN * (1.35 if _is_web else 1.0))
+	_motes_mmi = MultiMeshInstance3D.new()
+	_motes_mmi.name = "BeamDust"
+	_motes_mmi.multimesh = mm
+	_motes_mmi.material_override = _motes_mat
+	_motes_mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_motes_mmi.gi_mode = GeometryInstance3D.GI_MODE_DISABLED
+	_motes_mmi.layers = 1
+	var b := MOTE_FIELD_HALF + 0.5
+	_motes_mmi.custom_aabb = AABB(Vector3(-b, -b, -b), Vector3(b, b, b) * 2.0)
+	# moved and filled from _process, not physics: no interpolation (it would warn and lag a frame)
+	_motes_mmi.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF
+	_motes_mmi.visible = false
+	add_child(_motes_mmi)
+
+	# Hot fragments / embers: CPU-simulated (they bounce on the real floor), drawn as one MultiMesh
+	_ember_cap = EMBERS_WEB if _is_web else EMBERS_DESKTOP
+	var eq := QuadMesh.new()
+	eq.size = Vector2(1.0, 1.0)
+	_ember_mm = MultiMesh.new()
+	_ember_mm.transform_format = MultiMesh.TRANSFORM_3D
+	_ember_mm.use_custom_data = true
+	_ember_mm.mesh = eq
+	_ember_mm.instance_count = _ember_cap
+	_ember_mm.visible_instance_count = 0
+	var esh := Shader.new()
+	esh.code = _EMBER_SHADER
+	var emat := ShaderMaterial.new()
+	emat.shader = esh
+	_ember_mmi = MultiMeshInstance3D.new()
+	_ember_mmi.name = "HotFragments"
+	_ember_mmi.multimesh = _ember_mm
+	_ember_mmi.material_override = emat
+	_ember_mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_ember_mmi.gi_mode = GeometryInstance3D.GI_MODE_DISABLED
+	_ember_mmi.layers = 1
+	_ember_mmi.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF
+	add_child(_ember_mmi)
+
+	# Lingering impact dust and post-burst gunsmoke: the existing lit soft-particle emitters, slower and longer lived
+	for i in (2 if _is_web else 6):
+		var hz := _make_soft_lit_emitter("ImpactHaze_%d" % i, _tex_smoke_puff, Color(0.70, 0.67, 0.62, 0.20),
+			6 if not _is_web else 4, 2.3, Vector2(0.62, 0.62), 0.12, 0.55, 60.0, 0.10, 0.50, 0.78, 0.95)
+		hz.explosiveness = 0.72
+		var hpm := hz.process_material as ParticleProcessMaterial
+		hpm.damping_min = 0.6
+		hpm.damping_max = 1.4
+		hpm.scale_min = 0.8
+		hpm.scale_max = 1.6
+		_haze_pool.append(hz)
+	for i in (1 if _is_web else 3):
+		# thin and dim: it hangs right in the weapon light, which would otherwise blow it up into a white ball
+		var gs := _make_soft_lit_emitter("BurstSmoke_%d" % i, _tex_smoke_puff, Color(0.66, 0.68, 0.72, 0.07),
+			6 if not _is_web else 4, 3.4, Vector2(0.95, 0.95), 0.08, 0.30, 50.0, 0.14, 0.6, 0.80, 0.40)
+		gs.explosiveness = 0.35
+		var gpm := gs.process_material as ParticleProcessMaterial
+		gpm.damping_min = 0.4
+		gpm.damping_max = 1.0
+		gpm.scale_min = 0.7
+		gpm.scale_max = 1.8
+		gpm.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_SPHERE
+		gpm.emission_sphere_radius = 0.10
+		_gunsmoke_pool.append(gs)
+	# Crimson aerosol: the soft red cloud a hit throws toward the shooter, under the droplet mist and arterial streaks
+	# (those are a few pixels each at combat range and vanish against a bloodied body). Lit by the scene: the weapon light
+	# turns it crimson, the dark swallows it. Same process-shader features as the gunsmoke (sphere emission + colour
+	# ramp), so it adds no particle shader variant to the WebGL2 boot compile.
+	var puff_grad := Gradient.new()
+	puff_grad.offsets = PackedFloat32Array([0.0, 0.07, 0.4, 1.0])
+	puff_grad.colors = PackedColorArray([Color(1, 1, 1, 0.0), Color(1, 1, 1, 1.0), Color(1, 1, 1, 0.5), Color(1, 1, 1, 0.0)])
+	var puff_ramp := GradientTexture1D.new()
+	puff_ramp.gradient = puff_grad
+	for i in (2 if _is_web else 4):
+		# a lit aerosol scatters far more light than the dark liquid it came from: a brighter crimson than the droplets,
+		# and the red-only tint keeps the soft knee from ever bleaching it pink or white in a hot lamp
+		var bp := _make_soft_lit_emitter("BloodPuff_%d" % i, _tex_smoke_puff, Color(0.50, 0.025, 0.03, 0.6),
+			5 if not _is_web else 4, 0.62, Vector2(0.40, 0.40), 0.25, 0.95, 55.0, -0.55, 0.05, 0.60, 0.5)
+		bp.explosiveness = 0.95
+		var bpm := bp.process_material as ParticleProcessMaterial
+		bpm.damping_min = 2.2
+		bpm.damping_max = 3.8
+		bpm.color_ramp = puff_ramp
+		bpm.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_SPHERE
+		bpm.emission_sphere_radius = 0.05
+		_blood_puff_pool.append(bp)
+
+
+## The crimson aerosol of one hit: `toward` points back at the shooter (the spray leaves the wound that way).
+func _spawn_blood_puff(pos: Vector3, toward: Vector3, intensity: float) -> void:
+	if _blood_puff_pool.is_empty():
+		return
+	var bp := _blood_puff_pool[_blood_puff_idx % _blood_puff_pool.size()]
+	_blood_puff_idx += 1
+	bp.global_transform = Transform3D(_orient_along_dir((toward.normalized() + Vector3.UP * 0.25).normalized()), pos)
+	var bpm := bp.process_material as ParticleProcessMaterial
+	var k := clampf(intensity, 0.8, 1.6)
+	bpm.scale_min = 0.75 * k
+	bpm.scale_max = 1.35 * k
+	bpm.initial_velocity_min = 0.25 * k
+	bpm.initial_velocity_max = 0.95 * k
+	bp.restart()
+	bp.emitting = true
+
+
+func _spawn_haze(pos: Vector3, dir: Vector3, tint: Color) -> void:
+	if _haze_pool.is_empty():
+		return
+	var hz := _haze_pool[_haze_idx % _haze_pool.size()]
+	_haze_idx += 1
+	hz.global_transform = Transform3D(_orient_along_dir(dir), pos)
+	var hm := hz.draw_pass_1.material as ShaderMaterial
+	if hm:
+		hm.set_shader_parameter("tint_color", tint)
+	hz.restart()
+	hz.emitting = true
+
+
+## Hot metal fragments thrown off a ricochet: they arc, bounce on the floor under the hit and cool.
+func _spawn_hot_fragments(pos: Vector3, normal: Vector3, refl: Vector3, count: int) -> void:
+	var floor_y := pos.y - 3.0
+	var space := get_world_3d().direct_space_state if get_world_3d() else null
+	if space:
+		var hit := space.intersect_ray(PhysicsRayQueryParameters3D.create(pos + Vector3.UP * 0.05, pos - Vector3.UP * 3.0, 1))
+		if not hit.is_empty():
+			floor_y = (hit["position"] as Vector3).y
+	var n := normal.normalized() if normal.length_squared() > 0.001 else Vector3.UP
+	var r := refl.normalized() if refl.length_squared() > 0.001 else n
+	for i in count:
+		var d := (r * 0.55 + n * 0.45 + Vector3(randf_range(-0.6, 0.6), randf_range(-0.2, 0.7), randf_range(-0.6, 0.6))).normalized()
+		_add_ember({"p": pos, "v": d * randf_range(2.2, 5.4), "age": 0.0, "life": randf_range(0.7, 1.5),
+			"floor": floor_y, "drift": false, "size": randf_range(0.0045, 0.0075), "seed": randf() * 50.0})
+
+
+## Rising embers off a blast or a fire: buoyant, wandering, flickering, gone in a couple of seconds.
+func _spawn_drift_embers(pos: Vector3, count: int, spread: float) -> void:
+	for i in count:
+		var off := Vector3(randf_range(-1.0, 1.0), randf_range(0.0, 0.6), randf_range(-1.0, 1.0)) * spread
+		var v := Vector3(randf_range(-0.9, 0.9), randf_range(0.6, 2.4), randf_range(-0.9, 0.9))
+		_add_ember({"p": pos + off, "v": v, "age": 0.0, "life": randf_range(1.2, 2.8), "floor": -1e9,
+			"drift": true, "size": randf_range(0.006, 0.011), "seed": randf() * 50.0})
+
+
+func _add_ember(e: Dictionary) -> void:
+	if _ember_cap <= 0:
+		return
+	if _embers.size() >= _ember_cap:
+		_embers.pop_front() # the oldest has cooled the most
+	_embers.append(e)
+
+
+func _find_player() -> Node3D:
+	if _player_ref != null and is_instance_valid(_player_ref):
+		return _player_ref
+	_player_ref = null
+	var vp := get_parent()
+	var gm := vp.get_parent() if vp else null
+	if gm != null and "player" in gm:
+		var p = gm.get("player")
+		if p is Node3D:
+			_player_ref = p
+	return _player_ref
+
+
+func _update_atmosphere(delta: float) -> void:
+	var p := _find_player()
+	if p != null and p.is_inside_tree():
+		_update_beam_dust(p)
+		_update_beam_cone(p)
+		_update_gunsmoke(p, delta)
+		_hz_scan_t -= delta
+		if _hz_scan_t <= 0.0:
+			_hz_scan_t = 0.1
+			_scan_hazards(p, 0.1)
+		_tick_fire_embers(p, delta)
+	_tick_embers(delta)
+	_pool_age_t -= delta
+	if _pool_age_t <= 0.0:
+		_pool_age_t = 0.5
+		_age_pools()
+
+
+func _update_beam_dust(p: Node3D) -> void:
+	var lamp := p.get("flashlight") as SpotLight3D
+	var cam := p.get("camera") as Camera3D
+	var on := bool(p.get("flashlight_on")) and lamp != null and lamp.visible and cam != null
+	_lamp_k = clampf(lamp.light_energy / LAMP_ENERGY_REF, 0.0, 1.0) if on else 0.0
+	if _motes_mmi == null:
+		return
+	if not on or lamp.light_energy < 0.05:
+		if _motes_warm_frames > 0:
+			_motes_warm_frames -= 1
+		elif _motes_mmi.visible:
+			_motes_mmi.visible = false
+		return
+	var cxf := cam.global_transform
+	var fwd := -cxf.basis.z
+	var center := cxf.origin + fwd * (MOTE_FIELD_HALF * 0.8)
+	_motes_mmi.visible = true
+	_motes_mmi.global_position = center
+	var lxf := lamp.global_transform
+	var ang := deg_to_rad(clampf(lamp.spot_angle, 5.0, 80.0))
+	_motes_mat.set_shader_parameter("field_center", center)
+	_motes_mat.set_shader_parameter("lamp_pos", lxf.origin)
+	_motes_mat.set_shader_parameter("lamp_dir", -lxf.basis.z.normalized())
+	_motes_mat.set_shader_parameter("lamp_cos_outer", cos(ang))
+	_motes_mat.set_shader_parameter("lamp_cos_inner", cos(ang * 0.55))
+	_motes_mat.set_shader_parameter("lamp_range", minf(lamp.spot_range, 12.0))
+	_air_t -= get_process_delta_time()
+	if _air_t <= 0.0:
+		_air_t = 0.5
+		_air = _beam_air(p)
+	_motes_mat.set_shader_parameter("lamp_energy", _lamp_k * _air)
+
+
+## How dusty the air ahead of the lamp is: 1 indoors, 0.3 out in the open snow. The horde map tells by the player's own
+## fleck emitter (it stops past the tunnel mouth); a campaign chapter by its number (Chapter 5 is the surface).
+func _beam_air(p: Node3D) -> float:
+	var gm := get_parent().get_parent() if get_parent() != null else null
+	var camp = gm.get("campaign") if (gm != null and "campaign" in gm) else null
+	var world = gm.get("world") if (gm != null and "world" in gm) else null
+	if camp != null and is_instance_valid(camp) and world != null and is_instance_valid(world) and "chapter" in world:
+		var ch = world.get("chapter")
+		var num := int(ch.call("number")) if (ch != null and ch.has_method("number")) else 0
+		return 0.45 if num == 5 else 1.0
+	var dm := p.get("dust_motes") as GPUParticles3D
+	return 1.0 if (dm == null or dm.emitting) else 0.3
+
+
+## The weapon-light haze cone: fewer march steps on WebGL2, and on Compatibility (no depth texture in the shader) the
+## beam is cut where it lands: up to five probe rays along the cone give the planes of the surfaces it hits.
+func _update_beam_cone(p: Node3D) -> void:
+	var cone := p.get("flashlight_cone") as MeshInstance3D
+	if cone == null:
+		return
+	var mat := cone.material_override as ShaderMaterial
+	if mat == null:
+		return
+	if not _beam_steps_set:
+		_beam_steps_set = true
+		if _is_web:
+			mat.set_shader_parameter("march_steps", 6)
+	# the haze follows the lamp: dips, sputter and the iris wall-dim thin it with the light
+	mat.set_shader_parameter("energy", _lamp_k)
+	_update_thin_air_beam(p, cone, mat)
+	if not _is_compat or not cone.visible or not cone.is_inside_tree():
+		return
+	var space := get_world_3d().direct_space_state if get_world_3d() else null
+	if space == null:
+		return
+	var xf := cone.global_transform
+	var h := 2.5 # player_bodycam.gd builds the cone 5 m long
+	var r0 := 0.025
+	var r1 := 1.15
+	var axis := xf.basis.y.normalized()
+	var origin := xf * Vector3(0.0, -h + 0.04, 0.0)
+	var tan_off := tan(atan((r1 - r0) / (2.0 * h)) * 0.72)
+	var sx := xf.basis.x.normalized() * tan_off
+	var sz := xf.basis.z.normalized() * tan_off
+	var dirs := [axis, (axis + sx).normalized(), (axis - sx).normalized(), (axis + sz).normalized(), (axis - sz).normalized()]
+	var excl: Array[RID] = []
+	if p is CollisionObject3D:
+		excl.append((p as CollisionObject3D).get_rid())
+	if _clip_planes.size() != BEAM_CLIP_RAYS:
+		_clip_planes.resize(BEAM_CLIP_RAYS)
+	var count := 0
+	for d: Vector3 in dirs:
+		var q := PhysicsRayQueryParameters3D.create(origin, origin + d * (2.0 * h + 0.3), 1)
+		q.exclude = excl
+		var hit := space.intersect_ray(q)
+		if hit.is_empty():
+			continue
+		var n: Vector3 = (hit["normal"] as Vector3).normalized()
+		if n.dot(d) > 0.0:
+			n = -n
+		var w := n.dot(hit["position"] as Vector3)
+		var dup := false
+		for k in count:
+			var o := _clip_planes[k]
+			if Vector3(o.x, o.y, o.z).dot(n) > 0.995 and absf(o.w - w) < 0.04:
+				dup = true
+				break
+		if not dup:
+			_clip_planes[count] = Vector4(n.x, n.y, n.z, w)
+			count += 1
+	mat.set_shader_parameter("clip_plane_count", count)
+	mat.set_shader_parameter("clip_planes", _clip_planes)
+
+
+## Forward+ with the engine's volumetric fog on leaves the weapon-light shaft to the fog, but campaign air is thin (the
+## Chapter 1 crypt runs density 0.016 x lamp fog energy 0.72) and scatters too little to show one. In the campaign the
+## same haze cone the Compatibility path draws is added on desktop, scaled by how thin the air is, so the beam never
+## vanishes; dense fog keeps the engine shaft alone. Horde maps keep their tuned tunnel fog volumes untouched.
+func _update_thin_air_beam(p: Node3D, cone: MeshInstance3D, mat: ShaderMaterial) -> void:
+	if _is_compat:
+		return
+	var lamp := p.get("flashlight") as SpotLight3D
+	var want := bool(p.get("flashlight_on")) and lamp != null and lamp.visible and not cone.visible and cone.is_inside_tree()
+	if want:
+		_thin_air_t -= get_process_delta_time()
+		if _thin_air_t <= 0.0:
+			_thin_air_t = 1.0
+			_thin_air = _thin_air_amount(lamp)
+		want = _thin_air > 0.02
+	if not want:
+		if _thin_beam != null and is_instance_valid(_thin_beam) and _thin_beam.visible:
+			_thin_beam.visible = false
+		return
+	if _thin_beam == null or not is_instance_valid(_thin_beam) or _thin_beam.get_parent() != cone.get_parent():
+		if _thin_beam != null and is_instance_valid(_thin_beam):
+			_thin_beam.queue_free()
+		_thin_beam = MeshInstance3D.new()
+		_thin_beam.name = "ThinAirBeam"
+		_thin_beam.mesh = cone.mesh
+		_thin_beam.material_override = mat.duplicate()
+		_thin_beam.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		_thin_beam.gi_mode = GeometryInstance3D.GI_MODE_DISABLED
+		_thin_beam.layers = cone.layers
+		cone.get_parent().add_child(_thin_beam)
+	_thin_beam.transform = cone.transform
+	_thin_beam.visible = true
+	var tm := _thin_beam.material_override as ShaderMaterial
+	tm.set_shader_parameter("intensity", mat.get_shader_parameter("intensity"))
+	tm.set_shader_parameter("energy", _lamp_k * _thin_air)
+
+
+## 0..1: how little the engine fog scatters the weapon light here (1 = no visible engine shaft). 0 outside the campaign.
+func _thin_air_amount(lamp: SpotLight3D) -> float:
+	var gm := get_parent().get_parent() if get_parent() != null else null
+	var camp = gm.get("campaign") if (gm != null and "campaign" in gm) else null
+	if camp == null or not is_instance_valid(camp):
+		return 0.0
+	var env: Environment = get_world_3d().environment if get_world_3d() != null else null
+	var cam := get_viewport().get_camera_3d() if get_viewport() != null else null
+	if cam != null and cam.environment != null:
+		env = cam.environment
+	if env == null or not env.volumetric_fog_enabled:
+		return 1.0
+	var scatter := env.volumetric_fog_density * lamp.light_volumetric_fog_energy
+	return 1.0 - clampf((scatter - 0.006) / 0.03, 0.0, 1.0)
+
+
+## A long burst leaves its smoke hanging: rounds fired close together heat the barrel; when the burst stops (or every
+## 0.7 s while it keeps going) a slow cloud is let go just ahead of the muzzle.
+func _update_gunsmoke(p: Node3D, delta: float) -> void:
+	if _gunsmoke_pool.is_empty():
+		return
+	var shots := int(p.get("shots_fired")) if p.get("shots_fired") != null else 0
+	var now := Time.get_ticks_msec() * 0.001
+	if _last_shots < 0 or shots < _last_shots:
+		_last_shots = shots
+	var new_shots := shots - _last_shots
+	_last_shots = shots
+	for i in mini(new_shots, 6):
+		_shot_stamps.append(now)
+		_burst_heat = minf(1.8, _burst_heat + 0.2)
+	while not _shot_stamps.is_empty() and now - _shot_stamps[0] > 1.6:
+		_shot_stamps.pop_front()
+	_burst_heat = maxf(0.0, _burst_heat - delta * 0.32)
+	_smoke_cd = maxf(0.0, _smoke_cd - delta)
+	if _shot_stamps.size() < 5 or _burst_heat < 0.7 or _smoke_cd > 0.0:
+		return
+	var since_last := now - _shot_stamps[_shot_stamps.size() - 1]
+	if since_last < 0.22 and _shot_stamps.size() < 9:
+		return
+	var rig := p.get("muzzle_flash_rig") as Node3D
+	var cam := p.get("camera") as Camera3D
+	if rig == null or cam == null:
+		return
+	var fwd := -cam.global_transform.basis.z
+	# let go a little ahead of the muzzle and above the sight line, so it rises across the beam instead of filling the lens
+	var at := rig.global_position + fwd * 0.9 + Vector3.UP * 0.1
+	var gs := _gunsmoke_pool[_gunsmoke_idx % _gunsmoke_pool.size()]
+	_gunsmoke_idx += 1
+	gs.global_transform = Transform3D(_orient_along_dir((Vector3.UP + fwd * 0.6).normalized()), at)
+	var gm := gs.draw_pass_1.material as ShaderMaterial
+	if gm:
+		# thin wisps: the low lit cap (max_lit) keeps them from blooming into a white ball inside the lamp
+		gm.set_shader_parameter("tint_color", Color(0.66, 0.68, 0.72, clampf(0.12 + 0.05 * _burst_heat, 0.12, 0.2)))
+	gs.restart()
+	gs.emitting = true
+	_smoke_cd = 0.7
+	_burst_heat *= 0.6
+
+
+func _hz_key(h: Dictionary) -> String:
+	var pv = h.get("pos", Vector3.ZERO)
+	var pos: Vector3 = pv if pv is Vector3 else Vector3.ZERO
+	return "%s|%d|%d|%d" % [str(h.get("kind", "")), int(pos.x * 20.0), int(pos.y * 20.0), int(pos.z * 20.0)]
+
+
+## New frag blasts throw a shower of rising embers (once); live fires are tracked for a slow ember drift.
+func _scan_hazards(p: Node3D, step: float) -> void:
+	var hz = p.get("_hazards")
+	for k in _hz_seen.keys():
+		_hz_seen[k] = float(_hz_seen[k]) + step
+		if float(_hz_seen[k]) > 6.0:
+			_hz_seen.erase(k)
+	if not (hz is Array):
+		return
+	for h in hz:
+		if not (h is Dictionary):
+			continue
+		var kind := str(h.get("kind", ""))
+		if kind != "frag_blast":
+			continue
+		var key := _hz_key(h)
+		if _hz_seen.has(key):
+			_hz_seen[key] = 0.0
+			continue
+		_hz_seen[key] = 0.0
+		if float(h.get("age", 0.0)) < 0.6:
+			var pos: Vector3 = h.get("pos", Vector3.ZERO)
+			_spawn_drift_embers(pos + Vector3.UP * 0.35, 26 if not _is_web else 8, 0.5)
+			_spawn_hot_fragments(pos + Vector3.UP * 0.25, Vector3.UP, Vector3.UP, 10 if not _is_web else 4)
+
+
+func _tick_fire_embers(p: Node3D, delta: float) -> void:
+	_fire_ember_t -= delta
+	if _fire_ember_t > 0.0:
+		return
+	_fire_ember_t = 0.35 if _is_web else 0.12
+	var hz = p.get("_hazards")
+	if not (hz is Array) or (hz as Array).is_empty():
+		return
+	var cam_p := p.global_position
+	var fires: Array = []
+	for h in hz:
+		if h is Dictionary and str(h.get("kind", "")) == "fire":
+			var fp = h.get("pos", null)
+			if fp is Vector3 and (fp as Vector3).distance_squared_to(cam_p) < 196.0:
+				fires.append(h)
+	if fires.is_empty():
+		return
+	var f: Dictionary = fires[randi() % fires.size()]
+	var rad := clampf(float(f.get("radius", 0.8)), 0.3, 2.0)
+	var at: Vector3 = (f["pos"] as Vector3) + Vector3(randf_range(-rad, rad) * 0.7, 0.25, randf_range(-rad, rad) * 0.7)
+	_spawn_drift_embers(at, 1, 0.15)
+
+
+func _tick_embers(delta: float) -> void:
+	if _ember_mm == null:
+		return
+	if _embers.is_empty():
+		if _ember_mm.visible_instance_count != 0:
+			_ember_mm.visible_instance_count = 0
+		return
+	var t := Time.get_ticks_msec() * 0.001
+	var i := 0
+	var lo := Vector3(INF, INF, INF)
+	var hi := -lo
+	while i < _embers.size():
+		var e: Dictionary = _embers[i]
+		var age := float(e["age"]) + delta
+		e["age"] = age
+		var life := float(e["life"])
+		if age >= life:
+			_embers.remove_at(i)
+			continue
+		var pos: Vector3 = e["p"]
+		var v: Vector3 = e["v"]
+		if bool(e["drift"]):
+			v += Vector3(randf_range(-1.0, 1.0), randf_range(-0.2, 0.8), randf_range(-1.0, 1.0)) * (1.6 * delta)
+			v.y += (1.1 - age * 0.6) * delta
+			v *= exp(-1.3 * delta)
+		else:
+			v.y -= 9.8 * delta
+			v *= exp(-0.55 * delta)
+		pos += v * delta
+		var fl := float(e["floor"])
+		if pos.y < fl + 0.008:
+			pos.y = fl + 0.008
+			if v.y < 0.0:
+				v.y = -v.y * 0.36
+				v.x *= 0.55
+				v.z *= 0.55
+				if v.y < 0.25:
+					v.y = 0.0
+		e["p"] = pos
+		e["v"] = v
+		i += 1
+	var n := _embers.size()
+	for k in n:
+		var e: Dictionary = _embers[k]
+		var pos: Vector3 = e["p"]
+		var v: Vector3 = e["v"]
+		var age := float(e["age"])
+		var life := float(e["life"])
+		var u := age / life
+		var heat := clampf(1.0 - u * 1.15, 0.0, 1.0)
+		var alpha := 1.0 - smoothstep(0.75, 1.0, u)
+		var size := float(e["size"])
+		var spd := v.length()
+		var dir := v / spd if spd > 0.05 else Vector3.UP
+		var slen := size * 2.0
+		if bool(e["drift"]):
+			heat = clampf(0.55 + 0.45 * (1.0 - u), 0.0, 1.0) * (0.78 + 0.22 * sin(t * 19.0 + float(e["seed"])))
+			slen = size * 1.6 + spd * 0.012
+		else:
+			slen = clampf(size * 2.0 + spd * 0.018, size * 2.0, 0.085)
+		var side := dir.cross(Vector3.UP if absf(dir.y) < 0.95 else Vector3.RIGHT).normalized()
+		var fwd := side.cross(dir).normalized()
+		_ember_mm.set_instance_transform(k, Transform3D(Basis(side * size, dir * slen, fwd), pos))
+		_ember_mm.set_instance_custom_data(k, Color(heat, alpha, 0.0, 0.0))
+		lo = lo.min(pos)
+		hi = hi.max(pos)
+	_ember_mm.visible_instance_count = n
+	_ember_mmi.custom_aabb = AABB(lo - Vector3(0.2, 0.2, 0.2), (hi - lo) + Vector3(0.4, 0.4, 0.4))
+
+
+## Pools skin over: fully wet for a while, then darker and duller over a couple of minutes.
+func _age_pools() -> void:
+	var now := Time.get_ticks_msec()
+	for entry in _blood_pools:
+		if not entry.has("born"):
+			continue
+		var mi: MeshInstance3D = entry["mesh"]
+		if not mi.visible:
+			continue
+		var secs := float(now - int(entry["born"])) * 0.001
+		var a := clampf((secs - POOL_AGE_DELAY) / POOL_AGE_SECONDS, 0.0, 1.0)
+		if absf(a - float(entry.get("age", 0.0))) >= 0.01 or (a >= 1.0 and float(entry.get("age", 0.0)) < 1.0):
+			entry["age"] = a
+			(entry["mat"] as ShaderMaterial).set_shader_parameter("age", a)

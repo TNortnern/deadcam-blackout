@@ -226,6 +226,25 @@ var immersive_hud: bool = false
 var real_bodycam_hud: bool = false
 var raw_footage_hud: bool = false
 var _clean_capture: bool = false
+# --- Sensor & lens state fed to bodycam_post: threat micro-glitches, emulated iris, wet glass, blood aerosol, heat ---
+var _stress: float = 0.0
+var _stress_raw: float = 0.0
+var _stress_poll: float = 0.0
+var _iris: float = 1.0
+var _lens_wet: float = 0.0
+var _blood_mist: float = 0.0
+var _blood_seed: float = 0.0
+var _mist_dmg_time: float = 0.0
+var _mist_init: bool = false
+var _heat: float = 0.0
+var _heat_shots: Array[float] = []
+var _heat_last_shots: int = -1
+var _sensor_zeroed: bool = false
+var _compat_post: int = -1 # 1 = Compatibility / WebGL2 (no auto-exposure), resolved on first use
+# --- REC indicator: heartbeat flicker under threat, tiny live audio meter; [H] INSPECT hint state ---
+var _heart_phase: float = 0.0
+var _rec_level: float = 0.0
+var _inspecting: bool = false
 
 # --- Snapshot of game state the canvases draw from ---
 var _sig: int = -1
@@ -460,7 +479,7 @@ func _ready() -> void:
 	for k in ["ui_click", "ui_hover", "ui_buy", "ui_deny", "points_tick", "wave_start", "wave_clear"]:
 		var ap := "res://assets/audio/%s.wav" % k
 		if ResourceLoader.exists(ap):
-			_sfx[k] = load(ap)
+			_sfx[k] = TextureDedup.claim(ap)
 	_ui_click = AudioStreamPlayer.new()
 	_ui_click.volume_db = -9.0
 	add_child(_ui_click)
@@ -476,7 +495,7 @@ func _ready() -> void:
 	post_rect.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR
 	post_rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	post_mat = ShaderMaterial.new()
-	post_mat.shader = load("res://shaders/bodycam_post.gdshader")
+	post_mat.shader = TextureDedup.claim("res://shaders/bodycam_post.gdshader")
 	post_rect.material = post_mat
 	add_child(post_rect)
 
@@ -689,8 +708,24 @@ func _h_gradient_tex(cols: Array, offs: Array, vertical := false) -> GradientTex
 	return gt
 
 
+static var _tri_icon_cache: Dictionary = {}
+
+static func release_static_caches() -> void:
+	_tri_icon_cache.clear()
+
+static func prefetch_assets() -> void:
+	if OS.has_feature("web"):
+		return
+	for k in ["ui_click", "ui_hover", "ui_buy", "ui_deny", "points_tick", "wave_start", "wave_clear"]:
+		TextureDedup.prefetch("res://assets/audio/%s.wav" % k)
+	TextureDedup.prefetch("res://shaders/bodycam_post.gdshader")
+
+
 ## Small anti-aliased play triangle for the title CTA (the default font has no reliable U+25B6 on Web)
 func _tri_icon(col: Color, s := 12) -> ImageTexture:
+	var ck := "%d_%d_%d_%d_%d" % [int(col.r8), int(col.g8), int(col.b8), int(col.a8), s]
+	if _tri_icon_cache.has(ck):
+		return _tri_icon_cache[ck] as ImageTexture
 	var img := Image.create(s, s, false, Image.FORMAT_RGBA8)
 	for y in range(s):
 		for x in range(s):
@@ -703,7 +738,9 @@ func _tri_icon(col: Color, s := 12) -> ImageTexture:
 					if px >= 0.12 and absf(py - 0.5) <= 0.45 * (0.92 - px) / 0.80:
 						cov += 1.0
 			img.set_pixel(x, y, Color(col, col.a * cov / 9.0))
-	return ImageTexture.create_from_image(img)
+	var tex := ImageTexture.create_from_image(img)
+	_tri_icon_cache[ck] = tex
+	return tex
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1165,14 +1202,14 @@ func finish_loading_overlay() -> void:
 		loading_overlay.visible = false
 		_loading_finishing = false
 		return
-	# Hold two frames so the player cleanly sees 100% before fading into the game
-	await tree.process_frame
+	# Hold one frame so the player cleanly sees 100% before fading crisply into the game
 	await tree.process_frame
 	if not is_instance_valid(loading_overlay) or not loading_overlay.visible:
 		_loading_finishing = false
 		return
 	var tw := create_tween()
-	tw.tween_property(loading_overlay, "modulate:a", 0.0, 0.22).set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_OUT)
+	var fade_dur := 0.10 if OS.has_feature("web") else 0.03
+	tw.tween_property(loading_overlay, "modulate:a", 0.0, fade_dur).set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_OUT)
 	await tw.finished
 	if is_instance_valid(loading_overlay):
 		loading_overlay.visible = false
@@ -2297,6 +2334,7 @@ func set_capture_mode(clean: bool) -> void:
 	post_mat.set_shader_parameter("roll_vel", 0.0)
 	post_mat.set_shader_parameter("hit_ca_boost", 0.0)
 	post_mat.set_shader_parameter("exposure_kick", 0.0)
+	_zero_sensor_fx()
 
 
 ## good = true draws a green confirmation toast (ticket saved / sent) instead of the amber info style
@@ -2406,6 +2444,7 @@ func update_hud(delta: float, player: PlayerBodycam, wave: int, points: int, zom
 		_banners.visible = in_run
 	if _stamp.visible != in_run:
 		_stamp.visible = in_run
+	_update_sensor_fx(delta, player, in_run, float(ctx.get("fisheye", 0.212)), ctx)
 	if not in_run:
 		return
 
@@ -2581,6 +2620,7 @@ func update_hud(delta: float, player: PlayerBodycam, wave: int, points: int, zom
 		if player.is_weapon_upgraded(cw): tags.append("MK-II")
 		tags.append_array(player.get_attachment_tags(cw))
 		_w_tags = " ".join(tags)
+	_inspecting = player.has_method("is_inspecting") and bool(player.call("is_inspecting"))
 	_gren_label = str(PlayerBodycam.GRENADE_LABELS.get(player.equipped_grenade, "FRAG"))
 	_gren_count = int(player.grenade_counts.get(player.equipped_grenade, 0))
 	_melee_label = "SPIKED BAT" if player.equipped_melee_id == "bat_spiked" else (str(PlayerBodycam.MELEE_CATALOG[player.equipped_melee_id]["name"]).split(" ")[-1] if (player.equipped_melee_id != "" and PlayerBodycam.MELEE_CATALOG.has(player.equipped_melee_id)) else "GUN BASH")
@@ -2617,6 +2657,7 @@ func update_hud(delta: float, player: PlayerBodycam, wave: int, points: int, zom
 	sig += int(_mastery.get("tier", 0)) * 3001 + int(_mastery.get("kills", 0)) * 47
 	sig += _intel_found * 523 + (1 if _flash_on else 0) * 61 + int(_armor_frac * 20.0) * 67
 	sig += (1 if raw_footage_hud else 0) * 15013 + hash(_campaign_stamp) % 6007 + (3571 if _campaign_hud else 0)
+	sig += (1 if _inspecting else 0) * 4421
 	# Health regen ticks the HP bar every frame; repaint the panels at most 20 times a second while it runs
 	_panel_redraw_cd = maxf(0.0, _panel_redraw_cd - delta)
 	if sig != _sig and (not _regen or _panel_redraw_cd <= 0.0):
@@ -2633,6 +2674,10 @@ func update_hud(delta: float, player: PlayerBodycam, wave: int, points: int, zom
 	ss += hash(_unit_stamp) % 5003 + (3571 if _campaign_hud else 0)
 	if _blackout_t > 0.0:
 		ss += int(now_ms / 50.0) * 17 + int(_blackout_t) * 3
+	# REC heartbeat: 20 Hz only while threatened; the mic meter repaints when its level steps
+	if _stress > 0.08:
+		ss += int(now_ms / 50.0) * 19
+	ss += int(_rec_level * 6.0) * 7
 	if ss != _stamp_sig:
 		_stamp_sig = ss
 		_stamp.queue_redraw()
@@ -2882,6 +2927,14 @@ func _draw_panels(ci: CanvasItem) -> void:
 	_txt(ci, _font_wide, Vector2(ex - vw, ey + 4.0), vtxt, 11, Color(COL_TEXT, 0.82))
 	ex -= vw + 6.0
 	_keycap(ci, Vector2(ex - _keycap_w("V", 10), ey), "V", 10, Color(COL_DIM, 0.9))
+	# Inspect / mag check micro-hint, amber while the inspect runs
+	ex -= _keycap_w("V", 10) + 16.0
+	var itxt := "INSPECT"
+	var iw := _tw(_font_wide, itxt, 10)
+	var icol := COL_AMBER if _inspecting else COL_DIM
+	_txt(ci, _font_wide, Vector2(ex - iw, ey + 4.0), itxt, 10, Color(icol, 0.95 if _inspecting else 0.66))
+	ex -= iw + 6.0
+	_keycap(ci, Vector2(ex - _keycap_w("H", 10), ey), "H", 10, Color(icol, 0.9))
 
 	var low_mag := not _is_melee and float(_mag) <= float(_mag_size) * 0.25
 	var mag_pulse := (0.6 + 0.4 * absf(sin(t_now * 6.0))) if low_mag else 1.0
@@ -3008,6 +3061,15 @@ func _draw_raw_panels(ci: CanvasItem) -> void:
 		var py := by - (40.0 if not _is_melee else 4.0)
 		_txt(ci, _font_c, Vector2(rx - pw, py), pts_s, 14, Color(mono, 0.74))
 		_txt(ci, _font_wide, Vector2(rx - pw - 6.0 - _tw(_font_wide, "PTS", 7), py - 1.0), "PTS", 7, Color(mono, 0.42))
+	# [H] INSPECT: a moment after each weapon change, and while the inspect runs (raw footage keeps the frame clean)
+	var ih := maxf(_strip_alpha(), 1.0 if _inspecting else 0.0)
+	if ih > 0.01:
+		var iy := by - 4.0 - (38.0 if not _is_melee else 0.0) - (22.0 if not _campaign_hud else 0.0) - 14.0
+		var it := "INSPECT"
+		var itw := _tw(_font_wide, it, 7)
+		var ic := Color(COL_AMBER, 0.9 * ih) if _inspecting else Color(mono, 0.55 * ih)
+		_txt(ci, _font_wide, Vector2(rx - itw, iy), it, 7, ic)
+		_keycap(ci, Vector2(rx - itw - 6.0 - _keycap_w("H", 9), iy - 3.0), "H", 9, Color(ic, ic.a))
 
 
 ## Mastery tier pill (VET I / ELITE II) with a hairline toward the next tier, drawn right-aligned ending at right_x
@@ -3058,11 +3120,26 @@ func _draw_cam_stamp(ci: CanvasItem) -> void:
 	var rec_x := rx - uw - 14.0 - rec_w
 	_txt(ci, _font_wide, Vector2(rec_x, y), "REC", 12, Color(1.0, 0.88, 0.86, 0.92))
 	var dot := Vector2(rec_x - 10.0, y - 4.5)
-	if (now_ms % 1000) < 600:
+	if _stress > 0.08:
+		# Threatened: the dot beats with the operator's pulse (lub-dub, faster and harder as the threat closes) and the
+		# recorder flickers a hair on the beat
+		var beat := _heartbeat_env()
+		var flick := 1.0 - 0.22 * _stress * float((now_ms / 37) % 3 == 0)
+		ci.draw_circle(dot, 6.5 + 2.6 * beat * _stress, Color(1.0, 0.16, 0.12, (0.16 + 0.34 * beat) * flick))
+		ci.draw_circle(dot, 4.2, Color(1.0, 0.20, 0.14, (0.42 + 0.56 * beat) * flick))
+	elif (now_ms % 1000) < 600:
 		ci.draw_circle(dot, 6.5, Color(1.0, 0.16, 0.12, 0.22))
 		ci.draw_circle(dot, 4.2, Color(1.0, 0.20, 0.14, 0.98))
 	else:
 		ci.draw_circle(dot, 4.2, Color(1.0, 0.20, 0.14, 0.22))
+	# Live mic level: five hairline bars left of the dot (gunfire and screams kick it; a quiet room barely moves it)
+	var lit_bars := int(round(_rec_level * 5.0))
+	for bi in 5:
+		var bh := 3.0 + float(bi) * 1.6
+		var bx := dot.x - 33.0 + float(bi) * 4.0
+		var on := bi < maxi(lit_bars, 1)
+		var bc := Color(1.0, 0.30, 0.22, 0.92) if (on and bi >= 4) else Color(0.94, 0.95, 0.92, 0.78 if on else 0.18)
+		ci.draw_rect(Rect2(bx, dot.y + 4.5 - bh, 2.0, bh), bc, true)
 	# Line 2: incident clock
 	y += 17.0
 	var clk := _incident_clock(int(now_ms / 1000.0)) + ("   [GOD]" if _god else "")
@@ -3238,6 +3315,220 @@ func _project_aim_px(player: PlayerBodycam, fisheye: float) -> Vector2:
 	for _i in range(6):
 		q = ps / (zoom * (1.0 + kf * q.length_squared()))
 	return (q * 0.5 + Vector2(0.5, 0.5)) * sz
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Sensor & lens state (bodycam_post.gdshader): threat micro-glitches, emulated iris, wet glass, blood aerosol, heat haze
+# ---------------------------------------------------------------------------------------------------------------------
+
+func _is_compat_post() -> bool:
+	if _compat_post < 0:
+		_compat_post = 1 if (OS.has_feature("web") or RenderingServer.get_current_rendering_method() == "gl_compatibility") else 0
+	return _compat_post == 1
+
+
+## Back to calm, clean footage (capture mode, menus, loading screens).
+func _zero_sensor_fx() -> void:
+	_stress = 0.0
+	_stress_raw = 0.0
+	_heat = 0.0
+	_iris = 1.0
+	if post_mat == null:
+		return
+	post_mat.set_shader_parameter("sensor_stress", 0.0)
+	post_mat.set_shader_parameter("iris_gain", 1.0)
+	post_mat.set_shader_parameter("lens_wet", 0.0)
+	post_mat.set_shader_parameter("blood_mist", 0.0)
+	post_mat.set_shader_parameter("heat_haze", 0.0)
+
+
+## Feeds the sensor / lens uniforms from the live game. Calm exploration rests at neutral: the micro-glitches need a
+## threat, the blood a hit, the shimmer a long burst; only the damp-air droplets belong to the place itself.
+func _update_sensor_fx(delta: float, player: PlayerBodycam, active: bool, fisheye: float, ctx: Dictionary) -> void:
+	if not active or _clean_capture or player == null or post_mat == null:
+		if not _sensor_zeroed:
+			_sensor_zeroed = true
+			_blood_mist = 0.0
+			_lens_wet = 0.0
+			_zero_sensor_fx()
+		return
+	_sensor_zeroed = false
+	if get_tree().paused:
+		# the frame behind the pause menu holds still: no new tears, no shimmer
+		post_mat.set_shader_parameter("sensor_stress", 0.0)
+		post_mat.set_shader_parameter("heat_haze", 0.0)
+		return
+	var dt := minf(delta, 0.1)
+	# ---- Threat: nearby hunters (polled at 5 Hz), hits, low health, blast shake, campaign ambushes / sputter ----
+	_stress_poll -= dt
+	if _stress_poll <= 0.0:
+		_stress_poll = 0.2
+		_stress_raw = _poll_threat(player)
+	var hp_frac := clampf(player.health / maxf(player.max_health, 1.0), 0.0, 1.0)
+	var s := maxf(_stress_raw, player.hit_glitch * 1.5)
+	s = maxf(s, player.damage_flash * 0.7)
+	s = maxf(s, clampf((0.30 - hp_frac) / 0.30, 0.0, 1.0) * 0.55)
+	s = maxf(s, clampf(player.trauma * 0.9, 0.0, 0.85))
+	if player.dead:
+		s = 0.0
+	_stress = lerpf(_stress, s, 1.0 - exp(-dt * (7.0 if s > _stress else 0.7)))
+	post_mat.set_shader_parameter("sensor_stress", _stress if _stress > 0.05 else 0.0)
+	_heart_phase = fmod(_heart_phase + dt * lerpf(68.0, 150.0, clampf(_stress, 0.0, 1.0)) / 60.0, 1000.0)
+
+	# ---- Emulated auto-iris ----
+	# Compatibility / WebGL2 has no auto-exposure: with the lamp off the sensor lifts its gain over a few seconds (and
+	# gets noisier), so switching the lamp back on blows the frame out for a beat until the iris closes. Forward+ adapts
+	# physically and only gets the quick dip after a muzzle flash.
+	var iris_tgt := 1.22 if (_is_compat_post() and not player.flashlight_on) else 1.0
+	if player.exposure_kick > 0.2:
+		_iris = minf(_iris, 0.94)
+	_iris = lerpf(_iris, iris_tgt, 1.0 - exp(-dt * (0.55 if iris_tgt > _iris else 2.2)))
+	post_mat.set_shader_parameter("iris_gain", _iris if absf(_iris - 1.0) > 0.003 else 1.0)
+
+	# ---- Wet glass in damp air ----
+	_lens_wet = move_toward(_lens_wet, _lens_wet_target(player, ctx), dt * 0.2)
+	post_mat.set_shader_parameter("lens_wet", _lens_wet if _lens_wet > 0.01 else 0.0)
+
+	# ---- Blood aerosol thrown onto the lens by a hit (not by acid) ----
+	if not _mist_init:
+		_mist_init = true
+		_mist_dmg_time = player.last_damage_time
+	elif player.last_damage_time != _mist_dmg_time:
+		_mist_dmg_time = player.last_damage_time
+		if player.slow_timer <= 0.0 and not player.dead:
+			_blood_mist = clampf(_blood_mist + 0.42 + player.damage_flash * 0.4, 0.0, 1.0)
+			_blood_seed = fmod(_blood_seed + 1.618, 97.0)
+	_blood_mist = maxf(0.0, _blood_mist - dt * 0.4)
+	post_mat.set_shader_parameter("blood_mist", _blood_mist)
+	if _blood_mist > 0.0:
+		post_mat.set_shader_parameter("blood_seed", _blood_seed)
+
+	# ---- Barrel heat shimmer: long bursts and the flamethrower ----
+	var shots := player.shots_fired
+	if _heat_last_shots < 0 or shots < _heat_last_shots:
+		_heat_last_shots = shots
+	var now_s := Time.get_ticks_msec() * 0.001
+	for _i in range(mini(shots - _heat_last_shots, 6)):
+		_heat_shots.append(now_s)
+	_heat_last_shots = shots
+	while not _heat_shots.is_empty() and now_s - _heat_shots[0] > 2.4:
+		_heat_shots.pop_front()
+	var bh = player.get("_barrel_heat_timer")
+	var hot := clampf((float(_heat_shots.size()) - 5.0) / 9.0, 0.0, 1.0) * clampf(float(bh) if bh != null else 0.0, 0.0, 1.0)
+	var ff = player.get("_flame_firing_timer")
+	if player.current_weapon == 16 and ff != null and float(ff) > 0.0:
+		hot = 1.0
+	_heat = lerpf(_heat, hot, 1.0 - exp(-dt * (4.0 if hot > _heat else 0.9)))
+	if _heat > 0.01 and player.muzzle_flash_rig != null:
+		post_mat.set_shader_parameter("heat_haze", _heat)
+		post_mat.set_shader_parameter("heat_uv", _post_uv_of(player, player.muzzle_flash_rig.global_position, fisheye))
+	else:
+		post_mat.set_shader_parameter("heat_haze", 0.0)
+
+	# ---- REC mic meter: master bus peak (web sample playback skips the bus meters, so loud events count too) ----
+	var peak_db := maxf(AudioServer.get_bus_peak_volume_left_db(0, 0), AudioServer.get_bus_peak_volume_right_db(0, 0))
+	var lvl := clampf((peak_db + 46.0) / 46.0, 0.0, 1.0)
+	lvl = maxf(lvl, clampf(player.exposure_kick * 1.7, 0.0, 1.0))
+	lvl = maxf(lvl, _stress * 0.3 * _heartbeat_env())
+	_rec_level = maxf(lvl, _rec_level - dt * 1.7)
+
+
+## 0..1: how close the nearest awake hostile is and whether it is coming, plus the campaign's scares.
+func _poll_threat(player: PlayerBodycam) -> float:
+	var gm = player.game_manager
+	if gm == null:
+		return 0.0
+	var t := 0.0
+	var zr = gm.get("zombies_root")
+	if zr is Node:
+		var pp := player.global_position
+		for c in (zr as Node).get_children():
+			var z := c as ZombieAI
+			if z == null or z.dead:
+				continue
+			var d := pp.distance_to(z.global_position)
+			if d > 9.0:
+				continue
+			var st := z.state
+			if st == ZombieAI.State.DORMANT or st == ZombieAI.State.SPAWNING:
+				continue
+			var coming := st == ZombieAI.State.CHASE or st == ZombieAI.State.WINDUP or st == ZombieAI.State.STRIKE \
+					or st == ZombieAI.State.CHARGE or st == ZombieAI.State.LEAP or st == ZombieAI.State.GRAB
+			t = maxf(t, clampf((9.0 - d) / 7.0, 0.0, 1.0) * (1.0 if coming else 0.45))
+	var camp = gm.get("campaign")
+	if camp != null and is_instance_valid(camp):
+		if camp.has_method("sputtering") and bool(camp.call("sputtering")):
+			t = maxf(t, 0.5)
+		var el = camp.get("elapsed")
+		var now_t := float(el) if el != null else 0.0
+		for log_name: String in ["ambush_log", "stalker_log"]:
+			var lg = camp.get(log_name)
+			if lg is Array and not (lg as Array).is_empty():
+				var last = (lg as Array)[(lg as Array).size() - 1]
+				if last is Dictionary:
+					var ev := str((last as Dictionary).get("event", ""))
+					var age := now_t - float((last as Dictionary).get("t", -99.0))
+					if age >= 0.0 and age < 5.0 and (ev == "fired" or ev == "hunt" or ev == "bodies_dropped"):
+						t = maxf(t, 0.75)
+	return t
+
+
+## Droplets on the glass where the air is damp: the underground chapters, the catacomb, boiler and morgue; melting
+## flakes outdoors. Dry rooms stay dry.
+func _lens_wet_target(player: PlayerBodycam, ctx: Dictionary) -> float:
+	if bool(ctx.get("campaign_hud", false)):
+		var gm = player.game_manager
+		var camp = gm.get("campaign") if gm != null else null
+		if camp != null and is_instance_valid(camp) and camp.has_method("chapter"):
+			var ch = camp.call("chapter")
+			var num := int(ch.call("number")) if (ch != null and ch.has_method("number")) else 0
+			match num:
+				1, 2, 4:
+					return 0.55
+				3:
+					return 0.42 # cold storage: condensation more than drips
+				5:
+					return 0.25
+		return 0.35
+	match str(ctx.get("sector", "")):
+		"Catacomb":
+			return 0.6
+		"Boiler Wing", "Quarantine Morgue":
+			return 0.42
+		"Courtyard", "Deep Forest", "Sawmill Yard", "Sawmill Shed", "Watchtower":
+			return 0.22
+	return 0.0
+
+
+## Operator heartbeat envelope 0..1 (lub-dub) at the current phase.
+func _heartbeat_env() -> float:
+	var ph := fmod(_heart_phase, 1.0)
+	var lub := exp(-pow((ph - 0.04) / 0.045, 2.0))
+	var dub := 0.6 * exp(-pow((ph - 0.24) / 0.05, 2.0))
+	return clampf(lub + dub, 0.0, 1.0)
+
+
+## Where a world point lands in the post shader's screen uv (0..1), inverting its barrel distortion.
+func _post_uv_of(player: PlayerBodycam, wp: Vector3, fisheye: float) -> Vector2:
+	var cam := player.camera
+	if cam == null:
+		return Vector2(0.62, 0.8)
+	var d := cam.global_transform.affine_inverse() * wp
+	if d.z > -0.05:
+		return Vector2(0.62, 0.8)
+	var sz := _reticle.size if _reticle else Vector2(1280.0, 720.0)
+	var th := tan(deg_to_rad(cam.fov) * 0.5)
+	var ps := Vector2((d.x / -d.z) / (th * sz.x / maxf(sz.y, 1.0)), -(d.y / -d.z) / th)
+	var raw_mix := 1.0 if real_bodycam_hud else 0.0
+	var rm = post_mat.get_shader_parameter("raw_bodycam_mix")
+	if rm != null:
+		raw_mix = float(rm)
+	var kf := fisheye * (1.0 + 0.18 * raw_mix)
+	var zoom := 1.0 / (1.0 + kf * 1.98)
+	var q := ps / zoom
+	for _i in range(6):
+		q = ps / (zoom * (1.0 + kf * q.length_squared()))
+	return (q * 0.5 + Vector2(0.5, 0.5)).clamp(Vector2(-0.2, -0.2), Vector2(1.2, 1.2))
 
 
 func _draw_reticle(ci: CanvasItem) -> void:

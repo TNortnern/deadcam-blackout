@@ -26,7 +26,41 @@ static var CHAPTERS: Dictionary:
 ## Prop GLBs the chapters load by formatted path. tools/list_unused_assets.gd reads this, so the web export keeps them.
 static var CAMPAIGN_GLB_LIST: Array:
 	get:
-		return ChapterDef.all_glbs()
+		var out: Array = ChapterDef.all_glbs()
+		for path: String in HERO_PROP_GLBS.values():
+			var key := path.get_file().get_basename()
+			if not out.has(key):
+				out.append(key)
+		return out
+
+## Photoreal set-piece GLBs (Blender-built, PBR albedo / ORM / normal) the chapters dress their mechanisms with, by kind.
+## The literal paths keep them in tools/list_unused_assets.gd and so in the web export. A GLB that is not imported yet
+## makes hero_prop() return null, and the chapter keeps its primitive stand-in.
+const HERO_PROP_GLBS := {
+	"turbine": "res://assets/models/prop_campaign_turbine.glb",
+	"furnace": "res://assets/models/prop_campaign_furnace.glb",
+	"tape_deck": "res://assets/models/prop_campaign_tape_deck.glb",
+	"valve": "res://assets/models/prop_campaign_valve_wheel.glb",
+	"gun_rack": "res://assets/models/prop_campaign_gun_rack.glb",
+	"flare_crate": "res://assets/models/prop_campaign_flare_crate.glb",
+	"breaker": "res://assets/models/prop_campaign_breaker_box.glb",
+	"medkit": "res://assets/models/prop_campaign_medkit.glb",
+	"radio": "res://assets/models/prop_campaign_radio.glb",
+	"generator": "res://assets/models/prop_campaign_generator.glb",
+}
+## The named moving parts of each kind: GLB node names, pivots at the node origins (only ever rotated about them).
+const HERO_PROP_PARTS := {
+	"turbine": ["Rotor"],
+	"furnace": ["DoorL", "DoorR", "EmberCore"],
+	"tape_deck": ["ReelL", "ReelR", "Glow", "Lid"],
+	"valve": ["Wheel"],
+	"gun_rack": ["LockBar", "Padlock"],
+	"flare_crate": ["Lid", "StrobeLens", "SignalFlare"],
+	"breaker": ["Lever", "PilotLamp", "Door"],
+	"medkit": ["Lid"],
+	"radio": ["DialGlow"],
+	"generator": ["Pulley", "Beacon"],
+}
 
 ## Which chapter this world builds. The boot default follows the save, so only that chapter is ever built and warmed.
 var chapter_id: String = CampaignCheckpoint.boot_chapter()
@@ -60,6 +94,25 @@ var _portals: Array = []
 ## {node, rooms}: what two rooms share (their dividing walls, doors, anything reaching across) is culled apart from
 ## either one and drawn while any of its rooms is visible
 var _shared: Array[Dictionary] = []
+## The chapter's hero props by id (see hero_prop)
+var heroes: Dictionary = {}
+var _decal_mats: Dictionary = {}
+var _compacted_props: Dictionary = {} # glb key -> Array of {mesh, mat, cast_shadow, vis_end, vis_margin, vis_fade}
+static var _tube_housing_mesh: ArrayMesh = null
+static var _tube_bulbs_mesh: ArrayMesh = null
+static var _lamp_cage_mesh: ArrayMesh = null
+static var _lamp_base_mesh: CylinderMesh = null
+static var _lamp_dome_mesh: SphereMesh = null
+static var _lamp_rotor_mesh: BoxMesh = null
+
+
+static func release_campaign_caches() -> void:
+	_tube_housing_mesh = null
+	_tube_bulbs_mesh = null
+	_lamp_cage_mesh = null
+	_lamp_base_mesh = null
+	_lamp_dome_mesh = null
+	_lamp_rotor_mesh = null
 
 
 # ---- build -----------------------------------------------------------------------------------------------------------
@@ -113,11 +166,86 @@ func _begin_build() -> void:
 	evac_point = Vector3.ZERO
 
 
+const CHAPTER_HERO_PREFETCH := {
+	"ch1_oubliette": ["valve", "medkit", "tape_deck", "breaker"],
+	"ch2_cellblock": ["tape_deck", "medkit", "radio", "gun_rack"],
+	"ch3_cold_storage": ["radio", "medkit", "tape_deck", "valve", "breaker"],
+	"ch4_plant": ["generator", "furnace", "tape_deck", "valve", "breaker", "turbine"],
+	"ch5_surface": ["radio", "gun_rack", "medkit", "tape_deck", "flare_crate"],
+}
+
+const _CAMPAIGN_TEX_PREFETCH := [
+	"res://shaders/arch_weathered.gdshader",
+	"res://assets/textures/brick_vault_albedo.jpg",
+	"res://assets/textures/brick_vault_normal.jpg",
+	"res://assets/textures/brick_vault_rough.jpg",
+	"res://assets/textures/brick_vault_ao.jpg",
+	"res://assets/textures/brick_vault_disp.jpg",
+	"res://assets/textures/plaster_smooth_albedo.jpg",
+	"res://assets/textures/plaster_smooth_normal.jpg",
+	"res://assets/textures/plaster_smooth_rough.jpg",
+	"res://assets/textures/plaster_smooth_ao.jpg",
+	"res://assets/textures/concrete_rubble_albedo.jpg",
+	"res://assets/textures/concrete_rubble_normal.jpg",
+	"res://assets/textures/concrete_rubble_rough.jpg",
+	"res://assets/textures/concrete_rubble_ao.jpg",
+	"res://assets/textures/tunnel_rubble_albedo.jpg",
+	"res://assets/textures/tunnel_rubble_normal.jpg",
+	"res://assets/textures/tunnel_rubble_rough.jpg",
+	"res://assets/textures/tunnel_rubble_ao.jpg",
+	"res://assets/textures/mud_rocks_albedo.jpg",
+	"res://assets/textures/mud_rocks_normal.jpg",
+	"res://assets/textures/mud_rocks_rough.jpg",
+	"res://assets/textures/mud_rocks_ao.jpg",
+	"res://assets/textures/metal_tactical_albedo.jpg",
+	"res://assets/textures/metal_tactical_normal.jpg",
+	"res://assets/textures/metal_tactical_rough.jpg",
+	"res://assets/textures/metal_tactical_ao.jpg",
+	"res://assets/textures/timber_weathered_albedo.jpg",
+	"res://assets/textures/timber_weathered_normal.jpg",
+	"res://assets/textures/timber_weathered_rough.jpg",
+	"res://assets/textures/timber_weathered_ao.jpg",
+	"res://assets/textures/campaign_steel_albedo.jpg",
+	"res://assets/textures/campaign_steel_normal.jpg",
+	"res://assets/textures/campaign_steel_orm.jpg",
+	"res://assets/textures/cabin_plank_albedo.jpg",
+]
+
+
+func _batch_span() -> float:
+	# Clustered Forward+ has no 8-lights-per-mesh cap: merge whole room walls/floors/vaults per material (3x fewer draws!)
+	return BATCH_SPAN if (OS.has_feature("web") or _is_compat_renderer()) else 48.0
+
+
 func _load_campaign_assets() -> void:
-	for gname: String in chapter.glb_list():
-		var gp := "res://assets/models/%s.glb" % gname
-		if ResourceLoader.exists(gp):
-			glbs[gname] = load(gp)
+	var list: Array = chapter.glb_list()
+	if not OS.has_feature("web"):
+		var pending: Array[Array] = []
+		var seen_paths: Dictionary = {}
+		# Kick off all campaign material textures in parallel on worker threads before blocking on GLBs
+		for tp: String in _CAMPAIGN_TEX_PREFETCH:
+			TextureDedup.prefetch(tp)
+		for gname: String in list:
+			var gp := "res://assets/models/%s.glb" % gname
+			if seen_paths.has(gp) or not ResourceLoader.exists(gp):
+				continue
+			seen_paths[gp] = true
+			TextureDedup.prefetch(gp, "PackedScene")
+			pending.append([gname, gp])
+		# Parallel-prefetch this chapter's hero props in the background so room builders never stall sequentially!
+		var hero_kinds: Array = CHAPTER_HERO_PREFETCH.get(chapter_id, [])
+		for hk: String in hero_kinds:
+			var hp_path := str(HERO_PROP_GLBS.get(hk, ""))
+			if hp_path != "" and not seen_paths.has(hp_path):
+				seen_paths[hp_path] = true
+				TextureDedup.prefetch(hp_path, "PackedScene")
+		for item: Array in pending:
+			glbs[str(item[0])] = TextureDedup.claim(str(item[1]))
+	else:
+		for gname: String in list:
+			var gp := "res://assets/models/%s.glb" % gname
+			if ResourceLoader.exists(gp):
+				glbs[gname] = load(gp)
 	_build_campaign_materials()
 
 
@@ -206,7 +334,9 @@ func compact(inst: Node3D) -> void:
 	var tools := {} # material -> {st, source}
 	for n in meshes:
 		var mi := n as MeshInstance3D
-		if mi.mesh == null or mi.skin != null or mi.mesh.get_blend_shape_count() > 0:
+		if mi.mesh == null or mi.skin != null:
+			return
+		if mi.mesh is ArrayMesh and (mi.mesh as ArrayMesh).get_blend_shape_count() > 0:
 			return
 		for s in mi.mesh.get_surface_count():
 			var mat := mi.get_active_material(s)
@@ -326,6 +456,11 @@ func _finish_build() -> void:
 	_optimize_lights_recursive(self)
 	apply_graphics_toggles()
 	_collect_portal_items()
+	# Release source PackedScenes & temporary prop compaction tables now that geometry is built (frees RAM/VRAM!)
+	glbs.clear()
+	_glb_compact_cache.clear()
+	_compacted_props.clear()
+	_decal_mats.clear()
 
 
 ## Moves every piece that reaches into a second room into a group for that set of rooms (before batching, so no batch
@@ -361,6 +496,8 @@ func _split_shared() -> Array:
 
 ## World bounds of everything drawn under `node` (itself included).
 func _visual_bounds(node: Node3D) -> AABB:
+	if node is GeometryInstance3D and node.get_child_count() == 0:
+		return node.global_transform * (node as GeometryInstance3D).get_aabb()
 	var found: Array = node.find_children("*", "GeometryInstance3D", true, false)
 	if node is GeometryInstance3D:
 		found.append(node)
@@ -412,6 +549,7 @@ func _merge_clustered(root: Node3D) -> void:
 		var pb: Vector3 = (b["box"] as AABB).get_center()
 		return pa.z < pb.z if not is_equal_approx(pa.z, pb.z) else pa.x < pb.x)
 	var clusters := {} # key -> Array of {box, items}
+	var span := _batch_span()
 	for e: Dictionary in found:
 		var box: AABB = e["box"]
 		var list: Array = clusters.get_or_add(e["key"], [])
@@ -419,7 +557,7 @@ func _merge_clustered(root: Node3D) -> void:
 		var best_growth := INF
 		for c: Dictionary in list:
 			var merged: AABB = (c["box"] as AABB).merge(box)
-			if merged.size.x > BATCH_SPAN or merged.size.z > BATCH_SPAN:
+			if merged.size.x > span or merged.size.z > span:
 				continue
 			var growth := merged.size.x * merged.size.z - (c["box"] as AABB).size.x * (c["box"] as AABB).size.z
 			if growth < best_growth:
@@ -430,12 +568,19 @@ func _merge_clustered(root: Node3D) -> void:
 		else:
 			best["box"] = (best["box"] as AABB).merge(box)
 			(best["items"] as Array).append(e)
+	var merged_originals: Array[MeshInstance3D] = []
 	for key: String in clusters:
 		for c2: Dictionary in clusters[key]:
 			var items: Array = c2["items"]
+			if items.size() == 1:
+				var sole := (items[0]["mi"] as MeshInstance3D)
+				sole.set_meta("batched", true)
+				continue
 			var st := SurfaceTool.new()
 			for item: Dictionary in items:
-				st.append_from((item["mi"] as MeshInstance3D).mesh, 0, item["xf"])
+				var mi_i := item["mi"] as MeshInstance3D
+				st.append_from(mi_i.mesh, 0, item["xf"])
+				merged_originals.append(mi_i)
 			var first: Dictionary = items[0]
 			var src := first["mi"] as MeshInstance3D
 			var casts := items.any(func(item: Dictionary) -> bool: return bool(item["shadow"]))
@@ -450,8 +595,7 @@ func _merge_clustered(root: Node3D) -> void:
 				out.visibility_range_end_margin = src.visibility_range_end_margin
 				out.visibility_range_fade_mode = src.visibility_range_fade_mode
 			root.add_child(out)
-	for e2: Dictionary in found:
-		var done := e2["mi"] as MeshInstance3D
+	for done: MeshInstance3D in merged_originals:
 		for ch in done.get_children():
 			ch.reparent(root)
 		done.get_parent().remove_child(done)
@@ -471,16 +615,23 @@ func _is_static_prop_part(mi: MeshInstance3D, root: Node3D) -> bool:
 func _limit_small_props(root: Node3D) -> void:
 	for n in root.find_children("*", "MeshInstance3D", true, false):
 		var mi := n as MeshInstance3D
-		if mi.mesh == null or mi.has_meta("batched") or mi.visibility_range_end > 0.0:
+		if mi.mesh == null:
 			continue
 		var size := (mi.global_transform * mi.mesh.get_aabb()).size
-		if maxf(size.x, maxf(size.y, size.z)) > SMALL_PROP_SIZE:
+		var mx := maxf(size.x, maxf(size.y, size.z))
+		# Tiny fittings (< 28 cm: diodes, lenses, bezels, switches, latches) cast no readable shadow at 2048px atlas
+		if mx < 0.28 and mi.cast_shadow != GeometryInstance3D.SHADOW_CASTING_SETTING_OFF:
+			mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		if mi.has_meta("batched") or mi.visibility_range_end > 0.0:
+			continue
+		if mx > SMALL_PROP_SIZE:
 			continue
 		var mat := mi.get_active_material(0) as BaseMaterial3D
 		if mat != null and mat.emission_enabled:
 			continue
 		var q := mi.get_parent()
-		while q != root and not q is CampaignDoor:
+		# a hero prop fades all its parts together (hero_prop) or none of them
+		while q != root and not q is CampaignDoor and not q is HeroProp:
 			q = q.get_parent()
 		if q == root:
 			mi.visibility_range_end = SMALL_PROP_RANGE
@@ -565,7 +716,7 @@ func bar_section(g: Node3D, from: float, to: float, at: float, height: float, al
 func vault(g: Node3D, center: float, a0: float, a1: float, half_width: float, spring_y: float, rise: float, along_x := false) -> void:
 	var lo := minf(a0, a1)
 	var hi := maxf(a0, a1)
-	var bays := maxi(1, ceili((hi - lo) / BATCH_SPAN - 0.001))
+	var bays := maxi(1, ceili((hi - lo) / _batch_span() - 0.001))
 	var step := (hi - lo) / float(bays)
 	var length_segs := maxi(16, ceili(16.0 * step / BATCH_CELL))
 	var k := rise / half_width
@@ -592,16 +743,21 @@ func decal(g: Node3D, pos: Vector3, normal: Vector3, size: Vector2, tex_path: St
 	var qm := QuadMesh.new()
 	qm.size = size
 	mi.mesh = qm
-	var m := StandardMaterial3D.new()
-	m.albedo_texture = load(tex_path)
-	m.albedo_color = tint
-	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	m.roughness = rough
-	m.metallic_specular = 0.3
-	var nrm := tex_path.replace(".png", "_normal.png")
-	if nrm != tex_path and ResourceLoader.exists(nrm):
-		m.normal_enabled = true
-		m.normal_texture = load(nrm)
+	var canon_path := TextureDedup.canonical_path(tex_path)
+	var dkey := "%s|%s|%.2f" % [canon_path, tint.to_html(), rough]
+	var m: StandardMaterial3D = _decal_mats.get(dkey)
+	if m == null:
+		m = StandardMaterial3D.new()
+		m.albedo_texture = load(canon_path)
+		m.albedo_color = tint
+		m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		m.roughness = rough
+		m.metallic_specular = 0.3
+		var nrm := canon_path.replace(".png", "_normal.png")
+		if nrm != canon_path and ResourceLoader.exists(nrm):
+			m.normal_enabled = true
+			m.normal_texture = load(TextureDedup.canonical_path(nrm))
+		_decal_mats[dkey] = m
 	mi.material_override = m
 	var n := normal.normalized()
 	var up := Vector3.UP if absf(n.y) < 0.9 else Vector3.FORWARD
@@ -616,10 +772,80 @@ func decal(g: Node3D, pos: Vector3, normal: Vector3, size: Vector2, tex_path: St
 
 ## A prop GLB with an optional upright collision box (its base at the prop's origin).
 func prop(g: Node3D, key: String, pos: Vector3, yaw := 0.0, scl := Vector3.ONE, col := Vector3.ZERO, tilt := Vector3.ZERO) -> Node3D:
+	if _compacted_props.has(key):
+		var cached: Array = _compacted_props[key]
+		if not cached.is_empty():
+			var holder := Node3D.new()
+			holder.name = key
+			holder.position = pos
+			holder.rotation = Vector3(tilt.x, yaw, tilt.z)
+			holder.scale = scl
+			for part: Dictionary in cached:
+				var mi := MeshInstance3D.new()
+				mi.name = "Welded"
+				mi.mesh = part["mesh"] as Mesh
+				if part["mat"] != null:
+					mi.material_override = part["mat"] as Material
+				mi.transform = part["xf"] as Transform3D
+				mi.cast_shadow = int(part["cast_shadow"]) as GeometryInstance3D.ShadowCastingSetting
+				mi.visibility_range_end = float(part["vis_end"])
+				mi.visibility_range_end_margin = float(part["vis_margin"])
+				mi.visibility_range_fade_mode = int(part["vis_fade"]) as GeometryInstance3D.VisibilityRangeFadeMode
+				holder.add_child(mi)
+			holder.set_meta(&"static_prop", true)
+			g.add_child(holder)
+			if col != Vector3.ZERO:
+				var surf := _infer_surface_from_key(key)
+				var sb := StaticBody3D.new()
+				sb.collision_layer = 1
+				sb.set_meta(&"surface", surf)
+				sb.set_meta(&"surface_type", "concrete" if surf in ["brick", "stone", "plaster"] else surf)
+				var cs := CollisionShape3D.new()
+				var sh := BoxShape3D.new()
+				sh.size = col
+				cs.shape = sh
+				cs.position = Vector3(0, col.y * 0.5, 0)
+				sb.add_child(cs)
+				holder.add_child(sb)
+			return holder
 	var inst := _add_glb(g, key, pos, Vector3(tilt.x, yaw, tilt.z), scl, col)
 	if inst != null:
+		TextureDedup.dedup_subtree(inst)
 		compact(inst)
 		inst.set_meta(&"static_prop", true) # never moves: its parts may join the stone batches
+		# Cache pure-visual compacted GLBs so repeat placements reuse the exact welded ArrayMeshes (0 SurfaceTool cost!)
+		if not _compacted_props.has(key):
+			var has_non_mesh := false
+			for ch in inst.find_children("*", "", true, false):
+				if ch is CollisionObject3D or ch is Light3D or ch is AnimationPlayer or ch is Skeleton3D:
+					has_non_mesh = true
+					break
+			var entries: Array = []
+			if not has_non_mesh:
+				var meshes := inst.find_children("*", "MeshInstance3D", true, false)
+				if inst is MeshInstance3D:
+					meshes.append(inst)
+				for mn in meshes:
+					var mi := mn as MeshInstance3D
+					if mi.mesh == null or mi.skin != null or mi.mesh.get_blend_shape_count() > 0:
+						entries.clear()
+						break
+					var xf := Transform3D.IDENTITY
+					var q: Node3D = mi
+					while q != null and q != inst:
+						xf = q.transform * xf
+						q = q.get_parent() as Node3D
+					var mat: Material = mi.material_override
+					if mat == null and mi.mesh.get_surface_count() == 1:
+						mat = mi.get_active_material(0)
+					entries.append({
+						"mesh": mi.mesh, "mat": mat, "xf": xf,
+						"cast_shadow": int(mi.cast_shadow),
+						"vis_end": mi.visibility_range_end,
+						"vis_margin": mi.visibility_range_end_margin,
+						"vis_fade": int(mi.visibility_range_fade_mode),
+					})
+			_compacted_props[key] = entries
 	return inst
 
 
@@ -678,10 +904,14 @@ func make_item(room_id: String, spec: Dictionary) -> CampaignInteractable:
 		own["size"] = Vector3(pane.x, pane.y, 0.05)
 		own["offset"] = Vector3(0.0, 0.0, 0.045) # proud of the glass, so the look ray finds the item before the pane
 	it.setup_item(own)
+	it.world = self
 	room(room_id).add_child(it)
 	items[it.item_id] = it
 	if it.item_kind == "glass_case":
 		_make_glass_case(room_id, spec)
+	for hp: HeroProp in heroes.values():
+		if hp.item_id == it.item_id:
+			link_hero(it.item_id, hp)
 	return it
 
 
@@ -702,6 +932,7 @@ func add_lift_leaves(d: CampaignDoor, width: float, height: float) -> void:
 					rod(leaf, Vector3(cx - half * 0.4 + half * 0.2 * i, y, face * 0.034), 0.012, 0.014, mats["iron"], Vector3.BACK)
 		box(leaf, Vector3(side * 0.022, height * 0.5, 0.0), Vector3(0.042, height, 0.09), mats["iron"])
 		box(leaf, Vector3(cx, 0.032, 0.0), Vector3(half, 0.064, 0.09), mats["iron"])
+		compact(leaf)
 		d.add_leaf(leaf, Transform3D(Basis(), Vector3(side * half * 1.03, 0.0, 0.0)))
 		var sb := d.add_blocker(Vector3(cx, height * 0.5, 0.0), Vector3(half - 0.01, height, 0.12), "metal")
 		sb.set_meta(&"leaf_blocker", true)
@@ -755,26 +986,72 @@ func _build_light_groups() -> void:
 			fixtures[f.fixture_id] = f
 
 
+func _ensure_tube_meshes() -> void:
+	if _tube_housing_mesh != null and _tube_bulbs_mesh != null:
+		return
+	var hm := ArrayMesh.new()
+	# Surface 0: steel tray
+	var st_steel := SurfaceTool.new()
+	var bm_tray := BoxMesh.new(); bm_tray.size = Vector3(1.30, 0.045, 0.22)
+	st_steel.append_from(bm_tray, 0, Transform3D(Basis.IDENTITY, Vector3(0.0, 0.035, 0.0)))
+	st_steel.commit(hm)
+	# Surface 1: 2 metal reflectors
+	var st_metal := SurfaceTool.new()
+	var bm_ref := BoxMesh.new(); bm_ref.size = Vector3(1.26, 0.006, 0.06)
+	for tilt: float in [-1.0, 1.0]:
+		st_metal.append_from(bm_ref, 0, Transform3D(Basis.from_euler(Vector3(tilt * 0.55, 0.0, 0.0)), Vector3(0.0, 0.0, tilt * 0.095)))
+	st_metal.commit(hm)
+	# Surface 2: 2 iron end blocks + 2 iron hanger rods
+	var st_iron := SurfaceTool.new()
+	var bm_end := BoxMesh.new(); bm_end.size = Vector3(0.055, 0.055, 0.17)
+	var cm_hang := CylinderMesh.new(); cm_hang.top_radius = 0.006; cm_hang.bottom_radius = 0.006; cm_hang.height = 0.14; cm_hang.radial_segments = 8; cm_hang.rings = 1
+	for end: float in [-1.0, 1.0]:
+		st_iron.append_from(bm_end, 0, Transform3D(Basis.IDENTITY, Vector3(end * 0.625, -0.008, 0.0)))
+		st_iron.append_from(cm_hang, 0, Transform3D(Basis.IDENTITY, Vector3(end * 0.45, 0.12, 0.0)))
+	st_iron.commit(hm)
+	# Surface 3: 5 rust wire-guard rods
+	var st_rust := SurfaceTool.new()
+	var cm_cross := CylinderMesh.new(); cm_cross.top_radius = 0.004; cm_cross.bottom_radius = 0.004; cm_cross.height = 0.2; cm_cross.radial_segments = 8; cm_cross.rings = 1
+	var b_back := Basis(Quaternion(Vector3.UP, Vector3.BACK))
+	for k in 4:
+		st_rust.append_from(cm_cross, 0, Transform3D(b_back, Vector3(-0.42 + 0.28 * k, -0.045, 0.0)))
+	var cm_long := CylinderMesh.new(); cm_long.top_radius = 0.004; cm_long.bottom_radius = 0.004; cm_long.height = 1.22; cm_long.radial_segments = 8; cm_long.rings = 1
+	st_rust.append_from(cm_long, 0, Transform3D(Basis(Quaternion(Vector3.UP, Vector3.RIGHT)), Vector3(0.0, -0.047, 0.0)))
+	st_rust.commit(hm)
+	_tube_housing_mesh = hm
+	# Merged 2-tube breakable mesh (preserves exact 1.18m x 0.118m x 0.034m AABB for CampaignFixture._lamp_kind!)
+	var st_tubes := SurfaceTool.new()
+	var cm_tube := CylinderMesh.new(); cm_tube.top_radius = 0.017; cm_tube.bottom_radius = 0.017; cm_tube.height = 1.18; cm_tube.radial_segments = 8; cm_tube.rings = 1
+	var b_right := Basis(Quaternion(Vector3.UP, Vector3.RIGHT))
+	for tilt2: float in [-1.0, 1.0]:
+		st_tubes.append_from(cm_tube, 0, Transform3D(b_right, Vector3(0.0, -0.012, tilt2 * 0.042)))
+	_tube_bulbs_mesh = st_tubes.commit()
+
+
 ## A two-tube fluorescent batten hung just under the ceiling: steel tray, end blocks, bare tubes, wire guard.
+## Merged from 14 nodes (26 draws w/ shadows) into 2 shared meshes (5 draws, 0 shadows) with 100% identical geometry!
 func _build_tube(f: CampaignFixture, g: Dictionary) -> void:
+	_ensure_tube_meshes()
 	var color: Color = g.get("color", Color(0.80, 0.90, 1.0))
 	var tube_mat := emissive(color, 2.2)
-	box(f, Vector3(0.0, 0.035, 0.0), Vector3(1.30, 0.045, 0.22), mats["steel"])
-	for tilt: float in [-1.0, 1.0]:
-		box(f, Vector3(0.0, 0.0, tilt * 0.095), Vector3(1.26, 0.006, 0.06), mats["metal"], Vector3(tilt * 0.55, 0.0, 0.0))
-		var tube := rod(f, Vector3(0.0, -0.012, tilt * 0.042), 1.18, 0.017, tube_mat, Vector3.RIGHT)
-		tube.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		f.hide_on_break.append(tube) # the glass is gone once shot
-	for end: float in [-1.0, 1.0]:
-		box(f, Vector3(end * 0.625, -0.008, 0.0), Vector3(0.055, 0.055, 0.17), mats["iron"])
-		rod(f, Vector3(end * 0.45, 0.12, 0.0), 0.14, 0.006, mats["iron"])
-	for k in 4:
-		rod(f, Vector3(-0.42 + 0.28 * k, -0.045, 0.0), 0.2, 0.004, mats["rust"], Vector3.BACK)
-	rod(f, Vector3(0.0, -0.047, 0.0), 1.22, 0.004, mats["rust"], Vector3.RIGHT)
-	for part in f.get_children():
-		var mi := part as MeshInstance3D
-		if mi != null:
-			mi.visibility_range_end = 34.0
+	var housing := MeshInstance3D.new()
+	housing.name = "BattenHousing"
+	housing.mesh = _tube_housing_mesh
+	housing.set_surface_override_material(0, mats["steel"])
+	housing.set_surface_override_material(1, mats["metal"])
+	housing.set_surface_override_material(2, mats["iron"])
+	housing.set_surface_override_material(3, mats["rust"])
+	housing.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	housing.visibility_range_end = 34.0
+	f.add_child(housing)
+	var tubes := MeshInstance3D.new()
+	tubes.name = "BattenTubes"
+	tubes.mesh = _tube_bulbs_mesh
+	tubes.material_override = tube_mat
+	tubes.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	tubes.visibility_range_end = 34.0
+	f.add_child(tubes)
+	f.hide_on_break.append(tubes) # the glass is gone once shot
 	var cs := CollisionShape3D.new()
 	var sh := BoxShape3D.new()
 	sh.size = Vector3(1.32, 0.11, 0.23)
@@ -785,6 +1062,31 @@ func _build_tube(f: CampaignFixture, g: Dictionary) -> void:
 	f.linked_lights = [lamp]
 	f.glow_mats = [tube_mat]
 	f.fx_center = Vector3(0.0, -0.02, 0.0)
+
+
+func _ensure_lamp_head_meshes() -> void:
+	if _lamp_cage_mesh != null:
+		return
+	var cm_base := CylinderMesh.new()
+	cm_base.top_radius = 0.085; cm_base.bottom_radius = 0.085; cm_base.height = 0.04; cm_base.radial_segments = 8; cm_base.rings = 1
+	_lamp_base_mesh = cm_base
+	var sm := SphereMesh.new()
+	sm.radius = 0.062; sm.height = 0.062; sm.is_hemisphere = true; sm.radial_segments = 16; sm.rings = 6
+	_lamp_dome_mesh = sm
+	var bm_rot := BoxMesh.new()
+	bm_rot.size = Vector3(0.05, 0.04, 0.004)
+	_lamp_rotor_mesh = bm_rot
+	var st := SurfaceTool.new()
+	var cm_v := CylinderMesh.new(); cm_v.top_radius = 0.0045; cm_v.bottom_radius = 0.0045; cm_v.height = 0.085; cm_v.radial_segments = 8; cm_v.rings = 1
+	for k in 4:
+		var a := TAU * float(k) / 4.0 + PI * 0.25
+		st.append_from(cm_v, 0, Transform3D(Basis.IDENTITY, Vector3(cos(a) * 0.074, -0.08, sin(a) * 0.074)))
+	var cm_r := CylinderMesh.new(); cm_r.top_radius = 0.0042; cm_r.bottom_radius = 0.0042; cm_r.height = 0.058; cm_r.radial_segments = 8; cm_r.rings = 1
+	for k2 in 8:
+		var a2 := TAU * float(k2) / 8.0
+		var tangent := Vector3(-sin(a2), 0.0, cos(a2)).normalized()
+		st.append_from(cm_r, 0, Transform3D(Basis(Quaternion(Vector3.UP, tangent)), Vector3(cos(a2) * 0.07, -0.12, sin(a2) * 0.07)))
+	_lamp_cage_mesh = st.commit()
 
 
 ## Emergency beacons: a cast base, a red dome in a wire guard and (turning ones) a reflector inside.
@@ -811,34 +1113,37 @@ func _build_beacons() -> void:
 
 
 ## The shared head of beacons and strobes, hanging from its base. Returns {mat (its own glowing dome), rotor}.
+## Welded cage + shared meshes: 15 nodes (28 draws w/ shadows) -> 4 draws, 0 shadows!
 func _build_lamp_head(holder: Node3D, color: Color) -> Dictionary:
+	_ensure_lamp_head_meshes()
 	var mat := emissive(color, 1.8)
-	rod(holder, Vector3(0.0, -0.02, 0.0), 0.04, 0.085, mats["iron"])
+	var base := MeshInstance3D.new()
+	base.mesh = _lamp_base_mesh
+	base.material_override = mats["iron"]
+	base.position = Vector3(0.0, -0.02, 0.0)
+	base.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	holder.add_child(base)
 	var dome := MeshInstance3D.new()
-	var sm := SphereMesh.new()
-	sm.radius = 0.062
-	sm.height = 0.062
-	sm.is_hemisphere = true
-	sm.radial_segments = 16
-	sm.rings = 6
-	dome.mesh = sm
+	dome.mesh = _lamp_dome_mesh
 	dome.material_override = mat
 	dome.position = Vector3(0.0, -0.04, 0.0)
 	dome.rotation.x = PI
 	dome.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	holder.add_child(dome)
-	for k in 4:
-		var a := TAU * float(k) / 4.0 + PI * 0.25
-		rod(holder, Vector3(cos(a) * 0.074, -0.08, sin(a) * 0.074), 0.085, 0.0045, mats["rust"])
-	for ring: float in [-0.12]:
-		for k2 in 8:
-			var a2 := TAU * float(k2) / 8.0
-			var tangent := Vector3(-sin(a2), 0.0, cos(a2))
-			rod(holder, Vector3(cos(a2) * 0.07, ring, sin(a2) * 0.07), 0.058, 0.0042, mats["rust"], tangent)
+	var cage := MeshInstance3D.new()
+	cage.mesh = _lamp_cage_mesh
+	cage.material_override = mats["rust"]
+	cage.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	holder.add_child(cage)
 	var rotor := Node3D.new()
 	rotor.position = Vector3(0.0, -0.07, 0.0)
 	holder.add_child(rotor)
-	box(rotor, Vector3(0.0, 0.0, -0.022), Vector3(0.05, 0.04, 0.004), mats["metal"])
+	var refl := MeshInstance3D.new()
+	refl.mesh = _lamp_rotor_mesh
+	refl.material_override = mats["metal"]
+	refl.position = Vector3(0.0, 0.0, -0.022)
+	refl.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	rotor.add_child(refl)
 	return {"mat": mat, "rotor": rotor}
 
 
@@ -871,6 +1176,8 @@ static func set_strobe(entry: Dictionary, k: float) -> void:
 
 ## Doors back to their starting state, items back, power off, cabinets whole; the director then applies a checkpoint.
 func reset_dynamic() -> void:
+	for hid in heroes:
+		(heroes[hid] as HeroProp).reset_state()
 	for id in doors:
 		var d := doors[id] as CampaignDoor
 		d.set_fraction(float(d.get_meta(&"initial", 0.0)))
@@ -1139,21 +1446,26 @@ func _collect_portal_items() -> void:
 	for e: Dictionary in _shared:
 		_add_portal_items(e["node"], e["rooms"])
 	_door_meshes.clear()
+	const DOOR_TRIM_PARTS := {"Ribs": true, "Seals": true, "Straps": true, "Bolt": true, "Ironwork": true}
 	for door: Node in doors.values():
 		for n in door.find_children("*", "MeshInstance3D", true, false):
 			var mi := n as MeshInstance3D
 			if mi.mesh != null:
+				# Thin trim hardware bolted flush to a solid shadow-casting door leaf casts no extra shadow beyond the leaf
+				if DOOR_TRIM_PARTS.has(mi.name):
+					mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 				_door_meshes.append(_shadow_record(mi))
 
 
 func _shadow_record(mi: MeshInstance3D) -> Dictionary:
 	var size := mi.get_aabb().size
-	return {"mi": mi, "cast": mi.cast_shadow, "small": maxf(size.x, maxf(size.y, size.z)) < SHADOW_MIN}
+	var mx := maxf(size.x, maxf(size.y, size.z))
+	return {"mi": mi, "cast": mi.cast_shadow, "small": mx < SHADOW_MIN, "tiny": mx < 0.22}
 
 
 ## Give a mesh back its own shadow setting, or take it away where a shadow could not be seen. `away` is from the eye.
 func _trim_shadow(item: Dictionary, away: float) -> void:
-	var trim := trim_far_shadows and (bool(item["small"]) or away > shadow_reach)
+	var trim := (trim_far_shadows and (bool(item["small"]) or away > shadow_reach)) or bool(item.get("tiny", false)) or (away > 22.0)
 	var want: int = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF if trim else int(item["cast"])
 	var mi := item["mi"] as MeshInstance3D
 	if int(mi.cast_shadow) != want:
@@ -1165,11 +1477,11 @@ func _add_portal_items(group: Node3D, in_rooms: Array) -> void:
 		var mi := n as MeshInstance3D
 		if mi.mesh == null:
 			continue
-		# doors and shrouds move, or are replaced, during play
+		# doors, shrouds and hero-prop mechanisms move, or are replaced, during play
 		var q: Node = mi
 		var moves := false
 		while q != group and q != null:
-			moves = moves or q is CampaignDoor or q is CampaignShroud or q is CampaignGlassCase
+			moves = moves or q is CampaignDoor or q is CampaignShroud or q is CampaignGlassCase or q.has_meta(&"moving_part")
 			q = q.get_parent()
 		if moves:
 			continue
@@ -1419,3 +1731,1048 @@ func set_evac_flares(_on: bool) -> void:
 
 func play_power_surge(_dur := 1.2) -> void:
 	pass
+
+
+# ---- hero props ------------------------------------------------------------------------------------------------------
+
+## The GLB of a hero-prop kind, loaded once (null while it is not imported).
+func _hero_scene(kind: String) -> PackedScene:
+	var path := str(HERO_PROP_GLBS.get(kind, ""))
+	if path == "":
+		push_warning("CampaignWorld: no hero prop of kind %s" % kind)
+		return null
+	var key := path.get_file().get_basename()
+	if not glbs.has(key) or glbs[key] == null:
+		glbs[key] = TextureDedup.claim(path) if ResourceLoader.exists(path) else null
+	return glbs[key] as PackedScene
+
+
+## A hero prop of `kind` under `g`, its origin at `pos` on the floor or wall it stands on, turned `yaw` about y. Returns
+## null (and builds nothing) while its GLB is not imported, so the caller keeps its primitive stand-in. opts:
+##   id        String   key in `heroes` (kind_N by default)
+##   scale     float    uniform scale of the model; the moving parts scale with it
+##   tilt      Vector3  extra x / z rotation (radians)
+##   collider  Array    [[center, size], ...] boxes in prop space. They are nav_skip, so the chapter's baked navigation
+##                      stays valid: place them only inside an existing collider's footprint or inside the 0.5 m band
+##                      the bake already keeps clear around walls and solids
+##   surf      String   surface of those boxes (metal)
+##   item      String   the item this prop answers: using it throws / opens / plays / unlocks / lights the prop
+##   active    bool     starting state (a breaker already on, a turbine already running)
+##   fade      bool     false keeps a small prop drawn at any distance (a lit flare out in the open)
+##   door_deg  float    breaker: angle of its door about the hinge (-158 folded back as authored, 0 shut)
+##   ajar      Vector2  furnace: angles of its left / right doors (negative opens the left one, positive the right)
+##   lines     Array    tape deck: further voice lines that still count as its tape playing
+##   leak      bool     valve: its packing weeps a wisp of steam now and then, with a faint hiss
+##   lid_deg   float    medkit: lid angle about its hinge (-108 laid open as authored, -55 ajar, 0 latched shut)
+func hero_prop(g: Node3D, kind: String, pos: Vector3, yaw := 0.0, opts := {}) -> HeroProp:
+	var scene := _hero_scene(kind)
+	if scene == null:
+		return null
+	var hp := HeroProp.new()
+	hp.kind = kind
+	hp.hero_id = str(opts.get("id", "%s_%d" % [kind, heroes.size()]))
+	hp.name = "Hero_" + hp.hero_id
+	hp.set_meta(&"no_batch", true) # its parts move: never welded into the stone batches
+	var tilt: Vector3 = opts.get("tilt", Vector3.ZERO)
+	hp.position = pos
+	hp.rotation = Vector3(tilt.x, yaw, tilt.z)
+	var model := scene.instantiate() as Node3D
+	model.name = "Model"
+	model.scale = Vector3.ONE * float(opts.get("scale", 1.0))
+	TextureDedup.dedup_subtree(model)
+	_optimize_glb_meshes(model, str(HERO_PROP_GLBS[kind]).get_file().get_basename())
+	hp.add_child(model)
+	hp.model = model
+	for part_name: String in HERO_PROP_PARTS.get(kind, []):
+		var n := model.find_child(part_name, true, false) as Node3D
+		if n == null:
+			push_warning("CampaignWorld: hero prop %s has no part %s" % [kind, part_name])
+			continue
+		n.set_meta(&"moving_part", true)
+		hp.parts[part_name] = n
+		hp.rest[part_name] = n.transform
+	var surf := str(opts.get("surf", "metal"))
+	for b: Array in opts.get("collider", []):
+		hp.add_box(b[0], b[1], surf)
+	g.add_child(hp)
+	hp.setup(opts, _is_compat_renderer())
+	if bool(opts.get("fade", true)):
+		_limit_hero_range(hp)
+	heroes[hp.hero_id] = hp
+	if opts.has("item"):
+		link_hero(str(opts["item"]), hp)
+	return hp
+
+
+## Ties a hero prop to the item that drives it (either may be built first).
+func link_hero(item_id: String, hp: HeroProp) -> void:
+	hp.item_id = item_id
+	if not items.has(item_id):
+		return
+	var it := items[item_id] as CampaignInteractable
+	it.hero = hp
+	hp.item = it
+	hp.set_active(it.spent, false)
+
+
+## A small hero prop fades out with the other small props, every part together; a big one is always drawn.
+func _limit_hero_range(hp: HeroProp) -> void:
+	var box := _visual_bounds(hp)
+	if maxf(box.size.x, maxf(box.size.y, box.size.z)) > SMALL_PROP_SIZE:
+		return
+	for n in hp.find_children("*", "GeometryInstance3D", true, false):
+		(n as GeometryInstance3D).visibility_range_end = SMALL_PROP_RANGE + 4.0
+
+
+## One placed hero prop: the GLB, handles to its moving parts and what drives them. A change of state animates when it
+## happens in play and snaps on a checkpoint restore or chapter reset. Parts only ever turn (or slide a hair) about
+## their authored pivots; lamps, sounds and effects are the prop's own.
+class HeroProp extends Node3D:
+	const TURBINE_REV := 2.2 # rev/s at speed
+	const BREAKER_ON := -70.0 # lever degrees about x with the blades in the jaws
+	const PILOT_LENS := 0.8 # the lit pilot lens's emission: amber-red on both renderers; at 1.2+ it goes salmon, at 3 white
+	const PILOT_AT := Vector3(-0.215, 0.5, 0.1) # just over the roof lens (the GLB's PilotLamp, 0.446..0.479 high)
+	const PILOT_GLOW := 0.45 # the lit lamp's steady red wash up the wall, Forward+
+	const PILOT_GLOW_GL := 0.3 # ... gl_compatibility, which renders the same light hotter and redder
+	const RACK_OPEN := -165.0 # lock bar degrees about x, swung up clear
+	const FLARE_LID := -102.0 # lid degrees about x, open on its stays
+	const FLARE_DROP := 0.18 # how far down its socket the flare sits before it is drawn
+	const MEDKIT_OPEN := -108.0 # lid degrees about x, laid back open as authored
+	## The kit's white enamel and linen as years of grime would leave them: as authored they clip to a white block under
+	## the torch at arm's length, and the cross, the bottles and the inventory card are lost
+	const MEDKIT_GRIME := Color(0.50, 0.48, 0.455)
+	const DIAL_GLOW := 1.5 # the radio's backlit dial: a warm standby amber, Forward+
+	const DIAL_GLOW_GL := 1.1 # ... gl_compatibility
+	## The dial card darkened and its backlight warmed: lit and under the torch at once, the authored card washes white
+	const DIAL_CARD := Color(0.30, 0.25, 0.19)
+	const DIAL_AMBER := Color(1.0, 0.76, 0.26)
+	const TX_LAMP_AT := Vector3(0.0696, 0.045, 0.1299) # the base of the transmit lamp's dome on the front panel
+	const TX_LAMP_RADIUS := 0.0048 # a hair over the authored dome, which this lens covers
+	const PULLEY_REV := 5.0 # generator at speed, rev/s
+	const BEACON_REV := 1.5
+	const BEACON_GLOW := 3.2 # the amber beacon's lens, Forward+
+	const BEACON_GLOW_GL := 2.4
+	const BEACON_AT := Vector3(0.3, 0.7, -0.13)
+	const EXHAUST_AT := Vector3(-0.275, 0.66, -0.19)
+	const PULL_SECONDS := 0.32 # the recoil starter's yank before the engine catches
+
+	var kind := ""
+	var hero_id := ""
+	var model: Node3D = null
+	## part name -> Node3D, and its authored transform
+	var parts: Dictionary = {}
+	var rest: Dictionary = {}
+	var item_id := ""
+	var item: CampaignInteractable = null
+	## On / open / unlocked / running / played, by kind
+	var active := false
+	var initial_active := false
+	## Tape deck: voice lines that are its tape (its item's own line always counts)
+	var lines: Array = []
+	var light: OmniLight3D = null
+	## A thrown breaker's lit pilot lamp, washing the wall over the cabinet red for as long as it stays on
+	var pilot: SpotLight3D = null
+	## The part that glows (pilot lamp, VU card, strobe lens, coal bed), on its own copy of the material
+	var glow: StandardMaterial3D = null
+	var glow_base := 1.0
+	var light_base := 1.0
+	var _compat := false
+	var _t := 0.0 # since the last change of state
+	var _clock := 0.0 # ambient time; holds still while verification captures frames
+	var _anim := false # a change of state made in play is still playing out
+	var _rng := RandomNumberGenerator.new()
+	var _ang := 0.0
+	var _ang0 := 0.0
+	var _vel := 0.0
+	var _spin := 0.0
+	var _next := 0.0
+	var _mark := -1.0
+	var _creep := 0.0
+	var _kick := 0.0
+	var _kick_len := 0.0
+	var _fx_done := false
+	var _beat := 1.0
+	var _level := 0.0
+	var _heard := 0.0
+	var _ajar := Vector2(-16.0, 18.0)
+	var _flame: Node3D = null
+	var _leak := false
+	## Radio: its transmit lamp's lens and the glow around it when lit. Generator: the beacon's sweeping amber beam.
+	var _tx: StandardMaterial3D = null
+	var _tx_halo: MeshInstance3D = null
+	var _beam: SpotLight3D = null
+	var _beacon_ang := 0.0
+
+	func part(part_name: String) -> Node3D:
+		return parts.get(part_name) as Node3D
+
+	## A nav_skip collision box in prop space (see CampaignWorld.hero_prop).
+	func add_box(center: Vector3, size: Vector3, surf: String) -> StaticBody3D:
+		var sb := StaticBody3D.new()
+		sb.name = "Collider"
+		sb.collision_layer = 1
+		sb.collision_mask = 0
+		sb.set_meta(&"nav_skip", true)
+		sb.set_meta(&"surface", surf)
+		sb.set_meta(&"surface_type", surf)
+		var cs := CollisionShape3D.new()
+		var sh := BoxShape3D.new()
+		sh.size = size
+		cs.shape = sh
+		sb.add_child(cs)
+		sb.position = center
+		add_child(sb)
+		return sb
+
+	func setup(opts: Dictionary, compat: bool) -> void:
+		process_mode = Node.PROCESS_MODE_PAUSABLE
+		_compat = compat
+		_rng.seed = hash(hero_id)
+		_clock = _rng.randf_range(0.0, 20.0)
+		initial_active = bool(opts.get("active", false))
+		lines = opts.get("lines", [])
+		_leak = bool(opts.get("leak", false))
+		match kind:
+			"breaker":
+				var door := part("Door")
+				if door != null and opts.has("door_deg"):
+					var o: Vector3 = (rest["Door"] as Transform3D).origin
+					rest["Door"] = Transform3D(Basis(Vector3.UP, deg_to_rad(float(opts["door_deg"]))), o)
+					door.transform = rest["Door"]
+				glow = _glow_part("PilotLamp", Color(1.0, 0.2, 0.08))
+				light = _add_light(Vector3(-0.08, 0.34, 0.32), Color(1.0, 0.4, 0.18), 1.8)
+				pilot = _add_pilot()
+				_shadow_off(["PilotLamp"])
+			"tape_deck":
+				glow = _glow_part("Glow", Color(1.0, 0.8, 0.55))
+				_shadow_off(["ReelL", "ReelR", "Glow"])
+			"flare_crate":
+				glow = _glow_part("StrobeLens", Color(1.0, 0.24, 0.14))
+				light = _add_light(_tip_local() + Vector3(0.0, 0.12, 0.0), Color(1.0, 0.2, 0.09), 7.5)
+				light.set_meta(&"keep_vol_fog", true)
+				light.light_volumetric_fog_energy = 0.6
+				light_base = 1.5 if compat else 2.1
+				_build_flame()
+				_shadow_off(["StrobeLens", "SignalFlare"])
+			"furnace":
+				glow = _own_material("EmberCore")
+				glow_base = 1.15 if compat else 1.5
+				_ajar = opts.get("ajar", _ajar)
+			"gun_rack":
+				_shadow_off(["Padlock"])
+			"medkit":
+				var lid := part("Lid")
+				if lid != null:
+					var hinge: Vector3 = (rest["Lid"] as Transform3D).origin
+					var open_deg := float(opts.get("lid_deg", MEDKIT_OPEN))
+					rest["Lid"] = Transform3D(Basis(Vector3.RIGHT, deg_to_rad(open_deg)), hinge)
+					lid.transform = rest["Lid"]
+				_grime_model(MEDKIT_GRIME, 0.28)
+			"radio":
+				glow = _own_material("DialGlow")
+				if glow != null:
+					glow.emission_enabled = true
+					glow.albedo_color = glow.albedo_color * DIAL_CARD
+					glow.emission = DIAL_AMBER
+				glow_base = DIAL_GLOW_GL if compat else DIAL_GLOW
+				_build_tx_lamp()
+				_shadow_off(["DialGlow"])
+			"generator":
+				glow = _own_material("Beacon")
+				if glow != null:
+					glow.emission_enabled = true
+				glow_base = BEACON_GLOW_GL if compat else BEACON_GLOW
+				_beam = _add_beacon_beam()
+				_shadow_off(["Beacon"])
+				# spun every rendered frame: interpolating them between physics ticks would only make them stutter
+				for part_name: String in ["Pulley", "Beacon"]:
+					var spun := part(part_name)
+					if spun != null:
+						spun.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF
+		set_active(initial_active, false)
+
+	## Changes state: animated when it happens in play (`live`), snapped otherwise (restore, reset, build).
+	func set_active(on: bool, live := false) -> void:
+		var changed := on != active
+		active = on
+		_t = 0.0
+		_mark = -1.0
+		_fx_done = false
+		_anim = live and changed
+		if _anim:
+			_begin()
+		else:
+			_snap()
+		set_process(true)
+
+	func reset_state() -> void:
+		_kick = 0.0
+		set_active(initial_active, false)
+
+	## Its item was used up (`live`: in play) or given back.
+	func on_item_spent(v: bool, live: bool) -> void:
+		set_active(v, live)
+
+	## Tried while it will not give (a locked rack, a refused hand): it jolts in place.
+	func rattle(strength := 1.0) -> void:
+		_kick_len = 0.32 + 0.16 * strength
+		_kick = _kick_len
+		match kind:
+			"gun_rack":
+				_sound("keys", _part_pos("Padlock"), -15.0, 0.85)
+			"breaker", "valve":
+				_sound("clank", global_position, -18.0, 1.15)
+			"tape_deck":
+				_sound("tape", global_position, -18.0)
+		set_process(true)
+
+	## World position of the struck flare's tip (smoke and sparks come off it).
+	func flare_tip() -> Vector3:
+		return _part_pos("SignalFlare")
+
+	func _process(delta: float) -> void:
+		_t += delta
+		var frozen := DestructibleProp.is_capture_frozen()
+		if not frozen:
+			_clock += delta
+		if _kick > 0.0:
+			_kick = maxf(0.0, _kick - delta)
+		_tick(delta, frozen)
+		if not _anim and _kick <= 0.0 and not _ambient():
+			set_process(false)
+
+	## Kinds that keep moving on their own in their present state.
+	func _ambient() -> bool:
+		match kind:
+			"turbine", "furnace":
+				return true
+			"tape_deck":
+				return not active or _spin > 0.0 # the standby lamp breathes until the tape has played
+			"flare_crate":
+				return active
+			"valve":
+				return _leak
+			"radio":
+				return true
+			"generator":
+				return active or _spin > 0.0
+		return false
+
+	func _begin() -> void:
+		match kind:
+			"valve":
+				_ang0 = _ang
+				_beat = 1.0
+			"breaker":
+				_vel = 0.0
+			"turbine":
+				if active:
+					_sound("hum", _at(Vector3(1.4, 1.0, 0.0)), -7.0, 0.75)
+					_sound("vent", _at(Vector3(-1.4, 2.4, -0.58)), -11.0, 0.9)
+					_next = _clock
+			"tape_deck":
+				_heard = 0.0
+				_level = 0.0
+			"flare_crate":
+				if active:
+					_sound("clank", global_position, -10.0, 0.8)
+			"gun_rack":
+				if active:
+					_sound("keys", _part_pos("Padlock"), -8.0)
+			"generator":
+				if active:
+					_sound("ratchet", _at(Vector3(-0.38, 0.3, 0.05)), -6.0, 1.5) # the recoil cord ripped out
+					_next = _clock + PULL_SECONDS + 0.1
+		_tick(0.0, true)
+
+	func _snap() -> void:
+		match kind:
+			"breaker":
+				_ang = BREAKER_ON if active else 0.0
+				_vel = 0.0
+				if light != null:
+					light.visible = false
+			"valve":
+				_ang = 0.0
+				_next = _clock + _rng.randf_range(1.0, 4.0)
+			"turbine":
+				_spin = TAU * TURBINE_REV if active else 0.0
+				_next = _clock + _rng.randf_range(0.5, 3.0)
+			"tape_deck":
+				_spin = 0.0
+			"generator":
+				_spin = TAU * PULLEY_REV if active else 0.0
+				_next = _clock + _rng.randf_range(0.2, 1.2)
+		_tick(0.0, true)
+
+	func _tick(dt: float, frozen: bool) -> void:
+		match kind:
+			"breaker":
+				_tick_breaker(dt)
+			"valve":
+				_tick_valve(dt, frozen)
+			"tape_deck":
+				_tick_tape(dt, frozen)
+			"turbine":
+				_tick_turbine(dt, frozen)
+			"furnace":
+				_tick_furnace(frozen)
+			"flare_crate":
+				_tick_flare(frozen)
+			"gun_rack":
+				_tick_rack()
+			"radio":
+				_tick_radio(frozen)
+			"generator":
+				_tick_generator(dt, frozen)
+
+	# -- breaker: the hand leans on the detent, the blades snap into the jaws with an arc, bounce off the stop and settle;
+	# the roof pilot lamp catches and stays lit
+	func _tick_breaker(dt: float) -> void:
+		var goal := BREAKER_ON if active else 0.0
+		if _anim:
+			var aim := goal
+			if active and _t < 0.16:
+				aim = -16.0 * _t / 0.16
+			var steps := maxi(1, ceili(dt / 0.008))
+			var h := dt / float(steps)
+			for i in steps:
+				_vel += (520.0 * (aim - _ang) - 26.0 * _vel) * h
+				_ang += _vel * h
+			if active and not _fx_done and _ang <= BREAKER_ON + 14.0:
+				_fx_done = true
+				_mark = _t
+				_arc()
+			var lamp_done := not active or (_mark >= 0.0 and _t - _mark > 1.05)
+			if _t > 0.25 and absf(_ang - goal) < 0.05 and absf(_vel) < 0.5 and lamp_done:
+				_ang = goal
+				_vel = 0.0
+				_anim = false
+		var lever := part("Lever")
+		if lever != null:
+			var jig := 2.6 * _kick_wave(9.0)
+			lever.transform = (rest["Lever"] as Transform3D) * Transform3D(Basis(Vector3.RIGHT, deg_to_rad(_ang + jig)), Vector3.ZERO)
+		if glow != null:
+			var e := 0.03
+			if active:
+				e = PILOT_LENS
+				if _anim:
+					var since := _t - _mark
+					if _mark < 0.0:
+						e = 0.03
+					elif since < 0.32:
+						e = PILOT_LENS * 1.4 if fmod(since, 0.1) < 0.05 else 0.35 # the filament catches
+			glow.emission_energy_multiplier = e
+		if pilot != null:
+			# on once the blades are home: it comes up as the arc's flash dies away, then holds
+			var lit := active and (not _anim or _mark >= 0.0)
+			pilot.visible = lit
+			if lit:
+				var age := (_t - _mark) if _anim else 9.0
+				pilot.light_energy = (PILOT_GLOW_GL if _compat else PILOT_GLOW) * smoothstep(0.1, 0.9, age)
+		if light != null:
+			var age := _t - _mark
+			var on := _anim and active and _mark >= 0.0 and age < 1.0
+			light.visible = on
+			if on:
+				if age < 0.1:
+					light.light_color = Color(0.72, 0.84, 1.0)
+					light.light_energy = (2.0 if _compat else 2.6) * (1.0 - age / 0.1)
+				else:
+					light.light_color = Color(1.0, 0.32, 0.12)
+					light.light_energy = 0.55 * (1.0 - (age - 0.1) / 0.9)
+
+	func _arc() -> void:
+		var out := global_transform.basis.z.normalized()
+		_sparks(_at(Vector3(-0.04, 0.31, 0.16)), (out + Vector3.UP * 0.25).normalized())
+		_sparks(_at(Vector3(0.1, 0.29, 0.15)), (out - global_transform.basis.x * 0.4).normalized())
+
+	# -- valve: seized on its seat, it shudders, gives, and comes round in heaves against the packing; steam hisses
+	# through the gland once it is open
+	func _tick_valve(dt: float, frozen: bool) -> void:
+		var jig := 0.0
+		if _leak and not _anim and not frozen and _clock >= _next:
+			_next = _clock + _rng.randf_range(5.0, 11.0)
+			_weep()
+		if _anim and active:
+			if _t < 0.4:
+				jig = sin(_t * 80.0) * 0.02 * (1.0 - _t / 0.4)
+			else:
+				var surge := fposmod((_t - 0.4) * 1.3, 1.0)
+				if surge < _beat:
+					_sound("ratchet", _part_pos("Wheel"), -11.0, _rng.randf_range(0.88, 1.04))
+				_beat = surge
+				var push := smoothstep(0.0, 0.22, surge) * (1.0 - smoothstep(0.5, 0.92, surge))
+				_ang += (0.7 + 5.4 * push) * dt
+				if _ang - _ang0 >= TAU * 1.25:
+					_anim = false
+					_ang = fposmod(_ang, TAU)
+					_vent()
+		elif _anim:
+			_anim = false
+		jig += 0.07 * _kick_wave(7.0)
+		var wheel := part("Wheel")
+		if wheel != null:
+			wheel.transform = (rest["Wheel"] as Transform3D) * Transform3D(Basis(Vector3.BACK, _ang + jig), Vector3.ZERO)
+
+	## A weeping gland: a thin wisp off the stem packing and a faint hiss, only when someone is near enough to notice.
+	func _weep() -> void:
+		if not _near(14.0):
+			return
+		var gland := _at(Vector3(0.0, 1.25, 0.3))
+		_sound("vent", gland, -25.0, _rng.randf_range(1.35, 1.6))
+		var out := (Vector3.UP + global_transform.basis.z * 0.8).normalized()
+		_mist(gland + Vector3.UP * 0.04, out, Color(0.86, 0.88, 0.92, 0.24), 0.18)
+
+	func _vent() -> void:
+		var gland := _at(Vector3(0.0, 1.25, 0.24))
+		_sound("vent", gland, -7.0, 1.1)
+		var out := (Vector3.UP + global_transform.basis.z * 0.6).normalized()
+		_mist(gland + Vector3.UP * 0.12, out, Color(0.86, 0.88, 0.92, 0.42), 0.55)
+		_mist(_at(Vector3(0.0, 1.6, 0.08)), Vector3.UP, Color(0.86, 0.88, 0.92, 0.36), 0.4)
+
+	# -- tape deck: the record-ready lamp breathes while it waits; playing, the reels turn (the full supply reel slower
+	# than the take-up) and the VU card follows the voice
+	func _tick_tape(dt: float, frozen: bool) -> void:
+		var playing := false
+		if _anim:
+			playing = _tape_playing()
+			if not playing:
+				_anim = false
+				_sound("tape", global_position, -17.0, 0.9)
+		_spin = move_toward(_spin, 1.0 if playing else 0.0, dt * (4.0 if playing else 2.2))
+		if not frozen:
+			_ang = fposmod(_ang + _spin * dt, 100.0)
+		var l := part("ReelL")
+		if l != null:
+			l.transform = (rest["ReelL"] as Transform3D) * Transform3D(Basis(Vector3.UP, -_ang * TAU * 0.8), Vector3.ZERO)
+		var r := part("ReelR")
+		if r != null:
+			r.transform = (rest["ReelR"] as Transform3D) * Transform3D(Basis(Vector3.UP, -_ang * TAU * 1.35 + 0.7), Vector3.ZERO)
+		if glow != null:
+			var e := 0.3
+			if playing:
+				_level = lerpf(_level, _voice_level(), 1.0 - exp(-dt * 14.0))
+				e = 0.9 + 2.4 * _level
+			elif not active:
+				e = 0.2 + 1.0 * pow(0.5 + 0.5 * sin(_clock * 3.4), 2.0)
+			glow.emission_energy_multiplier = e
+
+	func _tape_playing() -> bool:
+		if _t > 90.0:
+			return false
+		var v := _voice()
+		if v == null:
+			return _t < 4.0
+		var cur := str(v.get("current_id"))
+		var own := str(item.spec.get("line", "")) if item != null and is_instance_valid(item) else ""
+		if cur != "" and (cur == own or lines.has(cur)):
+			_heard = _t
+			return true
+		# a moment for the line to start, and for the gaps between its parts
+		return _t < 1.6 or _t - _heard < 0.6
+
+	func _voice() -> Object:
+		if item == null or not is_instance_valid(item) or item.director == null or not is_instance_valid(item.director):
+			return null
+		var v: Variant = item.director.get("voice")
+		return v as Object if v is Object else null
+
+	func _voice_level() -> float:
+		var v := _voice()
+		if v == null or not v.has_method("level"):
+			return 0.45 + 0.3 * sin(_clock * 9.0)
+		return clampf(float(v.call("level")), 0.0, 1.0)
+
+	# -- turbine: dead, the draught through the casing ticks the rotor round a notch now and then; powered, it winds up
+	# to speed about its shaft, the skid trembles and the inlet weeps steam
+	func _tick_turbine(dt: float, frozen: bool) -> void:
+		var full := TAU * TURBINE_REV
+		if active:
+			_spin += (full - _spin) * (1.0 - exp(-dt / 2.4))
+		else:
+			_spin = move_toward(_spin, 0.0, dt * 2.0)
+		var notch := 0.0
+		if not active and _spin <= 0.0 and not frozen:
+			if _mark < 0.0 and _clock >= _next:
+				_next = _clock + _rng.randf_range(2.6, 5.2)
+				_mark = _clock
+			if _mark >= 0.0:
+				var since := _clock - _mark
+				if since >= 0.55:
+					_creep = fposmod(_creep + deg_to_rad(4.0), TAU)
+					_mark = -1.0
+				else:
+					notch = deg_to_rad(4.0) * smoothstep(0.0, 0.4, since) + deg_to_rad(0.6) * sin(since * 30.0) * (1.0 - since / 0.55)
+		if not frozen:
+			_ang = fposmod(_ang + _spin * dt, TAU)
+		var rotor := part("Rotor")
+		if rotor != null:
+			rotor.transform = (rest["Rotor"] as Transform3D) * Transform3D(Basis(Vector3.RIGHT, _ang + _creep + notch), Vector3.ZERO)
+		var k := clampf(_spin / full, 0.0, 1.0)
+		if model != null:
+			model.position = Vector3(sin(_clock * 97.0), 0.6 * sin(_clock * 131.0), sin(_clock * 89.0 + 1.0)) * (0.0012 * k * k)
+		if active and not frozen and _clock >= _next:
+			_next = _clock + (0.6 if _t < 3.5 else _rng.randf_range(4.5, 8.0))
+			_mist(_at(Vector3(-1.4, 2.5, -0.58)), Vector3.UP, Color(0.84, 0.86, 0.9, 0.45), 0.5 + 0.4 * k)
+		if _anim and _t > 6.0:
+			_anim = false
+
+	# -- furnace: the coal bed breathes, the firebox doors hang ajar and stir in the draught, and creak
+	func _tick_furnace(frozen: bool) -> void:
+		if glow != null and not frozen:
+			var breath := 0.78 + 0.22 * sin(_clock * 0.85)
+			var lick := 1.0 + 0.10 * sin(_clock * 7.3) * sin(_clock * 3.1 + 1.1) + 0.05 * sin(_clock * 17.0)
+			glow.emission_energy_multiplier = glow_base * breath * lick
+		var sway := 1.3 * sin(_clock * 0.37) + 0.5 * sin(_clock * 0.91 + 2.0)
+		_door_to("DoorL", _ajar.x - sway)
+		_door_to("DoorR", _ajar.y + 0.8 * sway)
+		if not frozen and _clock >= _next:
+			_next = _clock + _rng.randf_range(7.0, 14.0)
+			if _near(10.0):
+				_sound("creak", _part_pos("DoorL" if _rng.randf() < 0.5 else "DoorR"), -17.0, _rng.randf_range(0.8, 1.0))
+
+	func _door_to(part_name: String, deg: float) -> void:
+		var d := part(part_name)
+		if d != null:
+			d.transform = Transform3D(Basis(Vector3.UP, deg_to_rad(deg)), (rest[part_name] as Transform3D).origin)
+
+	# -- flare crate: the lid swings up on its stays, the beacon lens starts its double flash, the flare comes up out of
+	# its socket and is struck
+	func _tick_flare(frozen: bool) -> void:
+		var lid_deg := 0.0
+		var rise := -1.0 # below -0: still down in the shut crate, not drawn
+		var lit := false
+		var strobe := false
+		if active:
+			lid_deg = FLARE_LID
+			rise = 1.0
+			lit = true
+			strobe = true
+			if _anim:
+				lid_deg = FLARE_LID * _ease_out_back(clampf(_t, 0.0, 1.0), 0.8)
+				rise = clampf((_t - 0.55) / 0.45, 0.0, 1.0) if _t >= 0.55 else -1.0
+				lit = _t >= 1.3
+				strobe = _t >= 0.3
+				if lit and not _fx_done:
+					_fx_done = true
+					_strike()
+				if _t > 1.7:
+					_anim = false
+		var lid := part("Lid")
+		if lid != null:
+			lid.transform = Transform3D(Basis(Vector3.RIGHT, deg_to_rad(lid_deg)), (rest["Lid"] as Transform3D).origin)
+		var flare := part("SignalFlare")
+		if flare != null:
+			flare.visible = rise >= 0.0
+			var drop := FLARE_DROP * (1.0 - smoothstep(0.0, 1.0, maxf(rise, 0.0)))
+			flare.transform = (rest["SignalFlare"] as Transform3D) * Transform3D(Basis(), Vector3(0.0, -drop, 0.0))
+		if glow != null:
+			var e := 0.0
+			if strobe:
+				var p := fposmod(_clock, 1.15)
+				e = 7.0 if p < 0.06 or (p > 0.16 and p < 0.22) else 0.08
+			glow.emission_energy_multiplier = e
+		if _flame != null:
+			_flame.visible = lit
+			if lit and not frozen:
+				var n := 0.5 + 0.5 * sin(_clock * 23.0) * sin(_clock * 37.0 + 1.3)
+				_flame.scale = Vector3(1.0, 0.85 + 0.35 * n, 1.0) * (0.9 + 0.15 * sin(_clock * 31.0))
+		if light != null:
+			light.visible = lit
+			if lit:
+				var f := 0.82 + 0.18 * sin(_clock * 19.0) * sin(_clock * 7.0 + 0.4)
+				var up := clampf((_t - 1.3) / 0.35, 0.0, 1.0) if _anim else 1.0
+				light.light_energy = light_base * f * (0.3 + 0.7 * up)
+
+	func _strike() -> void:
+		var tip := flare_tip()
+		_sparks(tip + Vector3.UP * 0.02, Vector3.UP)
+		_sound("vent", tip, -6.0, 1.7)
+
+	## The struck flare's flame: a white-hot core in a red bloom, two camera-facing glow cards on its tip.
+	func _build_flame() -> void:
+		var tip := part("SignalFlare")
+		if tip == null:
+			return
+		_flame = Node3D.new()
+		_flame.name = "Flame"
+		_flame.set_meta(&"moving_part", true)
+		tip.add_child(_flame)
+		var grad := Gradient.new()
+		grad.set_color(0, Color(1.0, 1.0, 1.0, 1.0))
+		grad.set_color(1, Color(1.0, 1.0, 1.0, 0.0))
+		var tex := GradientTexture2D.new()
+		tex.gradient = grad
+		tex.fill = GradientTexture2D.FILL_RADIAL
+		tex.fill_from = Vector2(0.5, 0.5)
+		tex.fill_to = Vector2(1.0, 0.5)
+		tex.width = 64
+		tex.height = 64
+		for spec: Array in [[Vector2(0.24, 0.32), Color(1.0, 0.16, 0.07), 0.09], [Vector2(0.07, 0.1), Color(1.0, 0.82, 0.62), 0.03]]:
+			var q := MeshInstance3D.new()
+			var qm := QuadMesh.new()
+			qm.size = spec[0]
+			q.mesh = qm
+			var m := StandardMaterial3D.new()
+			m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+			m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+			m.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+			m.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
+			m.albedo_texture = tex
+			m.albedo_color = spec[1]
+			m.disable_receive_shadows = true
+			q.material_override = m
+			q.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			q.position = Vector3(0.0, spec[2], 0.0)
+			_flame.add_child(q)
+		_flame.visible = false
+
+	func _tip_local() -> Vector3:
+		if not rest.has("SignalFlare"):
+			return Vector3.ZERO
+		return (rest["SignalFlare"] as Transform3D).origin * (model.scale if model != null else Vector3.ONE)
+
+	# -- gun rack: the padlock jumps and comes off, the locking bar swings up clear of the barrel notches
+	func _tick_rack() -> void:
+		var bar_deg := 0.0
+		var lock_seen := true
+		var lock_tilt := 0.0
+		if active:
+			bar_deg = RACK_OPEN
+			lock_seen = false
+			if _anim:
+				lock_seen = _t < 0.14
+				lock_tilt = sin(_t * 70.0) * 9.0
+				var u := clampf((_t - 0.1) / 0.5, 0.0, 1.0)
+				bar_deg = RACK_OPEN * (1.0 - pow(1.0 - u, 3.0))
+				if u >= 1.0:
+					_anim = false
+					_kick_len = 0.3
+					_kick = 0.3
+					_sound("clank", _part_pos("LockBar"), -9.0, 0.9)
+		if _kick > 0.0:
+			lock_tilt += 10.0 * _kick_wave(8.0)
+			bar_deg += 1.4 * _kick_wave(11.0)
+		var bar := part("LockBar")
+		if bar != null:
+			bar.transform = (rest["LockBar"] as Transform3D) * Transform3D(Basis(Vector3.RIGHT, deg_to_rad(bar_deg)), Vector3.ZERO)
+		var lock := part("Padlock")
+		if lock != null:
+			lock.visible = lock_seen
+			lock.transform = (rest["Padlock"] as Transform3D) * Transform3D(Basis(Vector3.BACK, deg_to_rad(lock_tilt)), Vector3.ZERO)
+
+	# -- field radio: the dial's backlight breathes on standby; while a radio voice is on the air the transmit lamp
+	# flickers with it and the dial lifts a little
+	func _tick_radio(frozen: bool) -> void:
+		var level := -1.0 if frozen else _radio_traffic()
+		if glow != null:
+			var breath := 0.9 + 0.1 * sin(_clock * 1.7) + 0.035 * sin(_clock * 13.0) * sin(_clock * 3.7 + 0.8)
+			glow.emission_energy_multiplier = glow_base * (breath + 0.3 * maxf(level, 0.0))
+		var lit := level > 0.12 and sin(_clock * 41.0) * sin(_clock * 17.0 + 0.6) > -0.45
+		if _tx != null:
+			_tx.emission_energy_multiplier = (1.3 + 1.2 * level) if lit else 0.0
+		if _tx_halo != null:
+			_tx_halo.visible = lit
+			if lit:
+				(_tx_halo.material_override as StandardMaterial3D).albedo_color.a = clampf(0.45 + 0.5 * level, 0.0, 1.0)
+
+	## The loudness (0..1) of a radio voice now on the air (Command, the evac bird; never the facility's PA), else -1.
+	func _radio_traffic() -> float:
+		var gm: Node = DestructibleProp.game_manager
+		if gm == null or not is_instance_valid(gm):
+			return -1.0
+		var director: Variant = gm.get("campaign")
+		if not (director is Object) or not is_instance_valid(director):
+			return -1.0
+		var voice: Variant = (director as Object).get("voice")
+		if not (voice is Object) or not is_instance_valid(voice):
+			return -1.0
+		var v := voice as Object
+		if str(v.get("current_id")) == "" or not str(v.get("speaker")).ends_with("RADIO") or not v.has_method("level"):
+			return -1.0
+		return clampf(float(v.call("level")), 0.0, 1.0)
+
+	## The transmit lamp: a dark red lens over the authored dome (which shares the dial's backlight and would sit pink
+	## all the time), lit while there is traffic, with a small red glow around it then.
+	func _build_tx_lamp() -> void:
+		if model == null:
+			return
+		var lens := MeshInstance3D.new()
+		lens.name = "TxLamp"
+		lens.set_meta(&"moving_part", true)
+		var dome := SphereMesh.new()
+		dome.radius = TX_LAMP_RADIUS
+		dome.height = TX_LAMP_RADIUS
+		dome.is_hemisphere = true
+		dome.radial_segments = 16
+		dome.rings = 6
+		lens.mesh = dome
+		_tx = StandardMaterial3D.new()
+		_tx.albedo_color = Color(0.2, 0.015, 0.01)
+		_tx.roughness = 0.3
+		_tx.emission_enabled = true
+		_tx.emission = Color(1.0, 0.08, 0.03)
+		_tx.emission_energy_multiplier = 0.0
+		lens.material_override = _tx
+		lens.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		lens.position = TX_LAMP_AT
+		lens.rotation.x = PI * 0.5 # the dome faces out of the panel
+		model.add_child(lens)
+		_tx_halo = MeshInstance3D.new()
+		_tx_halo.name = "TxGlow"
+		_tx_halo.set_meta(&"moving_part", true)
+		var qm := QuadMesh.new()
+		qm.size = Vector2(0.036, 0.036)
+		_tx_halo.mesh = qm
+		var m := StandardMaterial3D.new()
+		m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		m.albedo_texture = _soft_dot()
+		m.albedo_color = Color(1.0, 0.06, 0.02, 0.6)
+		m.disable_receive_shadows = true
+		_tx_halo.material_override = m
+		_tx_halo.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		_tx_halo.position = TX_LAMP_AT + Vector3(0.0, 0.0, TX_LAMP_RADIUS + 0.0012)
+		_tx_halo.visible = false
+		model.add_child(_tx_halo)
+
+	func _soft_dot() -> GradientTexture2D:
+		var grad := Gradient.new()
+		grad.set_color(0, Color(1.0, 1.0, 1.0, 1.0))
+		grad.set_color(1, Color(1.0, 1.0, 1.0, 0.0))
+		var tex := GradientTexture2D.new()
+		tex.gradient = grad
+		tex.fill = GradientTexture2D.FILL_RADIAL
+		tex.fill_from = Vector2(0.5, 0.5)
+		tex.fill_to = Vector2(1.0, 0.5)
+		tex.width = 32
+		tex.height = 32
+		return tex
+
+	# -- backup generator: cold, it stands dark; powered, the recoil cord yanks the pulley round, the engine coughs and
+	# catches, the set shakes on its skids, puffs from the exhaust and the amber beacon turns and washes the walls
+	func _tick_generator(dt: float, frozen: bool) -> void:
+		var full := TAU * PULLEY_REV
+		var pulling := _anim and active and _t < PULL_SECONDS
+		if pulling:
+			_spin = 0.0
+		elif active:
+			var catching := _anim and _t < 1.5
+			var aim := full * (0.45 + 0.35 * sin(_t * 23.0)) if catching else full # coughs before it catches
+			_spin += (aim - _spin) * (1.0 - exp(-dt / 0.35))
+		else:
+			_spin = move_toward(_spin, 0.0, dt * full / 1.6)
+		if not frozen:
+			_ang = fposmod(_ang + _spin * dt, TAU)
+		if _anim and active and not _fx_done and _t >= PULL_SECONDS:
+			_fx_done = true
+			_sound("clank", global_position, -11.0, 0.7)
+			_sound("hum", _at(Vector3(-0.17, 0.35, 0.0)), -5.0, 1.15)
+			_mist(_at(EXHAUST_AT), Vector3.UP, Color(0.36, 0.36, 0.38, 0.5), 0.45)
+		if _anim and (not active or _t > 3.0):
+			_anim = false
+		var yank := 0.0
+		if pulling:
+			yank = -sin(_t / PULL_SECONDS * PI) * 2.6 # the cord drags it back before the flywheel takes over
+		var pulley := part("Pulley")
+		if pulley != null:
+			pulley.transform = (rest["Pulley"] as Transform3D) * Transform3D(Basis(Vector3.RIGHT, _ang + yank), Vector3.ZERO)
+		var k := clampf(_spin / full, 0.0, 1.0)
+		var running := active and not pulling
+		if running and not frozen:
+			_beacon_ang = fposmod(_beacon_ang + dt * TAU * BEACON_REV, TAU)
+		var beacon := part("Beacon")
+		if beacon != null:
+			beacon.transform = (rest["Beacon"] as Transform3D) * Transform3D(Basis(Vector3.UP, _beacon_ang), Vector3.ZERO)
+		var pulse := 0.82 + 0.18 * sin(_clock * TAU * BEACON_REV * 2.0)
+		if glow != null:
+			glow.emission_energy_multiplier = glow_base * pulse if running else 0.0
+		if _beam != null:
+			_beam.visible = running
+			if running:
+				_beam.rotation.y = PI + _beacon_ang # the lens's bright face is +z at rest; a spot looks down -z
+				_beam.light_energy = (1.6 if _compat else 2.2) * pulse
+		if model != null:
+			model.position = Vector3(sin(_clock * 103.0), 0.5 * sin(_clock * 139.0), sin(_clock * 91.0 + 1.0)) * (0.0016 * k * k)
+		if running and not frozen and _clock >= _next:
+			_next = _clock + _rng.randf_range(0.9, 1.7)
+			if _near(14.0):
+				_mist(_at(EXHAUST_AT), Vector3.UP, Color(0.5, 0.5, 0.52, 0.22), 0.2)
+
+	## The beacon's thrown light. A spot, not an omni (gl_compatibility's omni budget per mesh is already spent by the
+	## room's lamps), swinging with the lens.
+	func _add_beacon_beam() -> SpotLight3D:
+		var l := SpotLight3D.new()
+		l.name = "BeaconBeam"
+		l.light_color = Color(1.0, 0.56, 0.12)
+		l.spot_range = 5.5
+		l.spot_angle = 34.0
+		l.spot_attenuation = 1.1
+		l.spot_angle_attenuation = 1.4
+		l.light_specular = 0.4
+		l.shadow_enabled = false
+		l.light_volumetric_fog_energy = 0.0 if _compat else 0.35
+		l.light_bake_mode = Light3D.BAKE_DISABLED
+		l.distance_fade_enabled = true
+		l.distance_fade_begin = 18.0
+		l.distance_fade_length = 8.0
+		l.set_meta(&"dynamic_light", true)
+		l.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF
+		l.position = BEACON_AT
+		l.visible = false
+		add_child(l)
+		return l
+
+	# -- shared ----------------------------------------------------------------------------------------------------------
+
+	func _kick_wave(hz: float) -> float:
+		if _kick <= 0.0 or _kick_len <= 0.0:
+			return 0.0
+		var k := _kick / _kick_len
+		return sin((_kick_len - _kick) * TAU * hz) * k * k
+
+	func _ease_out_back(x: float, s: float) -> float:
+		var c1 := 1.70158 * s
+		var c3 := c1 + 1.0
+		return 1.0 + c3 * pow(x - 1.0, 3.0) + c1 * pow(x - 1.0, 2.0)
+
+	## Model space (the GLB's own metres) to world.
+	func _at(local: Vector3) -> Vector3:
+		return (model.global_transform if model != null else global_transform) * local
+
+	func _part_pos(part_name: String) -> Vector3:
+		var p := part(part_name)
+		return p.global_position if p != null else global_position
+
+	func _near(reach: float) -> bool:
+		if not is_inside_tree():
+			return false
+		var cam := get_viewport().get_camera_3d()
+		return cam != null and cam.global_position.distance_to(global_position) < reach
+
+	## The part's own copy of its material, so changing it touches no other part or prop.
+	func _own_material(part_name: String) -> StandardMaterial3D:
+		var mi := parts.get(part_name) as MeshInstance3D
+		if mi == null or mi.mesh == null:
+			return null
+		var src := mi.get_active_material(0)
+		var m: StandardMaterial3D = null
+		if src is StandardMaterial3D:
+			m = (src as StandardMaterial3D).duplicate() as StandardMaterial3D
+		else:
+			m = StandardMaterial3D.new()
+		mi.material_override = m
+		return m
+
+	## Every surface of the model on its own copy of its material, its albedo multiplied by `tint` and its specular
+	## brought down to `specular`.
+	func _grime_model(tint: Color, specular: float) -> void:
+		if model == null:
+			return
+		for n in model.find_children("*", "MeshInstance3D", true, false):
+			var mi := n as MeshInstance3D
+			if mi.mesh == null:
+				continue
+			for s in mi.mesh.get_surface_count():
+				var src := mi.get_active_material(s) as StandardMaterial3D
+				if src == null:
+					continue
+				var m := src.duplicate() as StandardMaterial3D
+				m.albedo_color = src.albedo_color * tint
+				m.metallic_specular = specular
+				mi.set_surface_override_material(s, m)
+
+	## The part's own material lit by its own albedo map, as the GLB notes ask: the lens glows in its own colour.
+	func _glow_part(part_name: String, tint: Color) -> StandardMaterial3D:
+		var m := _own_material(part_name)
+		if m == null:
+			return null
+		m.emission_enabled = true
+		if m.emission_texture == null:
+			m.emission_texture = m.albedo_texture
+		m.emission = tint
+		m.emission_energy_multiplier = 0.0
+		return m
+
+	func _shadow_off(names: Array) -> void:
+		for part_name: String in names:
+			var mi := parts.get(part_name) as MeshInstance3D
+			if mi != null:
+				mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+
+	## A lamp of the prop's own, dark until it is needed (it is never baked).
+	func _add_light(at: Vector3, color: Color, reach: float) -> OmniLight3D:
+		var l := OmniLight3D.new()
+		l.name = "HeroLight"
+		l.light_color = color
+		l.omni_range = reach
+		l.omni_attenuation = 1.6
+		l.shadow_enabled = false
+		l.light_volumetric_fog_energy = 0.0
+		l.light_bake_mode = Light3D.BAKE_DISABLED
+		l.set_meta(&"dynamic_light", true)
+		l.position = at
+		l.visible = false
+		add_child(l)
+		return l
+
+	## A breaker's lit pilot lamp seen from the floor: its lens sits on the cabinet roof, above the eye, so what reads is
+	## the red it throws up the wall. A spot, not an omni: gl_compatibility lights a mesh with at most 8 omnis, and the
+	## walls round a breaker already carry the room's lamps and the pooled effect lights; spots have their own budget.
+	func _add_pilot() -> SpotLight3D:
+		var l := SpotLight3D.new()
+		l.name = "PilotGlow"
+		l.light_color = Color(1.0, 0.24, 0.08)
+		l.spot_range = 1.3
+		l.spot_angle = 70.0
+		l.spot_attenuation = 1.2
+		l.spot_angle_attenuation = 0.8
+		l.light_specular = 0.3
+		l.shadow_enabled = false
+		l.light_volumetric_fog_energy = 0.0
+		l.light_bake_mode = Light3D.BAKE_DISABLED
+		l.distance_fade_enabled = true
+		l.distance_fade_begin = 12.0
+		l.distance_fade_length = 6.0
+		l.set_meta(&"dynamic_light", true)
+		l.position = PILOT_AT
+		l.rotation = Vector3(deg_to_rad(75.0), 0.0, 0.0) # up from the lens, leaning back onto the wall
+		l.visible = false
+		add_child(l)
+		return l
+
+	func _sound(sound_kind: String, at: Vector3, db := 0.0, pitch := 1.0) -> void:
+		if not is_inside_tree():
+			return
+		var s: AudioStream = CampaignAudio.get_stream(sound_kind)
+		if s == null:
+			return
+		var a := AudioStreamPlayer3D.new()
+		a.stream = s
+		a.volume_db = db
+		a.pitch_scale = pitch
+		a.unit_size = 5.0
+		a.max_distance = 40.0
+		a.process_mode = Node.PROCESS_MODE_PAUSABLE
+		add_child(a)
+		a.global_position = at
+		a.finished.connect(a.queue_free)
+		a.play()
+
+	func _vfx() -> Object:
+		var gm: Node = DestructibleProp.game_manager
+		if gm == null or not is_instance_valid(gm) or DestructibleProp.is_capture_frozen():
+			return null
+		var v: Variant = gm.get("vfx")
+		return v as Object if v is Object else null
+
+	func _sparks(at: Vector3, dir: Vector3) -> void:
+		var v := _vfx()
+		if v != null and v.has_method("spawn_parry_sparks"):
+			v.call("spawn_parry_sparks", at, dir)
+
+	func _mist(at: Vector3, dir: Vector3, tint: Color, strength: float) -> void:
+		var v := _vfx()
+		if v != null and v.has_method("spawn_tinted_mist"):
+			v.call("spawn_tinted_mist", at, dir, tint, strength)

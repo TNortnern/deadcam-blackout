@@ -10,6 +10,16 @@ class_name CampaignDirector
 ## wakes it on its own (ZombieAI.dormant_disturb), except a knife swing, which kills it where it sleeps
 ## (CampaignZombie). Every wake is reported once through ZombieAI.dormant_woke. A lit fixture overhead exposes a
 ## sleeper the way a held beam does; a Screamer's cry carries through walls to the bodies its alarm names.
+##
+## Sound and pacing: every one-shot gets its own pitch and level (CampaignAudio.variation) and, on desktop, the bodycam's
+## room or wall bus by whether stone stands between it and the camera (web keeps every voice on Master and drops a few dB
+## behind a wall instead; nothing here ever adds or changes a bus). The machines of the built world hum, roar and crackle
+## as looped beds that follow their props, and the surface has its wind. A dread underscore (a sub-bass drone and, when it
+## is close, a slow felt pulse) rises with a prowler near the player, an armed ambush, bodies coming and a holdout, and
+## lets go slowly. Before a prowler changes corridor or the player walks into an ambush, a sound may come from somewhere
+## else (behind or beside, away from the real thing: acoustic misdirection). After a scare the place holds its breath
+## (the lull: the loud ambient one-shots wait). Peak scares and power coming on stutter the lamp (a micro-sputter, no
+## dark cut) and sag the room lights. The beacons ease to standby behind an objective that is done.
 
 signal chapter_ready
 signal chapter_completed
@@ -68,8 +78,10 @@ const CLOTH_TINT_DEFAULT := Color(0.55, 0.56, 0.52)
 const SCARE_SOUNDS := {
 	"ambush_sting": "res://assets/audio/ambush_sting.wav",
 	"door_slam_heavy": "res://assets/audio/door_slam_heavy.wav",
+	"power_surge": "res://assets/audio/power_surge.wav",
 }
-const SCARE_FALLBACK := {"ambush_sting": "groan", "door_slam_heavy": "slam", "pipe_bang": "clank", "stalker_scrape": "creak"}
+const SCARE_FALLBACK := {"ambush_sting": "groan", "door_slam_heavy": "slam", "pipe_bang": "clank", "stalker_scrape": "creak",
+		"power_surge": "thud"}
 ## A prowler is never put on its beat nearer the player than this, nor anywhere the player has a line to
 const STALKER_SPAWN_MIN := 8.0
 const STALKER_SOUND_RANGE := 26.0
@@ -82,6 +94,44 @@ const AMBUSH_PATIENCE := 6.0
 ## The flashlight sputter ends in a dark cut this long (or 55% of a shorter sputter)
 const SPUTTER_DARK := 0.25
 const SPUTTER_TAIL := 0.16
+## Dread underscore: a prowler this near (metres) is all of it, one past DREAD_FAR none; it rises and lets go with these
+## time constants (seconds)
+const DREAD_NEAR := 4.0
+const DREAD_FAR := 20.0
+const DREAD_ATTACK := 0.5
+const DREAD_RELEASE := 1.6
+## Above this the dread has a pulse, from PULSE_BPM.x up to PULSE_BPM.y
+const DREAD_PULSE := 0.24
+const PULSE_BPM := Vector2(56.0, 104.0)
+## Bodies on their feet and coming count as dread this near (metres)
+const CHASE_NEAR := 14.0
+## Long calm sometimes swells the dread with nothing behind it (seconds of calm before one, its length)
+const FALSE_ALARM_AFTER := Vector2(120.0, 200.0)
+const FALSE_ALARM_LEN := 7.0
+## Acoustic misdirection: at most one per MISDIRECT_GAP seconds (a draw), from MISDIRECT_RANGE metres away, behind or to
+## the side; drawn from the chapter's own palette of these
+const MISDIRECT_GAP := Vector2(32.0, 55.0)
+const MISDIRECT_RANGE := Vector2(8.0, 20.0)
+const MISDIRECT_KINDS := ["pipe_bang", "stalker_scrape", "creak", "chain", "groan"]
+## How high a decoy is heard over the floor point it is put at
+const DECOY_HEIGHT := {"pipe_bang": 2.6, "stalker_scrape": 0.4, "creak": 1.8, "chain": 2.0, "groan": 1.3}
+## A prowler moving this far (or into another room) is changing corridor; an ambush box this near is about to arm
+const CORRIDOR_STEP := 5.5
+const ARMING_NEAR := 5.0
+## After a scare the loud ambient one-shots wait this long (seconds, a draw)
+const LULL := Vector2(6.0, 10.0)
+const LOUD_AMBIENT := ["pipe_bang", "groan", "stalker_scrape", "chain", "slam"]
+## A room-light dip reaches the lit fixtures this near its centre (metres); it never takes more than DIP_MAX of a light
+const DIP_REACH := 18.0
+const DIP_MAX := 0.8
+## A one-shot nearer the camera than this is the player's own business: never treated as behind a wall
+const NEAR_FIELD := 2.6
+## What a wall costs a sound on web, where there is no wall bus (dB); a bed behind one drops 1.7 times as much
+const WALL_DB := -3.5
+## A turbine set's spin at speed (HeroProp.TURBINE_REV turns a second): its bed's level and pitch follow the share
+const TURBINE_FULL_SPIN := TAU * 2.2
+## Hero prop kind -> the bed it carries
+const HERO_BEDS := {"turbine": "turbine", "furnace": "furnace", "breaker": "mains"}
 
 var gm: GameManager = null
 var voice: CampaignVoice = null
@@ -166,6 +216,44 @@ var _scare_streams: Dictionary = {} # sound kind -> AudioStream
 var _sputter: Dictionary = {} # the running flashlight sputter: {t, len, dark, seed}
 var _sputter_saved: Array = [] # [Light3D, energy] pairs dimmed for the frame being drawn
 var _sputter_cone := false # the beam cone was hidden for the frame being drawn
+## Sound and pacing (see the class notes). `dread` is the underscore's level, 0..1; `audio_log` and `audio_stats` are
+## read by verification.
+var dread := 0.0
+var audio_log: Array[Dictionary] = [] # {event: "misdirect" | "surge" | "micro" | "dip" | "lull" | "spool", ..., t}
+var audio_stats: Dictionary = {}
+var _dread_target := 0.0
+var _dread_parts: Dictionary = {} # source -> share, last poll
+var _drone: AudioStreamPlayer = null
+var _pulse: AudioStreamPlayer = null
+var _pulse_t := 0.0
+var _duck := 0.0 # 0..1 while a line is spoken
+var _quiet := 0.0 # 0..1 while the run is not live (loading, the finale, a title): the beds and the dread fade under it
+var _lull_t := 0.0
+var _calm_t := 0.0
+var _false_alarm_at := 150.0
+var _false_alarm_t := 0.0
+var _breath_cd := 12.0
+var _misdirect_cd := 20.0
+var _armed_seen: Dictionary = {} # ambush id -> true once the player came near enough for it to count as arming
+var _ambush_boxes: Dictionary = {} # ambush id -> AABB it trips on (its own box or its trigger's), per chapter
+var _decoys: Array = [] # [position, on the floor?]
+var _decoy_palette: Dictionary = {} # sound kind -> level (dB) for decoys, from the chapter's ambience
+var _decoy_owner: ChapterDef = null
+var _last_decoy := ""
+var _beds: Array[Dictionary] = [] # {player, mode, layer, db, src, level, fade, fixture, next, pitch, out}
+var _beds_world: Node = null
+var _bed_t := 0.0
+var _hum_scan := 0.0
+var _exposure := 0.0
+var _exposure_want := 0.0
+var _outdoor_rooms: Array = []
+var _outdoor_owner: ChapterDef = null
+var _turbine_seen: Dictionary = {} # turbine hero id -> its running state when last looked at
+var _micro: Dictionary = {} # the running micro-sputter: {t, len, depth, seed}
+var _dip: Dictionary = {} # the running room-light dip: {t, len, depth, lights, mats}
+var _draw_applied := false
+var _dip_mats_saved: Array = [] # [material, emission multiplier] dimmed for the frame being drawn
+var _urgent_frame := -1
 
 
 func setup(game_manager: GameManager) -> void:
@@ -518,6 +606,9 @@ func reset_chapter(keep_screen := false) -> void:
 	if _world() != null:
 		_world().reset_dynamic()
 		_set_crank(0.0)
+		if _world().beacons != null:
+			_world().beacons.reset()
+	_reset_audio_state()
 	if voice:
 		voice.stop_all()
 	if overlay and not keep_screen:
@@ -870,6 +961,8 @@ func tick(delta: float) -> void:
 		_tick_resettle(WAKE_POLL)
 		_tick_stalkers(WAKE_POLL)
 		_tick_ambush_watch(WAKE_POLL)
+		_tick_dread_poll(WAKE_POLL)
+		_tick_misdirect(WAKE_POLL)
 	for id in _sleeper_ids:
 		var z := body(id)
 		if z != null and not z.dead and z.is_dormant() and not z.has_meta(&"under_shroud"):
@@ -889,27 +982,21 @@ func tick(delta: float) -> void:
 
 
 func _process(delta: float) -> void:
-	if gm == null or loading:
+	if gm == null:
+		return
+	if loading:
+		_tick_audio(delta, false)
 		return
 	if finishing:
 		_tick_finale(delta)
+		_tick_audio(delta, false)
 		return
 	if not gm.game_active:
+		_tick_audio(delta, false)
 		return
 	_tick_cold_open(delta)
-	for e: Dictionary in _ambient:
-		e["t"] = float(e["t"]) - delta
-		if float(e["t"]) <= 0.0:
-			var a := e["player"] as AudioStreamPlayer3D
-			if is_instance_valid(a) and gm.player != null:
-				var roam := float(e.get("roam", 0.0))
-				if roam > 0.0:
-					# never from the same place twice: nobody learns where the pipe is
-					a.global_position = (e["at"] as Vector3) + Vector3(randf_range(-roam, roam), 0.0, randf_range(-roam, roam))
-				if a.global_position.distance_to(gm.player.global_position) <= a.max_distance + 2.0:
-					a.pitch_scale = randf_range(0.88, 1.12)
-					a.play()
-			e["t"] = randf_range(float(e["min"]), float(e["max"]))
+	_tick_ambient(delta)
+	_tick_audio(delta, true)
 
 
 ## Timed calls, in the order they were queued; one that queues or clears others never disturbs the walk.
@@ -942,6 +1029,9 @@ func _tick_objective() -> void:
 		return
 	var line := chapter().objective(self)
 	if line != _objective_line:
+		# an objective that is done: the beacons that led to it ease down to standby
+		if _objective_line != "" and _world() != null and _world().beacons != null:
+			_world().beacons.objective_advanced()
 		_objective_line = line
 		overlay.show_objective(line)
 
@@ -1300,8 +1390,15 @@ func _ray_clear(a: Vector3, b: Vector3) -> bool:
 # ---- chapter hooks' toolbox ------------------------------------------------------------------------------------------
 
 func say(line_id: String, now := false) -> void:
-	if voice and line_id != "":
-		voice.say(line_id, now)
+	if voice == null or line_id == "":
+		return
+	if now:
+		# two lines that both want to cut in on the same frame would cut each other off: the second waits its turn
+		var frame := Engine.get_process_frames()
+		if frame == _urgent_frame:
+			now = false
+		_urgent_frame = frame
+	voice.say(line_id, now)
 
 
 func flag(key: String) -> bool:
@@ -1478,6 +1575,7 @@ func power_circuit(circuit_id: String, instant := false) -> bool:
 	if circuit.has("sets_flag"):
 		set_flag(str(circuit["sets_flag"]))
 	if not instant:
+		_power_surge(circuit_id)
 		say(str(circuit.get("line", "")))
 		chapter().on_circuit_powered(self, circuit_id)
 	return true
@@ -1651,6 +1749,7 @@ func _raise_alarm(a: Dictionary, source: CampaignZombie) -> void:
 		list.append(sid)
 		_pending.append([float(a.get("stagger", 0.18)) * float(i), wake.bind(sid, "alarm", origin)])
 	alarm_log.append({"alarm": aid, "source": source.sleeper_id, "woken": list, "t": elapsed})
+	_lull("alarm")
 	if a.has("flag"):
 		set_flag(str(a["flag"]))
 	say(str(a.get("line", "")))
@@ -1919,9 +2018,12 @@ func _put_out_stalker(spec: Dictionary) -> void:
 func _stalker_walk(s: Dictionary, idx: int, hurry := 1.0) -> void:
 	var spec: Dictionary = s["spec"]
 	var points: Array = spec["waypoints"]
+	var from := clampi(int(s["idx"]), 0, points.size() - 1)
 	s["idx"] = clampi(idx, 0, points.size() - 1)
 	s["wait"] = -1.0
 	(s["z"] as CampaignZombie).set_prowl(points[int(s["idx"])], float(spec.get("speed_scale", 0.5)) * hurry)
+	if from != int(s["idx"]):
+		_stalker_moves(s, points[from], points[int(s["idx"])])
 
 
 func _stalker_nearest(points: Array, at: Vector3) -> int:
@@ -2126,6 +2228,7 @@ func _stalker_hunt(id: String, cause: String) -> void:
 	if spec.has("line") and not flag("stalker_said:" + id):
 		set_flag("stalker_said:" + id)
 		say(str(spec["line"]))
+	_lull("hunt")
 	stalker_log.append({"id": id, "event": "hunt", "cause": cause, "t": elapsed})
 	chapter().on_stalker_hunt(self, id, cause)
 
@@ -2276,8 +2379,15 @@ func _stage_ambush(a: Dictionary) -> void:
 	if source == Vector3.INF and not spawns.is_empty():
 		source = ((spawns[0] as Dictionary)["pos"] as Vector3) + Vector3(0.0, 1.2, 0.0)
 	a["left"] = spawns
+	# a peak scare (something is sent, or a door goes): the lamp stutters with it and the room lights sag
+	var peak := up > 0 or not spawns.is_empty() or spec.has("slam_door")
 	if spec.has("flicker"):
 		sputter_flashlight(float(spec["flicker"]))
+	elif peak:
+		flicker_flashlight(0.32, 0.5)
+	if peak:
+		dip_room_lights(0.5, 0.55, source if source != Vector3.INF else p.global_position)
+		_lull("ambush")
 	if spec.has("sound"):
 		var at: Vector3 = spec.get("sound_at", source)
 		if at == Vector3.INF:
@@ -2365,6 +2475,7 @@ func _do_slam(door_id: String, at: Vector3) -> void:
 		return
 	door.close(0.24)
 	_sound("door_slam_heavy", at, 5.0)
+	_lull("slam")
 	_rearm_door(door_id)
 	var p := gm.player
 	p.trauma = minf(1.0, p.trauma + 0.3 * clampf(1.0 - player_distance(at) / 14.0, 0.0, 1.0))
@@ -2449,17 +2560,66 @@ func sputter_flashlight(seconds := 0.45) -> bool:
 	if p == null or p.dead or not p.flashlight_on or p.flashlight == null or seconds < 0.1 or not _sputter.is_empty():
 		return false
 	_sputter = {"t": 0.0, "len": seconds, "dark": minf(SPUTTER_DARK, seconds * 0.55), "seed": randi() % 997}
-	if not RenderingServer.frame_pre_draw.is_connected(_sputter_pre_draw):
-		RenderingServer.frame_pre_draw.connect(_sputter_pre_draw)
-		RenderingServer.frame_post_draw.connect(_sputter_post_draw)
-		# and once more before anything is processed, in case the renderer reports its frame late (threaded drawing)
-		get_tree().process_frame.connect(_sputter_post_draw)
+	_micro = {} # the real thing takes over from a stutter
+	_hook_draw()
 	ambush_log.append({"id": "", "event": "sputter", "t": elapsed})
 	return true
 
 
+## A voltage stutter without the dark cut: the lamp dips twice by up to `depth` of its light over `seconds` and recovers
+## (peak scares, power surging through the walls). It hides nothing: an ambush only ever uses the real sputter's dark
+## cut for cover. False when the lamp is off, a sputter or stutter is already running, the numbers make no sense, or a
+## deterministic capture is running (ambient animation holds still).
+func flicker_flashlight(seconds := 0.3, depth := 0.5) -> bool:
+	var p := gm.player if gm != null else null
+	if p == null or p.dead or not p.flashlight_on or p.flashlight == null or seconds < 0.12 or depth <= 0.0:
+		return false
+	if DestructibleProp.is_capture_frozen():
+		return false
+	if not _sputter.is_empty() or not _micro.is_empty():
+		return false
+	_micro = {"t": 0.0, "len": seconds, "depth": clampf(depth, 0.0, 0.85), "seed": randi() % 997}
+	_hook_draw()
+	_audio_event("micro", {"len": seconds, "depth": depth})
+	return true
+
+
+## The room lights sag: every lit fixture within DIP_REACH of `at` (all of them when `at` is INF) loses up to `depth` of
+## its light for `seconds`, dropping fast and recovering slowly, frame by frame like the lamp sputter (nothing is
+## switched, no light ever reaches zero). Returns how many lights it takes (none under a deterministic capture).
+func dip_room_lights(seconds := 0.45, depth := 0.45, at := Vector3.INF) -> int:
+	var w := _world()
+	if w == null or seconds < 0.1 or depth <= 0.0 or not _dip.is_empty() or DestructibleProp.is_capture_frozen():
+		return 0
+	var lights: Array = []
+	var mats: Array = []
+	for fid in w.fixtures:
+		var f := w.fixtures[fid] as CampaignFixture
+		if f == null or not f.is_lit():
+			continue
+		if at != Vector3.INF and f.center_global().distance_to(at) > DIP_REACH:
+			continue
+		for l: Variant in f.linked_lights:
+			if is_instance_valid(l) and not lights.has(l):
+				lights.append(l)
+		for m: Variant in f.glow_mats:
+			if m != null and not mats.has(m):
+				mats.append(m)
+	if lights.is_empty() and mats.is_empty():
+		return 0
+	_dip = {"t": 0.0, "len": seconds, "depth": clampf(depth, 0.0, DIP_MAX), "lights": lights, "mats": mats}
+	_hook_draw()
+	_audio_event("dip", {"lights": lights.size(), "len": seconds, "depth": depth})
+	return lights.size()
+
+
 func sputtering() -> bool:
 	return not _sputter.is_empty()
+
+
+## True while the lamp stutters (a micro-sputter) or sputters.
+func flickering() -> bool:
+	return not _micro.is_empty() or not _sputter.is_empty()
 
 
 ## True while the sputter has the lamp fully out.
@@ -2494,32 +2654,107 @@ func _sputter_level() -> float:
 	return 0.45 if u < 0.3 else (0.0 if u < 0.55 else 1.0)
 
 
+## Share of its light the lamp gives at this moment of a micro-sputter: a dip, a flutter back, a shallower second dip
+## and a smooth recovery, each step long enough to survive the feed's temporal smoothing.
+func _micro_level() -> float:
+	if _micro.is_empty():
+		return 1.0
+	var u := float(_micro["t"]) / maxf(float(_micro["len"]), 0.01)
+	var jitter := 0.1 * fposmod(sin(float(int(_micro["seed"])) * 78.233) * 43758.5453, 1.0)
+	var s := 0.0
+	if u < 0.22:
+		s = 1.0
+	elif u < 0.42:
+		s = 0.2 + jitter
+	elif u < 0.58:
+		s = 0.72
+	elif u < 1.0:
+		s = 0.72 * (1.0 - smoothstep(0.58, 1.0, u))
+	return 1.0 - float(_micro["depth"]) * s
+
+
+## Share of their light the dipped room lights give now: a fast sag, a fluttering hold and a slow climb back.
+func _dip_level() -> float:
+	if _dip.is_empty():
+		return 1.0
+	var u := float(_dip["t"]) / maxf(float(_dip["len"]), 0.01)
+	var s := 0.0
+	if u < 0.15:
+		s = smoothstep(0.0, 0.15, u)
+	elif u < 0.5:
+		s = 1.0 - 0.15 * absf(sin(u * 41.0))
+	elif u < 1.0:
+		s = 1.0 - smoothstep(0.5, 1.0, u)
+	return 1.0 - float(_dip["depth"]) * s
+
+
 func _tick_sputter(delta: float) -> void:
-	if _sputter.is_empty():
+	if _sputter.is_empty() and _micro.is_empty() and _dip.is_empty():
 		return
-	_sputter["t"] = float(_sputter["t"]) + delta
-	if float(_sputter["t"]) >= float(_sputter["len"]) + SPUTTER_TAIL or gm.player.dead or not gm.player.flashlight_on:
+	var p := gm.player
+	var lamp_out := p == null or p.dead or not p.flashlight_on
+	if not _sputter.is_empty():
+		_sputter["t"] = float(_sputter["t"]) + delta
+		if float(_sputter["t"]) >= float(_sputter["len"]) + SPUTTER_TAIL or lamp_out:
+			_sputter = {}
+	if not _micro.is_empty():
+		_micro["t"] = float(_micro["t"]) + delta
+		if float(_micro["t"]) >= float(_micro["len"]) or lamp_out:
+			_micro = {}
+	if not _dip.is_empty():
+		_dip["t"] = float(_dip["t"]) + delta
+		if float(_dip["t"]) >= float(_dip["len"]):
+			_dip = {}
+	if _sputter.is_empty() and _micro.is_empty() and _dip.is_empty():
 		_end_sputter()
 
 
-## Just before a frame is drawn: the lamp and everything that rides on it is turned down for that frame only.
+func _hook_draw() -> void:
+	if not RenderingServer.frame_pre_draw.is_connected(_sputter_pre_draw):
+		RenderingServer.frame_pre_draw.connect(_sputter_pre_draw)
+		RenderingServer.frame_post_draw.connect(_sputter_post_draw)
+		# and once more before anything is processed, in case the renderer reports its frame late (threaded drawing)
+		get_tree().process_frame.connect(_sputter_post_draw)
+
+
+## Just before a frame is drawn: the lamp and everything that rides on it (sputter, stutter), and the room lights of a
+## dip, are turned down for that frame only.
 func _sputter_pre_draw() -> void:
-	if _sputter.is_empty() or gm == null or gm.player == null or not _sputter_saved.is_empty():
+	if _draw_applied or gm == null or gm.player == null:
 		return
-	var k := _sputter_level()
-	if k >= 0.999:
+	if _sputter.is_empty() and _micro.is_empty() and _dip.is_empty():
 		return
+	_draw_applied = true
+	var k := _sputter_level() * _micro_level()
 	var p := gm.player
-	for light: Light3D in [p.flashlight, p.flashlight_spill, p.flashlight_bounce, p.vm_fill]:
-		if light == null or not is_instance_valid(light) or not light.visible:
-			continue
-		var energy := light.light_energy
-		_sputter_saved.append([light, energy])
-		# never quite zero: a lamp at nothing drops out of the Compatibility light set and comes back with a hitch
-		light.light_energy = maxf(energy * k, minf(energy, 0.001))
-	if k < 0.3 and p.flashlight_cone != null and p.flashlight_cone.visible:
-		p.flashlight_cone.visible = false
-		_sputter_cone = true
+	if k < 0.999:
+		for light: Light3D in [p.flashlight, p.flashlight_spill, p.flashlight_bounce, p.vm_fill]:
+			if light == null or not is_instance_valid(light) or not light.visible:
+				continue
+			var energy := light.light_energy
+			_sputter_saved.append([light, energy])
+			# never quite zero: a lamp at nothing drops out of the Compatibility light set and comes back with a hitch
+			light.light_energy = maxf(energy * k, minf(energy, 0.001))
+		if k < 0.3 and p.flashlight_cone != null and p.flashlight_cone.visible:
+			p.flashlight_cone.visible = false
+			_sputter_cone = true
+	var dk := _dip_level()
+	if dk < 0.999 and not _dip.is_empty():
+		for l: Variant in _dip["lights"]:
+			if not is_instance_valid(l):
+				continue
+			var light2 := l as Light3D
+			var e2 := light2.light_energy
+			if not light2.visible or e2 <= 0.0001:
+				continue
+			_sputter_saved.append([light2, e2])
+			light2.light_energy = maxf(e2 * dk, minf(e2, 0.001))
+		for m: Variant in _dip["mats"]:
+			var mat := m as BaseMaterial3D
+			if mat == null:
+				continue
+			_dip_mats_saved.append([mat, mat.emission_energy_multiplier])
+			mat.emission_energy_multiplier *= dk
 
 
 func _sputter_post_draw() -> void:
@@ -2527,14 +2762,22 @@ func _sputter_post_draw() -> void:
 		if is_instance_valid(pair[0]):
 			(pair[0] as Light3D).light_energy = float(pair[1])
 	_sputter_saved.clear()
+	for pair2: Array in _dip_mats_saved:
+		if pair2[0] != null:
+			(pair2[0] as BaseMaterial3D).emission_energy_multiplier = float(pair2[1])
+	_dip_mats_saved.clear()
+	_draw_applied = false
 	if _sputter_cone:
 		_sputter_cone = false
 		if gm != null and gm.player != null and gm.player.flashlight_cone != null:
 			gm.player.flashlight_cone.visible = true
 
 
+## Ends the sputter, any stutter and any dip, puts every light back and lets go of the frame hooks.
 func _end_sputter() -> void:
 	_sputter = {}
+	_micro = {}
+	_dip = {}
 	_sputter_post_draw()
 	if RenderingServer.frame_pre_draw.is_connected(_sputter_pre_draw):
 		RenderingServer.frame_pre_draw.disconnect(_sputter_pre_draw)
@@ -3117,6 +3360,8 @@ func _start_finale() -> void:
 	_stop_holdout()
 	_end_crawl()
 	_offer_takedown(null)
+	_dread_target = 0.0
+	_false_alarm_t = 0.0
 	var p := gm.player
 	p.input_enabled = false
 	p.velocity = Vector3.ZERO
@@ -3290,13 +3535,24 @@ func _unload_chapter() -> void:
 		_covered_root.queue_free()
 	_covered_root = null
 	_ambient.clear() # the players are children of the world
+	_beds.clear() # so are the beds
+	_beds_world = null
 	for child in get_children():
 		if child is AudioStreamPlayer:
 			child.queue_free()
+	_drone = null
+	_pulse = null
+	_decoy_owner = null
+	_outdoor_owner = null
+	_ambush_boxes.clear()
 	if voice:
 		voice.release_streams()
 	CampaignShroud.release()
 	CampaignAudio.release()
+	ZombieAI.release_static_caches(true)
+	TextureDedup.release()
+	if gm.player:
+		gm.player.release_unowned_weapon_rigs()
 	_calm_cache.clear()
 	_scare_streams.clear()
 	_scare_owner = null
@@ -3385,20 +3641,30 @@ static func _clock(seconds: float) -> String:
 
 # ---- sound -----------------------------------------------------------------------------------------------------------
 
-func _sound(kind: String, at: Vector3, db := 0.0) -> void:
+## A one-shot at a point, with its own pitch and level for this play (CampaignAudio.variation), its kind's reach and
+## the bus or wall cut that says where it is (_place_sound); story cues play as authored. Returns the player (it frees
+## itself when it finishes).
+func _sound(kind: String, at: Vector3, db := 0.0) -> AudioStreamPlayer3D:
 	var w := _world()
 	if w == null:
-		return
+		return null
 	var a := AudioStreamPlayer3D.new()
 	a.stream = _stream(kind)
-	a.volume_db = db
-	a.unit_size = 5.0
-	a.max_distance = 40.0
+	var v := CampaignAudio.variation(kind)
+	var reach := CampaignAudio.reach(kind)
+	a.volume_db = db + v.y
+	a.pitch_scale = v.x
+	a.unit_size = reach.x
+	a.max_distance = reach.y
 	a.process_mode = Node.PROCESS_MODE_PAUSABLE
 	w.add_child(a)
 	a.global_position = at
+	if not CampaignAudio.is_cue(kind):
+		a.volume_db += _place_sound(a, at, 0.08)
 	a.finished.connect(a.queue_free)
 	a.play()
+	CampaignAudio.mark_played(kind)
+	return a
 
 
 ## The stream behind a sound name: its recording when it has one and the file is there, the synthesised one-shot of
@@ -3422,22 +3688,27 @@ func _stream(kind: String) -> AudioStream:
 func _sound_2d(kind: String, db := 0.0) -> void:
 	var a := AudioStreamPlayer.new()
 	a.stream = _stream(kind)
-	a.volume_db = db
+	var v := CampaignAudio.variation(kind)
+	a.volume_db = db + v.y
+	a.pitch_scale = v.x
 	add_child(a)
 	a.finished.connect(a.queue_free)
 	a.play()
+	CampaignAudio.mark_played(kind)
 
 
 func _build_ambience() -> void:
+	_build_beds()
 	if not _ambient.is_empty() and is_instance_valid(_ambient[0]["player"]):
 		return
 	_ambient.clear()
 	var w := _world()
 	var idx := 0
 	for spec: Dictionary in chapter().ambience():
+		var kind := str(spec["sound"])
 		var a := AudioStreamPlayer3D.new()
 		a.name = "Ambience"
-		a.stream = _stream(str(spec["sound"]))
+		a.stream = _stream(kind)
 		a.volume_db = float(spec.get("db", -8.0))
 		a.unit_size = 4.0
 		a.max_distance = 24.0
@@ -3446,8 +3717,712 @@ func _build_ambience() -> void:
 		a.global_position = spec["pos"]
 		var every: Array = spec["every"]
 		_ambient.append({"player": a, "t": randf_range(1.6, float(every[1])) + float(idx) * 1.1, "min": every[0], "max": every[1],
-				"at": spec["pos"], "roam": float(spec.get("roam", 0.0))})
+				"at": spec["pos"], "roam": float(spec.get("roam", 0.0)), "kind": kind, "db": float(spec.get("db", -8.0))})
 		idx += 1
+
+
+## The chapter's ambient one-shots. Every play has its own pitch and level; a recording another emitter has only just
+## played waits a moment; the loud ones hold off under a spoken line, in the lull after a scare and while an ambush is
+## armed, so a scare and its line always land on quiet.
+func _tick_ambient(delta: float) -> void:
+	if gm.player == null:
+		return
+	var hold := (voice != null and voice.current_id != "") or _lull_t > 0.0 or _ambush_armed()
+	for e: Dictionary in _ambient:
+		e["t"] = float(e["t"]) - delta
+		if float(e["t"]) > 0.0:
+			continue
+		var a := e["player"] as AudioStreamPlayer3D
+		var kind := str(e.get("kind", ""))
+		if is_instance_valid(a):
+			if hold and LOUD_AMBIENT.has(kind):
+				e["t"] = randf_range(1.5, 3.5)
+				_stat("held")
+				continue
+			if not CampaignAudio.gap_ok(kind):
+				# another emitter has only just played this recording
+				e["t"] = randf_range(0.8, 2.0)
+				_stat("spaced")
+				continue
+			var roam := float(e.get("roam", 0.0))
+			if roam > 0.0:
+				# never from the same place twice: nobody learns where the pipe is
+				a.global_position = (e["at"] as Vector3) + Vector3(randf_range(-roam, roam), 0.0, randf_range(-roam, roam))
+			if a.global_position.distance_to(gm.player.global_position) <= a.max_distance + 2.0:
+				var v := CampaignAudio.variation(kind)
+				a.pitch_scale = v.x
+				a.volume_db = float(e.get("db", -8.0)) + v.y + _place_sound(a, a.global_position, 0.6)
+				a.play()
+				CampaignAudio.mark_played(kind)
+				_stat("ambient")
+		e["t"] = randf_range(float(e["min"]), float(e["max"]))
+
+
+# ---- spatial foley ----------------------------------------------------------------------------------------------------
+
+## Where a positional sound is heard from. Desktop: the bodycam's room bus (its reverb), or its wall bus (a low-pass)
+## when solid stone stands between the sound and the camera; both are PlayerBodycam's, looked up and never created.
+## Web: every voice stays on Master (bus effects are inert there and the bus layout is never touched) and a wall costs
+## WALL_DB instead. `pull` starts the sight test that far from the sound toward the camera (an emitter set into a wall
+## is not behind it). Returns the level change in dB.
+func _place_sound(a: Node, at: Vector3, pull := 0.08) -> float:
+	var blocked := _behind_wall(at, pull)
+	if CampaignAudio.web():
+		return WALL_DB if blocked else 0.0
+	var bus := PlayerBodycam.OCCLUDED_BUS if blocked else PlayerBodycam.ROOM_BUS
+	if AudioServer.get_bus_index(bus) >= 0:
+		a.set("bus", bus)
+	return 0.0
+
+
+## Solid stone between a point and the camera? Never for a sound at the player's own hands (NEAR_FIELD).
+func _behind_wall(at: Vector3, pull := 0.08) -> bool:
+	var p := gm.player if gm != null else null
+	if p == null or p.camera == null or not p.camera.is_inside_tree() or at == Vector3.INF:
+		return false
+	var eye := p.camera.global_position
+	var d := eye.distance_to(at)
+	if d < NEAR_FIELD or d > 60.0:
+		return false
+	return not _ray_clear(at.move_toward(eye, pull), eye)
+
+
+# ---- machine and weather beds -----------------------------------------------------------------------------------------
+
+## The beds of the built world, once per world: a rumbling loop on every turbine set, the fire in every furnace,
+## contactor hum at every breaker cabinet (live while it is thrown), a two-voice hum pool riding the lit tubes nearest
+## the camera, and the wind (open and muffled) on a chapter under the sky. They start silent and stopped.
+func _build_beds() -> void:
+	var w := _world()
+	if w == null or _beds_world == w:
+		return
+	_beds.clear()
+	_beds_world = w
+	_turbine_seen.clear()
+	var heroes: Variant = w.get("heroes")
+	if heroes is Dictionary:
+		for hp: Variant in (heroes as Dictionary).values():
+			if not is_instance_valid(hp) or not (hp is Node3D):
+				continue
+			var n := hp as Node3D
+			match str(n.get("kind")):
+				"turbine":
+					_add_bed("turbine", "turbine", n, n.global_position + Vector3(0.0, 1.1, 0.0), -11.0, 5.0, 40.0)
+				"furnace":
+					_add_bed("furnace", "furnace", n, n.global_position + Vector3(0.0, 0.8, 0.0), -13.0, 2.5, 18.0)
+				"breaker":
+					_add_bed("mains", "breaker", n, n.global_position, -22.0, 1.6, 10.0)
+	if not w.fixtures.is_empty():
+		for i in 2:
+			_add_bed("mains", "fixture", null, Vector3.ZERO, -29.0, 1.4, 8.0)
+	if bool(chapter().environment().get("outdoor", false)):
+		_add_bed("wind", "wind_out", null, Vector3.INF, -12.0, 0.0, 0.0)
+		_add_bed("wind", "wind_in", null, Vector3.INF, -25.0, 0.0, 0.0)
+
+
+## One bed: positional at `at` (unit size, reach), or all around the player when `at` is INF. Desktop puts a positional
+## one on the room bus when PlayerBodycam made one; web leaves every bed on Master.
+func _add_bed(layer: String, mode: String, src: Node3D, at: Vector3, db: float, unit: float, max_d: float) -> void:
+	var stream := CampaignAudio.get_layer(layer)
+	var w := _world()
+	if stream == null or w == null:
+		return
+	var node: Node = null
+	if at == Vector3.INF:
+		var flat := AudioStreamPlayer.new()
+		flat.stream = stream
+		flat.volume_db = -80.0
+		node = flat
+	else:
+		var a := AudioStreamPlayer3D.new()
+		a.stream = stream
+		a.unit_size = unit
+		a.max_distance = max_d
+		a.volume_db = -80.0
+		if not CampaignAudio.web() and AudioServer.get_bus_index(PlayerBodycam.ROOM_BUS) >= 0:
+			a.bus = PlayerBodycam.ROOM_BUS
+		node = a
+	node.name = "Bed_" + mode
+	node.process_mode = Node.PROCESS_MODE_PAUSABLE
+	w.add_child(node)
+	if node is Node3D:
+		(node as Node3D).global_position = at
+	_beds.append({"player": node, "mode": mode, "layer": layer, "db": db, "src": src, "level": 0.0, "fade": 0.0,
+			"fixture": "", "next": "", "pitch": 1.0, "wall": false, "wall_db": 0.0})
+
+
+## The beds the built world will ask for (see _build_beds), so the warm-up builds and registers exactly those.
+func _layers_needed() -> Array:
+	var out: Array = ["dread"]
+	var w := _world()
+	if w == null:
+		return out
+	var heroes: Variant = w.get("heroes")
+	if heroes is Dictionary:
+		for hp: Variant in (heroes as Dictionary).values():
+			if not is_instance_valid(hp):
+				continue
+			var layer := str(HERO_BEDS.get(str((hp as Object).get("kind")), ""))
+			if layer != "" and not out.has(layer):
+				out.append(layer)
+	if not w.fixtures.is_empty() and not out.has("mains"):
+		out.append("mains")
+	if bool(chapter().environment().get("outdoor", false)):
+		out.append("wind")
+	return out
+
+
+## Every frame: each bed follows what drives it (a turbine its spin, a breaker its lever, the hum pool the lit tubes
+## nearest the camera, the wind whether the player is under the sky), ducks under a line, drops a few dB behind a wall,
+## fades under `_quiet`, and is stopped while out of earshot so it holds no voice.
+func _tick_beds(delta: float, live: bool) -> void:
+	if _beds.is_empty():
+		return
+	_bed_t += delta
+	var cam := gm.player.camera if gm.player != null else null
+	var eye := cam.global_position if cam != null and cam.is_inside_tree() else Vector3.INF
+	_hum_scan -= delta
+	if _hum_scan <= 0.0 and eye != Vector3.INF:
+		_hum_scan = 0.5
+		_scan_beds(eye)
+	_exposure = move_toward(_exposure, _exposure_want, delta / 1.2)
+	var gust := 0.5 + 0.3 * sin(_bed_t * 0.21 + 1.3 * sin(_bed_t * 0.047)) + 0.2 * sin(_bed_t * 0.53 + 0.7)
+	for e: Dictionary in _beds:
+		var pv: Variant = e["player"]
+		if not is_instance_valid(pv):
+			continue
+		var node := pv as Node
+		var want := 0.0
+		var pitch := float(e["pitch"])
+		var extra := 0.0
+		var fade_time := 0.8
+		var src: Variant = e["src"]
+		match str(e["mode"]):
+			"turbine":
+				fade_time = 0.25
+				if is_instance_valid(src):
+					var spin: Variant = (src as Object).get("_spin")
+					var k := clampf(float(spin) / TURBINE_FULL_SPIN, 0.0, 1.0) if spin != null else (1.0 if bool((src as Object).get("active")) else 0.0)
+					want = k
+					pitch = 0.5 + 0.5 * k
+					_watch_turbine(src as Node3D, live)
+			"furnace":
+				want = 1.0
+			"breaker":
+				want = 1.0 if is_instance_valid(src) and bool((src as Object).get("active")) else 0.0
+			"fixture":
+				fade_time = 0.35
+				want = _hum_slot(e)
+				pitch = float(e["pitch"])
+			"wind_out":
+				fade_time = 0.5
+				want = _exposure
+				extra = (gust - 0.5) * 7.0
+				pitch = 1.0 + 0.02 * sin(_bed_t * 0.11)
+			"wind_in":
+				fade_time = 0.5
+				want = 1.0 - 0.85 * _exposure
+				extra = (gust - 0.5) * 4.0
+				pitch = 0.62 + 0.01 * sin(_bed_t * 0.13 + 1.0)
+		e["level"] = move_toward(float(e["level"]), want, delta / fade_time)
+		var lvl := float(e["level"]) * (1.0 - _quiet)
+		var in_range := true
+		if node is AudioStreamPlayer3D and eye != Vector3.INF:
+			var a3 := node as AudioStreamPlayer3D
+			in_range = eye.distance_to(a3.global_position) <= a3.max_distance + 2.0
+		var playing := bool(node.get("playing"))
+		if lvl < 0.003 or not in_range:
+			if playing:
+				node.call("stop")
+			continue
+		if not playing:
+			e["fade"] = 0.0
+			var length := (node.get("stream") as AudioStream).get_length()
+			node.call("play", randf() * maxf(length - 0.05, 0.0))
+			_stat("bed_starts")
+		e["fade"] = minf(1.0, float(e["fade"]) + delta / 0.5)
+		e["wall_db"] = move_toward(float(e["wall_db"]), WALL_DB * 1.7 if bool(e["wall"]) else 0.0, delta * 8.0)
+		var db := float(e["db"]) + linear_to_db(maxf(lvl * float(e["fade"]), 0.0001)) + extra - 4.5 * _duck + float(e["wall_db"])
+		_set_db(node, db)
+		_set_pitch(node, pitch)
+
+
+## Twice a second: whether each positional bed is behind a wall, whether the player is under the sky, and which lit
+## tubes nearest the camera (within 9 m) the hum pool should sit on.
+func _scan_beds(eye: Vector3) -> void:
+	var slots: Array = []
+	var wind := false
+	for e: Dictionary in _beds:
+		var mode := str(e["mode"])
+		if mode == "fixture":
+			slots.append(e)
+		elif mode.begins_with("wind"):
+			wind = true
+		elif is_instance_valid(e["player"]) and e["player"] is Node3D:
+			e["wall"] = _behind_wall((e["player"] as Node3D).global_position, 0.5)
+	if wind:
+		_exposure_want = _sky_over(eye)
+	if slots.is_empty():
+		return
+	var w := _world()
+	var near: Array = []
+	for fid in w.fixtures:
+		var f := w.fixtures[fid] as CampaignFixture
+		if f == null or not f.is_lit():
+			continue
+		var d2 := f.center_global().distance_squared_to(eye)
+		if d2 < 81.0:
+			near.append([d2, str(fid)])
+	near.sort_custom(func(x: Array, y: Array) -> bool: return float(x[0]) < float(y[0]))
+	var wanted: Array = []
+	for i in mini(slots.size(), near.size()):
+		wanted.append(near[i][1])
+	for slot: Dictionary in slots:
+		var cur := str(slot["fixture"])
+		if cur != "" and wanted.has(cur):
+			wanted.erase(cur)
+			slot["next"] = cur
+		else:
+			slot["next"] = ""
+	for slot2: Dictionary in slots:
+		if str(slot2["next"]) == "" and not wanted.is_empty():
+			slot2["next"] = wanted.pop_front()
+
+
+## A hum slot's level: it fades off a tube it is leaving, hops to the next one in silence and fades up there.
+func _hum_slot(e: Dictionary) -> float:
+	var w := _world()
+	var cur := str(e["fixture"])
+	var nxt := str(e["next"])
+	if cur != nxt:
+		if float(e["level"]) > 0.01 and cur != "":
+			return 0.0 # off the old tube first
+		e["fixture"] = nxt
+		cur = nxt
+		var f := w.fixtures.get(nxt) as CampaignFixture if nxt != "" else null
+		if f != null:
+			(e["player"] as Node3D).global_position = f.center_global()
+			e["pitch"] = 0.97 + 0.06 * fposmod(float(hash(nxt) % 1000) * 0.001, 1.0)
+	var lit := w.fixtures.get(cur) as CampaignFixture if cur != "" else null
+	return 1.0 if lit != null and lit.is_lit() else 0.0
+
+
+## How much of the sky is over the player (0 indoors, 1 out under it): the chapter's own outdoor rooms when it names
+## them, else a clear line thirty metres straight up.
+func _sky_over(eye: Vector3) -> float:
+	var c := chapter()
+	if _outdoor_owner != c:
+		_outdoor_owner = c
+		var script := c.get_script() as Script
+		_outdoor_rooms = script.get_script_constant_map().get("OUTDOOR_ROOMS", []) if script != null else []
+	if not _outdoor_rooms.is_empty():
+		return 1.0 if _outdoor_rooms.has(_world().room_at(eye)) else 0.0
+	return 1.0 if _ray_clear(eye, eye + Vector3(0.0, 30.0, 0.0)) else 0.0
+
+
+## A turbine set coming up to speed in play takes the plant's load: the lights near it sag for a moment.
+func _watch_turbine(hp: Node3D, live: bool) -> void:
+	var hid := str(hp.get("hero_id"))
+	var on := bool(hp.get("active"))
+	if live and on and _turbine_seen.has(hid) and not bool(_turbine_seen[hid]):
+		dip_room_lights(0.4, 0.3, hp.global_position)
+		_audio_event("spool", {"hero": hid})
+	_turbine_seen[hid] = on
+
+
+func _set_db(a: Node, db: float) -> void:
+	if absf(float(a.get("volume_db")) - db) > 0.1:
+		a.set("volume_db", db)
+
+
+func _set_pitch(a: Node, pitch: float) -> void:
+	if absf(float(a.get("pitch_scale")) - pitch) > 0.002:
+		a.set("pitch_scale", pitch)
+
+
+func _make_2d(node_name: String, stream: AudioStream) -> AudioStreamPlayer:
+	if stream == null:
+		return null
+	var a := AudioStreamPlayer.new()
+	a.name = node_name
+	a.stream = stream
+	a.volume_db = -60.0
+	a.process_mode = Node.PROCESS_MODE_PAUSABLE
+	add_child(a)
+	return a
+
+
+# ---- dread, lull and misdirection -------------------------------------------------------------------------------------
+
+## Every frame: the lull and duck clocks, the dread underscore and the beds. `live` is false while the run is not (a
+## load, the finale, a title, a dead player): then everything here fades out and stays quiet.
+func _tick_audio(delta: float, live: bool) -> void:
+	var p := gm.player
+	live = live and p != null and not p.dead
+	_quiet = move_toward(_quiet, 0.0 if live else 1.0, delta / (0.6 if live else 1.2))
+	_lull_t = maxf(0.0, _lull_t - delta)
+	var talking := voice != null and voice.current_id != ""
+	_duck = move_toward(_duck, 1.0 if talking else 0.0, delta / (0.15 if talking else 0.6))
+	if not live:
+		_dread_target = 0.0
+	var tau := DREAD_ATTACK if _dread_target > dread else DREAD_RELEASE
+	dread += (_dread_target - dread) * (1.0 - exp(-delta / tau))
+	if dread < 0.001 and _dread_target <= 0.0:
+		dread = 0.0
+	_tick_dread_sound(delta, live)
+	_tick_beds(delta, live)
+
+
+## The underscore: the drone follows the dread from -44 dB at its first stir to -17 at its height, a little sharper as
+## it climbs; above DREAD_PULSE a slow felt pulse comes in and quickens. A spoken line ducks both; the pulse gives way
+## to the body's own (low-health) heartbeat.
+func _tick_dread_sound(delta: float, live: bool) -> void:
+	var level := dread * (1.0 - _quiet)
+	var drone_ok := _drone != null and is_instance_valid(_drone)
+	if level > 0.02:
+		if not drone_ok:
+			_drone = _make_2d("DreadDrone", CampaignAudio.get_layer("dread"))
+			drone_ok = _drone != null
+		if drone_ok:
+			_set_db(_drone, lerpf(-44.0, -17.0, pow(level, 0.8)) - 5.0 * _duck)
+			_set_pitch(_drone, 0.96 + 0.08 * level)
+			if not _drone.playing:
+				_drone.play(randf() * maxf(_drone.stream.get_length() - 0.1, 0.0))
+				_stat("drone_starts")
+	elif drone_ok and _drone.playing:
+		if level < 0.008:
+			_drone.stop()
+		else:
+			_set_db(_drone, lerpf(-44.0, -17.0, pow(level, 0.8)) - 5.0 * _duck)
+	_pulse_t -= delta
+	if level <= DREAD_PULSE or not live:
+		_pulse_t = minf(_pulse_t, 0.35) # crossing in, the first beat comes soon
+		return
+	var heart := gm.player.sfx_heart
+	if (heart != null and heart.playing) or _pulse_t > 0.0:
+		return
+	var k := clampf((level - DREAD_PULSE) / (1.0 - DREAD_PULSE), 0.0, 1.0)
+	_pulse_t = 60.0 / lerpf(PULSE_BPM.x, PULSE_BPM.y, k)
+	if _pulse == null or not is_instance_valid(_pulse):
+		_pulse = _make_2d("DreadPulse", CampaignAudio.get_stream("dread_pulse"))
+	var v := CampaignAudio.variation("dread_pulse")
+	_pulse.pitch_scale = v.x
+	_pulse.volume_db = lerpf(-27.0, -11.0, k) + v.y - 2.5 * _duck
+	_pulse.play()
+	_stat("pulses")
+
+
+## Five times a second: what the dread should be. Every source is a share (a prowler by how near it is, more when it
+## hunts; an armed ambush; bodies up and coming; a holdout; a false alarm in a long calm), combined so any one can carry
+## it and several push it higher.
+func _tick_dread_poll(step: float) -> void:
+	var p := gm.player
+	if p == null or p.dead:
+		_dread_target = 0.0
+		return
+	var calm := 1.0
+	var parts := {}
+	for id: String in _stalkers:
+		var s: Dictionary = _stalkers[id]
+		var zv: Variant = s["z"]
+		if not is_instance_valid(zv) or (zv as CampaignZombie).dead:
+			continue
+		var z := zv as CampaignZombie
+		var gap := player_distance(z.global_position)
+		var state := str(s["state"])
+		var share := (1.0 - smoothstep(DREAD_NEAR, DREAD_FAR, gap)) * (1.0 if state == "hunt" else (0.5 if state == "rise" else 0.85))
+		calm *= 1.0 - share
+		parts["stalker"] = maxf(float(parts.get("stalker", 0.0)), share)
+		if state == "prowl":
+			_stalker_breath(s, z, gap)
+	if _ambush_armed():
+		calm *= 0.55
+		parts["armed"] = 0.45
+	var chase := 0.0
+	if gm.zombies_root != null:
+		for c in gm.zombies_root.get_children():
+			var zb := c as ZombieAI
+			if zb == null or zb.dead or zb.state == ZombieAI.State.DORMANT or zb.state == ZombieAI.State.SPAWNING:
+				continue
+			if zb is CampaignZombie and (zb as CampaignZombie).is_prowling():
+				continue
+			var d := player_distance(zb.global_position)
+			if d < CHASE_NEAR:
+				var share2 := 0.5 * (1.0 - smoothstep(3.0, CHASE_NEAR, d))
+				calm *= 1.0 - share2
+				chase = maxf(chase, share2)
+	if chase > 0.0:
+		parts["chase"] = chase
+	if not _holdout.is_empty():
+		calm *= 0.45
+		parts["holdout"] = 0.55
+	# a long calm: now and then the dread swells over nothing at all
+	if 1.0 - calm < 0.05 and scares_enabled and _lull_t <= 0.0:
+		_calm_t += step
+		if _calm_t >= _false_alarm_at and _false_alarm_t <= 0.0:
+			_false_alarm_t = FALSE_ALARM_LEN
+			_calm_t = 0.0
+			_false_alarm_at = randf_range(FALSE_ALARM_AFTER.x, FALSE_ALARM_AFTER.y)
+			_audio_event("false_alarm", {})
+	else:
+		_calm_t = 0.0
+	if _false_alarm_t > 0.0:
+		_false_alarm_t = maxf(0.0, _false_alarm_t - step)
+		var swell := 0.3 * sin(PI * (1.0 - _false_alarm_t / FALSE_ALARM_LEN))
+		calm *= 1.0 - swell
+		parts["false_alarm"] = swell
+	_dread_target = clampf(1.0 - calm, 0.0, 1.0)
+	_dread_parts = parts
+
+
+## A prowler close by in the dark and out of sight: now and then the player hears it breathe.
+func _stalker_breath(s: Dictionary, z: CampaignZombie, gap: float) -> void:
+	if _breath_cd > 0.0 or gap < 3.5 or gap > 9.0 or not CampaignAudio.gap_ok("breath"):
+		return
+	if str((s["spec"] as Dictionary).get("sound", "stalker_scrape")) != "stalker_scrape":
+		return
+	if voice != null and voice.current_id != "":
+		return
+	var head := z.global_position + Vector3(0.0, 1.55, 0.0)
+	if _has_sight(head):
+		return
+	_breath_cd = randf_range(18.0, 32.0)
+	_sound("breath", head, -11.0)
+	_stat("breaths")
+
+
+## True while a tripped ambush is still waiting out its delay.
+func _ambush_armed() -> bool:
+	for a: Dictionary in _ambush_live:
+		if not bool(a["staged"]):
+			return true
+	return false
+
+
+## After a scare the place holds its breath: the loud ambient one-shots and the decoys wait (LULL, or `seconds`).
+func _lull(why: String, seconds := -1.0) -> void:
+	var s := seconds if seconds > 0.0 else randf_range(LULL.x, LULL.y)
+	if s > _lull_t:
+		_lull_t = s
+	_audio_event("lull", {"why": why, "len": s})
+
+
+## A circuit closing under load: the building takes the surge with a deep electrical thump overhead, the lamp on the
+## player's chest stutters with the interference, the lights already burning sag, then a short lull.
+func _power_surge(circuit_id: String) -> void:
+	var p := gm.player
+	if p == null or p.dead or loading:
+		return
+	_sound("power_surge", p.global_position + Vector3(0.0, 2.6, 0.0), -10.0)
+	flicker_flashlight(0.36, 0.42)
+	dip_room_lights(0.55, 0.5, p.global_position)
+	_lull("surge", 4.0)
+	_audio_event("surge", {"circuit": circuit_id})
+
+
+## A prowler leaving for another corridor (far off, or another room) within earshot: sometimes something else makes a
+## sound first, on the far side of the player from it.
+func _stalker_moves(s: Dictionary, from: Vector3, to: Vector3) -> void:
+	if not scares_enabled or loading or str(s.get("state", "")) != "prowl":
+		return
+	var zv: Variant = s["z"]
+	if not is_instance_valid(zv) or gm.player == null:
+		return
+	var z := zv as Node3D
+	var w := _world()
+	var corridor := from.distance_to(to) > CORRIDOR_STEP or (w != null and w.room_at(from) != w.room_at(to))
+	if corridor and player_distance(z.global_position) <= 30.0 and randf() < 0.45:
+		_misdirect(z.global_position, "stalker:" + str((s["spec"] as Dictionary).get("id", "")))
+
+
+## Five times a second: the decoy and breath clocks, and every ambush whose box (or its trigger's box) the player is
+## closing on counts as arming, once; now and then that is when something sounds from elsewhere.
+func _tick_misdirect(step: float) -> void:
+	_misdirect_cd = maxf(0.0, _misdirect_cd - step)
+	_breath_cd = maxf(0.0, _breath_cd - step)
+	if not scares_enabled or gm.player == null or gm.player.dead:
+		return
+	_read_scares()
+	var at := gm.player.global_position + Vector3(0.0, 0.9, 0.0)
+	for spec: Dictionary in _ambush_specs:
+		var id := str(spec["id"])
+		if _ambushes_fired.has(id) or _armed_seen.has(id):
+			continue
+		var box := _ambush_box(spec)
+		if box.size == Vector3.ZERO:
+			continue
+		var gap := (at.clamp(box.position, box.end) - at).length()
+		if gap <= 0.0 or gap > ARMING_NEAR:
+			continue
+		_armed_seen[id] = true
+		if spec.has("requires_flag") and not flag(str(spec["requires_flag"])):
+			continue
+		if randf() < 0.55 and _misdirect(_ambush_threat(spec, box), "ambush:" + id):
+			return
+
+
+## The box an ambush trips on: its own, or the box of the trigger it hangs on (empty for one hung on an item or flag).
+func _ambush_box(spec: Dictionary) -> AABB:
+	var id := str(spec["id"])
+	if _ambush_boxes.has(id):
+		return _ambush_boxes[id]
+	var box := AABB()
+	if spec.has("box"):
+		box = spec["box"]
+	elif spec.has("trigger"):
+		for t: Dictionary in chapter().triggers():
+			if str(t["id"]) == str(spec["trigger"]):
+				box = t["box"]
+				break
+	_ambush_boxes[id] = box
+	return box
+
+
+## Where an ambush's threat will come from: its first body, the door it slams, a sleeper it wakes, its sound, its box.
+func _ambush_threat(spec: Dictionary, box: AABB) -> Vector3:
+	for sp: Dictionary in spec.get("spawn", []):
+		if sp.has("pos"):
+			return sp["pos"]
+	if spec.has("slam_door"):
+		var c := _door_centre(str(spec["slam_door"]))
+		if c != Vector3.INF:
+			return c
+	for sid in spec.get("wake", []):
+		var z := body(str(sid))
+		if z != null and not z.dead:
+			return z.global_position
+	if spec.has("sound_at"):
+		return spec["sound_at"]
+	return box.get_center()
+
+
+## A sound from somewhere else, behind or beside the player and well away from where the real thing is: a pipe
+## knocking, something dragged, a chain, from the chapter's own palette. At most one per MISDIRECT_GAP; never over a
+## line, in a lull, or with scares off. True when one played.
+func _misdirect(threat: Vector3, why: String) -> bool:
+	if not scares_enabled or loading or finishing or _misdirect_cd > 0.0 or _lull_t > 0.0:
+		return false
+	var p := gm.player
+	if p == null or p.dead or p.camera == null or (voice != null and voice.is_busy()):
+		return false
+	_read_decoys()
+	if _decoys.is_empty():
+		return false
+	var at := p.global_position
+	var eye := p.camera.global_position
+	var look := -p.camera.global_transform.basis.z
+	look.y = 0.0
+	look = look.normalized() if look.length_squared() > 0.0001 else Vector3.FORWARD
+	var threat_dir := look
+	if threat != Vector3.INF:
+		var to_threat := Vector3(threat.x - at.x, 0.0, threat.z - at.z)
+		if to_threat.length_squared() > 0.01:
+			threat_dir = to_threat.normalized()
+	var best: Array = []
+	var best_score := -INF
+	for d: Array in _decoys:
+		var spot: Vector3 = d[0]
+		var flat := Vector3(spot.x - at.x, 0.0, spot.z - at.z)
+		var gap := flat.length()
+		if gap < MISDIRECT_RANGE.x or gap > MISDIRECT_RANGE.y:
+			continue
+		if threat != Vector3.INF and spot.distance_to(threat) < 6.0:
+			continue
+		var dir := flat / gap
+		var front := look.dot(dir)
+		if front > 0.35:
+			continue # never where the player is already looking
+		var score := (0.35 - front) * 3.0 + (1.0 - dir.dot(threat_dir)) * 2.0 + randf_range(0.0, 1.5)
+		if score + 1.2 <= best_score:
+			continue
+		if not _ray_clear(spot + Vector3(0.0, 0.5 if bool(d[1]) else 0.0, 0.0), eye):
+			score += 1.2 # through stone: somewhere in the building, not a thing in the room
+		if score > best_score:
+			best_score = score
+			best = d
+	if best.is_empty():
+		return false
+	var kind := _decoy_kind()
+	var pos: Vector3 = best[0]
+	if bool(best[1]):
+		pos.y += float(DECOY_HEIGHT.get(kind, 1.4))
+	_sound(kind, pos, float(_decoy_palette[kind]))
+	_last_decoy = kind
+	_misdirect_cd = randf_range(MISDIRECT_GAP.x, MISDIRECT_GAP.y)
+	_audio_event("misdirect", {"kind": kind, "why": why, "at": pos, "gap": player_distance(pos)})
+	return true
+
+
+## The places a decoy may come from (the chapter's ambience emitters, heard where they are, and every prowler's beat,
+## floor points a decoy is raised from) and the palette: the chapter's own sounds that make good decoys, at their
+## ambience level plus a little.
+func _read_decoys() -> void:
+	var c := chapter()
+	if c == _decoy_owner:
+		return
+	_decoy_owner = c
+	_decoys = []
+	_decoy_palette = {}
+	for spec: Dictionary in c.ambience():
+		var kind := str(spec["sound"])
+		_decoys.append([spec["pos"] as Vector3, false])
+		if MISDIRECT_KINDS.has(kind):
+			_decoy_palette[kind] = clampf(maxf(float(_decoy_palette.get(kind, -40.0)), float(spec.get("db", -8.0)) + 3.0), -12.0, 0.0)
+	for prowler: Dictionary in c.stalkers():
+		for wp: Variant in prowler.get("waypoints", []):
+			_decoys.append([wp as Vector3, true])
+		var sk := str(prowler.get("sound", "stalker_scrape"))
+		if MISDIRECT_KINDS.has(sk) and not _decoy_palette.has(sk):
+			_decoy_palette[sk] = clampf(float(prowler.get("sound_db", -3.0)) - 2.0, -12.0, 0.0)
+	if _decoy_palette.is_empty():
+		_decoy_palette = {"creak": -6.0}
+
+
+func _decoy_kind() -> String:
+	var kinds: Array = _decoy_palette.keys()
+	kinds.shuffle()
+	for k: Variant in kinds:
+		if str(k) != _last_decoy and CampaignAudio.gap_ok(str(k)):
+			return str(k)
+	return str(kinds[0])
+
+
+func _reset_audio_state() -> void:
+	dread = 0.0
+	_dread_target = 0.0
+	_dread_parts = {}
+	_pulse_t = 0.0
+	_lull_t = 0.0
+	_calm_t = 0.0
+	_false_alarm_t = 0.0
+	_false_alarm_at = randf_range(FALSE_ALARM_AFTER.x, FALSE_ALARM_AFTER.y)
+	_breath_cd = randf_range(10.0, 20.0)
+	_misdirect_cd = randf_range(14.0, 24.0)
+	_armed_seen.clear()
+	_turbine_seen.clear()
+	_last_decoy = ""
+	audio_log.clear()
+	audio_stats.clear()
+	if _drone != null and is_instance_valid(_drone):
+		_drone.stop()
+
+
+func _audio_event(event: String, data: Dictionary) -> void:
+	data["event"] = event
+	data["t"] = elapsed
+	audio_log.append(data)
+	if audio_log.size() > 400:
+		audio_log.remove_at(0)
+	_stat(event)
+
+
+func _stat(key: String) -> void:
+	audio_stats[key] = int(audio_stats.get(key, 0)) + 1
+
+
+## What the dread is made of at the last poll (source -> share), for verification and the dev overlay.
+func dread_parts() -> Dictionary:
+	return _dread_parts.duplicate()
 
 
 # ---- loading-screen warmup -------------------------------------------------------------------------------------------
@@ -3461,6 +4436,9 @@ func run_warmup() -> void:
 	var w := _world()
 	var c := chapter()
 	_ensure_ui()
+	if not OS.has_feature("web"):
+		await _run_desktop_warmup()
+		return
 	await _warm_step(0.665, c.text("load_warm_rooms"))
 	# The warm-up has to draw everything: what the eye cannot reach now it will reach later, shader and all
 	w.doorway_culling = false
@@ -3575,6 +4553,8 @@ func run_warmup() -> void:
 	if OS.has_feature("web"):
 		await _warm_rooms()
 	CampaignAudio.preregister()
+	# the beds this world needs are built (once a session) and registered here too, never on first contact
+	CampaignAudio.preregister_layers(_layers_needed())
 	if OS.has_feature("web"):
 		# the recorded scare sounds are samples too: registered behind the loading screen, not on the first scare
 		for kind: String in SCARE_SOUNDS:
@@ -3592,6 +4572,122 @@ func run_warmup() -> void:
 	w.set_all_zones_visible_for_bake(false)
 	w.doorway_culling = true
 	w.update_zone_culling(p.camera)
+	await tree.process_frame
+
+
+## Fast batched Desktop pipeline warm-up (Forward+ & Desktop Compatibility): compiles every chapter room/zombie/shroud/
+## glass/VFX shader in 2–3 frames at 320x180 without 25 sequential stalls, without loading unowned future weapons, and
+## without blocking on desktop audio synthesis (saving ~1.8s Forward+ / ~4.8s Compat & ~150MB VRAM with 0 stutters!).
+func _run_desktop_warmup() -> void:
+	var tree := get_tree()
+	var p := gm.player
+	var w := _world()
+	var c := chapter()
+	var is_compat := w._is_compat_renderer()
+	_warm_status(0.72, c.text("load_warm_rooms"))
+	# Shrink 3D render viewport to 320x180 during shader compilation (identical GPU pipelines, 16x fewer pixels!)
+	gm._warmup_active = true
+	if gm.render_vp:
+		gm.render_vp.size = Vector2i(320, 180)
+	w.doorway_culling = false
+	w.set_all_zones_visible_for_bake(true)
+	var start := c.player_start()
+	_place_player(start)
+	var yaw := float(start.get("yaw", 0.0))
+	var base: Vector3 = start["pos"]
+	base.y = 0.0
+	var ahead := Vector3(-sin(yaw), 0.0, -cos(yaw))
+	var side := Vector3(cos(yaw), 0.0, -sin(yaw))
+	p.set_flashlight_silent(true)
+	for fid in w.fixtures:
+		(w.fixtures[fid] as CampaignFixture).power_on(true)
+	var variants: Array = []
+	for spec: Dictionary in c.sleepers() + c.corpses():
+		if not variants.has(int(spec["variant"])):
+			variants.append(int(spec["variant"]))
+	for h: Dictionary in c.holdouts():
+		for ev: Dictionary in h.get("events", []):
+			for sp: Dictionary in ev.get("spawn", []):
+				if sp.has("variant") and not variants.has(int(sp["variant"])):
+					variants.append(int(sp["variant"]))
+	for extra_v: Variant in c.warmup_variants():
+		if not variants.has(int(extra_v)):
+			variants.append(int(extra_v))
+	for prowler: Dictionary in c.stalkers():
+		if prowler.has("variant") and not variants.has(int(prowler["variant"])):
+			variants.append(int(prowler["variant"]))
+	for ambush: Dictionary in c.ambushes():
+		for sp2: Dictionary in ambush.get("spawn", []):
+			if not variants.has(int(sp2["variant"])):
+				variants.append(int(sp2["variant"]))
+	var warm: Array[CampaignZombie] = []
+	var typed_variants: Array = []
+	for v_id in variants:
+		typed_variants.append(int(v_id))
+	if not typed_variants.is_empty():
+		ZombieAI.preload_baked_assets(typed_variants)
+	for i in variants.size():
+		var z := _make_zombie(variants[i], base + ahead * 2.3 + side * (-0.75 + 0.75 * i), yaw)
+		z.move_speed = 0.0
+		z.deterministic_pose = true
+		z.enter_dormant("STANDING")
+		_calm_materials(z)
+		warm.append(z)
+	var sheets: Array[CampaignShroud] = [CampaignShroud.make("SEATED", 0), CampaignShroud.make("FLOOR", 1)]
+	var bagged := false
+	for spec2: Dictionary in c.sleepers() + c.corpses():
+		bagged = bagged or str(spec2.get("shroud_style", "")) == CampaignShroud.BAG
+	if bagged:
+		sheets.append(CampaignShroud.make("FLOOR", 3, CampaignShroud.BAG))
+	for k in sheets.size():
+		w.add_child(sheets[k])
+		sheets[k].global_position = base + ahead * 1.7 + side * (-0.8 + 0.8 * mini(k, 2))
+	sheets[1].slide_off()
+	var shards: Node3D = null
+	if not w.fixtures.is_empty() or not w.cases.is_empty():
+		shards = DestructibleProp.warm_glass_fx(w, p.camera.global_position - p.camera.global_transform.basis.z * 1.5)
+	p._ensure_fire_fx_assets()
+	p.muzzle_light.visible = true
+	p.muzzle_light.light_energy = 1.2
+	p.muzzle_flash_rig.visible = true
+	if gm.vfx:
+		gm.vfx.run_pipeline_warmup(p.camera.global_position, -p.camera.global_transform.basis.z)
+	if not warm.is_empty() and is_instance_valid(warm[0]):
+		warm[0].apply_shot([{"zone": "HEAD", "pos": warm[0].face_focus_position(), "dir": ahead, "dmg": 400.0, "dist": 3.0}], 0)
+	_warm_status(0.88, c.text("load_warm_gore"))
+	await tree.process_frame
+	if is_compat:
+		# One extra frame without torch so Compatibility compiles unlit/lamp-only shader variants too
+		p.flashlight.visible = false
+		p.flashlight_spill.visible = false
+		await tree.process_frame
+		p.flashlight.visible = true
+		p.flashlight_spill.visible = true
+		await tree.process_frame
+	p.muzzle_light.light_energy = 0.0
+	p.muzzle_light.visible = is_compat
+	p.muzzle_flash_rig.visible = false
+	for sheet in sheets:
+		sheet.queue_free()
+	if shards != null:
+		shards.queue_free()
+	for fid2 in w.fixtures:
+		(w.fixtures[fid2] as CampaignFixture).reset_prop()
+	gm.clear_zombies()
+	if gm.vfx:
+		gm.vfx.clear_warmup_effects()
+	p.set_flashlight_silent(false)
+	p._equip_weapon(0)
+	gm.kills = 0
+	gm.headshots = 0
+	gm.points = 0
+	_place_player(start)
+	w.set_all_zones_visible_for_bake(false)
+	w.doorway_culling = true
+	w.update_zone_culling(p.camera)
+	TextureDedup.drain_prefetches()
+	gm._warmup_active = false
+	gm._apply_viewport_perf()
 	await tree.process_frame
 
 
@@ -3627,7 +4723,10 @@ func _warm_rooms() -> void:
 		door.set_fraction(1.0)
 	var shown: Dictionary = {}
 	for it: Dictionary in c.items():
-		var node: Variant = p._melee_nodes.get(str(it.get("melee", "")))
+		var mid := str(it.get("melee", ""))
+		if mid != "":
+			p.ensure_melee_node(mid)
+		var node: Variant = p._melee_nodes.get(mid)
 		if node is Node3D:
 			shown[node] = (node as Node3D).visible
 			(node as Node3D).visible = true

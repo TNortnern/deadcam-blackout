@@ -885,6 +885,9 @@ func _build_south(w: Node3D) -> void:
 	_drain(w, bay, -13.0, 29.0)
 	_drain(w, bay, 0.0, 23.5)
 	_stain(w, bay, -1.2, 21.6, 1.5, 0.8)
+	# the escort team's field radio, still on, across the battens of their shut supply crate and facing the bay: its
+	# transmit lamp answers Halloran as the player comes in
+	w.hero_prop(bay, "radio", Vector3(-4.384, 0.19, 23.113), PI * 0.5, {"id": "c3_bay_radio"})
 
 	var entry: Node3D = w.room("c3_decon_entry")
 	_stain(w, entry, 2.3, 7.4, 1.4, 2.3)
@@ -918,6 +921,8 @@ func _build_wings(w: Node3D) -> void:
 	_place_drawers(w, "c3_drawer_aisle")
 
 	var cut: Node3D = w.room("c3_autopsy_west")
+	# somebody worked on a casualty at the second table: the medkit still sits there, lid ajar
+	w.hero_prop(cut, "medkit", Vector3(-11.55, 0.918, -6.49), 0.2, {"id": "c3_autopsy_medkit", "lid_deg": -58.0})
 	# the washbay: a tiled stub wall, a long stainless trough, shower heads and standing water
 	w.slab(cut, Vector3(-17.3, -0.3, 2.0), Vector3(-17.0, 3.0, 4.0), _m["wall"])
 	w.box(cut, Vector3(-21.74, 0.86, 1.5), Vector3(0.48, 0.16, 3.6), _m["stainless"])
@@ -939,8 +944,13 @@ func _build_wings(w: Node3D) -> void:
 		w.compact(term)
 		term.set_meta(&"static_prop", true)
 	w.collider(cut, Vector3(-12.0, 0.56, 3.55), Vector3(1.72, 1.12, 0.82), "metal")
+	if term != null:
+		# the lab's dictation recorder on the console top, between the two CRT housings (which leave 0.34 m: it is the
+		# compact model, 0.85 of the full deck), its transport toward the operator
+		w.hero_prop(cut, "tape_deck", Vector3(-12.007, 1.103, 3.707), PI, {"id": "c3_lab_log", "item": "c3_i_tape",
+				"scale": 0.85, "lines": ["c3_tape_power"]})
 	_pipe(w, cut, Vector3(-21.7, 2.78, 3.7), Vector3(-4.4, 2.78, 3.7), 0.08, _m["iron"])
-	_breaker_panel(w, cut, Vector3(-19.8, 1.35, -11.94), 0.0)
+	_breaker(w, cut, "c3_breaker_a", "c3_i_breaker_a", Vector3(-19.8, 1.35, -12.0), 0.0)
 
 	var aisle: Node3D = w.room("c3_drawer_aisle")
 	_pipe(w, aisle, Vector3(-4.3, 2.52, -19.8), Vector3(-4.3, 2.52, -12.5), 0.05, _m["iron"])
@@ -970,7 +980,7 @@ func _build_wings(w: Node3D) -> void:
 	_drain(w, lab, 12.0, -23.0)
 	_stain(w, lab, 14.8, -23.6, 1.8, 1.1)
 	_stain(w, lab, 18.6, -19.4, 1.3, 2.8)
-	_breaker_panel(w, lab, Vector3(20.94, 1.35, -11.0), -PI * 0.5)
+	_breaker(w, lab, "c3_breaker_b", "c3_i_breaker_b", Vector3(21.0, 1.35, -11.0), -PI * 0.5)
 
 	var bypass: Node3D = w.room("c3_cold_bypass")
 	# racking along the cold walls
@@ -983,6 +993,15 @@ func _build_wings(w: Node3D) -> void:
 	_pipe(w, bypass, Vector3(4.4, 2.5, -37.0), Vector3(14.8, 2.5, -37.0), 0.08, _m["iron"])
 	_pipe(w, bypass, Vector3(15.3, 2.5, -36.8), Vector3(15.3, 2.5, -28.6), 0.08, _m["iron"])
 	_stain(w, bypass, 12.2, -38.0, 1.4, 0.2)
+	# the brine bypass valve on the east wall south of the racking, its packing weeping; the box covers only its pipe,
+	# inside the band the navigation bake keeps clear of the wall
+	var valve: Node3D = w.hero_prop(bypass, "valve", Vector3(18.0, 0.0, -35.2), -PI * 0.5, {"id": "c3_bypass_valve",
+			"leak": true, "collider": [[Vector3(0.0, 0.82, 0.095), Vector3(0.4, 1.64, 0.19)]]})
+	if valve != null:
+		# its riser carries on up off the bonnet flange, clipped to the wall, and tees into the overhead run
+		w.rod(bypass, Vector3(17.835, 2.115, -35.2), 0.93, 0.08, _m["iron"])
+		w.box(bypass, Vector3(17.93, 2.2, -35.2), Vector3(0.14, 0.08, 0.2), _m["iron"])
+		_pipe(w, bypass, Vector3(17.835, 2.5, -35.2), Vector3(15.3, 2.5, -35.2), 0.08, _m["iron"])
 
 
 func _build_north(w: Node3D) -> void:
@@ -1041,6 +1060,20 @@ func _build_north(w: Node3D) -> void:
 
 
 ## The cabinet of a breaker, `pos` on the wall, facing along `yaw`.
+## A wall breaker on the wall face at `wall_pos`: the hero cabinet (its lever thrown by `item_id`, its door folded back
+## along the wall) or, while that GLB is not imported, the primitive panel. Either way the ceiling conduit comes down
+## 0.06 m off the wall into the riser hub. The cabinet's box is 0.1 m deep: the camera stays clear of its door edge and
+## the box stays inside the band the navigation bake keeps clear of the wall.
+func _breaker(w: Node3D, g: Node3D, hero_id: String, item_id: String, wall_pos: Vector3, yaw: float) -> void:
+	var basis := Basis(Vector3.UP, yaw)
+	var hero: Node3D = w.hero_prop(g, "breaker", wall_pos, yaw, {"id": hero_id, "item": item_id,
+			"collider": [[Vector3(0.015, 0.03, 0.05), Vector3(0.66, 1.12, 0.1)]]})
+	if hero == null:
+		_breaker_panel(w, g, wall_pos + basis * Vector3(0.0, 0.0, 0.06), yaw)
+		return
+	w.rod(g, wall_pos + basis * Vector3(0.0, 1.05, 0.06), 1.24, 0.035, _m["iron"])
+
+
 func _breaker_panel(w: Node3D, g: Node3D, pos: Vector3, yaw: float) -> void:
 	var basis := Basis(Vector3.UP, yaw)
 	var turned := Vector3(0.0, yaw, 0.0)

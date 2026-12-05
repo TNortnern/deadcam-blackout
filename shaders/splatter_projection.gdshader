@@ -25,7 +25,7 @@ void fragment() {
 	float facing = abs(dot(face, stamp_normal)) / max(length(face), 0.000001);
 	vec3 local = (view_to_stamp * vec4(receiver, 1.0)).xyz;
 	vec2 uv = vec2(local.x, -local.y) + 0.5;
-	if (facing < 0.48 || abs(local.z) > 0.28 || any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) {
+	if (facing < 0.48 || local.z > 0.05 || local.z < -0.28 || any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) {
 		discard;
 	}
 	vec2 warp = vec2(sin(uv.y * 20.0 + sin(uv.x * 11.0)), cos(uv.x * 17.0 + uv.y * 8.0));

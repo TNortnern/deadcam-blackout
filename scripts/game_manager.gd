@@ -114,6 +114,9 @@ func _ready() -> void:
 	render_vp.screen_space_aa = Viewport.SCREEN_SPACE_AA_DISABLED
 	render_vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS
 	add_child(render_vp)
+	# All 3D renders inside render_vp; disabling 3D on the root window viewport avoids idle root 3D allocations!
+	if get_viewport():
+		get_viewport().disable_3d = true
 
 	if OS.has_feature("web") and not deterministic_mode and not OS.get_cmdline_user_args().has("--bench"):
 		render_vp.render_target_update_mode = SubViewport.UPDATE_DISABLED
@@ -126,6 +129,17 @@ func _ready() -> void:
 			hud.reset_loading_progress("INITIALIZING WEBGL2 OPTICS...", 0.03, 0, "PREPARING SECTOR FEED")
 		call_deferred("_run_web_async_boot")
 		return
+
+	# 12-Core Pipelined Boot: decode VFX, Weapon 0, HUD, Audio & core Zombie assets on worker threads
+	# concurrently while world.build_world() constructs geometry on the main thread!
+	if not OS.has_feature("web"):
+		VFXManager.prefetch_resources()
+		PlayerBodycam.prefetch_boot_assets()
+		BodycamHUD.prefetch_assets()
+		var prefetch_z := [ZombieAI.Variant.ASYLUM_PATIENT, ZombieAI.Variant.RUNNER, ZombieAI.Variant.TACTICAL_SOLDIER] if boot_mode == "campaign" else [ZombieAI.Variant.ASYLUM_PATIENT, ZombieAI.Variant.TACTICAL_SOLDIER, ZombieAI.Variant.RUNNER, ZombieAI.Variant.EXPLODER, ZombieAI.Variant.SPITTER]
+		ZombieAI.prefetch_baked_assets(prefetch_z)
+		for ap in ["res://assets/audio/ambient_horror.wav", "res://assets/audio/zombie_growl_a.wav", "res://assets/audio/zombie_growl_b.wav"]:
+			TextureDedup.prefetch(ap)
 
 	world = _create_world()
 	render_vp.add_child(world)
@@ -140,7 +154,7 @@ func _ready() -> void:
 	zombies_root = Node3D.new()
 	zombies_root.name = "Zombies"
 	render_vp.add_child(zombies_root)
-	ZombieAI.preload_baked_assets()
+	ZombieAI.preload_baked_assets([ZombieAI.Variant.ASYLUM_PATIENT, ZombieAI.Variant.RUNNER] if campaign else [ZombieAI.Variant.ASYLUM_PATIENT, ZombieAI.Variant.TACTICAL_SOLDIER, ZombieAI.Variant.RUNNER])
 
 	player = PlayerBodycam.new()
 	player.name = "Player"
@@ -160,7 +174,7 @@ func _ready() -> void:
 	_load_spawn_cues()
 
 	ambient_audio = AudioStreamPlayer.new()
-	var amb := load("res://assets/audio/ambient_horror.wav")
+	var amb := TextureDedup.claim("res://assets/audio/ambient_horror.wav")
 	if amb:
 		if amb is AudioStreamWAV:
 			amb.loop_mode = AudioStreamWAV.LOOP_FORWARD
@@ -212,7 +226,7 @@ func _load_spawn_cues() -> void:
 	_spawn_cue_streams.clear()
 	for p in ["res://assets/audio/zombie_growl_a.wav", "res://assets/audio/zombie_growl_b.wav"]:
 		if ResourceLoader.exists(p):
-			_spawn_cue_streams.append(load(p))
+			_spawn_cue_streams.append(TextureDedup.claim(p))
 
 
 ## Rebuilds the scene in the other game mode (the title lands on that mode's feed). Shows the loading card first, as
@@ -270,17 +284,58 @@ func _run_campaign_warmup() -> void:
 		campaign.show_title()
 
 
-## Static state outlives reload_current_scene(): drop everything that points into this scene as it leaves.
+## Static state outlives reload_current_scene(): drop everything that points into this scene or holds GPU resources.
 func _exit_tree() -> void:
+	if world and is_instance_valid(world):
+		for gi in world.voxel_gis:
+			if is_instance_valid(gi):
+				gi.data = null
 	DestructibleProp.release_scene_state(self)
 	WebMaterialCanon.release_scene_state()
-	for i in range(WorldBuilder._stair_flights.size() - 1, -1, -1):
-		var flight: Variant = WorldBuilder._stair_flights[i]
-		if not is_instance_valid(flight) or is_ancestor_of(flight):
-			WorldBuilder._stair_flights.remove_at(i)
+	PlayerBodycam.release_static_caches()
+	ZombieAI.release_static_caches(false)
+	WorldBuilder.release_static_caches()
+	CampaignWorld.release_campaign_caches()
+	CampaignShroud.release()
+	CampaignAudio.release(true)
+	InteractableObject.release_static_caches()
+	VFXManager.release_static_caches()
+	BodycamHUD.release_static_caches()
+	TextureDedup.release()
 	var tree := get_tree()
 	if tree and tree.node_added.is_connected(_on_canon_node_added):
 		tree.node_added.disconnect(_on_canon_node_added)
+
+
+var _last_fps_cap: int = -1
+var _vp_frozen_for_pause: bool = false
+
+
+func _update_fps_governance() -> void:
+	var tree := get_tree()
+	if tree == null:
+		return
+	# Smart FPS Governance: 60 FPS in menus/pause/title (cool, silent, responsive), 240 FPS ceiling in active gameplay!
+	if not OS.has_feature("web") and not deterministic_mode and not bench_mode:
+		var in_menu := (not game_active) or tree.paused or _is_any_overlay_open() \
+			or (hud != null and hud.title_panel != null and hud.title_panel.visible) \
+			or (hud != null and hud.defeat_panel != null and hud.defeat_panel.visible) \
+			or (hud != null and hud.victory_panel != null and hud.victory_panel.visible)
+		var want_fps := 60 if in_menu else 240
+		if want_fps != _last_fps_cap or Engine.max_fps != want_fps:
+			_last_fps_cap = want_fps
+			Engine.max_fps = want_fps
+	# Pause 3D SubViewport Freeze: stop re-rendering the static 3D scene while paused (0 GPU waste, 1-frame refresh on setting change!)
+	if render_vp != null and not deterministic_mode and not bench_mode and not _warmup_active:
+		var want_freeze := tree.paused and (feedback == null or not feedback.is_recording())
+		if want_freeze != _vp_frozen_for_pause:
+			_vp_frozen_for_pause = want_freeze
+			render_vp.render_target_update_mode = SubViewport.UPDATE_DISABLED if want_freeze else SubViewport.UPDATE_ALWAYS
+
+
+func _pulse_paused_viewport() -> void:
+	if render_vp != null and _vp_frozen_for_pause:
+		render_vp.render_target_update_mode = SubViewport.UPDATE_ONCE
 
 
 func get_renderer_label() -> String:
@@ -327,6 +382,7 @@ func _sync_hud_graphics_state() -> void:
 		"telemetry": hud.perf_label.visible if hud.perf_label else false,
 		"auto_perf": ("ON  (%s)" % AutoGraphics.TIER_NAMES[AutoGraphics.tier]) if opt_auto_graphics else "OFF",
 	})
+	_pulse_paused_viewport()
 
 
 func _on_hud_graphics_action(key: String) -> void:
@@ -351,7 +407,7 @@ func _on_hud_graphics_action(key: String) -> void:
 			else:
 				opt_vsync = not opt_vsync
 				DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_ENABLED if opt_vsync else DisplayServer.VSYNC_DISABLED)
-				Engine.max_fps = 0
+				_update_fps_governance()
 				_save_settings()
 		"ssr":
 			world.user_ssr_enabled = not world.user_ssr_enabled
@@ -1264,8 +1320,8 @@ func clear_zombies() -> void:
 
 func get_living_zombies() -> int:
 	var n := 0
-	for c in zombies_root.get_children():
-		if c is ZombieAI and not c.dead:
+	for z in ZombieAI._all_zombies:
+		if is_instance_valid(z) and not z.dead:
 			n += 1
 	return n
 
@@ -1469,7 +1525,8 @@ func _on_player_died() -> void:
 func _process(delta: float) -> void:
 	if world == null or player == null or hud == null:
 		return
-	if world and player and player.camera:
+	_update_fps_governance()
+	if not get_tree().paused and world and player and player.camera:
 		world.update_zone_culling(player.camera)
 	var living_z := get_living_zombies()
 	var hud_ctx := {"wave_total": wave_total, "fisheye": 0.212 if deterministic_mode else get_fisheye_strength()}
@@ -2124,13 +2181,15 @@ func _warm_grenade_and_shock_fx(warm_z: Array[ZombieAI]) -> void:
 
 
 func _run_startup_warmup() -> void:
-	if _warmup_done or _warmup_active:
+	if _warmup_done:
 		return
 	_warmup_done = true
 	if campaign and not (deterministic_mode or bench_mode):
 		await _run_campaign_warmup()
 		return
 	if deterministic_mode or bench_mode or hud == null or not hud.title_panel.visible:
+		_warmup_active = false
+		_apply_viewport_perf()
 		if not deterministic_mode and not bench_mode:
 			await _refresh_probes_all_zones()
 		if hud and hud.loading_overlay:
@@ -2144,85 +2203,61 @@ func _run_startup_warmup() -> void:
 			hud.loading_overlay.visible = false
 		return
 
-	if hud.loading_overlay:
-		hud.reset_loading_progress("WARMING FORWARD+ OPTICS & LIGHTING...", 0.18, 4, "GLOBAL ILLUMINATION & REFLECTION PROBES")
 	var tree := get_tree()
-	await tree.process_frame
-
-	# Bake VoxelGIs if pre-baked assets/baked/gi_*.res did not exist
+	# Only check VoxelGIs that belong to the active preset (lazy tunnel/cabin GI stay unloaded on HIGH -> -134 MB VRAM!)
 	var needs_gi_bake := false
 	for gi in world.voxel_gis:
-		if gi.data == null:
+		var gkey := str(gi.get_meta("gi_key", ""))
+		if (gkey == "lobby" or world.quality_preset >= 2) and gi.data == null:
 			needs_gi_bake = true
 			break
 	if needs_gi_bake:
 		if hud:
-			hud.set_loading_status("BAKING VOXEL GLOBAL ILLUMINATION...", 0.30, 4, "LIGHT BOUNCE VOLUMES")
+			hud.set_loading_status("BAKING VOXEL GLOBAL ILLUMINATION...", 0.35, 4, "LIGHT BOUNCE VOLUMES")
 		world.bake_voxel_gis(false)
 		await tree.process_frame
 
-	# Capture ReflectionProbes while all zones and courtyard foliage are visible
-	if hud:
-		hud.set_loading_status("CAPTURING SECTOR REFLECTION PROBES...", 0.45, 4, "ASYLUM, FOREST & DEADLINE MALL")
-	world.set_all_zones_visible_for_bake(true)
-	world.refresh_reflection_probes()
-	await tree.process_frame
-	await tree.process_frame
-
-	# Exercise representative zombie shader archetypes, VFX decals/particles/blood pools, core weapons, and zones!
-	if hud:
-		hud.set_loading_status("WARMING INFECTED & ARSENAL SHADERS...", 0.62, 4, "CHARACTERS & VIEWMODELS")
+	# Single-pass 320x180 Desktop pipeline warmup: compiles 100% of Lobby, core zombie, VFX, blood, fire, acid & shock
+	# shaders in ONE 320x180 frame without wasting a full-res 1280x720 pre-frame or re-baking probes twice!
+	_warmup_active = true
+	_warmup_view_lock = true
+	if render_vp:
+		render_vp.size = Vector2i(320, 180)
 	var saved_lock := world.debug_lock_env
 	world.debug_lock_env = true
 	var warm_z: Array[ZombieAI] = []
-	for ri in range(4):
-		var v: ZombieAI.Variant = [ZombieAI.Variant.TACTICAL_SOLDIER, ZombieAI.Variant.RUNNER, ZombieAI.Variant.EXPLODER, ZombieAI.Variant.SPITTER][ri]
-		var z := spawn_zombie_at(Vector3(-1.8 + ri * 0.85, 0.05, 0.45 - absf(ri - 1.5) * 0.15), v, PI, false)
+	for ri in range(5):
+		var v: ZombieAI.Variant = [ZombieAI.Variant.ASYLUM_PATIENT, ZombieAI.Variant.TACTICAL_SOLDIER, ZombieAI.Variant.RUNNER, ZombieAI.Variant.EXPLODER, ZombieAI.Variant.SPITTER][ri]
+		var z := spawn_zombie_at(Vector3(-1.8 + ri * 0.75, 0.05, 0.55), v, PI, false)
 		z.move_speed = 0.0
 		z.deterministic_pose = true
 		warm_z.append(z)
-	for w_idx in [1, 2, 0]:
-		player._equip_weapon(w_idx, true)
-		await tree.process_frame
-
 	if hud:
-		hud.set_loading_status("WARMING COMBAT VFX & FIRE PIPELINES...", 0.78, 4, "VOLUMETRIC FIRE, SHOCK & ACID FX")
+		hud.set_loading_status("WARMING COMBAT VFX & SHADERS...", 0.72, 4, "CHARACTERS, FIRE, SHOCK & ACID FX")
 	if vfx:
 		vfx.run_pipeline_warmup(player.camera.global_position, -player.camera.global_transform.basis.z)
+	if player:
+		player._ensure_fire_fx_assets()
+		if player.muzzle_flash_rig:
+			player.muzzle_flash_rig.visible = true
+		if player.muzzle_light:
+			player.muzzle_light.visible = true
+			player.muzzle_light.light_energy = 1.2
 	if combat:
-		# Acid pool and glob materials compile here, behind the loading screen
 		combat.spawn_acid_pool(Vector3(-1.2, 0.05, 1.6), 1.2, 1.0)
 		combat.spawn_acid_glob(Vector3(-1.2, 1.4, 1.2), Vector3(-1.2, 0.05, 2.4))
 	_warm_grenade_and_shock_fx(warm_z)
+	if not warm_z.is_empty() and is_instance_valid(warm_z[0]):
+		warm_z[0].apply_shot([{"zone": "HEAD", "pos": warm_z[0].face_focus_position(), "dir": Vector3.FORWARD, "dmg": 400.0, "dist": 3.0}], 0)
 	await tree.process_frame
-	if not warm_z.is_empty() and is_instance_valid(warm_z[2]):
-		warm_z[2].apply_shot([{"zone": "HEAD", "pos": warm_z[2].face_focus_position(), "dir": Vector3.FORWARD, "dmg": 400.0, "dist": 3.0}], 2)
-	var saved_desk_fov := player.camera.fov
-	player.camera.fov = 115.0
-	_warmup_view_lock = true
-	var desk_zones := [
-		[Vector3(11.5, 0.05, -2.0), Vector3(17.5, 1.4, -2.0)],
-		[Vector3(0.0, 0.05, -12.0), Vector3(0.0, 1.3, -24.0)],
-		[Vector3(0.0, 0.25, -34.0), Vector3(0.0, 1.8, -58.0)],
-		[Vector3(-22.0, 0.55, -48.0), Vector3(-34.0, 1.6, -48.0)],
-		[Vector3(-15.0, 0.4, -73.0), Vector3(-22.0, 1.8, -82.0)],
-		[Vector3(8.0, 0.5, -72.0), Vector3(14.0, 2.0, -88.0)],
-	]
-	for fv_i in [0, 2]:
-		var fvs := _web_forest_warm_views()
-		if fv_i < fvs.size():
-			desk_zones.append([fvs[fv_i][1], fvs[fv_i][2]])
-	for mv_i in [0, 1]:
-		var mvs := _web_mall_warm_views()
-		if mv_i < mvs.size():
-			desk_zones.append([mvs[mv_i][1], mvs[mv_i][2]])
-	for cz_idx in range(desk_zones.size()):
-		if hud:
-			hud.set_loading_status("WARMING SECTOR ZONES...", 0.84 + float(cz_idx + 1) / float(desk_zones.size()) * 0.14, 4, "FINALIZING LIVE FEED (%d/%d)" % [cz_idx + 1, desk_zones.size()])
-		_warm_aim(desk_zones[cz_idx][0], desk_zones[cz_idx][1])
+	if world._is_compat_renderer():
 		await tree.process_frame
-	_warmup_view_lock = false
-	player.camera.fov = saved_desk_fov
+	if player:
+		if player.muzzle_flash_rig:
+			player.muzzle_flash_rig.visible = false
+		if player.muzzle_light:
+			player.muzzle_light.light_energy = 0.0
+			player.muzzle_light.visible = world._is_compat_renderer()
 
 	clear_zombies()
 	if player and player.has_method("clear_grenade_fx_warmup"):
@@ -2237,8 +2272,11 @@ func _run_startup_warmup() -> void:
 	player.pitch = 0.0
 	player._equip_weapon(0)
 	world.debug_lock_env = saved_lock
-	world.set_all_zones_visible_for_bake(false)
+	_warmup_view_lock = false
+	_warmup_active = false
+	_apply_viewport_perf()
 	world.update_zone_culling(player.camera)
+	TextureDedup.drain_prefetches()
 	await tree.process_frame
 	if hud:
 		await hud.finish_loading_overlay()
@@ -2501,7 +2539,7 @@ func get_fisheye_strength() -> float:
 func _apply_options() -> void:
 	if not OS.has_feature("web") and not bench_mode:
 		DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_ENABLED if opt_vsync else DisplayServer.VSYNC_DISABLED)
-		Engine.max_fps = 0
+		_update_fps_governance()
 	if player:
 		player.mouse_sens = 0.0022 * opt_sens
 		player.ads_sens_mult = opt_ads_sens

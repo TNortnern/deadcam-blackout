@@ -253,7 +253,6 @@ const PROPS := [
 	["c5_armory", "wooden_crate", -8.0, 0.0, 48.0, 0.15, 1.0],
 	["c5_armory", "wooden_crate", -8.0, 0.35, 48.0, -0.25, 1.0],
 	["c5_armory", "evidence_chest_aaa", 8.8, 0.0, 52.55, PI, 1.0],
-	["c5_armory", "medical_box", 4.7, 0.86, 56.2, -0.4, 1.0],
 	["c5_kennel_yard", "dead_winter_tree", -14.5, 0.0, 8.5, 0.7, 0.9],
 	["c5_kennel_yard", "winter_pine", 14.5, 0.0, 8.5, 1.9, 2.0],
 	["c5_kennel_yard", "rubble_boulder", -14.8, 0.0, 20.0, 0.0, 1.6],
@@ -271,7 +270,6 @@ const PROPS := [
 	["c5_gatehouse", "drawer_cabinet", 13.72, 0.0, -4.4, -PI * 0.5, 1.0],
 	["c5_gatehouse", "military_crate", 8.5, 0.0, -15.65, 0.0, 1.0],
 	["c5_gatehouse", "military_crate", 10.0, 0.0, -15.65, 0.0, 1.0],
-	["c5_gatehouse", "medical_box", 12.2, 0.80, -2.85, 0.3, 1.0],
 	["c5_frozen_lz", "rubble_boulder", -6.8, 0.0, -35.5, 0.0, 1.6],
 	["c5_frozen_lz", "rubble_boulder", 9.0, 0.0, -38.0, PI, 1.6],
 	["c5_frozen_lz", "rubble_boulder", -10.0, 0.0, -50.0, PI, 1.6],
@@ -860,7 +858,13 @@ func _flare_smoke(d: CampaignDirector, delta: float) -> void:
 	if _smoke_t > 0.0 or d.gm.vfx == null:
 		return
 	_smoke_t = 0.8
-	d.gm.vfx.spawn_tinted_mist(FLARE_AT + Vector3(0.27, 1.08, 0.0), Vector3.UP, Color(0.82, 0.10, 0.07, 0.55), 0.9)
+	# off the struck flare's tip in the marking kit, or the stand-in's rack of flares
+	var at := FLARE_AT + Vector3(0.27, 1.08, 0.0)
+	var w := d.gm.world as CampaignWorld
+	var kit: Node3D = w.heroes.get("c5_lz_kit") if w != null else null
+	if kit != null and is_instance_valid(kit):
+		at = kit.flare_tip() + Vector3(0.0, 0.05, 0.0)
+	d.gm.vfx.spawn_tinted_mist(at, Vector3.UP, Color(0.82, 0.10, 0.07, 0.55), 0.9)
 
 
 ## The moon casts no shadow on the web renderer, so it is turned down by where the player stands: out of the shaft and
@@ -1202,8 +1206,11 @@ func _table(w: Node3D, g: Node3D, x: float, z: float, sx: float, sz: float, top:
 	w.box(g, Vector3(x, top * 0.32, z), Vector3(sx - 0.12, 0.04, sz - 0.12), mat)
 
 
-## A field radio: case, dial, knobs and a whip antenna. `pos` is the middle of its base.
-func _radio(w: Node3D, g: Node3D, pos: Vector3, antenna: float) -> void:
+## A field radio, `pos` the middle of its base, its front turned `yaw` from +z: the hero set (a lit dial, a transmit
+## lamp that answers radio voices); without it a case, dial, knobs and whip antenna facing +z.
+func _radio(w: Node3D, g: Node3D, pos: Vector3, antenna: float, yaw := 0.0, hero_id := "c5_radio") -> void:
+	if w.hero_prop(g, "radio", pos, yaw, {"id": hero_id}) != null:
+		return
 	w.box(g, pos + Vector3(0.0, 0.13, 0.0), Vector3(0.44, 0.26, 0.24), _m["steel"])
 	w.box(g, pos + Vector3(-0.09, 0.16, 0.122), Vector3(0.14, 0.07, 0.006), _glowing(w, "green", 1.2))
 	for k in 3:
@@ -1415,6 +1422,9 @@ func _build_indoor(w: Node3D) -> void:
 		locker.set_meta(&"static_prop", true)
 	w.box(arm, Vector3(1.7, 1.35, 40.04), Vector3(0.24, 0.38, 0.07), _m["iron"])
 	w.box(arm, Vector3(1.7, 1.45, 40.082), Vector3(0.07, 0.07, 0.015), _glowing(w, "red"))
+	# the long-gun rack by the bunker door: lock bar thrown up, every slot emptied by whoever left in a hurry
+	w.hero_prop(arm, "gun_rack", Vector3(4.6, 0.0, 40.0), 0.0, {"id": "c5_rifle_rack", "active": true,
+			"collider": [[Vector3(0.0, 0.65, 0.23), Vector3(1.32, 1.3, 0.46)]]})
 	_sign(w, arm, Vector3(0.0, 3.08, 40.009), 0.0, "INNER COURTYARD")
 	var hazard := StandardMaterial3D.new()
 	hazard.albedo_texture = w._tex_hazard()
@@ -1453,7 +1463,14 @@ func _armory_furniture(w: Node3D, arm: Node3D) -> void:
 	w.box(arm, Vector3(3.8, 0.863, 55.95), Vector3(1.3, 0.005, 0.85), paper)
 	for s: Array in [[3.4, 55.8, 0.4], [3.9, 56.1, -0.7], [4.25, 55.75, 1.2]]:
 		w.box(arm, Vector3(s[0], 0.868, s[1]), Vector3(0.36, 0.003, 0.018), ink, Vector3(0.0, float(s[2]), 0.0))
-	_radio(w, arm, Vector3(4.8, 0.86, 55.7), 0.7)
+	_radio(w, arm, Vector3(4.8, 0.86, 55.7), 0.7, -0.15, "c5_armory_radio")
+	_medkit(w, arm, Vector3(4.7, 0.86, 56.22), -0.4, "c5_armory_medkit", -58.0)
+
+
+## A medkit left open on a table (`lid_deg` about its hinge); without the hero model, the plain medical box.
+func _medkit(w: Node3D, g: Node3D, pos: Vector3, yaw: float, hero_id: String, lid_deg: float) -> void:
+	if w.hero_prop(g, "medkit", pos, yaw, {"id": hero_id, "lid_deg": lid_deg}) == null:
+		w.prop(g, "medical_box", pos, yaw)
 
 
 ## Open steel racking loaded with ammunition tins; `along_z` runs it along a west or east wall.
@@ -1507,7 +1524,9 @@ func _honor_case(w: Node3D, arm: Node3D) -> void:
 func _co_office(w: Node3D, arm: Node3D) -> void:
 	_cabinet(w, arm, Vector3(12.76, 1.35, 50.0), -PI * 0.5, 0.72, 0.56, 0.24, [Vector2(-0.09, -0.05), Vector2(0.10, -0.055)])
 	_table(w, arm, 11.2, 45.0, 1.4, 0.8, 0.78, _m["wood"])
-	_radio(w, arm, Vector3(11.65, 0.78, 44.8), 0.4)
+	# the final order on tape, cued on the desk beside the dossier it came with (a field radio without the recorder)
+	if w.hero_prop(arm, "tape_deck", Vector3(11.6, 0.78, 44.86), 0.08, {"id": "c5_co_tape", "item": "c5_i_dossier"}) == null:
+		_radio(w, arm, Vector3(11.65, 0.78, 44.8), 0.4, 0.0, "c5_co_radio")
 	# a desk lamp left burning
 	w.rod(arm, Vector3(10.7, 0.8, 44.8), 0.04, 0.08, _m["brass"])
 	w.rod(arm, Vector3(10.7, 0.99, 44.8), 0.34, 0.012, _m["brass"])
@@ -1624,7 +1643,9 @@ func _build_sally(w: Node3D) -> void:
 	_pipe(w, house, Vector3(13.93, 1.58, -7.4), Vector3(13.93, 3.38, -7.4), 0.03, _m["iron"])
 	_sign(w, house, Vector3(13.99, 2.1, -7.4), -PI * 0.5, "GATE OVERRIDE")
 	_table(w, house, 12.6, -3.0, 1.4, 0.8, 0.8, _m["wood"])
-	_radio(w, house, Vector3(12.85, 0.8, -3.1), 0.8)
+	# the gate crew's table: their radio and the medkit they got open, both turned to the room
+	_radio(w, house, Vector3(12.85, 0.8, -3.05), 0.8, -2.12, "c5_gate_radio")
+	_medkit(w, house, Vector3(12.2, 0.8, -2.95), -2.35, "c5_gate_medkit", -100.0)
 	# spent belt links and brass around the nest
 	for k in 18:
 		var a := float(k) * 2.4
@@ -1650,15 +1671,22 @@ func _build_lz(w: Node3D) -> void:
 	_sign(w, lz, Vector3(-5.0, 5.4, -20.609), PI, "FORT BLACKWOOD")
 	var hazard: StandardMaterial3D = _m["hazard"]
 	w._floor_quad(lz, Vector3(-5.0, 0.006, -21.2), Vector2(3.8, 0.3), 0.0, hazard)
-	# the extraction beacon on its crates: radio, antenna mast and a rack of flares
-	_radio(w, lz, Vector3(-0.17, 0.72, -44.0), 1.5)
-	for k in 4:
-		var x := 0.17 + 0.065 * float(k)
-		w.rod(lz, Vector3(x, 0.86, -44.0), 0.28, 0.022, _m["rust"])
-		w.box(lz, Vector3(x, 1.015, -44.0), Vector3(0.03, 0.03, 0.03), _glowing(w, "flare", 2.2))
+	# the extraction beacon on its crates (top 0.72): the LZ marking kit, its strobe, handset and signal flare in the
+	# chest, lit when the holdout starts; without it a field radio, antenna mast and a rack of flares
+	var kit: Node3D = w.hero_prop(lz, "flare_crate", Vector3(0.0, 0.72, -44.0), 0.0, {"id": "c5_lz_kit",
+			"item": "c5_i_lz_flare", "fade": false})
+	if kit == null:
+		_radio(w, lz, Vector3(-0.17, 0.72, -44.0), 1.5, 0.0, "c5_lz_kit_radio")
+		for k in 4:
+			var x := 0.17 + 0.065 * float(k)
+			w.rod(lz, Vector3(x, 0.86, -44.0), 0.28, 0.022, _m["rust"])
+			w.box(lz, Vector3(x, 1.015, -44.0), Vector3(0.03, 0.03, 0.03), _glowing(w, "flare", 2.2))
+	# the radio's standby glow on the snow marks the kit in the dark
 	w.omni(lz, Vector3(-0.2, 1.28, -43.6), LAMP_COLORS["green"], 0.45, 0.6, 2.6)
 	# the last cache, laid out on a trestle table
 	_table(w, lz, -3.2, -46.1, 1.3, 1.7, 0.8, _m["wood"])
+	# the evac crew's radio in the gap between the ammunition rows, facing the flare kit: Dustoff comes through it
+	w.hero_prop(lz, "radio", Vector3(-2.76, 0.8, -46.09), PI * 0.5, {"id": "c5_lz_radio"})
 	# strobe stakes (the heads are the holdout's own)
 	for h: Dictionary in holdouts():
 		for s: Dictionary in h["strobes"]:

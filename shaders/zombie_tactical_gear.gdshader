@@ -70,8 +70,9 @@ void fragment() {
 	float blood_n = vnoise3(gp * 2.5) * 0.6 + n_fine * 0.4;
 	float dried_blood = smoothstep(0.55, 0.78, blood_n + chest_zone * 0.14) * blood_stain_strength;
 	float fresh_blood = smoothstep(0.68, 0.86, blood_n + chest_zone * 0.14) * blood_stain_strength;
-	col = mix(col, vec3(0.11, 0.022, 0.018), dried_blood * 0.72);
-	col = mix(col, vec3(0.16, 0.010, 0.008), fresh_blood * 0.65);
+	// blood dyes the weave darker (a fixed colour mixed in came out brighter than dark cloth: coral under the flashlight)
+	col *= mix(vec3(1.0), vec3(0.42, 0.055, 0.075), clamp(dried_blood * 0.95, 0.0, 1.0));
+	col *= mix(vec3(1.0), vec3(0.62, 0.10, 0.16), clamp(fresh_blood * 0.85, 0.0, 1.0));
 
 	float damp_shoulders = smoothstep(0.25, 0.85, rest_ny) * wet_rain_strength * (0.5 + 0.5 * n_macro);
 	col *= mix(1.0, 0.66, damp_shoulders);

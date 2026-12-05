@@ -3,9 +3,11 @@
 importer="texture"
 type="CompressedTexture2D"
 uid="uid://dino7bpyj5fjt"
-path="res://.godot/imported/prop_morgue_drawers_morgue_drawers_case_orm.jpg-e0aabdab2a9dbf7d47ae30c13cece985.ctex"
+path.s3tc="res://.godot/imported/prop_morgue_drawers_morgue_drawers_case_orm.jpg-e0aabdab2a9dbf7d47ae30c13cece985.s3tc.ctex"
+path.etc2="res://.godot/imported/prop_morgue_drawers_morgue_drawers_case_orm.jpg-e0aabdab2a9dbf7d47ae30c13cece985.etc2.ctex"
 metadata={
-"vram_texture": false
+"imported_formats": ["s3tc_bptc", "etc2_astc"],
+"vram_texture": true
 }
 generator_parameters={
 "md5": "e4262a4010a2b9be2d3656bd603fa5cc"
@@ -14,7 +16,7 @@ generator_parameters={
 [deps]
 
 source_file="res://assets/models/prop_morgue_drawers_morgue_drawers_case_orm.jpg"
-dest_files=["res://.godot/imported/prop_morgue_drawers_morgue_drawers_case_orm.jpg-e0aabdab2a9dbf7d47ae30c13cece985.ctex"]
+dest_files=["res://.godot/imported/prop_morgue_drawers_morgue_drawers_case_orm.jpg-e0aabdab2a9dbf7d47ae30c13cece985.s3tc.ctex", "res://.godot/imported/prop_morgue_drawers_morgue_drawers_case_orm.jpg-e0aabdab2a9dbf7d47ae30c13cece985.etc2.ctex"]
 
 [params]
 

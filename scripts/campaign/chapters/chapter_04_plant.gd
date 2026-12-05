@@ -38,6 +38,18 @@ const BURN_ZONE := AABB(Vector3(-4.5, -0.2, -10.2), Vector3(3.8, 2.4, 2.8))
 const BURN_CENTER := Vector3(-2.5, 0.6, -8.8)
 const BURN_SECONDS := 6.0
 
+## The turbine trains: two hero generator sets to each, scaled to fill the train's 12.9 m collider. The GLB's skid runs
+## x -2.74..2.312 and z -0.898..0.775; its steam inlet flange is at (-1.4, 2.47, -0.58) and takes a 0.16 m pipe (all
+## before scaling). The sets come up to speed one after another once the turbine circuit is live.
+const TURBINE_SCALE := 1.19
+const TURBINE_GAP := 0.4
+const TURBINE_WEST := 2.74 * TURBINE_SCALE
+const TURBINE_EAST := 2.312 * TURBINE_SCALE
+const TURBINE_MID_Z := (-0.898 + 0.775) * 0.5 * TURBINE_SCALE
+const TURBINE_INLET := Vector3(-1.4, 2.47, -0.58) * TURBINE_SCALE
+const TURBINE_HEADER_Y := 4.55
+const TURBINE_SPIN_UP := [[0.4, "c4_turbine_a1"], [1.1, "c4_turbine_a2"], [1.8, "c4_turbine_b1"], [2.5, "c4_turbine_b2"]]
+
 ## Room boxes [x0, x1, z0, z1]. Each reaches over the walls it shares, so those are drawn from both sides.
 const ROOM_BOXES := {
 	"c4_lift_arrival": [[-4.3, 4.3, 30.0, 40.3], [-1.4, 1.4, 40.0, 43.3]],
@@ -214,7 +226,7 @@ const PROPS := [
 	["c4_generator_room", "military_crate", 11.2, -16.8, 0.0, 1.15, 0.19, 0.62],
 	["c4_generator_room", "wooden_crate", 23.75, -3.0, PI * 0.5, 0.82, 0.35, 0.41],
 	["c4_generator_room", "drawer_cabinet", 20.0, -2.27, PI, 1.14, 1.88, 0.49],
-	["c4_generator_room", "wine_barrel", 11.0, -2.5, 1.0, 0.76, 0.88, 0.76],
+	# (the corner by the door, 11.0 -2.5, holds the backup generator: _backup_generator)
 	["c4_generator_room", "trash_can", 23.8, -17.0, PI * 0.5, 1.41, 0.72, 0.44],
 	["c4_control_gallery", "military_crate", 9.0, -19.2, 0.0, 1.15, 0.19, 0.62],
 	["c4_control_gallery", "wooden_table", 18.0, -28.6, 0.0, 1.8, 0.55, 0.66],
@@ -249,20 +261,12 @@ const PIPES := [
 	["c4_boiler_hall", -6.2, 4.6, -4.9, 1.2, 4.6, -4.9, 0.22, "rust"],
 	["c4_boiler_hall", -13.8, 4.2, -17.76, 9.8, 4.2, -17.76, 0.18, "rust"],
 	["c4_boiler_hall", -2.5, 5.55, -17.7, -2.5, 5.55, 7.5, 0.12, "iron"],
-	["c4_boiler_hall", -11.0, 1.25, 7.62, -11.0, 3.6, 7.62, 0.09, "rust"],
-	["c4_boiler_hall", -11.0, 3.6, 7.6, -7.5, 3.6, 7.6, 0.09, "rust"],
 	["c4_boiler_hall", -13.86, 3.2, -11.8, -13.86, 3.2, 7.5, 0.1, "iron"],
 	["c4_generator_room", 14.0, 2.3, -11.0, 14.0, 4.0, -11.0, 0.16, "iron"],
 	["c4_generator_room", 17.5, 2.3, -11.0, 17.5, 4.0, -11.0, 0.16, "iron"],
 	["c4_generator_room", 10.5, 3.72, -16.0, 24.1, 3.72, -16.0, 0.1, "rust"],
 	["c4_generator_room", 24.16, 2.7, -17.8, 24.16, 2.7, -2.2, 0.07, "iron"],
 	["c4_control_gallery", 8.2, 2.95, -28.86, 24.1, 2.95, -28.86, 0.06, "iron"],
-	["c4_turbine_floor", -11.8, 4.55, -29.0, 7.5, 4.55, -29.0, 0.2, "rust"],
-	["c4_turbine_floor", -7.0, 2.5, -29.0, -7.0, 4.55, -29.0, 0.16, "rust"],
-	["c4_turbine_floor", -1.5, 2.5, -29.0, -1.5, 4.55, -29.0, 0.16, "rust"],
-	["c4_turbine_floor", -11.8, 4.55, -38.2, 7.5, 4.55, -38.2, 0.2, "rust"],
-	["c4_turbine_floor", -2.0, 2.5, -38.2, -2.0, 4.55, -38.2, 0.16, "rust"],
-	["c4_turbine_floor", 4.5, 2.5, -38.2, 4.5, 4.55, -38.2, 0.16, "rust"],
 	["c4_surface_shaft", -6.8, 3.9, -60.1, -6.8, 3.9, -46.5, 0.12, "iron"],
 	["c4_surface_shaft", 6.8, 3.9, -60.1, 6.8, 3.9, -46.5, 0.12, "iron"],
 ]
@@ -273,11 +277,11 @@ const SIGNS := [
 	["c4_lift_arrival", -2.3, 2.8, 30.32, 0.0, "B1  THE PLANT"],
 	["c4_steam_hall", -4.98, 2.95, 23.2, PI * 0.5, "INCINERATOR"],
 	["c4_steam_hall", -3.4, 3.08, 8.02, 0.0, "BOILER HALL"],
-	["c4_boiler_hall", -11.0, 2.15, 7.68, PI, "STEAM VALVE  A"],
+	["c4_boiler_hall", -10.0, 2.15, 7.68, PI, "STEAM VALVE  A"], # beside the valve's riser, not behind it
 	["c4_boiler_hall", 9.98, 3.15, -4.8, -PI * 0.5, "DIESEL GENERATORS"],
 	["c4_boiler_hall", -13.98, 2.0, -10.6, PI * 0.5, "ASH PIT BURNERS"],
 	["c4_generator_room", 19.6, 2.85, -17.98, 0.0, "FOREMAN'S GALLERY"],
-	["c4_generator_room", 24.28, 2.3, -10.0, -PI * 0.5, "FUEL PRIME  B"],
+	["c4_generator_room", 24.28, 2.3, -9.05, -PI * 0.5, "FUEL PRIME  B"],
 	["c4_control_gallery", 24.28, 2.25, -23.5, -PI * 0.5, "TURBINE SWITCH  C"],
 	["c4_control_gallery", 8.02, 2.88, -24.4, PI * 0.5, "TURBINE FLOOR"],
 	["c4_turbine_floor", 0.0, 3.1, -45.98, 0.0, "SURFACE LIFT"],
@@ -293,6 +297,7 @@ var _burn_t := 0.0
 var _burn_tick := 0.0
 var _rage_cd := 0.0
 var _wake_queue: Array = [] # [seconds left, sleeper id]
+var _spin_queue: Array = [] # [seconds left, turbine set id] still to come up to speed after the power-up
 var _dread_cd := 0.0 # seconds until the Butcher's nearness may take the lamp again
 var _bang_cd := 0.0 # seconds until a hunting Butcher next hits the pipework
 var _butcher_gap := INF # how far off he was at the last look (the lamp only dips while he is closing)
@@ -777,6 +782,7 @@ func _reset_set_pieces() -> void:
 	_burn_tick = 0.0
 	_rage_cd = 0.0
 	_wake_queue.clear()
+	_spin_queue.clear()
 	_dread_cd = 6.0
 	_bang_cd = 0.0
 	_butcher_gap = INF
@@ -797,6 +803,11 @@ func on_restore(director: Node) -> void:
 		(world.doors["c4_d_lift_in"] as CampaignDoor).set_fraction(0.0)
 	if d.flag("c4_lift_ready"):
 		(world.doors["c4_d_shaft"] as CampaignDoor).set_fraction(0.0)
+	# the turbine sets run on, already at speed, once the circuit has come back
+	if d.flag("c4_turbine_live"):
+		for entry: Array in TURBINE_SPIN_UP:
+			_spin_turbine(d, str(entry[1]), false)
+	_power_backup(d, d.took("c4_i_prime_b"), false)
 
 
 func on_trigger(director: Node, trigger_id: String) -> void:
@@ -852,6 +863,8 @@ func on_item_used(director: Node, item_id: String) -> void:
 			d.say("c4_reyes_halloran_b")
 			d.say("c4_reyes_locked")
 			d.say("c4_reyes_marlow")
+		"c4_i_prime_b":
+			_power_backup(d, true, true)
 		"c4_i_vent":
 			_burn_t = BURN_SECONDS
 			_burn_tick = 0.0
@@ -866,6 +879,17 @@ func on_circuit_powered(director: Node, circuit_id: String) -> void:
 	d.open_door("c4_d_turbine", 2.4)
 	d.say("c4_wake_plant")
 	_wake_queue = [[1.2, "c4_butcher"], [2.4, "c4_s_boil_4"], [4.0, "c4_s_turb_2"], [5.5, "c4_s_turb_4"]]
+	_spin_queue = TURBINE_SPIN_UP.duplicate(true)
+
+
+## A turbine set comes up to speed: spooling (`live`) or already turning (a restore).
+func _spin_turbine(d: CampaignDirector, set_id: String, live: bool) -> void:
+	var world := d.gm.world as CampaignWorld
+	if world == null:
+		return
+	var hp: Node3D = world.heroes.get(set_id)
+	if hp != null and is_instance_valid(hp):
+		hp.set_active(true, live)
 
 
 func on_tick(director: Node, delta: float) -> void:
@@ -877,6 +901,12 @@ func on_tick(director: Node, delta: float) -> void:
 		if float(entry[0]) <= 0.0:
 			d.wake(str(entry[1]), "power")
 			_wake_queue.remove_at(i)
+	for j in range(_spin_queue.size() - 1, -1, -1):
+		var spin: Array = _spin_queue[j]
+		spin[0] = float(spin[0]) - delta
+		if float(spin[0]) <= 0.0:
+			_spin_turbine(d, str(spin[1]), true)
+			_spin_queue.remove_at(j)
 	if _burn_t > 0.0:
 		_tick_burners(d, delta)
 	_tick_butcher_dread(d, delta)
@@ -1269,6 +1299,27 @@ func _place_props(w: Node3D, rooms_wanted: Array) -> void:
 		w.prop(w.room(p[0]), str(p[1]), Vector3(p[2], 0.0, p[3]), float(p[4]), Vector3.ONE, col)
 
 
+## The portable backup set in the corner by the diesel room's door, cold until the fuel pumps are primed. Its box is
+## the one the wine barrel in that corner used to have (same place, size and turn), so the baked navigation holds;
+## without the hero model the barrel stays.
+func _backup_generator(w: Node3D, g: Node3D) -> void:
+	var at := Vector3(11.0, 0.0, -2.5)
+	var box := Vector3(0.76, 0.88, 0.76)
+	if w.hero_prop(g, "generator", at, 1.0 + PI * 0.5, {"id": "c4_backup_gen"}) == null:
+		w.prop(g, "wine_barrel", at, 1.0, Vector3.ONE, box)
+		return
+	var body: StaticBody3D = w.collider(g, at + Vector3(0.0, box.y * 0.5, 0.0), box, "metal")
+	body.rotation.y = 1.0
+
+
+## Primed pumps feed the backup set too (`live`: it is pull-started in front of the player).
+func _power_backup(director: CampaignDirector, on: bool, live: bool) -> void:
+	var world := director.gm.world as CampaignWorld
+	var backup := world.heroes.get("c4_backup_gen") as CampaignWorld.HeroProp
+	if backup != null:
+		backup.set_active(on, live)
+
+
 ## A console against a wall, screen lit, with its own collider (`yaw` 0 or PI: width along x).
 func _console(w: Node3D, g: Node3D, x: float, z: float, yaw: float) -> void:
 	var cons: Node3D = w._add_glb(g, "prop_control_console", Vector3(x, 0.0, z), Vector3(0.0, yaw, 0.0))
@@ -1374,33 +1425,46 @@ func _build_incinerator(w: Node3D) -> void:
 	_place_props(w, ["c4_incinerator"])
 	var inc: Node3D = w.room("c4_incinerator")
 
-	# the furnace: an iron mouth in the west wall, coals, bars and the stack
-	_slab(w, inc, Vector3(-19.0, 0.0, 16.5), Vector3(-18.85, 2.8, 21.5), _m["iron"], false)
-	_slab(w, inc, Vector3(-18.85, 0.0, 16.5), Vector3(-18.3, 2.8, 17.6), _m["rust"], false)
-	_slab(w, inc, Vector3(-18.85, 0.0, 20.4), Vector3(-18.3, 2.8, 21.5), _m["rust"], false)
-	_slab(w, inc, Vector3(-18.85, 0.0, 17.6), Vector3(-18.3, 0.55, 20.4), _m["rust"], false)
-	_slab(w, inc, Vector3(-18.85, 1.85, 17.6), Vector3(-18.3, 2.8, 20.4), _m["rust"], false)
-	for ty: float in [0.55, 1.87, 2.72]:
-		w.box(inc, Vector3(-18.29, ty, 19.0), Vector3(0.05, 0.12, 5.0), _m["iron"])
-	for tz: float in [16.58, 17.56, 20.44, 21.42]:
-		w.box(inc, Vector3(-18.29, 1.4, tz), Vector3(0.05, 2.8, 0.14), _m["iron"])
-	for k in 7:
-		w.rod(inc, Vector3(-18.33, 1.2, 17.95 + 0.35 * float(k)), 1.3, 0.025, _m["iron"])
-	var coals: MeshInstance3D = w.box(inc, Vector3(-18.6, 0.6, 19.0), Vector3(0.46, 0.10, 2.7), _m["coal"])
-	coals.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	# the furnace: the refuse destructor's brick setting in the west wall (its flue up to the ceiling), the left door
+	# pushed to on the coal bed, the right one swung back against the brickwork. Its band keeps a body off the doors.
+	var furnace: Node3D = w.hero_prop(inc, "furnace", Vector3(-19.0, 0.0, 19.0), PI * 0.5, {"id": "c4_destructor",
+			"ajar": Vector2(-6.0, 170.0), "collider": [[Vector3(0.0, 0.975, 0.9), Vector3(4.6, 1.95, 0.4)]]})
 	var blaze := Node3D.new()
 	blaze.name = "C4Furnace"
 	blaze.set_meta("no_batch", true)
 	inc.add_child(blaze)
-	for i in 4:
-		_fire_card(blaze, Vector3(-18.58, 0.56, 18.0 + 0.66 * float(i)), Vector2(0.82, 1.05 + 0.12 * float(i % 2)),
-				float(i + 2), 1.25)
-	_drum(inc, Vector3(-18.65, 3.3, 19.0), 1.0, 0.34, _m["rust"])
-	_drum(inc, Vector3(-18.65, 2.86, 19.0), 0.12, 0.40, _m["iron"])
+	if furnace != null:
+		# flames on the bed, all inside the 2.1 m mouth so none cuts the brickwork
+		for i in 3:
+			_fire_card(blaze, Vector3(-18.62, 0.64, 19.62 - 0.62 * float(i)), Vector2(0.62, 1.0 + 0.08 * float(i % 2)),
+					float(i + 2), 1.25)
+	else:
+		# an iron mouth in the wall, coals, bars and the stack
+		_slab(w, inc, Vector3(-19.0, 0.0, 16.5), Vector3(-18.85, 2.8, 21.5), _m["iron"], false)
+		_slab(w, inc, Vector3(-18.85, 0.0, 16.5), Vector3(-18.3, 2.8, 17.6), _m["rust"], false)
+		_slab(w, inc, Vector3(-18.85, 0.0, 20.4), Vector3(-18.3, 2.8, 21.5), _m["rust"], false)
+		_slab(w, inc, Vector3(-18.85, 0.0, 17.6), Vector3(-18.3, 0.55, 20.4), _m["rust"], false)
+		_slab(w, inc, Vector3(-18.85, 1.85, 17.6), Vector3(-18.3, 2.8, 20.4), _m["rust"], false)
+		for ty: float in [0.55, 1.87, 2.72]:
+			w.box(inc, Vector3(-18.29, ty, 19.0), Vector3(0.05, 0.12, 5.0), _m["iron"])
+		for tz: float in [16.58, 17.56, 20.44, 21.42]:
+			w.box(inc, Vector3(-18.29, 1.4, tz), Vector3(0.05, 2.8, 0.14), _m["iron"])
+		for k in 7:
+			w.rod(inc, Vector3(-18.33, 1.2, 17.95 + 0.35 * float(k)), 1.3, 0.025, _m["iron"])
+		var coals: MeshInstance3D = w.box(inc, Vector3(-18.6, 0.6, 19.0), Vector3(0.46, 0.10, 2.7), _m["coal"])
+		coals.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		for i2 in 4:
+			_fire_card(blaze, Vector3(-18.58, 0.56, 18.0 + 0.66 * float(i2)), Vector2(0.82, 1.05 + 0.12 * float(i2 % 2)),
+					float(i2 + 2), 1.25)
+		_drum(inc, Vector3(-18.65, 3.3, 19.0), 1.0, 0.34, _m["rust"])
+		_drum(inc, Vector3(-18.65, 2.86, 19.0), 0.12, 0.40, _m["iron"])
 	w.collider(inc, Vector3(-18.65, 1.4, 19.0), Vector3(0.7, 2.8, 5.0), "metal")
-	_fire_light(w, inc, Vector3(-17.9, 1.2, 19.0), 1.25, 1.5, 6.0, _m["coal"])
+	# the hero's own coal bed breathes by itself; the stand-in's coal flickers with the light
+	_fire_light(w, inc, Vector3(-17.9, 1.2, 19.0), 1.25, 1.5, 6.0, null if furnace != null else _m["coal"])
 	_grate(w, inc, Vector3(-16.6, -0.2, 19.0), PI * 0.5)
 	_hazard_strip(w, inc, Vector3(-15.05, 0.006, 19.0), Vector2(4.8, 0.26), PI * 0.5)
+	# the crew's reel recorder on the table by the duct, its log still threaded (top 0.549)
+	w.hero_prop(inc, "tape_deck", Vector3(-10.6, 0.549, 11.75), 0.05, {"id": "c4_crew_log", "item": "c4_i_log_incinerator"})
 
 	# the crew's three racks along the south wall
 	for rack: Array in [[-15.0, 1.7], [-12.6, 1.4], [-10.4, 1.4]]:
@@ -1452,8 +1516,17 @@ func _build_boilers(w: Node3D) -> void:
 		_fire_light(w, hall, Vector3(bx, 1.35, -1.5), 0.95, 1.2, 4.2, firebox)
 		_hazard_strip(w, hall, Vector3(bx, 0.006, -1.1), Vector2(2.6, 0.26), 0.0)
 
-	# Valve A: a red hand wheel on the riser by the south wall
-	_wheel(w, hall, Vector3(-11.0, 1.25, 7.44), PI, 0.28)
+	# Valve A: the riser's gate valve on the south wall, its red hand wheel into the hall and its packing weeping steam;
+	# the riser climbs off its bonnet flange and runs east under the ceiling
+	var valve: Node3D = w.hero_prop(hall, "valve", Vector3(-11.0, 0.0, 7.7), PI, {"id": "c4_valve_a", "item": "c4_i_valve_a",
+			"leak": true, "collider": [[Vector3(0.0, 0.82, 0.095), Vector3(0.4, 1.64, 0.19)]]})
+	if valve != null:
+		_pipe(w, hall, Vector3(-11.0, 1.6, 7.535), Vector3(-11.0, 3.6, 7.535), 0.09, _m["rust"])
+		_pipe(w, hall, Vector3(-11.0, 3.6, 7.535), Vector3(-7.5, 3.6, 7.535), 0.09, _m["rust"])
+	else:
+		_wheel(w, hall, Vector3(-11.0, 1.25, 7.44), PI, 0.28)
+		_pipe(w, hall, Vector3(-11.0, 1.25, 7.62), Vector3(-11.0, 3.6, 7.62), 0.09, _m["rust"])
+		_pipe(w, hall, Vector3(-11.0, 3.6, 7.6), Vector3(-7.5, 3.6, 7.6), 0.09, _m["rust"])
 
 	# the ash pit between the boilers: its grate, the flames it can throw and the post that opens them
 	_grate(w, hall, Vector3(-2.5, -0.2, -8.8), 0.0)
@@ -1491,6 +1564,7 @@ func _build_boilers(w: Node3D) -> void:
 func _build_east(w: Node3D) -> void:
 	_place_props(w, ["c4_generator_room", "c4_control_gallery"])
 	var gen: Node3D = w.room("c4_generator_room")
+	_backup_generator(w, gen)
 	for gx: float in [14.0, 17.5]:
 		w.prop(gen, "diesel_generator_aaa", Vector3(gx, 0.0, -11.0), 0.0, Vector3.ONE, Vector3(1.72, 2.6, 2.85))
 		_hazard_strip(w, gen, Vector3(gx, 0.006, -9.2), Vector2(1.8, 0.24), 0.0)
@@ -1499,7 +1573,13 @@ func _build_east(w: Node3D) -> void:
 		if run != null:
 			w.compact(run)
 			run.set_meta(&"static_prop", true)
-	_breaker_panel(w, gen, Vector3(24.23, 1.35, -10.0), -PI * 0.5)
+	# Prime B: the fused fuel-pump switch on the east wall, its feed conduit up to the ceiling
+	var prime: Node3D = w.hero_prop(gen, "breaker", Vector3(24.3, 1.35, -10.0), -PI * 0.5, {"id": "c4_prime_b",
+			"item": "c4_i_prime_b", "collider": [[Vector3(0.015, 0.03, 0.05), Vector3(0.66, 1.12, 0.1)]]})
+	if prime != null:
+		w.rod(gen, Vector3(24.24, 2.95, -10.0), 2.1, 0.035, _m["iron"])
+	else:
+		_breaker_panel(w, gen, Vector3(24.23, 1.35, -10.0), -PI * 0.5)
 	for dz: Array in [[15.75, -8.2], [21.0, -12.6]]:
 		_drain(w, gen, dz[0], dz[1])
 	_stain(w, gen, 12.4, -13.8, 1.6, 0.8)
@@ -1524,29 +1604,51 @@ func _build_east(w: Node3D) -> void:
 		w.box(gallery, Vector3(8.04, 1.3, jz), Vector3(0.09, 2.6, 0.16), _m["iron"])
 
 
-## A turbine casing lying along x: shell in short sections, bolted flanges on saddles and the manifold on its back.
-func _turbine(w: Node3D, g: Node3D, x0: float, x1: float, z: float) -> void:
+## A turbine train lying along x on its collider (x0 .. x1 + 0.36, 2.4 deep): two hero generator sets end to end, shafts
+## along x and gauges toward the walkway on +z, each fed by a drop off the steam header onto its inlet flange. Without
+## the hero model: a casing in short sections, bolted flanges on saddles, the manifold on its back and drops at `drops`.
+func _turbine(w: Node3D, g: Node3D, x0: float, x1: float, z: float, id: String, drops: Array) -> void:
 	var length := x1 - x0
-	var n := maxi(1, ceili(length / 3.8 - 0.001))
-	var step := length / float(n)
-	for i in n:
-		var cx := x0 + step * (float(i) + 0.5)
-		_drum(g, Vector3(cx, 1.2, z), step, 1.1, _m["steel"], Vector3.RIGHT)
-		_drum(g, Vector3(cx, 2.42, z), step - 0.5, 0.24, _m["rust"], Vector3.RIGHT, 20)
-	for k in n + 1:
-		var fx := clampf(x0 + step * float(k), x0 + 0.1, x1 - 0.1)
-		_drum(g, Vector3(fx, 1.2, z), 0.18, 1.19, _m["iron"], Vector3.RIGHT)
-		w.box(g, Vector3(fx, 0.24, z), Vector3(0.42, 0.48, 1.9), _m["iron"])
-	_drum(g, Vector3(x1 + 0.12, 1.2, z), 0.24, 0.62, _m["rust"], Vector3.RIGHT)
-	_drum(g, Vector3(x1 + 0.3, 1.2, z), 0.14, 0.24, _m["brass"], Vector3.RIGHT, 20)
+	var mid := (x0 + x1 + 0.36) * 0.5
+	var oz := z - TURBINE_MID_Z
+	var west: Node3D = w.hero_prop(g, "turbine", Vector3(mid - TURBINE_GAP * 0.5 - TURBINE_EAST, 0.0, oz), 0.0,
+			{"id": id + "1", "scale": TURBINE_SCALE})
+	if west != null:
+		var east: Node3D = w.hero_prop(g, "turbine", Vector3(mid + TURBINE_GAP * 0.5 + TURBINE_WEST, 0.0, oz), 0.0,
+				{"id": id + "2", "scale": TURBINE_SCALE})
+		var header_z := oz + TURBINE_INLET.z
+		_pipe(w, g, Vector3(-11.8, TURBINE_HEADER_Y, header_z), Vector3(7.5, TURBINE_HEADER_Y, header_z), 0.2, _m["rust"])
+		for unit: Node3D in [west, east]:
+			if unit == null:
+				continue
+			# the drop sits on the flange face inside its stud circle (0.16 m before scaling)
+			var inlet := unit.position + TURBINE_INLET
+			_drum(g, Vector3(inlet.x, (inlet.y + TURBINE_HEADER_Y) * 0.5, inlet.z), TURBINE_HEADER_Y - inlet.y,
+					0.16 * TURBINE_SCALE, _m["rust"], Vector3.UP, 24)
+	else:
+		var n := maxi(1, ceili(length / 3.8 - 0.001))
+		var step := length / float(n)
+		for i in n:
+			var cx := x0 + step * (float(i) + 0.5)
+			_drum(g, Vector3(cx, 1.2, z), step, 1.1, _m["steel"], Vector3.RIGHT)
+			_drum(g, Vector3(cx, 2.42, z), step - 0.5, 0.24, _m["rust"], Vector3.RIGHT, 20)
+		for k in n + 1:
+			var fx := clampf(x0 + step * float(k), x0 + 0.1, x1 - 0.1)
+			_drum(g, Vector3(fx, 1.2, z), 0.18, 1.19, _m["iron"], Vector3.RIGHT)
+			w.box(g, Vector3(fx, 0.24, z), Vector3(0.42, 0.48, 1.9), _m["iron"])
+		_drum(g, Vector3(x1 + 0.12, 1.2, z), 0.24, 0.62, _m["rust"], Vector3.RIGHT)
+		_drum(g, Vector3(x1 + 0.3, 1.2, z), 0.14, 0.24, _m["brass"], Vector3.RIGHT, 20)
+		_pipe(w, g, Vector3(-11.8, TURBINE_HEADER_Y, z), Vector3(7.5, TURBINE_HEADER_Y, z), 0.2, _m["rust"])
+		for dx: float in drops:
+			_pipe(w, g, Vector3(dx, 2.5, z), Vector3(dx, TURBINE_HEADER_Y, z), 0.16, _m["rust"])
 	w.collider(g, Vector3((x0 + x1) * 0.5 + 0.18, 1.5, z), Vector3(length + 0.36, 3.0, 2.4), "metal")
 
 
 func _build_north(w: Node3D) -> void:
 	_place_props(w, ["c4_turbine_floor", "c4_surface_shaft"])
 	var hall: Node3D = w.room("c4_turbine_floor")
-	_turbine(w, hall, -12.0, 0.5, -29.0)
-	_turbine(w, hall, -5.0, 7.35, -38.2)
+	_turbine(w, hall, -12.0, 0.5, -29.0, "c4_turbine_a", [-7.0, -1.5])
+	_turbine(w, hall, -5.0, 7.35, -38.2, "c4_turbine_b", [-2.0, 4.5])
 	_hazard_strip(w, hall, Vector3(-6.0, 0.006, -27.45), Vector2(10.0, 0.26), 0.0)
 	_hazard_strip(w, hall, Vector3(1.2, 0.006, -36.65), Vector2(10.0, 0.26), 0.0)
 	var run: Node3D = w._add_glb(hall, "modular_pipes", Vector3(-11.95, 0.8, -33.0), Vector3(0.0, PI * 0.5, 0.0))
@@ -1732,27 +1834,34 @@ func _item_visual(w: Node3D, it: CampaignInteractable) -> void:
 			_merged(holder, fittings, _m["brass"], "Fittings")
 			shown = true
 		"c4_i_log_incinerator":
-			# the crew's reel recorder on the table (top 0.55, item 0.68)
-			var deck: Array = [[_bm(Vector3(0.32, 0.09, 0.24)), _at(Vector3(0.0, -0.085, 0.0))]]
-			var reels: Array = [
-				[_cm(0.062, 0.016), _at(Vector3(-0.075, -0.032, -0.02))],
-				[_cm(0.062, 0.016), _at(Vector3(0.075, -0.032, -0.02))],
-				[_cm(0.012, 0.03), _at(Vector3(-0.075, -0.027, -0.02))],
-				[_cm(0.012, 0.03), _at(Vector3(0.075, -0.027, -0.02))],
-				[_bm(Vector3(0.20, 0.014, 0.035)), _at(Vector3(0.0, -0.034, 0.085))],
-			]
-			_merged(holder, deck, _m["steel"], "Deck")
-			_merged(holder, reels, _m["brass"], "Reels")
-			var pilot := MeshInstance3D.new()
-			pilot.mesh = _bm(Vector3(0.016, 0.012, 0.016))
-			pilot.material_override = _glow_mat(w, "red", LAMP_COLORS["red"])
-			pilot.position = Vector3(0.135, -0.035, 0.085)
-			holder.add_child(pilot)
-			shown = true
-			keep = true
+			if it.hero != null:
+				pass # the hero recorder stands there already (_build_incinerator)
+			else:
+				_crew_deck(w, holder)
+				shown = true
+				keep = true
 	if shown:
 		it.visual = holder
 		it.hide_when_spent = not keep
 	else:
 		it.remove_child(holder)
 		holder.free()
+
+
+## The stand-in for the crew's reel recorder on the table (top 0.55, item 0.68).
+func _crew_deck(w: Node3D, holder: Node3D) -> void:
+	var deck: Array = [[_bm(Vector3(0.32, 0.09, 0.24)), _at(Vector3(0.0, -0.085, 0.0))]]
+	var reels: Array = [
+		[_cm(0.062, 0.016), _at(Vector3(-0.075, -0.032, -0.02))],
+		[_cm(0.062, 0.016), _at(Vector3(0.075, -0.032, -0.02))],
+		[_cm(0.012, 0.03), _at(Vector3(-0.075, -0.027, -0.02))],
+		[_cm(0.012, 0.03), _at(Vector3(0.075, -0.027, -0.02))],
+		[_bm(Vector3(0.20, 0.014, 0.035)), _at(Vector3(0.0, -0.034, 0.085))],
+	]
+	_merged(holder, deck, _m["steel"], "Deck")
+	_merged(holder, reels, _m["brass"], "Reels")
+	var pilot := MeshInstance3D.new()
+	pilot.mesh = _bm(Vector3(0.016, 0.012, 0.016))
+	pilot.material_override = _glow_mat(w, "red", LAMP_COLORS["red"])
+	pilot.position = Vector3(0.135, -0.035, 0.085)
+	holder.add_child(pilot)

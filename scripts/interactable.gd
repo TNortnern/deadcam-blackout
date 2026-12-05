@@ -74,6 +74,71 @@ var _lever_angle: float = 0.0
 var _trap_warming: bool = false
 const LEVER_THROW := deg_to_rad(70.0)
 
+## True while the trap runs (GameManager's background warm-up reads it before hiding a trap's FX again)
+var trap_active: bool:
+	get:
+		return trap_state == TrapState.ACTIVE
+
+# ---- mechanical life: everything below is visual / audio; the state machine, timers and damage are untouched ----
+const SAW_TOP_SPEED := 46.0 # rad/s of the rip-saw blades at full revs
+const LEVER_STOP := LEVER_THROW + 0.045 # the throw's hard stop just past its rest angle
+const LID_STOP := -1.42 # the chest lid's stay chain
+const DRAWER_TIME := 1.6
+const DRAWER_OUT := 0.165
+const HUM_DB := -9.0
+var _lever_vel := 0.0
+var _lever_hit := false
+var _ratchet_step := -1
+var _saw_prepped := false
+var _saw_speed := 0.0
+var _saw_load := 0.0 # momentary drag of a body in the blades (bogs the motor down)
+var _saw_frame: Node3D = null # the gantry visual that trembles at speed (never a node holding a collider)
+var _saw_frame_rest := Vector3.ZERO
+var _motor_ready := false
+var _motor_db := 0.0
+var _motor_pitch := 1.0
+var _motor_tw: Tween = null
+var _heat := 0.0 # nozzle / electrode temperature 0..1
+var _glow_ready := false
+var _glow_mats: Array[StandardMaterial3D] = []
+var _glow_nodes: Array[Node3D] = []
+var _glow_last := -1.0
+var _surge := 0.0
+var _surge_t := 0.6
+var _surge_age := 9.0
+var _surge_peak := 0.0
+var _wisp_t := 0.0
+var _light_base := Color.WHITE
+var _light_base_set := false
+var _tesla_ready := false
+var _tesla_bolts: MeshInstance3D = null
+var _tesla_im: ImmediateMesh = null
+var _tesla_pairs: Array = [] # [fx-local tip a, tip b]
+var _tesla_core: Material = null
+var _tesla_halo: Material = null
+var _tesla_glow: Material = null # a fainter copy of the halo (same shader) for the outer bloom
+var _tesla_t := 0.0
+var _tesla_victims: Array = [] # [fx-local chest, seconds left]
+var _strobe := 0.0
+var _hum: AudioStreamPlayer3D = null
+var _hum_tw: Tween = null
+var _lid_ready := false
+var _lid_angle := 0.0
+var _lid_vel := 0.0
+var _box_flick := 0.0
+var _gate_tw: Tween = null
+var _perk_ballast: DestructibleProp.Ballast = null
+var _perk_was_powered := false
+var _perk_flick_t := 8.0
+var _perk_hum: AudioStreamPlayer3D = null
+var _drawer_clunk := false
+var _fx_rng := RandomNumberGenerator.new()
+static var _sfx_clack: AudioStream = null
+static var _sfx_thud: AudioStream = null
+static var _sfx_arm: AudioStream = null
+static var _sfx_arc_loop: AudioStream = null
+static var _sfx_hum_loop: AudioStream = null
+
 # Explicit Mystery Box state machine (IDLE -> CYCLING -> READY_CLAIM -> CLOSING)
 var box_state: BoxState = BoxState.IDLE
 var _box_timer: float = 0.0
@@ -94,6 +159,20 @@ static var _sfx_trap_shutoff: AudioStream = null
 static var _sfx_cycle: AudioStream = null
 static var _sfx_reveal: AudioStream = null
 static var _preview_scene_cache: Dictionary = {}
+
+
+static func release_static_caches() -> void:
+	_preview_scene_cache.clear()
+	_sfx_clack = null
+	_sfx_thud = null
+	_sfx_arm = null
+	_sfx_arc_loop = null
+	_sfx_hum_loop = null
+	_sfx_latch = null
+	_sfx_trap_ignite = null
+	_sfx_trap_shutoff = null
+	_sfx_cycle = null
+	_sfx_reveal = null
 
 const BOX_POOL := [1, 2, 7, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
 const BOX_CYCLE_DUR := 1.45
@@ -171,41 +250,56 @@ func _process(delta: float) -> void:
 		if intel_led_light and is_instance_valid(intel_led_light):
 			intel_led_light.light_energy = 0.10 + 0.32 * pulse
 	elif kind == Kind.PERK:
-		# Lamp: red while unpowered, pulsing green when ready, steady amber once taken
-		var col := Color(1.0, 0.22, 0.12)
-		var e := 0.5
-		if activated:
-			col = Color(1.0, 0.70, 0.22)
-			e = 0.7
-		elif _perk_powered:
-			col = Color(0.30, 1.0, 0.45)
-			e = 1.0 + 0.3 * sin(Time.get_ticks_msec() * 0.005)
-		if glow_light and is_instance_valid(glow_light):
-			glow_light.light_color = col
-			glow_light.light_energy = e * PERK_GLOW_SCALE
-		if lamp_mat:
-			lamp_mat.emission = col
-			lamp_mat.emission_energy_multiplier = e * 1.6
-		if _drawer_t > 0.0 and drawer_node and is_instance_valid(drawer_node):
-			_drawer_t = maxf(0.0, _drawer_t - delta)
-			drawer_node.position.z = _drawer_rest_z + sin(clampf(_drawer_t / 1.2, 0.0, 1.0) * PI) * 0.16
+		_update_perk(delta)
 
 
 ## Lever + pilot lamps: READY (lever home, green lamp breathing) -> ACTIVE (lever snaps thrown 70 deg, red lamp
 ## strobing) -> COOLDOWN (lever spring-returns slowly, ACTIVE dome glows amber) -> READY.
 func _update_trap_activator(delta: float) -> void:
 	var t := float(Time.get_ticks_msec()) * 0.001
+	# The throw snaps over against its stop and rebounds off it; the cooldown ratchets it home a click at a time
 	var target := 0.0
-	var speed := 2.4
+	var k := 160.0
+	var c := 18.0
 	if trap_state == TrapState.ACTIVE or _trap_warming:
 		target = LEVER_THROW
-		speed = 14.0
+		k = 950.0
+		c = 30.0
+		_ratchet_step = -1
 	elif trap_state == TrapState.COOLDOWN:
-		# ratchets home over the first part of the cooldown
-		target = LEVER_THROW * clampf((trap_timer - trap_cooldown * 0.55) / maxf(trap_cooldown * 0.45, 0.01), 0.0, 1.0)
-		speed = 3.0
-	_lever_angle = move_toward(_lever_angle, target, delta * speed)
+		var home := clampf((trap_timer - trap_cooldown * 0.55) / maxf(trap_cooldown * 0.45, 0.01), 0.0, 1.0)
+		var step_i := ceili(home * 7.0)
+		if _ratchet_step >= 0 and step_i < _ratchet_step and delta < 0.2 and trap_lever and is_instance_valid(trap_lever):
+			_one_shot(_clack_stream(), trap_lever.global_position, randf_range(2.0, 2.3), -19.0, 10.0)
+		_ratchet_step = step_i
+		target = LEVER_THROW * float(step_i) / 7.0
+		k = 700.0
+		c = 26.0
+	else:
+		_ratchet_step = -1
+	if delta >= 0.2:
+		_lever_angle = target
+		_lever_vel = 0.0
+	else:
+		var n := maxi(1, ceili(delta / 0.006))
+		var h := delta / float(n)
+		for i in n:
+			_lever_vel += ((target - _lever_angle) * k - _lever_vel * c) * h
+			_lever_angle += _lever_vel * h
+			if _lever_angle > LEVER_STOP:
+				_lever_angle = LEVER_STOP
+				if _lever_vel > 2.5 and not _lever_hit and trap_lever and is_instance_valid(trap_lever):
+					_lever_hit = true
+					_one_shot(_clack_stream(), trap_lever.global_position, randf_range(1.25, 1.4), -5.0, 16.0)
+				_lever_vel *= -0.32
+			elif _lever_angle < 0.0:
+				_lever_angle = 0.0
+				_lever_vel *= -0.25
+		if target < LEVER_THROW * 0.5:
+			_lever_hit = false
 	if trap_lever and is_instance_valid(trap_lever):
+		if trap_lever.physics_interpolation_mode != Node.PHYSICS_INTERPOLATION_MODE_OFF:
+			trap_lever.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF
 		trap_lever.rotation.x = _lever_angle
 	var ready_e := 0.0
 	var act_e := 0.0
@@ -232,59 +326,53 @@ func _update_trap_activator(delta: float) -> void:
 ## Loading-screen warmup: shows the activator lit / thrown and the beacons flashing for the warmup frames.
 func warm_trap_visuals(on: bool) -> void:
 	_trap_warming = on
-	if not on:
+	if on:
+		# build the bolts and the emissive nozzle / electrode copies now, so the warm-up frame draws them lit
+		_prep_trap_fx()
+		if _tesla_im != null:
+			_draw_bolts()
+		_apply_glow(true)
+	else:
 		_lever_angle = LEVER_THROW if trap_state == TrapState.ACTIVE else 0.0
+		_lever_vel = 0.0
+		if _tesla_im != null and trap_state != TrapState.ACTIVE:
+			_tesla_im.clear_surfaces()
+		_glow_last = -1.0
+		_apply_glow()
 	_update_trap_activator(1.0)
 
 
 func _update_trap(delta: float) -> void:
 	_update_trap_activator(delta)
+	var msec := float(Time.get_ticks_msec()) * 0.001
+	var dt := minf(delta, 0.1)
 	if trap_state == TrapState.ACTIVE:
 		trap_timer -= delta
-		var msec := float(Time.get_ticks_msec()) * 0.001
+		var el := trap_duration - trap_timer
 		if trap_blade_node and is_instance_valid(trap_blade_node):
-			var speed := lerpf(3.0, 46.0, smoothstep(0.0, 0.85, trap_duration - trap_timer))
-			trap_blade_node.rotation.z += delta * speed
-			if trap_second_blade:
-				trap_second_blade.rotation.z -= delta * speed
 			for lamp in trap_warning_lamps:
 				lamp.visible = fmod(msec, 0.42) < 0.26
 		if trap_fx_node and is_instance_valid(trap_fx_node):
 			trap_fx_node.visible = true
 			if trap_type == "flame":
-				# Every burner lights on its own delay, breathes on its own rhythm and sags as the gas is cut:
-				# meta "burner" = (phase, flow rate rad/s, ignition delay s, flow depth), set by WorldBuilder
-				var el := trap_duration - trap_timer
-				var gas := 1.0 - smoothstep(trap_duration - 0.7, trap_duration, el)
-				for ch in trap_fx_node.get_children():
-					if not ch.has_meta(&"burner"):
-						continue
-					var b: Vector4 = ch.get_meta(&"burner")
-					var ign := smoothstep(b.z, b.z + 0.32, el)
-					var flow := 1.0 + b.w * (0.62 * sin(msec * b.y + b.x) + 0.38 * sin(msec * b.y * 2.37 + b.x * 1.7))
-					(ch as Node3D).visible = ign > 0.02
-					(ch as Node3D).scale = Vector3(lerpf(0.72, 1.0, ign) * lerpf(0.9, 1.0, gas), maxf(0.04, ign * flow * lerpf(0.25, 1.0, gas)), 1.0)
-			if trap_type == "electric":
-				# High-voltage plasma arc jitter
-				for ci in range(trap_fx_node.get_child_count()):
-					var ch := trap_fx_node.get_child(ci)
-					if ch is MeshInstance3D:
-						(ch as Node3D).scale.x = 0.7 + 0.6 * absf(sin(msec * 52.0 + float(ci) * 2.1))
+				_animate_flames(el, msec, dt)
+			elif trap_type == "electric":
+				_animate_tesla(dt, msec)
 		if trap_light and is_instance_valid(trap_light):
-			var flk := 0.78 + 0.36 * sin(msec * (42.0 if trap_type == "electric" else 25.0))
 			trap_light.visible = true
-			trap_light.light_energy = (5.5 if trap_type == "sawblade" else 7.2) * flk
+			trap_light.light_energy = _trap_light_energy(el, msec)
 		_trap_tick += delta
 		if _trap_tick >= 0.22:
 			_trap_tick = 0.0
 			_apply_trap_damage_tick()
 		if trap_timer <= 0.0:
-			_set_saw_active(false)
+			_set_saw_active(false, true)
 			trap_state = TrapState.COOLDOWN
 			trap_timer = trap_cooldown
 			if trap_fx_node and is_instance_valid(trap_fx_node):
 				trap_fx_node.visible = false
 			_trap_light_off()
+			_on_trap_shutoff()
 			if glow_light and is_instance_valid(glow_light):
 				glow_light.light_color = Color(1.0, 0.62, 0.12)
 				glow_light.light_energy = 0.45
@@ -309,6 +397,7 @@ func _update_trap(delta: float) -> void:
 		if glow_light and is_instance_valid(glow_light):
 			glow_light.light_color = Color(0.28, 0.96, 0.42)
 			glow_light.light_energy = 1.15 + 0.2 * sin(Time.get_ticks_msec() * 0.004)
+	_animate_trap_mechanics(delta, dt, msec)
 
 
 ## WebGL2: an OmniLight3D toggling visibility changes the light set of every nearby draw, which switches them to
@@ -320,16 +409,36 @@ func _trap_light_off() -> void:
 		trap_light.visible = OS.has_feature("web")
 
 
-func _set_saw_active(on: bool) -> void:
+## `coast`: the trap ran out rather than being reset, so the motor winds down (the saw's revs fall away, the burner
+## roar dies with the gas) instead of cutting dead.
+func _set_saw_active(on: bool, coast := false) -> void:
 	for sparks in trap_sparks:
 		sparks.emitting = on
+		if on:
+			sparks.amount_ratio = 0.1 # the shower builds with the revs
 	for lamp in trap_warning_lamps:
 		lamp.visible = on
 	if trap_motor:
+		_prep_motor()
+		if _motor_tw != null and _motor_tw.is_valid():
+			_motor_tw.kill()
+		_motor_tw = null
 		if on:
+			trap_motor.volume_db = _motor_db
+			trap_motor.pitch_scale = _motor_pitch * (0.62 if trap_type == "sawblade" else 1.0)
 			trap_motor.play()
+		elif coast and trap_motor.playing and trap_motor.is_inside_tree():
+			var fade := 0.5 if trap_type == "flame" else 3.4
+			var m := trap_motor
+			_motor_tw = m.create_tween()
+			_motor_tw.set_parallel(true)
+			_motor_tw.tween_property(m, "volume_db", _motor_db - 36.0, fade).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)
+			_motor_tw.tween_property(m, "pitch_scale", _motor_pitch * (0.8 if trap_type == "flame" else 0.4), fade)
+			_motor_tw.chain().tween_callback(_end_motor_fade)
 		else:
 			trap_motor.stop()
+			trap_motor.volume_db = _motor_db
+			trap_motor.pitch_scale = _motor_pitch
 
 
 func _exfil_state(game_manager: Node) -> String:
@@ -403,6 +512,10 @@ func _apply_trap_damage_tick() -> void:
 			elif trap_type == "electric":
 				z.apply_shock(2.4)
 				z.apply_status_damage(42.0)
+				# the arc jumps to the body and grounds through it
+				if trap_fx_node and is_instance_valid(trap_fx_node) and _tesla_victims.size() < 3:
+					_tesla_victims.append([trap_fx_node.to_local(z.global_position + Vector3(0.0, 1.1, 0.0)), 0.24])
+					_strobe = maxf(_strobe, 1.3)
 			else:
 				# Spinning Sawmill Blade shreds & dismembers zombies!
 				var hit_zone := "HEAD" if randf() < 0.45 else "CHEST"
@@ -411,6 +524,12 @@ func _apply_trap_damage_tick() -> void:
 				var res := z.apply_shot([{"zone": hit_zone, "pos": impact, "dir": spray, "dmg": 92.0, "dist": 1.2}], 3)
 				if _trap_owner_player and is_instance_valid(_trap_owner_player) and not bool(res.get("corpse_hit", false)):
 					_trap_owner_player.emit_signal("hit_confirmed", bool(res.get("headshot", false)), bool(res.get("killed", false)))
+				# the teeth bite bone: the plate bogs down, the motor labours and sparks spit off the cut
+				if _saw_speed > 6.0:
+					_saw_load = minf(1.0, _saw_load + 0.55)
+					var vfx := VFXManager.instance
+					if vfx and vfx.has_method("spawn_parry_sparks"):
+						vfx.spawn_parry_sparks(impact - Vector3(0.0, 0.3, 0.0), (-spray + Vector3.UP * 0.4).normalized())
 	# (the flame trap is carried by its roaring burner bed and the victims' own burn crackle: no per-tick click)
 	if any_hit and _box_audio and _sfx_cycle and trap_motor == null and trap_type != "flame":
 		_box_audio.global_position = c
@@ -433,6 +552,7 @@ func _update_mystery_box(delta: float) -> void:
 			_cycle_tick = 0.14
 			_set_box_preview(_pick_cycle_preview(), 0.56)
 			_play_spatial(_sfx_cycle, randf_range(1.18, 1.38))
+			_box_flick = 1.0 # the warm light inside jumps with each swap
 		if _preview_holder and is_instance_valid(_preview_holder):
 			_preview_holder.rotation.y += delta * 5.2
 			_preview_holder.position.y = lerpf(_preview_holder.position.y, 0.92, delta * 5.0)
@@ -471,10 +591,13 @@ func _update_mystery_box(delta: float) -> void:
 			box_state = BoxState.IDLE
 
 	if lid_node and is_instance_valid(lid_node):
-		lid_node.rotation.x = lerpf(lid_node.rotation.x, lid_target, delta * (7.5 if lid_target < -0.1 else 6.0))
+		_drive_lid(lid_target, delta)
 	if glow_light and is_instance_valid(glow_light):
 		var base_e := 2.8 if box_state == BoxState.READY_CLAIM else (2.2 if box_state == BoxState.CYCLING else 0.95)
-		glow_light.light_energy = base_e + sin(Time.get_ticks_msec() * 0.0045) * 0.22
+		# the warm interior spills out as the lid lifts (and dies back as it shuts)
+		var spill := clampf(-_lid_angle / 1.25, 0.0, 1.0) if (lid_node and is_instance_valid(lid_node)) else 1.0
+		_box_flick = maxf(0.0, _box_flick - delta * 7.0)
+		glow_light.light_energy = lerpf(0.95, base_e, spill) + sin(Time.get_ticks_msec() * 0.0045) * 0.22 + spill * 0.5 * _box_flick
 
 
 func _begin_box_close() -> void:
@@ -493,6 +616,9 @@ func reset_state() -> void:
 	_rolled_lucky_mod = ""
 	_rolled_owner_player = null
 	_hide_box_preview()
+	_lid_angle = 0.0
+	_lid_vel = 0.0
+	_box_flick = 0.0
 	if lid_node and is_instance_valid(lid_node):
 		lid_node.rotation.x = 0.0
 	if kind == Kind.MELEE_PICKUP:
@@ -501,6 +627,9 @@ func reset_state() -> void:
 	elif kind == Kind.BREACH_GATE:
 		visible = true
 		collision_layer = 1 | 16
+		if _gate_tw != null and _gate_tw.is_valid():
+			_gate_tw.kill()
+		_gate_tw = null
 		if gate_visual and is_instance_valid(gate_visual):
 			gate_visual.rotation.y = 0.0
 	elif kind == Kind.BARRICADE:
@@ -519,12 +648,21 @@ func reset_state() -> void:
 		glow_light.light_energy = 0.25
 	elif kind == Kind.PERK:
 		_perk_powered = false
+		_perk_was_powered = false
+		if _perk_ballast != null:
+			_perk_ballast.cancel(1.0)
+		if _perk_hum != null and is_instance_valid(_perk_hum):
+			_perk_hum.stop()
+		if _drawer_t > 0.0 and drawer_node and is_instance_valid(drawer_node):
+			drawer_node.position.z = _drawer_rest_z
+		_drawer_t = 0.0
 	elif kind == Kind.TRAP:
 		_set_saw_active(false)
 		trap_state = TrapState.READY
 		trap_timer = 0.0
 		_trap_tick = 0.0
 		_trap_owner_player = null
+		_reset_trap_mechanics()
 		if trap_fx_node and is_instance_valid(trap_fx_node):
 			trap_fx_node.visible = false
 		_trap_light_off()
@@ -1028,7 +1166,7 @@ func interact(game_manager: Node, player: Node) -> String:
 			activated = true
 			collision_layer = 0
 			if gate_visual and is_instance_valid(gate_visual):
-				gate_visual.rotation.y = gate_open_yaw
+				_swing_gate()
 			_play_spatial(_sfx_latch, 0.72)
 			emit_signal("gate_opened")
 			if gate_id == "mall":
@@ -1163,8 +1301,11 @@ func interact(game_manager: Node, player: Node) -> String:
 			activated = true
 			player.grant_perk(perk_id)
 			if drawer_node and is_instance_valid(drawer_node):
-				_drawer_rest_z = drawer_node.position.z
-				_drawer_t = 1.2
+				if _drawer_t <= 0.0:
+					_drawer_rest_z = drawer_node.position.z
+				_drawer_t = DRAWER_TIME
+				_drawer_clunk = false
+				drawer_node.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF
 			_play_spatial(_sfx_reveal, 0.8)
 			return "%s ADMINISTERED — %s" % [_perk_name(), PlayerBodycam.get_perk_info(perk_id)]
 		Kind.TRAP:
@@ -1176,11 +1317,16 @@ func interact(game_manager: Node, player: Node) -> String:
 				return "Need %d points to activate %s!" % [cost, trap_label]
 			if game_manager:
 				game_manager.add_points(-cost)
+			_prep_trap_fx()
 			_set_saw_active(true)
 			trap_state = TrapState.ACTIVE
 			trap_timer = trap_duration
 			_trap_tick = 0.0
 			_trap_owner_player = player
+			_surge_t = 0.7
+			_strobe = 0.0
+			if trap_type == "electric":
+				_start_hum()
 			if trap_fx_node and is_instance_valid(trap_fx_node):
 				trap_fx_node.visible = true
 			if trap_light and is_instance_valid(trap_light):
@@ -1227,3 +1373,707 @@ func damage_barricade() -> bool:
 func _refresh_planks() -> void:
 	for i in range(plank_nodes.size()):
 		plank_nodes[i].visible = i < plank_count
+
+
+# =====================================================================================================================
+# Mechanical life: the motors, valves, arcs, hinges and lamps that make the machines feel like machines. Everything here
+# is visual or audio; the state machines, timers, prompts and damage above are untouched.
+# =====================================================================================================================
+
+const PILOT_TIME := 0.22 # the flame trap's blue pilot tongues burn this long before the gas catches
+
+
+func _one_shot(stream: AudioStream, at: Vector3, pitch: float, vol_db: float, max_d := 18.0) -> void:
+	if stream == null or not is_inside_tree():
+		return
+	var ap := AudioStreamPlayer3D.new()
+	ap.stream = stream
+	ap.pitch_scale = pitch
+	ap.volume_db = vol_db
+	ap.unit_size = 3.0
+	ap.max_distance = max_d
+	add_child(ap)
+	ap.global_position = at
+	ap.finished.connect(ap.queue_free)
+	ap.play()
+
+
+static func _clack_stream() -> AudioStream:
+	if _sfx_clack == null and ResourceLoader.exists("res://assets/audio/reload_bolt_close.wav"):
+		_sfx_clack = load("res://assets/audio/reload_bolt_close.wav")
+	return _sfx_clack
+
+
+static func _thud_stream() -> AudioStream:
+	if _sfx_thud == null and ResourceLoader.exists("res://assets/audio/melee_kick_thud.wav"):
+		_sfx_thud = load("res://assets/audio/melee_kick_thud.wav")
+	return _sfx_thud
+
+
+func _player_near(r: float) -> bool:
+	var p := DestructibleProp._player_node()
+	return p != null and p.global_position.distance_squared_to(global_position) < r * r
+
+
+# ---- perk dispensary ------------------------------------------------------------------------------------------------
+
+## Status lamp: red while unpowered, green when ready, steady amber once taken. The backlight runs off a tired
+## ballast: it strikes like a tube when the power comes back, now and then blinks or stutters, and hums. The drawer
+## shoots out against its stop, holds, and slides home with a soft thunk.
+func _update_perk(delta: float) -> void:
+	if _perk_ballast == null:
+		_perk_ballast = DestructibleProp.Ballast.new(DestructibleProp.Ballast.FLUORESCENT, absi(hash(name)) + 1)
+	var b := _perk_ballast
+	if _perk_powered and not _perk_was_powered:
+		b.cancel(0.0)
+		b.rest = 1.0
+		b.play("power_on")
+		_perk_flick_t = _fx_rng.randf_range(6.0, 14.0)
+	elif not _perk_powered and _perk_was_powered:
+		b.cancel(1.0)
+	_perk_was_powered = _perk_powered
+	var msec := float(Time.get_ticks_msec())
+	var col := Color(1.0, 0.22, 0.12)
+	var e := 0.5
+	var k := 1.0
+	if activated:
+		col = Color(1.0, 0.70, 0.22)
+		e = 0.7
+	elif _perk_powered:
+		col = Color(0.30, 1.0, 0.45)
+		e = 1.0 + 0.3 * sin(msec * 0.005)
+	if _perk_powered:
+		_perk_flick_t -= delta
+		if _perk_flick_t <= 0.0:
+			_perk_flick_t = _fx_rng.randf_range(6.0, 16.0)
+			if not b.busy() and not DestructibleProp.is_capture_frozen() and _player_near(10.0):
+				b.play("double_blink" if _fx_rng.randf() < 0.6 else "stutter")
+		k = b.tick(delta)
+		# and under it all, the faint shimmer of a ballast that has run for decades
+		k *= 1.0 - 0.05 * (0.5 + 0.5 * sin(msec * 0.041) * sin(msec * 0.067 + 1.3))
+	e *= k
+	if glow_light and is_instance_valid(glow_light):
+		glow_light.light_color = col
+		glow_light.light_energy = e * PERK_GLOW_SCALE
+	if lamp_mat:
+		lamp_mat.emission = col
+		lamp_mat.emission_energy_multiplier = e * 1.6
+	_update_perk_hum(k)
+	if _drawer_t > 0.0 and drawer_node and is_instance_valid(drawer_node):
+		_drawer_t = maxf(0.0, _drawer_t - delta)
+		var u := 1.0 - _drawer_t / DRAWER_TIME
+		var out := 0.0
+		if u < 0.14:
+			var x := u / 0.14 - 1.0
+			out = 1.0 + 2.70158 * x * x * x + 1.70158 * x * x # ease-out-back: it overshoots its stop and settles
+		elif u < 0.66:
+			out = 1.0
+			if not _drawer_clunk:
+				_drawer_clunk = true
+				_one_shot(_clack_stream(), drawer_node.global_position, 0.8, -9.0, 10.0)
+		else:
+			out = 1.0 - smoothstep(0.66, 1.0, u)
+		drawer_node.position.z = _drawer_rest_z + out * DRAWER_OUT
+		if _drawer_t <= 0.0:
+			drawer_node.position.z = _drawer_rest_z
+			_one_shot(_thud_stream(), drawer_node.global_position, 1.5, -16.0, 8.0)
+
+
+func _update_perk_hum(k: float) -> void:
+	var want := _perk_powered and is_visible_in_tree() and _player_near(7.0)
+	if not want:
+		if _perk_hum != null and is_instance_valid(_perk_hum) and _perk_hum.playing:
+			_perk_hum.stop()
+		return
+	if _perk_hum == null:
+		if _sfx_hum_loop == null and ResourceLoader.exists("res://assets/audio/mystery_box_hum.wav"):
+			_sfx_hum_loop = PlayerBodycam._make_loop_stream(load("res://assets/audio/mystery_box_hum.wav") as AudioStream)
+		if _sfx_hum_loop == null:
+			return
+		_perk_hum = AudioStreamPlayer3D.new()
+		_perk_hum.name = "BallastHum"
+		_perk_hum.stream = _sfx_hum_loop
+		_perk_hum.unit_size = 1.2
+		_perk_hum.max_distance = 6.5
+		_perk_hum.pitch_scale = 1.9
+		_perk_hum.volume_db = -26.0
+		add_child(_perk_hum)
+		_perk_hum.position = Vector3(0.0, 1.6, 0.2)
+	if not _perk_hum.playing:
+		_perk_hum.play(_fx_rng.randf() * 2.5)
+	# the hum dips with the lamp when the ballast stutters
+	_perk_hum.volume_db = -31.0 + 6.0 * clampf(k, 0.0, 1.15)
+
+
+# ---- traps ----------------------------------------------------------------------------------------------------------
+
+func _prep_trap_fx() -> void:
+	if kind != Kind.TRAP:
+		return
+	_prep_motor()
+	if not _glow_ready:
+		_prep_glow()
+	if trap_type == "electric" and not _tesla_ready:
+		_prep_tesla()
+	if trap_blade_node and is_instance_valid(trap_blade_node) and not _saw_prepped:
+		_prep_saw()
+
+
+func _prep_motor() -> void:
+	if _motor_ready or trap_motor == null or not is_instance_valid(trap_motor):
+		return
+	_motor_ready = true
+	_motor_db = trap_motor.volume_db
+	_motor_pitch = trap_motor.pitch_scale
+	trap_motor.finished.connect(_on_motor_finished)
+
+
+## A winding-down motor keeps sounding until its fade is done (its own loop only replays while the trap runs).
+func _on_motor_finished() -> void:
+	if _motor_tw != null and _motor_tw.is_valid() and _motor_tw.is_running() and trap_state != TrapState.ACTIVE:
+		trap_motor.play()
+
+
+func _end_motor_fade() -> void:
+	_motor_tw = null
+	if trap_motor and is_instance_valid(trap_motor):
+		trap_motor.stop()
+		trap_motor.volume_db = _motor_db
+		trap_motor.pitch_scale = _motor_pitch
+
+
+## Emissive copies for the parts that heat up: the flame trap's brass nozzles and the tesla pylons' electrode balls.
+## Emission stays enabled in every state (energy 0 = cold), like the activator's pilot lamps, so heating up never
+## changes the shader.
+func _prep_glow() -> void:
+	_glow_ready = true
+	var prefix := ""
+	if trap_type == "flame":
+		prefix = "Nozzle_"
+	elif trap_type == "electric":
+		prefix = "Electrode_"
+	else:
+		return
+	var by_src := {}
+	for n in find_children(prefix + "*", "MeshInstance3D", true, false):
+		var mi := n as MeshInstance3D
+		if mi.mesh == null:
+			continue
+		var src := mi.get_active_material(0)
+		var m := by_src.get(src) as StandardMaterial3D
+		if m == null:
+			if src is StandardMaterial3D:
+				m = (src as StandardMaterial3D).duplicate() as StandardMaterial3D
+			else:
+				m = StandardMaterial3D.new()
+				m.albedo_color = Color(0.42, 0.36, 0.28)
+				m.metallic = 0.8
+				m.roughness = 0.4
+			m.emission_enabled = true
+			m.emission = Color.BLACK
+			m.emission_energy_multiplier = 0.0
+			m.emission_operator = BaseMaterial3D.EMISSION_OP_ADD
+			by_src[src] = m
+			_glow_mats.append(m)
+		mi.material_override = m
+		_glow_nodes.append(mi)
+
+
+func _apply_glow(warm := false) -> void:
+	if _glow_mats.is_empty():
+		return
+	var col := Color.BLACK
+	var e := 0.0
+	if warm:
+		col = Color(1.0, 0.45, 0.15)
+		e = 1.0
+	elif trap_type == "flame":
+		# brass going from dull red to orange as it heats; back down the same way as it cools
+		col = Color(0.62, 0.08, 0.02).lerp(Color(1.0, 0.48, 0.14), clampf(_heat * 1.25 - 0.25, 0.0, 1.0))
+		e = 1.7 * _heat * _heat
+	elif trap_type == "electric":
+		if trap_state == TrapState.ACTIVE:
+			col = Color(0.55, 0.86, 1.0)
+			e = 1.1 + 4.5 * minf(_strobe, 1.4)
+		else:
+			col = Color(1.0, 0.4, 0.12) # the arc-heated tips cooling
+			e = 1.4 * _heat * _heat
+	if e <= 0.002 and _glow_last >= 0.0 and _glow_last <= 0.002:
+		return
+	_glow_last = e
+	for m in _glow_mats:
+		m.emission = col
+		m.emission_energy_multiplier = e
+
+
+func _prep_saw() -> void:
+	_saw_prepped = true
+	for n: Node3D in [trap_blade_node, trap_second_blade]:
+		if n != null and is_instance_valid(n):
+			n.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF
+			n.set_meta(&"rest_xy", Vector2(n.rotation.x, n.rotation.y))
+	var p := trap_blade_node.get_parent() as Node3D
+	# The photoreal gantry trembles with the revs. Never the frame the column blockers live on, never anything holding
+	# a collider (the nav fingerprint covers those).
+	if p != null and p != self and p.get_parent() != self and p.find_children("*", "CollisionObject3D", true, false).is_empty():
+		_saw_frame = p
+		_saw_frame_rest = p.position
+		p.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF
+
+
+func _spin_saw(delta: float, msec: float) -> void:
+	var s := _saw_speed / SAW_TOP_SPEED
+	var spin := delta * _saw_speed
+	# a 2.4 m plate never runs quite true: it flutters on its arbor, more under load
+	var wob := 0.0035 * s * (1.0 + 1.5 * _saw_load)
+	var i := 0
+	for n: Node3D in [trap_blade_node, trap_second_blade]:
+		if n == null or not is_instance_valid(n):
+			continue
+		var rest: Vector2 = n.get_meta(&"rest_xy", Vector2.ZERO)
+		n.rotation.z = fposmod(n.rotation.z + (spin if i == 0 else -spin), TAU)
+		n.rotation.x = rest.x + wob * sin(msec * (31.0 - 2.0 * i) + 0.7 * i)
+		n.rotation.y = rest.y + wob * sin(msec * (23.0 + 14.0 * i) + 1.3 + 0.8 * i)
+		i += 1
+	if _saw_frame != null and is_instance_valid(_saw_frame):
+		var a := 0.0011 * s * s * (1.0 + 2.0 * _saw_load)
+		_saw_frame.position = _saw_frame_rest + Vector3(sin(msec * 97.0) * a, sin(msec * 131.0 + 1.0) * a * 0.6, sin(msec * 83.0 + 2.0) * a)
+	for sp in trap_sparks:
+		if sp.emitting:
+			sp.amount_ratio = clampf(0.1 + 0.9 * s * s, 0.0, 1.0)
+			sp.speed_scale = 0.55 + 0.55 * s + 0.6 * _saw_load
+	if trap_motor and trap_motor.playing and (_motor_tw == null or not _motor_tw.is_valid()):
+		trap_motor.pitch_scale = _motor_pitch * (0.62 + 0.4 * s - 0.14 * _saw_load)
+
+
+func _settle_saw() -> void:
+	for n: Node3D in [trap_blade_node, trap_second_blade]:
+		if n != null and is_instance_valid(n) and n.has_meta(&"rest_xy"):
+			var rest: Vector2 = n.get_meta(&"rest_xy")
+			n.rotation.x = rest.x
+			n.rotation.y = rest.y
+	if _saw_frame != null and is_instance_valid(_saw_frame):
+		_saw_frame.position = _saw_frame_rest
+
+
+## Rip-saw spin-up / coast, nozzle and electrode heat, the tesla strobe: runs every frame in every trap state.
+func _animate_trap_mechanics(delta: float, dt: float, msec: float) -> void:
+	var active := trap_state == TrapState.ACTIVE
+	_strobe = maxf(0.0, _strobe - dt * 7.0)
+	if trap_blade_node and is_instance_valid(trap_blade_node):
+		if not _saw_prepped:
+			_prep_saw()
+		var was_moving := _saw_speed > 0.0005
+		if active:
+			# the hydraulic drive pulls the plates up to speed, sagging whenever a body is in the teeth
+			var target := SAW_TOP_SPEED * (1.0 - 0.22 * _saw_load)
+			_saw_speed += (target - _saw_speed) * (1.0 - exp(-delta / 0.45))
+		elif _saw_speed > 0.0:
+			# power cut: the heavy plates coast down for several seconds
+			_saw_speed = maxf(0.0, _saw_speed - delta * (3.0 + 0.16 * _saw_speed))
+		_saw_load = maxf(0.0, _saw_load - dt * 2.2)
+		if _saw_speed > 0.0005:
+			_spin_saw(delta, msec)
+		elif was_moving:
+			_settle_saw()
+	if trap_type == "flame" or trap_type == "electric":
+		if active:
+			_heat = minf(1.0, _heat + dt / (5.0 if trap_type == "flame" else 2.5))
+		elif _heat > 0.0:
+			_heat = maxf(0.0, _heat - dt / (9.0 if trap_type == "flame" else 4.0))
+			if trap_type == "flame" and _heat > 0.35:
+				_wisp(dt)
+		if not _trap_warming:
+			_apply_glow()
+
+
+## Smoke curling off the hot nozzles after the gas is cut.
+func _wisp(dt: float) -> void:
+	_wisp_t -= dt
+	if _wisp_t > 0.0 or _glow_nodes.is_empty():
+		return
+	_wisp_t = _fx_rng.randf_range(0.3, 0.7)
+	var vfx := VFXManager.instance
+	if vfx == null or not vfx.has_method("spawn_tinted_mist") or not _player_near(26.0):
+		return
+	var n := _glow_nodes[_fx_rng.randi() % _glow_nodes.size()]
+	if is_instance_valid(n):
+		vfx.spawn_tinted_mist(n.global_position + Vector3(0.0, 0.06, 0.0), Vector3.UP, Color(0.2, 0.19, 0.18, 0.3 * _heat), 0.22 * _heat)
+
+
+## Burner bed: a blue pilot tongue at every nozzle, then each burner catches on its own delay with a whoomph that
+## overshoots and settles into its own flow rhythm; gas pressure surges through the header every couple of seconds;
+## the bed sags as the gas is cut. Meta "burner" = (phase, flow rate rad/s, ignition delay s, flow depth), set by
+## WorldBuilder.
+func _animate_flames(el: float, msec: float, dt: float) -> void:
+	var gas := 1.0 - smoothstep(trap_duration - 0.7, trap_duration, el)
+	_surge_t -= dt
+	if _surge_t <= 0.0:
+		_surge_t = _fx_rng.randf_range(1.3, 2.6)
+		_surge_peak = _fx_rng.randf_range(0.1, 0.22)
+		_surge_age = 0.0
+	_surge_age += dt
+	_surge = _surge_peak * sin(PI * clampf(_surge_age / 0.4, 0.0, 1.0)) * gas
+	for ch in trap_fx_node.get_children():
+		if not ch.has_meta(&"burner"):
+			continue
+		var b: Vector4 = ch.get_meta(&"burner")
+		var t0 := PILOT_TIME + b.z
+		var pilot := smoothstep(0.0, 0.06, el) * (1.0 - smoothstep(t0, t0 + 0.1, el))
+		var ign := smoothstep(t0, t0 + 0.32, el)
+		var whoomph := 1.0 + 0.4 * smoothstep(t0, t0 + 0.18, el) * exp(-maxf(0.0, el - t0 - 0.18) * 5.0)
+		var flow := 1.0 + b.w * (0.62 * sin(msec * b.y + b.x) + 0.38 * sin(msec * b.y * 2.37 + b.x * 1.7))
+		var h := ign * flow * whoomph * (1.0 + _surge) * lerpf(0.25, 1.0, gas)
+		var lit := maxf(h, pilot * 0.085)
+		(ch as Node3D).visible = lit > 0.02
+		(ch as Node3D).scale = Vector3(lerpf(0.18, 1.0, ign) * lerpf(0.9, 1.0, gas), maxf(0.04, lit), 1.0)
+	if trap_motor and trap_motor.playing and (_motor_tw == null or not _motor_tw.is_valid()):
+		trap_motor.pitch_scale = _motor_pitch * (1.0 + 0.3 * _surge)
+		trap_motor.volume_db = _motor_db + 5.0 * _surge
+
+
+func _trap_light_energy(el: float, msec: float) -> float:
+	if not _light_base_set:
+		_light_base_set = true
+		_light_base = trap_light.light_color
+	if trap_type == "flame":
+		var flk := 0.78 + 0.36 * sin(msec * 25.0)
+		var ign := smoothstep(PILOT_TIME, PILOT_TIME + 0.12, el)
+		var flash := exp(-maxf(0.0, el - PILOT_TIME - 0.1) * 6.0) * ign
+		trap_light.light_color = _light_base.lerp(Color(1.0, 0.86, 0.62), flash * 0.6)
+		return 7.2 * flk * maxf(ign * (1.0 + 1.5 * flash) * (1.0 + 1.3 * _surge), 0.06)
+	if trap_type == "electric":
+		return 7.2 * (0.1 + 0.3 * absf(sin(msec * 42.0)) + 1.4 * minf(_strobe, 1.4))
+	return 5.5 * (0.78 + 0.36 * sin(msec * 25.0)) * clampf(_saw_speed / SAW_TOP_SPEED, 0.15, 1.0)
+
+
+## The straight arc tubes become live bolts: jagged, forking ribbons between each electrode pair, re-struck a few
+## dozen times a second, using the tubes' own additive materials (so no new shader).
+func _prep_tesla() -> void:
+	_tesla_ready = true
+	if trap_fx_node == null or not is_instance_valid(trap_fx_node):
+		return
+	var cores: Array[MeshInstance3D] = []
+	for ch in trap_fx_node.get_children():
+		var mi := ch as MeshInstance3D
+		if mi == null or not (mi.mesh is CylinderMesh):
+			continue
+		var cm := mi.mesh as CylinderMesh
+		if cm.top_radius < 0.03:
+			cores.append(mi)
+			if _tesla_core == null:
+				_tesla_core = cm.material
+		elif _tesla_halo == null:
+			_tesla_halo = cm.material
+	if cores.is_empty() or _tesla_core == null:
+		return
+	if _tesla_halo is StandardMaterial3D:
+		var g := (_tesla_halo as StandardMaterial3D).duplicate() as StandardMaterial3D
+		g.albedo_color.a *= 0.3
+		_tesla_glow = g
+	for mi in cores:
+		var h := (mi.mesh as CylinderMesh).height * 0.5
+		var axis := (mi.transform.basis * Vector3.UP).normalized()
+		_tesla_pairs.append([mi.position + axis * h, mi.position - axis * h])
+	for ch in trap_fx_node.get_children():
+		if ch is MeshInstance3D and (ch as MeshInstance3D).mesh is CylinderMesh:
+			(ch as MeshInstance3D).visible = false
+	_tesla_im = ImmediateMesh.new()
+	_tesla_bolts = MeshInstance3D.new()
+	_tesla_bolts.name = "ArcBolts"
+	_tesla_bolts.mesh = _tesla_im
+	_tesla_bolts.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_tesla_bolts.gi_mode = GeometryInstance3D.GI_MODE_DISABLED
+	trap_fx_node.add_child(_tesla_bolts)
+
+
+func _animate_tesla(dt: float, msec: float) -> void:
+	if not _tesla_ready:
+		_prep_tesla()
+	if _tesla_im == null:
+		# no bolts could be built: the old straight-arc jitter
+		for ci in range(trap_fx_node.get_child_count()):
+			var ch := trap_fx_node.get_child(ci)
+			if ch is MeshInstance3D:
+				(ch as Node3D).scale.x = 0.7 + 0.6 * absf(sin(msec * 52.0 + float(ci) * 2.1))
+		return
+	for v: Array in _tesla_victims:
+		v[1] = float(v[1]) - dt
+	_tesla_victims = _tesla_victims.filter(func(v: Array) -> bool: return float(v[1]) > 0.0)
+	_tesla_t -= dt
+	if _tesla_t <= 0.0:
+		_tesla_t = _fx_rng.randf_range(0.035, 0.085)
+		_draw_bolts()
+	if _hum != null and is_instance_valid(_hum) and _hum.playing and (_hum_tw == null or not _hum_tw.is_valid()):
+		_hum.pitch_scale = 1.0 + 0.1 * minf(_strobe, 1.4)
+		_hum.volume_db = HUM_DB + 3.0 * minf(_strobe, 1.0)
+
+
+func _draw_bolts() -> void:
+	if _tesla_im == null:
+		return
+	var eye := Vector3(0.0, 0.0, 12.0)
+	var vp := get_viewport()
+	var cam := vp.get_camera_3d() if vp != null else null
+	if cam != null and trap_fx_node.is_inside_tree():
+		eye = trap_fx_node.global_transform.affine_inverse() * cam.global_position
+	var paths: Array[PackedVector3Array] = []
+	var widths := PackedFloat32Array()
+	var fired := 0
+	for pr: Array in _tesla_pairs:
+		if _fx_rng.randf() < 0.2:
+			continue # this gap missed the strike: the crackle is in the gaps
+		fired += 1
+		var a: Vector3 = pr[0]
+		var b: Vector3 = pr[1]
+		var path := _bolt_path(a, b, 0.07, 6, 0.1)
+		paths.append(path)
+		widths.append(1.0)
+		# a fork or two crawling off the main channel
+		for f in _fx_rng.randi_range(0, 2):
+			var from := path[_fx_rng.randi_range(3, path.size() - 4)]
+			var to := from + Vector3(_fx_rng.randf_range(-0.35, 0.35), _fx_rng.randf_range(-0.45, 0.12), _fx_rng.randf_range(-0.3, 0.3))
+			paths.append(_bolt_path(from, to, 0.16, 4, 0.0))
+			widths.append(-0.55) # negative: tapers to a point
+	for vv: Array in _tesla_victims:
+		var to: Vector3 = vv[0]
+		var best := Vector3.ZERO
+		var bd := INF
+		for pr: Array in _tesla_pairs:
+			for e: Vector3 in [pr[0], pr[1]]:
+				var d := e.distance_squared_to(to)
+				if d < bd:
+					bd = d
+					best = e
+		if bd < INF:
+			paths.append(_bolt_path(best, to, 0.1, 5, 0.0))
+			widths.append(1.2)
+	_tesla_im.clear_surfaces()
+	if paths.is_empty():
+		return
+	# three additive layers fake the plasma's falloff: a wide faint bloom, a tight halo, a hair-thin white-hot core
+	# (one flat halo band read as a neon tube's outline)
+	if _tesla_glow != null:
+		_tesla_im.surface_begin(Mesh.PRIMITIVE_TRIANGLES, _tesla_glow)
+		for i in paths.size():
+			_bolt_ribbon(paths[i], 0.17 * widths[i], eye)
+		_tesla_im.surface_end()
+	if _tesla_halo != null:
+		_tesla_im.surface_begin(Mesh.PRIMITIVE_TRIANGLES, _tesla_halo)
+		for i in paths.size():
+			_bolt_ribbon(paths[i], 0.055 * widths[i], eye)
+		_tesla_im.surface_end()
+	_tesla_im.surface_begin(Mesh.PRIMITIVE_TRIANGLES, _tesla_core)
+	for i in paths.size():
+		_bolt_ribbon(paths[i], 0.02 * widths[i], eye)
+	_tesla_im.surface_end()
+	if fired > 0:
+		_strobe = maxf(_strobe, 0.45 + 0.4 * float(fired) / float(maxi(1, _tesla_pairs.size())))
+
+
+## A lightning channel from a to b: midpoint displacement (amp x length at the first split, then 0.6x each level, so
+## the fine kinks survive), bowed up by `lift` metres at the middle (hot plasma rises).
+func _bolt_path(a: Vector3, b: Vector3, amp: float, levels: int, lift: float) -> PackedVector3Array:
+	var pts := PackedVector3Array([a, b])
+	var ax := b - a
+	var length := ax.length()
+	if length < 0.01:
+		return pts
+	var dir := ax / length
+	var s1 := dir.cross(Vector3.UP)
+	if s1.length_squared() < 0.01:
+		s1 = dir.cross(Vector3.RIGHT)
+	s1 = s1.normalized()
+	var s2 := dir.cross(s1).normalized()
+	var disp := amp * length
+	for lv in levels:
+		var out := PackedVector3Array()
+		for i in pts.size() - 1:
+			out.append(pts[i])
+			out.append((pts[i] + pts[i + 1]) * 0.5 + s1 * _fx_rng.randf_range(-disp, disp) + s2 * _fx_rng.randf_range(-disp, disp) * 0.8)
+		out.append(pts[pts.size() - 1])
+		pts = out
+		disp *= 0.6
+	if lift != 0.0:
+		for i in pts.size():
+			var t := float(i) / float(pts.size() - 1)
+			pts[i] += Vector3.UP * lift * 4.0 * t * (1.0 - t)
+	return pts
+
+
+## A camera-facing ribbon along a bolt; `w` < 0 tapers it to a point at the far end (a fork).
+func _bolt_ribbon(pts: PackedVector3Array, w: float, eye: Vector3) -> void:
+	var n := pts.size()
+	if n < 2:
+		return
+	var taper := w < 0.0
+	var width := absf(w)
+	var prev_l := Vector3.ZERO
+	var prev_r := Vector3.ZERO
+	for i in n:
+		var p := pts[i]
+		var tan := (pts[mini(i + 1, n - 1)] - pts[maxi(i - 1, 0)]).normalized()
+		var side := tan.cross(eye - p)
+		if side.length_squared() < 1e-8:
+			side = tan.cross(Vector3.UP)
+		side = side.normalized()
+		var t := float(i) / float(n - 1)
+		var hw := width * 0.5 * ((1.0 - 0.85 * t) if taper else 1.0)
+		var l := p - side * hw
+		var r := p + side * hw
+		if i > 0:
+			_im_tri(prev_l, prev_r, r, eye)
+			_im_tri(prev_l, r, l, eye)
+		prev_l = l
+		prev_r = r
+
+
+func _im_tri(a: Vector3, b: Vector3, c: Vector3, eye: Vector3) -> void:
+	var nrm := (c - a).cross(b - a)
+	if nrm.dot(eye - a) < 0.0:
+		var t := b
+		b = c
+		c = t
+		nrm = -nrm
+	_tesla_im.surface_set_normal(nrm.normalized())
+	_tesla_im.surface_set_uv(Vector2(0.0, 0.0))
+	_tesla_im.surface_add_vertex(a)
+	_tesla_im.surface_set_uv(Vector2(1.0, 0.0))
+	_tesla_im.surface_add_vertex(b)
+	_tesla_im.surface_set_uv(Vector2(1.0, 1.0))
+	_tesla_im.surface_add_vertex(c)
+
+
+func _start_hum() -> void:
+	if trap_fx_node == null or not is_instance_valid(trap_fx_node) or not is_inside_tree():
+		return
+	if _hum == null:
+		if _sfx_arc_loop == null and ResourceLoader.exists("res://assets/audio/shock_arc_loop.wav"):
+			_sfx_arc_loop = PlayerBodycam._make_loop_stream(load("res://assets/audio/shock_arc_loop.wav") as AudioStream)
+		if _sfx_arc_loop == null:
+			return
+		_hum = AudioStreamPlayer3D.new()
+		_hum.name = "ArcHum"
+		_hum.stream = _sfx_arc_loop
+		_hum.unit_size = 4.0
+		_hum.max_distance = 26.0
+		add_child(_hum)
+		_hum.position = trap_fx_node.position
+	if _hum_tw != null and _hum_tw.is_valid():
+		_hum_tw.kill()
+	_hum.pitch_scale = 0.7
+	_hum.volume_db = HUM_DB - 18.0
+	_hum.play(_fx_rng.randf() * 2.0)
+	_hum_tw = _hum.create_tween()
+	_hum_tw.set_parallel(true)
+	_hum_tw.tween_property(_hum, "volume_db", HUM_DB, 0.45)
+	_hum_tw.tween_property(_hum, "pitch_scale", 1.0, 0.45).set_ease(Tween.EASE_OUT)
+	if _sfx_arm == null and ResourceLoader.exists("res://assets/audio/shock_arm.wav"):
+		_sfx_arm = load("res://assets/audio/shock_arm.wav")
+	_one_shot(_sfx_arm, trap_fx_node.global_position, 0.9, -4.0, 24.0)
+
+
+## The coils discharge and the hum sags away.
+func _fade_hum() -> void:
+	if _hum == null or not is_instance_valid(_hum) or not _hum.playing:
+		return
+	if _hum_tw != null and _hum_tw.is_valid():
+		_hum_tw.kill()
+	_hum_tw = _hum.create_tween()
+	_hum_tw.set_parallel(true)
+	_hum_tw.tween_property(_hum, "volume_db", HUM_DB - 34.0, 2.6).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)
+	_hum_tw.tween_property(_hum, "pitch_scale", 0.5, 2.6)
+	_hum_tw.chain().tween_callback(_hum.stop)
+
+
+func _on_trap_shutoff() -> void:
+	_tesla_victims.clear()
+	if _tesla_im != null:
+		_tesla_im.clear_surfaces()
+	_surge = 0.0
+	if trap_type == "electric":
+		_fade_hum()
+
+
+func _reset_trap_mechanics() -> void:
+	_saw_speed = 0.0
+	_saw_load = 0.0
+	if _saw_prepped:
+		_settle_saw()
+	_heat = 0.0
+	_strobe = 0.0
+	_surge = 0.0
+	_glow_last = -1.0
+	_apply_glow()
+	_lever_angle = 0.0
+	_lever_vel = 0.0
+	_lever_hit = false
+	_ratchet_step = -1
+	if trap_lever and is_instance_valid(trap_lever):
+		trap_lever.rotation.x = 0.0
+	_tesla_victims.clear()
+	if _tesla_im != null:
+		_tesla_im.clear_surfaces()
+	if _hum_tw != null and _hum_tw.is_valid():
+		_hum_tw.kill()
+	_hum_tw = null
+	if _hum != null and is_instance_valid(_hum):
+		_hum.stop()
+
+
+# ---- chest lid, gates -----------------------------------------------------------------------------------------------
+
+## The chest lid on its hinge: flung up against its stay chain (and bouncing off it), dropped shut under its own
+## weight (slams, kicks up off the rim and settles).
+func _drive_lid(target: float, delta: float) -> void:
+	if not _lid_ready:
+		_lid_ready = true
+		_lid_angle = lid_node.rotation.x
+		lid_node.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF
+	if delta >= 0.2:
+		_lid_angle = target
+		_lid_vel = 0.0
+		lid_node.rotation.x = _lid_angle
+		return
+	var opening := target < -0.1
+	var n := maxi(1, ceili(delta / 0.006))
+	var h := delta / float(n)
+	for i in n:
+		var acc := 0.0
+		if opening:
+			acc = (target - _lid_angle) * 62.0 - _lid_vel * 6.2
+		else:
+			# its own weight: the closing torque grows as the lid tips toward flat
+			acc = (target - _lid_angle) * 14.0 + 22.0 * cos(_lid_angle) - _lid_vel * 1.6
+		_lid_vel += acc * h
+		_lid_angle += _lid_vel * h
+		if _lid_angle > 0.0:
+			if _lid_vel > 1.0:
+				_one_shot(_thud_stream(), lid_node.global_position, randf_range(0.7, 0.8), lerpf(-24.0, -6.0, clampf(_lid_vel / 9.0, 0.0, 1.0)), 18.0)
+				_lid_vel = -_lid_vel * 0.24
+			else:
+				_lid_vel = 0.0
+			_lid_angle = 0.0
+		elif _lid_angle < LID_STOP:
+			_lid_angle = LID_STOP
+			if _lid_vel < -1.5:
+				_one_shot(_clack_stream(), lid_node.global_position, 0.62, -12.0, 14.0)
+			_lid_vel = -_lid_vel * 0.3
+	lid_node.rotation.x = _lid_angle
+
+
+## A paid-for gate swings open on its hinges, overruns a touch and settles back off its stop. A gate whose leaf holds a
+## collider still jumps open at once (nothing solid ever sweeps through the player).
+func _swing_gate() -> void:
+	if _gate_tw != null and _gate_tw.is_valid():
+		_gate_tw.kill()
+	_gate_tw = null
+	if not gate_visual.is_inside_tree() or not gate_visual.find_children("*", "CollisionObject3D", true, false).is_empty():
+		gate_visual.rotation.y = gate_open_yaw
+		return
+	var gv := gate_visual
+	gv.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF
+	_gate_tw = create_tween()
+	_gate_tw.tween_property(gv, "rotation:y", gate_open_yaw * 1.035, 0.95).set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_IN_OUT)
+	_gate_tw.tween_property(gv, "rotation:y", gate_open_yaw * 0.992, 0.22).set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_OUT)
+	_gate_tw.tween_property(gv, "rotation:y", gate_open_yaw, 0.3).set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_IN_OUT)

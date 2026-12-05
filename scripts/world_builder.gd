@@ -71,6 +71,17 @@ var evac_searchlight: SpotLight3D = null
 var _evac_flare_lights: Array[Light3D] = []
 var _evac_flare_nodes: Array[Node3D] = []
 var _surge_base: Dictionary = {}
+# Living asylum (horde build only): ambient animation of purely visual nodes, see AsylumLife at the end of this file
+var _life: AsylumLife = null
+var _firebox_mat: StandardMaterial3D = null
+var _furnace_glow_mat: StandardMaterial3D = null
+var _sag_cables: Array[Dictionary] = []
+var _court_lantern_parts: Array[Node3D] = []
+var _court_lantern_hook: Vector3 = Vector3.ZERO
+var _biolab_pod_lights: Array[Light3D] = []
+var _life_consoles: Array[Node3D] = []
+var _life_pods: Array[Node3D] = []
+var _lobby_work_lamp: Node3D = null
 
 const TUNNEL_DOOR := AABB(Vector3(-2.45, -0.30, -8.60), Vector3(4.90, 4.05, 0.95))
 const TUNNEL_EXIT := AABB(Vector3(-2.60, -0.40, -28.75), Vector3(5.20, 4.35, 1.05))
@@ -125,6 +136,31 @@ const HERO_LOD_GLBS := {
 	"winter_infected": 1.0, "zombie_runner": 1.0, "worn_oak_flight": 1.0,
 }
 
+# Outdoor/far-zone pure-visual GLBs deferred on Desktop until player nears tunnel/biolab/courtyard (0 collider changes!)
+const _DEFERRED_OUTDOOR_GLBS := {
+	"fir_tree": true, "young_fir": true, "fallen_spruce": true, "spruce_snag": true,
+	"winter_pine": true, "fallen_log": true, "dead_quiver_branch_01": true,
+	"sawmill_log_stack": true, "sawmill_shed_aaa": true, "winter_infected": true,
+	"cabin_facade": true, "wooden_lantern": true, "prop_morgue_drawers": true,
+	"prop_morgue_table": true, "upgrade_bench_aaa": true, "undergrowth_fern": true,
+	"dead_winter_tree": true, "winter_grass": true, "threshold_lining": true,
+	"split_siding": true, "porch_steps": true,
+}
+
+# GLBs whose named child nodes are queried at runtime (never merged by _add_glb compaction)
+const _NO_COMPACT_GLBS := {
+	"evidence_chest_aaa": true, "watchtower_aaa": true, "prop_boiler": true,
+	"prop_morgue_drawers": true, "prop_bio_pod": true, "prop_control_console": true,
+	"prop_trap_switch": true, "prop_perk_cabinet": true, "lantern": true,
+	"prop_trap_ripsaw": true, "cabin_facade": true,
+}
+
+var _glb_compact_cache: Dictionary = {}
+var _deferred_outdoor_queue: Array[Dictionary] = []
+var _outdoor_prefetch_started: bool = false
+var _outdoor_hydrated: bool = false
+var _sky_beacons: Array[Node3D] = []
+
 
 func build_world() -> void:
 	_is_compat_cached = (RenderingServer.get_current_rendering_method() == "gl_compatibility")
@@ -132,6 +168,10 @@ func build_world() -> void:
 		user_pom_level = 0.0
 	_foliage_mat_cache.clear()
 	_foliage_mesh_cache.clear()
+	_glb_compact_cache.clear()
+	_deferred_outdoor_queue.clear()
+	_outdoor_prefetch_started = false
+	_outdoor_hydrated = OS.has_feature("web")
 	_load_assets()
 	_setup_environment()
 	_build_asylum_lobby()
@@ -161,6 +201,21 @@ func build_world() -> void:
 	_optimize_lights_recursive(self)
 	apply_graphics_toggles()
 	build_navigation()
+	_release_build_glbs()
+	if _life:
+		_life.start()
+
+
+func _release_build_glbs() -> void:
+	# Keep only drop-crate PackedScenes referenced by GameManager.spawn_drop(); release ~88 built GLBs from RAM/VRAM!
+	var keep_ammo: Variant = glbs.get("ammo_box", null)
+	var keep_med: Variant = glbs.get("medical_box", null)
+	glbs.clear()
+	if keep_ammo != null:
+		glbs["ammo_box"] = keep_ammo
+	if keep_med != null:
+		glbs["medical_box"] = keep_med
+	_glb_compact_cache.clear()
 
 
 func build_world_web_async(hud: BodycamHUD = null) -> void:
@@ -169,6 +224,9 @@ func build_world_web_async(hud: BodycamHUD = null) -> void:
 		user_pom_level = 0.0
 	_foliage_mat_cache.clear()
 	_foliage_mesh_cache.clear()
+	_glb_compact_cache.clear()
+	_deferred_outdoor_queue.clear()
+	_outdoor_hydrated = true
 	var tree := get_tree()
 	await _load_assets_web_async(hud)
 	if hud: hud.set_loading_status("BUILDING ASYLUM LOBBY & BOILER WING...", 0.26, 1, "SECTOR 1/7  ·  ASYLUM INTERIOR")
@@ -219,6 +277,9 @@ func build_world_web_async(hud: BodycamHUD = null) -> void:
 	if hud: hud.set_loading_status("LOADING NAVIGATION MESH...", 0.44, 1, "SECTOR PATHFINDING & COLLISION")
 	await tree.process_frame
 	build_navigation()
+	_release_build_glbs()
+	if _life:
+		_life.start()
 	await tree.process_frame
 
 
@@ -227,20 +288,15 @@ func _optimize_lights_recursive(n: Node) -> void:
 		var l := n as Light3D
 		var r := (l as OmniLight3D).omni_range if l is OmniLight3D else (l as SpotLight3D).spot_range
 		l.distance_fade_enabled = true
-		if l is OmniLight3D and l.light_energy <= 1.4 and r <= 6.5 and not l.has_meta("keep_vol_fog"):
-			# Small accent/decal/sign bulbs fade out cleanly past 2.6x their physical range (invisible beyond that, saves per-pixel light loops!)
-			l.distance_fade_shadow = 10.0
-			l.distance_fade_begin = clampf(r * 2.6, 11.0, 18.0)
-			l.distance_fade_length = 6.0
-		elif r >= 7.0:
+		if r >= 7.0:
 			# Hero room/courtyard lights stay lit across full sightlines while culling far rooms behind walls
 			l.distance_fade_shadow = 14.0 if OS.has_feature("web") else 16.0
-			l.distance_fade_begin = 28.0 if OS.has_feature("web") else (34.0 if _is_compat_renderer() else 42.0)
-			l.distance_fade_length = 10.0 if OS.has_feature("web") else 12.0
+			l.distance_fade_begin = 28.0 if OS.has_feature("web") else (34.0 if _is_compat_renderer() else 38.0)
+			l.distance_fade_length = 10.0 if OS.has_feature("web") else 10.0
 		else:
 			l.distance_fade_shadow = 10.0 if OS.has_feature("web") else 12.0
-			l.distance_fade_begin = 16.0 if OS.has_feature("web") else (20.0 if _is_compat_renderer() else 24.0)
-			l.distance_fade_length = 6.0 if OS.has_feature("web") else 8.0
+			l.distance_fade_begin = 16.0 if OS.has_feature("web") else (18.0 if _is_compat_renderer() else 20.0)
+			l.distance_fade_length = 6.0 if OS.has_feature("web") else 6.0
 		if l is OmniLight3D and l.shadow_enabled:
 			# Animated zombies in omni range invalidate dual-paraboloid omni caches (+425 shadow draws/frame); keep SpotLights + flashlight shadowing!
 			l.shadow_enabled = false
@@ -317,7 +373,7 @@ void fragment() {
 		needles.shader = _needle_shader
 		var mask := bm.albedo_texture
 		if name_lc == "fir_tree_01_twig":
-			mask = preload("res://assets/models/young_fir_fir_sapling_medium_twigs_diff_1k.jpg")
+			mask = load("res://assets/models/young_fir_fir_sapling_medium_twigs_diff_1k.jpg")
 		needles.set_shader_parameter("coverage_map", mask)
 		needles.set_shader_parameter("colour_map", bm.albedo_texture)
 		needles.set_shader_parameter("normal_map", bm.normal_texture)
@@ -365,8 +421,11 @@ func apply_graphics_toggles() -> void:
 	for gi in voxel_gis:
 		if is_instance_valid(gi):
 			var gi_key := str(gi.get_meta("gi_key", ""))
-			var allow_preset := (quality_preset >= 2) if gi_key == "tunnel" else true
-			gi.visible = user_voxel_gi_enabled and not is_compat and allow_preset
+			var allow_preset := (quality_preset >= 2) if (gi_key == "tunnel" or gi_key == "cabin") else true
+			var want_vis := user_voxel_gi_enabled and not is_compat and allow_preset
+			if want_vis and gi.data == null:
+				_load_voxel_gi_data(gi, gi_key)
+			gi.visible = want_vis
 	for pm in _pom_materials:
 		if is_instance_valid(pm):
 			pm.set_shader_parameter("pom_quality", user_pom_level)
@@ -597,11 +656,18 @@ func update_zone_culling(cam_or_pos) -> void:
 	if show_sawmill != _last_sawmill:
 		_last_sawmill = show_sawmill
 		if sawmill_group: sawmill_group.visible = (show_sawmill == 1)
+	if in_biolab or z < -8.2:
+		_prefetch_deferred_outdoor()
+	if show_outdoor == 1 or show_morgue == 1:
+		_hydrate_deferred_outdoor()
 	if show_outdoor != _last_outdoor:
 		_last_outdoor = show_outdoor
 		var b_out := show_outdoor == 1
 		if snow_particles: snow_particles.visible = b_out
 		if bg_horde_group: bg_horde_group.visible = b_out and z > -61.0
+		for sb in _sky_beacons:
+			if is_instance_valid(sb):
+				sb.visible = b_out
 	_update_forest_culling(cam_pos, show_forest == 1)
 	if show_outdoor == 1:
 		if bg_horde_group:
@@ -624,6 +690,8 @@ func update_zone_culling(cam_or_pos) -> void:
 
 
 func set_all_zones_visible_for_bake(all_vis: bool) -> void:
+	if all_vis:
+		_hydrate_deferred_outdoor()
 	if lobby_group: lobby_group.visible = all_vis
 	if boiler_group: boiler_group.visible = all_vis
 	if staircase_group: staircase_group.visible = all_vis
@@ -645,6 +713,8 @@ func set_all_zones_visible_for_bake(all_vis: bool) -> void:
 		if is_instance_valid(mmi): mmi.visible = all_vis
 	for mmi in _tree_bucket_right:
 		if is_instance_valid(mmi): mmi.visible = all_vis
+	for sb in _sky_beacons:
+		if is_instance_valid(sb): sb.visible = all_vis
 	if not all_vis:
 		_last_indoor = -1
 		_last_boiler = -1
@@ -695,14 +765,100 @@ func _load_assets() -> void:
 		if ResourceLoader.exists(p):
 			meshes[m] = load(p)
 
-	for gname in WORLD_GLB_LIST:
-		if (gname == "zombie_tactical" or gname == "zombie_runner") and ResourceLoader.exists("res://assets/baked/%s.scn" % gname):
-			continue
-		var gp := "res://assets/models/%s.glb" % gname
-		if ResourceLoader.exists(gp):
-			glbs[gname] = load(gp)
+	var is_web := OS.has_feature("web")
+	if not is_web:
+		# Parallel multi-threaded GLB + PBR texture loading across all CPU cores (skipping deferred outdoor GLBs!)
+		for pref: String in ["plaster_peeling", "plaster_brick", "parquet_worn", "brick_vault", "tunnel_rubble", "concrete_rubble", "timber_weathered", "wood_carved", "tile_asylum", "metal_tactical", "bark_pine", "barrel_oak", "snow_pure", "snow_mud"]:
+			for suf: String in ["albedo", "normal", "rough", "ao", "disp"]:
+				TextureDedup.prefetch("res://assets/textures/%s_%s.jpg" % [pref, suf])
+		var pending: Array[Array] = []
+		for gname in WORLD_GLB_LIST:
+			if (gname == "zombie_tactical" or gname == "zombie_runner") and ResourceLoader.exists("res://assets/baked/%s.scn" % gname):
+				continue
+			if _DEFERRED_OUTDOOR_GLBS.has(gname):
+				continue
+			var gp := "res://assets/models/%s.glb" % gname
+			if ResourceLoader.exists(gp):
+				TextureDedup.prefetch(gp, "PackedScene")
+				pending.append([gname, gp])
+		for item: Array in pending:
+			glbs[str(item[0])] = TextureDedup.claim(str(item[1]))
+	else:
+		for gname in WORLD_GLB_LIST:
+			if (gname == "zombie_tactical" or gname == "zombie_runner") and ResourceLoader.exists("res://assets/baked/%s.scn" % gname):
+				continue
+			var gp := "res://assets/models/%s.glb" % gname
+			if ResourceLoader.exists(gp):
+				glbs[gname] = load(gp)
 
 	_build_materials()
+
+
+func _prefetch_deferred_outdoor() -> void:
+	if _outdoor_hydrated or _outdoor_prefetch_started or OS.has_feature("web"):
+		return
+	_outdoor_prefetch_started = true
+	for gname: String in _DEFERRED_OUTDOOR_GLBS.keys():
+		if glbs.has(gname) and glbs[gname] != null:
+			continue
+		TextureDedup.prefetch("res://assets/models/%s.glb" % gname, "PackedScene")
+
+
+func _hydrate_deferred_outdoor() -> void:
+	if _outdoor_hydrated:
+		return
+	_outdoor_hydrated = true
+	if _deferred_outdoor_queue.is_empty():
+		return
+	_prefetch_deferred_outdoor()
+	var loaded_keys: Array[String] = []
+	for gname: String in _DEFERRED_OUTDOOR_GLBS.keys():
+		var gp := "res://assets/models/%s.glb" % gname
+		if not ResourceLoader.exists(gp):
+			continue
+		glbs[gname] = TextureDedup.claim(gp)
+		loaded_keys.append(gname)
+	var queue := _deferred_outdoor_queue.duplicate()
+	_deferred_outdoor_queue.clear()
+	for req: Dictionary in queue:
+		var rtype := str(req["type"])
+		if rtype == "courtyard_horde":
+			_populate_courtyard_horde()
+			continue
+		var key := str(req["key"])
+		if not glbs.has(key) or glbs[key] == null:
+			continue
+		if rtype == "glb":
+			var holder := req["holder"] as Node3D
+			if not is_instance_valid(holder):
+				continue
+			var mat_ov: Material = req["mat"]
+			_populate_glb_into_holder(holder, key, mat_ov)
+			if key == "cabin_facade" and is_instance_valid(cabin_group):
+				_fit_cabin_doorway(cabin_group, holder)
+			elif key == "prop_morgue_drawers" and bool(holder.get_meta("close_morgue_drawer", false)):
+				var open_d := _find_named(holder, "DrawerDoorOpen")
+				if open_d:
+					open_d.rotation = Vector3.ZERO
+		elif rtype == "spatial":
+			var parent := req["parent"] as Node3D
+			if not is_instance_valid(parent):
+				continue
+			_add_glb_spatial_chunks(parent, key, req["xfs"] as Array[Transform3D], req["mat"] as Material, float(req["lod_bias"]))
+		elif rtype == "forest":
+			var parent := req["parent"] as Node3D
+			if not is_instance_valid(parent):
+				continue
+			_add_glb_forest_chunks(parent, key, req["xfs"] as Array[Transform3D], float(req["cell"]), float(req["vis_end"]), float(req["lod_bias"]))
+	for k: String in loaded_keys:
+		glbs.erase(k)
+	_glb_compact_cache.clear()
+	if _last_side_trees >= 0:
+		var b_side := _last_side_trees == 1
+		for mmi in _tree_bucket_left:
+			if is_instance_valid(mmi): mmi.visible = b_side
+		for mmi in _tree_bucket_right:
+			if is_instance_valid(mmi): mmi.visible = b_side
 
 
 func _load_assets_web_async(hud: BodycamHUD = null) -> void:
@@ -769,7 +925,7 @@ func _build_materials() -> void:
 	mats["barrel"] = _make_pbr("barrel_oak", 0.84, 0.12, Color(0.90, 0.86, 0.82), Vector3(1.0, 1.0, 1.0), 1.5, false)
 
 	var smat := ShaderMaterial.new()
-	var snow_shader := preload("res://shaders/wet_snow_ground.gdshader") as Shader
+	var snow_shader := load("res://shaders/wet_snow_ground.gdshader") as Shader
 	# Route the ground shader's height and normal samples through the same foundation pads as the heightfield.
 	var graded := Shader.new()
 	const HEIGHT_INCLUDE := '#include "res://shaders/snow_height.gdshaderinc"'
@@ -806,7 +962,7 @@ float graded_snow(vec2 p) {
 	_pom_materials.append(smat)
 
 	var lshade := ShaderMaterial.new()
-	lshade.shader = preload("res://shaders/linen_shade.gdshader")
+	lshade.shader = load("res://shaders/linen_shade.gdshader")
 	mats["lamp_shade"] = lshade
 
 	var bulb := StandardMaterial3D.new()
@@ -842,14 +998,14 @@ func _make_weathered(prefix: String, tint := Color.WHITE, uv_sc := 0.32, det_sc 
 		n_depth := 1.95, r_mult := 0.86, grime := 0.46, damp_h := 1.25, wet := 0.38,
 		pom_d := 0.0, brick_flag := false, mesh_uv := false) -> ShaderMaterial:
 	var mat := ShaderMaterial.new()
-	mat.shader = load("res://shaders/arch_weathered.gdshader")
-	mat.set_shader_parameter("albedo_tex", load("res://assets/textures/%s_albedo.jpg" % prefix))
-	mat.set_shader_parameter("normal_tex", load("res://assets/textures/%s_normal.jpg" % prefix))
-	mat.set_shader_parameter("rough_tex", load("res://assets/textures/%s_rough.jpg" % prefix))
-	mat.set_shader_parameter("ao_tex", load("res://assets/textures/%s_ao.jpg" % prefix))
+	mat.shader = TextureDedup.claim("res://shaders/arch_weathered.gdshader")
+	mat.set_shader_parameter("albedo_tex", TextureDedup.claim("res://assets/textures/%s_albedo.jpg" % prefix))
+	mat.set_shader_parameter("normal_tex", TextureDedup.claim("res://assets/textures/%s_normal.jpg" % prefix))
+	mat.set_shader_parameter("rough_tex", TextureDedup.claim("res://assets/textures/%s_rough.jpg" % prefix))
+	mat.set_shader_parameter("ao_tex", TextureDedup.claim("res://assets/textures/%s_ao.jpg" % prefix))
 	var disp_p := "res://assets/textures/%s_disp.jpg" % prefix
 	if ResourceLoader.exists(disp_p):
-		mat.set_shader_parameter("disp_tex", load(disp_p))
+		mat.set_shader_parameter("disp_tex", TextureDedup.claim(disp_p))
 	mat.set_shader_parameter("tint_color", tint)
 	mat.set_shader_parameter("uv_scale", uv_sc)
 	mat.set_shader_parameter("detail_scale", det_sc)
@@ -868,14 +1024,14 @@ func _make_weathered(prefix: String, tint := Color.WHITE, uv_sc := 0.32, det_sc 
 func _make_pbr(prefix: String, rough := 1.0, metal := 0.0, tint := Color.WHITE,
 		uv := Vector3.ONE, n_scale := 1.3, triplanar := false) -> StandardMaterial3D:
 	var mat := StandardMaterial3D.new()
-	mat.albedo_texture = load("res://assets/textures/%s_albedo.jpg" % prefix)
+	mat.albedo_texture = TextureDedup.claim("res://assets/textures/%s_albedo.jpg" % prefix)
 	mat.normal_enabled = true
-	mat.normal_texture = load("res://assets/textures/%s_normal.jpg" % prefix)
+	mat.normal_texture = TextureDedup.claim("res://assets/textures/%s_normal.jpg" % prefix)
 	mat.normal_scale = n_scale
-	mat.roughness_texture = load("res://assets/textures/%s_rough.jpg" % prefix)
+	mat.roughness_texture = TextureDedup.claim("res://assets/textures/%s_rough.jpg" % prefix)
 	mat.roughness = rough
 	mat.ao_enabled = true
-	mat.ao_texture = load("res://assets/textures/%s_ao.jpg" % prefix)
+	mat.ao_texture = TextureDedup.claim("res://assets/textures/%s_ao.jpg" % prefix)
 	mat.ao_light_affect = 0.72
 	mat.metallic = metal
 	mat.albedo_color = tint
@@ -926,20 +1082,229 @@ func _tag_static_bodies(n: Node, surf: String) -> void:
 		_tag_static_bodies(c, surf)
 
 
-func _add_glb(parent: Node3D, key: String, pos: Vector3, rot := Vector3.ZERO,
-		scl := Vector3.ONE, with_box_col := Vector3.ZERO, mat_override: Material = null) -> Node3D:
-	if not glbs.has(key) or glbs[key] == null:
-		return null
+func _get_compacted_glb_parts(key: String) -> Array:
+	if _glb_compact_cache.has(key):
+		return _glb_compact_cache[key]
+	if _NO_COMPACT_GLBS.has(key) or not glbs.has(key) or glbs[key] == null:
+		_glb_compact_cache[key] = []
+		return []
 	var inst: Node3D = glbs[key].instantiate()
-	inst.position = pos
-	inst.rotation = rot
-	inst.scale = scl
+	TextureDedup.dedup_subtree(inst)
+	_optimize_glb_meshes(inst, key)
+	var has_non_mesh := false
+	for ch in inst.find_children("*", "", true, false):
+		if ch is CollisionObject3D or ch is Light3D or ch is AnimationPlayer or ch is Skeleton3D:
+			has_non_mesh = true
+			break
+	if has_non_mesh:
+		inst.free()
+		_glb_compact_cache[key] = []
+		return []
+	var meshes_found: Array = inst.find_children("*", "MeshInstance3D", true, false)
+	if inst is MeshInstance3D:
+		meshes_found.append(inst)
+	if meshes_found.is_empty():
+		inst.free()
+		_glb_compact_cache[key] = []
+		return []
+	var total_surfs := 0
+	var total_verts := 0
+	var mat_groups: Dictionary = {} # mat_id -> {mat, items: [{mi, si, xf}]}
+	var can_weld := true
+	for mn in meshes_found:
+		var mi := mn as MeshInstance3D
+		if mi.mesh == null or mi.skin != null or mi.mesh.get_blend_shape_count() > 0:
+			can_weld = false
+			break
+		var xf := Transform3D.IDENTITY
+		var q: Node3D = mi
+		while q != null and q != inst:
+			xf = q.transform * xf
+			q = q.get_parent() as Node3D
+		for si in mi.mesh.get_surface_count():
+			var mat := mi.get_active_material(si)
+			if mat == null or mi.mesh.surface_get_primitive_type(si) != Mesh.PRIMITIVE_TRIANGLES:
+				can_weld = false
+				break
+			total_surfs += 1
+			total_verts += mi.mesh.surface_get_array_len(si)
+			var mid := mat.get_instance_id()
+			if not mat_groups.has(mid):
+				mat_groups[mid] = {"mat": mat, "src": mi, "items": []}
+			(mat_groups[mid]["items"] as Array).append({"mesh": mi.mesh, "si": si, "xf": xf})
+		if not can_weld:
+			break
+	var out_parts: Array = []
+	# Only SurfaceTool-weld low/medium-poly multi-part props (<= 8.5k verts): heavy hero architecture keeps its
+	# native imported Mesh LOD pyramid intact (saving 150k+ GPU tris/frame while welding crates/lamps/windows)!
+	if can_weld and total_surfs > mat_groups.size() and total_verts <= 8500:
+		# Weld multi-part scanned GLBs by shared material (e.g. arched_window 24->2, caged_sconce 11->2, military_crate 10->1)!
+		for mid in mat_groups.keys():
+			var grp: Dictionary = mat_groups[mid]
+			var src := grp["src"] as MeshInstance3D
+			var items: Array = grp["items"]
+			var m_out: Mesh
+			var xf_out := Transform3D.IDENTITY
+			if items.size() == 1 and (items[0]["mesh"] as Mesh).get_surface_count() == 1:
+				m_out = items[0]["mesh"] as Mesh
+				xf_out = items[0]["xf"] as Transform3D
+			else:
+				var st := SurfaceTool.new()
+				for item: Dictionary in items:
+					st.append_from(item["mesh"] as Mesh, int(item["si"]), item["xf"] as Transform3D)
+				m_out = st.commit()
+			out_parts.append({
+				"mesh": m_out, "mat": grp["mat"] as Material, "xf": xf_out,
+				"cast_shadow": int(src.cast_shadow), "lod_bias": src.lod_bias,
+				"vis_end": src.visibility_range_end, "vis_margin": src.visibility_range_end_margin,
+				"vis_mode": int(src.visibility_range_fade_mode),
+			})
+	elif can_weld:
+		# Already compact (<=1 surface per material): still cache its MeshInstance parts to skip repeat instantiate()!
+		for mn2 in meshes_found:
+			var mi2 := mn2 as MeshInstance3D
+			var xf2 := Transform3D.IDENTITY
+			var q2: Node3D = mi2
+			while q2 != null and q2 != inst:
+				xf2 = q2.transform * xf2
+				q2 = q2.get_parent() as Node3D
+			var ov_mat: Material = mi2.material_override
+			if ov_mat == null and mi2.mesh.get_surface_count() == 1:
+				ov_mat = mi2.get_active_material(0)
+			var surf_ovs: Array = []
+			if ov_mat == null:
+				for si2 in mi2.mesh.get_surface_count():
+					surf_ovs.append(mi2.get_surface_override_material(si2))
+			out_parts.append({
+				"mesh": mi2.mesh, "mat": ov_mat, "surf_ovs": surf_ovs, "xf": xf2,
+				"cast_shadow": int(mi2.cast_shadow), "lod_bias": mi2.lod_bias,
+				"vis_end": mi2.visibility_range_end, "vis_margin": mi2.visibility_range_end_margin,
+				"vis_mode": int(mi2.visibility_range_fade_mode),
+			})
+	inst.free()
+	_glb_compact_cache[key] = out_parts
+	return out_parts
+
+
+func _populate_glb_into_holder(holder: Node3D, key: String, mat_override: Material) -> void:
+	if mat_override == null:
+		var parts := _get_compacted_glb_parts(key)
+		if not parts.is_empty():
+			for p: Dictionary in parts:
+				var mi := MeshInstance3D.new()
+				mi.name = "Part"
+				mi.mesh = p["mesh"] as Mesh
+				mi.transform = p["xf"] as Transform3D
+				if p["mat"] != null:
+					mi.material_override = p["mat"] as Material
+				elif p.has("surf_ovs"):
+					var sovs: Array = p["surf_ovs"]
+					for si in range(sovs.size()):
+						if sovs[si] != null:
+							mi.set_surface_override_material(si, sovs[si] as Material)
+				mi.cast_shadow = int(p["cast_shadow"]) as GeometryInstance3D.ShadowCastingSetting
+				mi.lod_bias = float(p["lod_bias"])
+				var ve := float(p["vis_end"])
+				if ve > 0.0:
+					mi.visibility_range_end = ve
+					mi.visibility_range_end_margin = float(p["vis_margin"])
+					mi.visibility_range_fade_mode = int(p["vis_mode"]) as GeometryInstance3D.VisibilityRangeFadeMode
+				holder.add_child(mi)
+			return
+	var inst: Node3D = glbs[key].instantiate()
+	TextureDedup.dedup_subtree(inst)
 	if mat_override:
 		_apply_mat_recursive(inst, mat_override)
 	_optimize_glb_meshes(inst, key)
 	var surf := _infer_surface_from_key(key)
 	if mat_override and mat_override.has_meta(&"surface"):
 		surf = str(mat_override.get_meta(&"surface"))
+	_tag_static_bodies(inst, surf)
+	holder.add_child(inst)
+
+
+func _add_glb(parent: Node3D, key: String, pos: Vector3, rot := Vector3.ZERO,
+		scl := Vector3.ONE, with_box_col := Vector3.ZERO, mat_override: Material = null) -> Node3D:
+	if not glbs.has(key) or glbs[key] == null:
+		if not _outdoor_hydrated and _DEFERRED_OUTDOOR_GLBS.has(key) and ResourceLoader.exists("res://assets/models/%s.glb" % key):
+			var holder := Node3D.new()
+			holder.name = key
+			holder.position = pos
+			holder.rotation = rot
+			holder.scale = scl
+			parent.add_child(holder)
+			if with_box_col != Vector3.ZERO:
+				var surf_d := _infer_surface_from_key(key)
+				if mat_override and mat_override.has_meta(&"surface"):
+					surf_d = str(mat_override.get_meta(&"surface"))
+				var sb_d := StaticBody3D.new()
+				sb_d.collision_layer = 1
+				sb_d.set_meta(&"surface", surf_d)
+				sb_d.set_meta(&"surface_type", "concrete" if surf_d in ["brick", "stone", "plaster"] else surf_d)
+				var cs_d := CollisionShape3D.new()
+				var sh_d := BoxShape3D.new()
+				sh_d.size = with_box_col
+				cs_d.shape = sh_d
+				cs_d.position = Vector3(0, with_box_col.y * 0.5, 0)
+				sb_d.add_child(cs_d)
+				holder.add_child(sb_d)
+			_deferred_outdoor_queue.append({"type": "glb", "holder": holder, "key": key, "mat": mat_override})
+			return holder
+		return null
+	var surf := _infer_surface_from_key(key)
+	if mat_override and mat_override.has_meta(&"surface"):
+		surf = str(mat_override.get_meta(&"surface"))
+	var inst: Node3D
+	if mat_override == null and not _NO_COMPACT_GLBS.has(key):
+		var parts := _get_compacted_glb_parts(key)
+		if not parts.is_empty():
+			inst = Node3D.new()
+			inst.name = key
+			inst.position = pos
+			inst.rotation = rot
+			inst.scale = scl
+			for p: Dictionary in parts:
+				var mi := MeshInstance3D.new()
+				mi.name = "Part"
+				mi.mesh = p["mesh"] as Mesh
+				mi.transform = p["xf"] as Transform3D
+				if p["mat"] != null:
+					mi.material_override = p["mat"] as Material
+				elif p.has("surf_ovs"):
+					var sovs: Array = p["surf_ovs"]
+					for si in range(sovs.size()):
+						if sovs[si] != null:
+							mi.set_surface_override_material(si, sovs[si] as Material)
+				mi.cast_shadow = int(p["cast_shadow"]) as GeometryInstance3D.ShadowCastingSetting
+				mi.lod_bias = float(p["lod_bias"])
+				var ve := float(p["vis_end"])
+				if ve > 0.0:
+					mi.visibility_range_end = ve
+					mi.visibility_range_end_margin = float(p["vis_margin"])
+					mi.visibility_range_fade_mode = int(p["vis_mode"]) as GeometryInstance3D.VisibilityRangeFadeMode
+				inst.add_child(mi)
+			parent.add_child(inst)
+			if with_box_col != Vector3.ZERO:
+				var sb_c := StaticBody3D.new()
+				sb_c.collision_layer = 1
+				sb_c.set_meta(&"surface", surf)
+				sb_c.set_meta(&"surface_type", "concrete" if surf in ["brick", "stone", "plaster"] else surf)
+				var cs_c := CollisionShape3D.new()
+				var sh_c := BoxShape3D.new()
+				sh_c.size = with_box_col
+				cs_c.shape = sh_c
+				cs_c.position = Vector3(0, with_box_col.y * 0.5, 0)
+				sb_c.add_child(cs_c)
+				inst.add_child(sb_c)
+			return inst
+	inst = glbs[key].instantiate()
+	inst.position = pos
+	inst.rotation = rot
+	inst.scale = scl
+	TextureDedup.dedup_subtree(inst)
+	if mat_override:
+		_apply_mat_recursive(inst, mat_override)
+	_optimize_glb_meshes(inst, key)
 	_tag_static_bodies(inst, surf)
 	parent.add_child(inst)
 	if with_box_col != Vector3.ZERO:
@@ -1311,12 +1676,9 @@ func _add_fog_volume(parent: Node3D, pos: Vector3, size: Vector3, albedo: Color,
 
 func _add_reflection_probe(parent: Node3D, pos: Vector3, size: Vector3, interior: bool, intensity := 1.15) -> ReflectionProbe:
 	var rp := ReflectionProbe.new()
-	var world_pos := pos
-	var cur: Node3D = parent
-	while cur != null and cur != self:
-		world_pos = cur.transform * world_pos
-		cur = cur.get_parent() as Node3D
-	rp.position = world_pos
+	rp.position = pos
+	if parent != null and parent != self and parent.rotation != Vector3.ZERO:
+		rp.rotation = -parent.rotation
 	rp.size = size
 	rp.update_mode = ReflectionProbe.UPDATE_ONCE
 	rp.box_projection = true
@@ -1324,10 +1686,13 @@ func _add_reflection_probe(parent: Node3D, pos: Vector3, size: Vector3, interior
 	rp.interior = interior
 	rp.intensity = intensity
 	rp.cull_mask = 1
+	if interior:
+		rp.max_distance = maxf(size.x, size.z) * 0.85
 	rp.ambient_mode = ReflectionProbe.AMBIENT_COLOR
 	rp.ambient_color = Color(0.14, 0.11, 0.08) if interior else Color(0.05, 0.07, 0.11)
 	rp.ambient_color_energy = 0.07 if interior else 0.10
-	add_child(rp)
+	# Parent to the zone group so culled zones' ReflectionProbes don't evaluate in Lobby (12 -> 1-2 active probes!)
+	(parent if parent != null else self).add_child(rp)
 	reflection_probes.append(rp)
 	return rp
 
@@ -1393,6 +1758,7 @@ func _add_glb_multimesh(parent: Node3D, key: String, transforms: Array[Transform
 	if transforms.is_empty() or not glbs.has(key) or glbs[key] == null:
 		return
 	var tmpl: Node3D = glbs[key].instantiate()
+	TextureDedup.dedup_subtree(tmpl)
 	var parts: Array[Dictionary] = []
 	_collect_glb_part_meshes(tmpl, Transform3D.IDENTITY, parts)
 	tmpl.free()
@@ -1421,6 +1787,9 @@ func _add_glb_spatial_chunks(parent: Node3D, key: String, transforms: Array[Tran
 		mat_override: Material = null, lod_bias := 1.35) -> void:
 	if transforms.is_empty():
 		return
+	if (not glbs.has(key) or glbs[key] == null) and not _outdoor_hydrated and _DEFERRED_OUTDOOR_GLBS.has(key):
+		_deferred_outdoor_queue.append({"type": "spatial", "parent": parent, "key": key, "xfs": transforms.duplicate(), "mat": mat_override, "lod_bias": lod_bias})
+		return
 	var cell_sz := 14.0 if _is_compat_renderer() else 8.0
 	var cells := {}
 	for xf in transforms:
@@ -1443,12 +1812,14 @@ func _add_glb_spatial_chunks(parent: Node3D, key: String, transforms: Array[Tran
 		var avg_x := sum_x / float(cell_xfs.size())
 		var avg_z := sum_z / float(cell_xfs.size())
 		var chunk_mmis: Array[MultiMeshInstance3D] = []
-		_add_glb_multimesh(parent, key, cell_xfs, mat_override, lod_bias, chunk_mmis)
+		var is_far_chunk := avg_z < -56.0 or absf(avg_x) > 18.0
+		var eff_bias := minf(lod_bias, 0.60) if is_far_chunk else lod_bias
+		_add_glb_multimesh(parent, key, cell_xfs, mat_override, eff_bias, chunk_mmis)
 		if max_x < -6.0:
 			_tree_bucket_left.append_array(chunk_mmis)
 		elif min_x > 6.0:
 			_tree_bucket_right.append_array(chunk_mmis)
-		if avg_z < -56.0 or absf(avg_x) > 18.0:
+		if is_far_chunk:
 			for mmi in chunk_mmis:
 				mmi.visibility_range_end = 58.0
 				mmi.visibility_range_end_margin = 10.0
@@ -1520,10 +1891,10 @@ func _build_asylum_lobby() -> void:
 	add_child(g)
 
 	var parquet := ShaderMaterial.new()
-	parquet.shader = preload("res://shaders/salvaged_parquet.gdshader")
-	parquet.set_shader_parameter("oak", preload("res://assets/models/herringbone_blocks_SalvagedOakalbedo.jpg"))
-	parquet.set_shader_parameter("grain", preload("res://assets/models/herringbone_blocks_SalvagedOaknormal.jpg"))
-	parquet.set_shader_parameter("silt", preload("res://assets/textures/mud_rocks_albedo.jpg"))
+	parquet.shader = load("res://shaders/salvaged_parquet.gdshader")
+	parquet.set_shader_parameter("oak", load("res://assets/models/herringbone_blocks_SalvagedOakalbedo.jpg"))
+	parquet.set_shader_parameter("grain", load("res://assets/models/herringbone_blocks_SalvagedOaknormal.jpg"))
+	parquet.set_shader_parameter("silt", load("res://assets/textures/mud_rocks_albedo.jpg"))
 	if _is_compat_renderer():
 		parquet.set_shader_parameter("compat_lift", PARQUET_COMPAT_LIFT)
 	_add_glb(g, "herringbone_blocks", Vector3.ZERO, Vector3.ZERO, Vector3.ONE, Vector3.ZERO, parquet)
@@ -1675,7 +2046,7 @@ func _build_asylum_lobby() -> void:
 	_spawn_frame(g, Vector3(9.88, 3.25, -5.55), -PI * 0.5, 0.09, 1.45)
 	_spawn_frame(g, Vector3(6.25, 3.35, -7.88), 0.0, -0.06, 1.35)
 	_add_glb(g, "wooden_table", Vector3(6.8, 0.0, 4.9), Vector3(0, 0.08, 0), Vector3(1.25, 1.15, 1.25), Vector3(1.4, 0.8, 1.0))
-	_add_glb(g, "hanging_industrial_lamp", Vector3(-2.4, 5.45, -3.5), Vector3.ZERO, Vector3(1.25, 1.25, 1.25))
+	_lobby_work_lamp = _add_glb(g, "hanging_industrial_lamp", Vector3(-2.4, 5.45, -3.5), Vector3.ZERO, Vector3(1.25, 1.25, 1.25))
 
 	var rng := RandomNumberGenerator.new()
 	rng.seed = 1609
@@ -1717,7 +2088,7 @@ func _build_asylum_lobby() -> void:
 	arrays[Mesh.ARRAY_VERTEX] = points
 	paper_mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
 	var paper_mat := StandardMaterial3D.new()
-	paper_mat.albedo_texture = preload("res://assets/textures/admissions_ledger.jpg")
+	paper_mat.albedo_texture = load("res://assets/textures/admissions_ledger.jpg")
 	paper_mat.roughness = 0.96
 	paper_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
 	paper_mesh.surface_set_material(0, paper_mat)
@@ -2298,14 +2669,14 @@ func _build_catacomb_tunnel() -> void:
 	var collapse_pile := _add_glb(g, "quarry_fall", Vector3(0.35,0.17,-15.56), Vector3(-0.23,1.72,-0.13), Vector3(1.19,1.21,1.06))
 	if collapse_pile:
 		var damp := ShaderMaterial.new()
-		damp.shader = preload("res://shaders/quarry_stone.gdshader")
-		damp.set_shader_parameter("stone",preload("res://assets/models/quarry_fall_SootedMasonry.jpg"))
-		damp.set_shader_parameter("relief",preload("res://assets/models/quarry_fall_QuarryRelief.jpg"))
-		damp.set_shader_parameter("aggregate",preload("res://assets/textures/concrete_rubble_albedo.jpg"))
+		damp.shader = load("res://shaders/quarry_stone.gdshader")
+		damp.set_shader_parameter("stone", load("res://assets/models/quarry_fall_SootedMasonry.jpg"))
+		damp.set_shader_parameter("relief", load("res://assets/models/quarry_fall_QuarryRelief.jpg"))
+		damp.set_shader_parameter("aggregate", load("res://assets/textures/concrete_rubble_albedo.jpg"))
 		_apply_mat_recursive(collapse_pile,damp)
 	# Rubble accumulates at the springing of the vault, leaving a worn strip down the middle.
 	var bank := ShaderMaterial.new()
-	bank.shader = preload("res://shaders/collapsed_masonry.gdshader")
+	bank.shader = load("res://shaders/collapsed_masonry.gdshader")
 	for map_name in ["albedo", "normal", "disp", "rough"]:
 		bank.set_shader_parameter(map_name + "_tex", load("res://assets/textures/tunnel_rubble_" + map_name + ".jpg"))
 	var rubble_floor := PlaneMesh.new()
@@ -2506,11 +2877,18 @@ func _build_snow_courtyard() -> void:
 	_add_box(g, lp1 + Vector3(-0.38, 3.02, 0), Vector3(0.95, 0.12, 0.14), mats["timber"], Vector3.ZERO, false)
 	_add_box(g, lp1 + Vector3(-0.38, 3.40, 0), Vector3(1.18, 0.10, 0.96), mats["timber"], Vector3(0.28, 0, 0), false)
 	_add_box(g, lp1 + Vector3(-0.38, 3.40, 0), Vector3(1.18, 0.10, 0.96), mats["timber"], Vector3(-0.28, 0, 0), false)
-	_add_glb(g, "wooden_lantern", lp1 + Vector3(-0.62, 2.52, 0), Vector3.ZERO, Vector3(1.25, 1.25, 1.25))
+	var lantern1 := _add_glb(g, "wooden_lantern", lp1 + Vector3(-0.62, 2.52, 0), Vector3.ZERO, Vector3(1.25, 1.25, 1.25))
 	_spawn_crate(g, lp1 + Vector3(-0.45, 0.0, 0.55), 0.4, 0.92)
 	var b1 := _add_box(g, lp1 + Vector3(-0.62, 2.74, 0), Vector3(0.14, 0.18, 0.14), mats["bulb_warm"], Vector3.ZERO, false)
 	if b1:
 		b1.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	# The lantern hangs by its bail from the bracket arm (top face y = 3.08): AsylumLife lets it ride the wind
+	_court_lantern_hook = lp1 + Vector3(-0.62, 3.06, 0)
+	_court_lantern_parts.clear()
+	if lantern1:
+		_court_lantern_parts.append(lantern1)
+	if b1:
+		_court_lantern_parts.append(b1)
 	var lgt1 := OmniLight3D.new()
 	lgt1.light_color = Color(1.0, 0.72, 0.34)
 	lgt1.light_energy = 8.7
@@ -2521,6 +2899,7 @@ func _build_snow_courtyard() -> void:
 	lgt1.shadow_enabled = true
 	lgt1.position = lp1 + Vector3(-0.79, 2.55, 0.42)
 	g.add_child(lgt1)
+	_court_lantern_parts.append(lgt1)
 	_add_fog_volume(g, lp1 + Vector3(-0.5, 1.8, 0.0), Vector3(8.5, 4.8, 8.5), Color(0.84, 0.62, 0.36), 0.020)
 
 	var rng := RandomNumberGenerator.new()
@@ -2645,9 +3024,9 @@ func _build_snow_courtyard() -> void:
 	]:
 		dead_xforms.append(Transform3D(Basis.from_euler(Vector3(0.03, 0.41, 0.07)).scaled(Vector3.ONE * trunk[1]), trunk[0]))
 	fir_xforms.append_array(dead_xforms)
-	_add_glb_spatial_chunks(g, "fir_tree", fir_xforms, null, 1.35)
-	_add_glb_spatial_chunks(g, "young_fir", yfir_xforms, null, 1.35)
-	_add_glb_spatial_chunks(g, "winter_pine", pine_xforms, null, 1.35)
+	_add_glb_spatial_chunks(g, "fir_tree", fir_xforms, null, 0.85)
+	_add_glb_spatial_chunks(g, "young_fir", yfir_xforms, null, 0.85)
+	_add_glb_spatial_chunks(g, "winter_pine", pine_xforms, null, 0.85)
 	for trunk in [
 		[Vector3(-14.43, -0.19, -38.92), 1.25, 0.83],
 		[Vector3(-10.35, -0.19, -38.83), 1.34, -1.12],
@@ -2657,69 +3036,10 @@ func _build_snow_courtyard() -> void:
 	bg_horde_group = Node3D.new()
 	bg_horde_group.name = "CourtyardHorde"
 	g.add_child(bg_horde_group)
-	var bg_horde := [
-		["zombie_tactical", Vector3(-12.68, -0.06, -36.94), -0.14, 0.60],
-		["zombie_tactical", Vector3(-11.02, -0.21, -37.23), -0.49, 0.36],
-		["zombie_tactical", Vector3(-13.54, 0.02, -37.81), 0.62, 4.75],
-		["zombie_tactical", Vector3(-13.74, -0.08, -36.97), 0.31, 0.35],
-		["zombie_tactical", Vector3(-10.66, -0.19, -36.96), -0.62, 1.41],
-		["winter_infected", Vector3(-12.55, 0.02, -39.05), 0.22, 0.85],
-		["winter_infected", Vector3(-13.45, 0.02, -39.55), 0.32, 0.65],
-		["zombie_runner", Vector3(-10.65, 0.02, -39.15), -0.18, 1.15],
-	]
-	if OS.has_feature("web"):
-		bg_horde = bg_horde.slice(0, 4)
-	for idx in bg_horde.size():
-		var bh: Array = bg_horde[idx]
-		var zb: Node3D = null
-		var baked_p := "res://assets/baked/%s.scn" % bh[0]
-		if (bh[0] == "zombie_tactical" or bh[0] == "zombie_runner") and ResourceLoader.exists(baked_p):
-			var bp := load(baked_p) as PackedScene
-			if bp:
-				zb = bp.instantiate() as Node3D
-				zb.position = bh[1]
-				zb.rotation = Vector3(0.05, bh[2], 0.0)
-				zb.scale = Vector3.ONE
-				bg_horde_group.add_child(zb)
-		else:
-			zb = _add_glb(bg_horde_group, bh[0], bh[1], Vector3(0.05, bh[2], 0.0), Vector3.ONE * 1.13)
-		if zb:
-			var ap := _find_type(zb, "AnimationPlayer") as AnimationPlayer
-			var sk := _find_type(zb, "Skeleton3D") as Skeleton3D
-			if ap:
-				var al := ap.get_animation_list()
-				if not al.is_empty():
-					var chosen := al[0]
-					for an in al:
-						if "spot" in an.to_lower():
-							chosen = an
-							break
-					ap.play(chosen)
-					ap.seek(float(bh[3]), true)
-					ap.advance(0.0)
-					ap.stop()
-				ap.queue_free()
-			if sk:
-				sk.force_update_all_bone_transforms()
-				sk.set_process(false)
-			var z_var: int = ZombieAI.Variant.TACTICAL_SOLDIER if bh[0] == "zombie_tactical" else ZombieAI.Variant.RUNNER
-			for surface: Node in zb.find_children("*", "MeshInstance3D", true, false):
-				var actor_mesh := surface as MeshInstance3D
-				var part := str(actor_mesh.name)
-				if "eyelash" in part.to_lower() or (idx in [1, 3] and part.begins_with("SkiGoggle")):
-					actor_mesh.hide()
-					continue
-				actor_mesh.layers = 8
-				actor_mesh.lod_bias = 1.0
-				actor_mesh.visibility_range_end = 0.0
-				actor_mesh.extra_cull_margin = 1.0
-				actor_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-				if actor_mesh.mesh:
-					for surface_id in actor_mesh.mesh.get_surface_count():
-						var cur_m := actor_mesh.get_active_material(surface_id)
-						if not (cur_m is ShaderMaterial):
-							var mat_s := ZombieAI._upgrade_zombie_material(cur_m, z_var)
-							actor_mesh.set_surface_override_material(surface_id, mat_s)
+	if not _outdoor_hydrated and not OS.has_feature("web"):
+		_deferred_outdoor_queue.append({"type": "courtyard_horde"})
+	else:
+		_populate_courtyard_horde()
 
 	for entry in [
 		[Vector3(-13.66, -0.14, -38.35), 0.27, 0.95],
@@ -2804,6 +3124,75 @@ func _build_snow_courtyard() -> void:
 	spawn_points.append(Vector3(5.5, 0.1, -36.5))
 	spawn_points.append(Vector3(-10.5, 0.1, -45.0))
 	spawn_points.append(Vector3(10.5, 0.1, -46.5))
+
+
+func _populate_courtyard_horde() -> void:
+	if bg_horde_group == null or not is_instance_valid(bg_horde_group):
+		return
+	var bg_horde := [
+		["zombie_tactical", Vector3(-12.68, -0.06, -36.94), -0.14, 0.60],
+		["zombie_tactical", Vector3(-11.02, -0.21, -37.23), -0.49, 0.36],
+		["zombie_tactical", Vector3(-13.54, 0.02, -37.81), 0.62, 4.75],
+		["zombie_tactical", Vector3(-13.74, -0.08, -36.97), 0.31, 0.35],
+		["zombie_tactical", Vector3(-10.66, -0.19, -36.96), -0.62, 1.41],
+		["winter_infected", Vector3(-12.55, 0.02, -39.05), 0.22, 0.85],
+		["winter_infected", Vector3(-13.45, 0.02, -39.55), 0.32, 0.65],
+		["zombie_runner", Vector3(-10.65, 0.02, -39.15), -0.18, 1.15],
+	]
+	if OS.has_feature("web"):
+		bg_horde = bg_horde.slice(0, 4)
+	for idx in bg_horde.size():
+		var bh: Array = bg_horde[idx]
+		var zb: Node3D = null
+		var baked_p := "res://assets/baked/%s.scn" % bh[0]
+		if (bh[0] == "zombie_tactical" or bh[0] == "zombie_runner") and ResourceLoader.exists(baked_p):
+			var bp := load(baked_p) as PackedScene
+			if bp:
+				zb = bp.instantiate() as Node3D
+				zb.position = bh[1]
+				zb.rotation = Vector3(0.05, bh[2], 0.0)
+				zb.scale = Vector3.ONE
+				TextureDedup.dedup_subtree(zb)
+				bg_horde_group.add_child(zb)
+		else:
+			zb = _add_glb(bg_horde_group, bh[0], bh[1], Vector3(0.05, bh[2], 0.0), Vector3.ONE * 1.13)
+		if zb:
+			var ap := _find_type(zb, "AnimationPlayer") as AnimationPlayer
+			var sk := _find_type(zb, "Skeleton3D") as Skeleton3D
+			if ap:
+				var al := ap.get_animation_list()
+				if not al.is_empty():
+					var chosen := al[0]
+					for an in al:
+						if "spot" in an.to_lower():
+							chosen = an
+							break
+					ap.play(chosen)
+					ap.seek(float(bh[3]), true)
+					ap.advance(0.0)
+					ap.stop()
+				ap.queue_free()
+			if sk:
+				sk.force_update_all_bone_transforms()
+				sk.set_process(false)
+			var z_var: int = ZombieAI.Variant.TACTICAL_SOLDIER if bh[0] == "zombie_tactical" else ZombieAI.Variant.RUNNER
+			for surface: Node in zb.find_children("*", "MeshInstance3D", true, false):
+				var actor_mesh := surface as MeshInstance3D
+				var part := str(actor_mesh.name)
+				if "eyelash" in part.to_lower() or (idx in [1, 3] and part.begins_with("SkiGoggle")):
+					actor_mesh.hide()
+					continue
+				actor_mesh.layers = 8
+				actor_mesh.lod_bias = 1.0
+				actor_mesh.visibility_range_end = 0.0
+				actor_mesh.extra_cull_margin = 1.0
+				actor_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+				if actor_mesh.mesh:
+					for surface_id in actor_mesh.mesh.get_surface_count():
+						var cur_m := actor_mesh.get_active_material(surface_id)
+						if not (cur_m is ShaderMaterial):
+							var mat_s := ZombieAI._upgrade_zombie_material(cur_m, z_var)
+							actor_mesh.set_surface_override_material(surface_id, mat_s)
 
 
 func _find_type(root: Node, cls: String) -> Node:
@@ -3275,6 +3664,7 @@ func _build_boiler_wing() -> void:
 	var firebox_m := StandardMaterial3D.new()
 	firebox_m.albedo_color = Color(1.0, 0.38, 0.08); firebox_m.emission_enabled = true
 	firebox_m.emission = Color(1.0, 0.34, 0.06); firebox_m.emission_energy_multiplier = 3.2
+	_firebox_mat = firebox_m
 	for bz: float in [-2.8, 5.8]:
 		if _has_prop("prop_boiler"):
 			# Modelled fire-tube boiler on its masonry saddles, firebox door ajar toward the entrance
@@ -3409,6 +3799,7 @@ func _build_quarantine_morgue() -> void:
 		for di in range(4):
 			var d_inst := _add_glb(g, "prop_morgue_drawers", Vector3(-36.0 + di * 3.0, h_m + 0.03, -55.85), Vector3.ZERO, Vector3(3.0 / 2.9, 1.18, 1.0))
 			if d_inst and di != 1:
+				d_inst.set_meta("close_morgue_drawer", true)
 				var open_d := _find_named(d_inst, "DrawerDoorOpen")
 				if open_d:
 					open_d.rotation = Vector3.ZERO
@@ -3589,6 +3980,8 @@ func _build_biolab_wing() -> void:
 	# Security checkpoint: monitoring console, operator chair, supply crates
 	var cons := _add_glb(g, "prop_control_console", Vector3(-11.95, 0.0, -1.2), Vector3.ZERO)
 	_biolab_console_dress(cons)
+	if cons:
+		_life_consoles.append(cons)
 	_add_blocker(g, Vector3(-11.95, 0.56, -1.2), Vector3(1.72, 1.12, 0.82), Vector3.ZERO, "metal")
 	_add_glb(g, "wooden_chair", Vector3(-11.75, 0.0, -0.15), Vector3(0.0, PI + 0.25, 0.0))
 	_spawn_crate(g, Vector3(-10.92, 0.0, 0.32), 0.25, 1.0)
@@ -3682,9 +4075,13 @@ func _build_biolab_wing() -> void:
 	for cx: float in [-23.9, -22.15]:
 		var oc := _add_glb(g, "prop_control_console", Vector3(cx, dy, -19.57), Vector3.ZERO)
 		_biolab_console_dress(oc)
+		if oc:
+			_life_consoles.append(oc)
 		_add_blocker(g, Vector3(cx, dy + 0.56, -19.57), Vector3(1.72, 1.12, 0.82), Vector3.ZERO, "metal")
 	var wc2 := _add_glb(g, "prop_control_console", Vector3(-37.93, dy, -12.2), Vector3(0.0, PI * 0.5, 0.0))
 	_biolab_console_dress(wc2)
+	if wc2:
+		_life_consoles.append(wc2)
 	_add_blocker(g, Vector3(-37.93, dy + 0.56, -12.2), Vector3(0.82, 1.12, 1.72), Vector3.ZERO, "metal")
 	_add_glb(g, "wooden_chair", Vector3(-23.0, dy, -18.45), Vector3(0.0, 2.7, 0.0))
 	_add_glb(g, "binder_notebook", Vector3(-36.9, dy, -9.6), Vector3(0.0, 0.7, 0.0), Vector3(1.1, 1.1, 1.1))
@@ -3698,6 +4095,8 @@ func _build_biolab_wing() -> void:
 		pods.append(pp)
 		var pod := _add_glb(g, "prop_bio_pod", pp, Vector3(0.0, atan2(off.x, off.y), 0.0))
 		_biolab_pod_dress(pod, i == 2)
+		if pod and i != 2:
+			_life_pods.append(pod)
 		_add_cyl_blocker(g, pp + Vector3(0.0, 1.375, 0.0), 0.66, 2.75)
 		if accent and i != 2:
 			var pl := OmniLight3D.new()
@@ -3708,6 +4107,7 @@ func _build_biolab_wing() -> void:
 			pl.position = pp + Vector3(off.x, 0.0, off.y).normalized() * 0.75 + Vector3(0.0, 1.35, 0.0)
 			_tag_dynamic(pl)
 			g.add_child(pl)
+			_biolab_pod_lights.append(pl)
 	for pair: Vector2i in [Vector2i(0, 1), Vector2i(2, 3), Vector2i(0, 2), Vector2i(1, 3)]:
 		var pa: Vector3 = pods[pair.x]
 		var pb: Vector3 = pods[pair.y]
@@ -4268,28 +4668,15 @@ func _spawn_wall_buy(parent_grp: Node3D, node_name: String, w_idx: int, price: i
 	_add_box(wb, Vector3(0.0, -0.27, 0.01), Vector3(1.26, 0.025, 0.02), chalk_m, Vector3.ZERO, false)
 
 	# Mount the ACTUAL photoreal 3D weapon GLB cleanly on the wall plaque (AGENTS.md Rule #1!)
+	# Lobby wall-buys mount immediately; far-zone plaques mount on first visibility so locked zones don't waste VRAM!
 	var glb_p := str(PlayerBodycam.WEAPONS[w_idx].get("glb", ""))
 	if glb_p != "" and ResourceLoader.exists(glb_p):
-		var pk := load(glb_p) as PackedScene
-		if pk:
-			var inst := pk.instantiate() as Node3D
-			wb._strip_preview_arms(inst)
-			if w_idx == 13:
-				var gm := inst.find_child("Mag", true, false)
-				if gm:
-					if gm is Node3D: (gm as Node3D).visible = false
-					if gm.get_parent(): gm.get_parent().remove_child(gm)
-					gm.queue_free()
-			var aabb := wb._compute_local_aabb(inst)
-			var max_d := maxf(aabb.size.x, maxf(aabb.size.y, aabb.size.z))
-			var n_sc := clampf(0.96 / maxf(max_d, 0.15), 0.55, 1.45)
-			inst.scale = Vector3.ONE * n_sc
-			inst.position = -aabb.get_center() * n_sc
-			var piv := Node3D.new()
-			piv.position = Vector3(0.0, 0.0, 0.08)
-			piv.rotation.y = PI * 0.5
-			piv.add_child(inst)
-			wb.add_child(piv)
+		if parent_grp == null or parent_grp == lobby_group or OS.has_feature("web"):
+			_mount_wall_buy_mesh(wb, glb_p, w_idx)
+		else:
+			wb.set_meta(&"deferred_wb_glb", glb_p)
+			wb.set_meta(&"deferred_wb_widx", w_idx)
+			wb.visibility_changed.connect(_on_deferred_wb_vis.bind(wb))
 
 	var wl := OmniLight3D.new()
 	wl.light_color = Color(0.68, 0.88, 1.0)
@@ -4302,6 +4689,39 @@ func _spawn_wall_buy(parent_grp: Node3D, node_name: String, w_idx: int, price: i
 	wb.add_child(wl)
 	interactables.append(wb)
 	return wb
+
+
+func _on_deferred_wb_vis(wb: InteractableObject) -> void:
+	if is_instance_valid(wb) and wb.is_visible_in_tree() and wb.has_meta(&"deferred_wb_glb"):
+		var pth := str(wb.get_meta(&"deferred_wb_glb"))
+		var wi := int(wb.get_meta(&"deferred_wb_widx"))
+		wb.remove_meta(&"deferred_wb_glb")
+		_mount_wall_buy_mesh(wb, pth, wi)
+
+
+func _mount_wall_buy_mesh(wb: InteractableObject, glb_p: String, w_idx: int) -> void:
+	var pk := load(glb_p) as PackedScene
+	if pk == null:
+		return
+	var inst := pk.instantiate() as Node3D
+	TextureDedup.dedup_subtree(inst)
+	wb._strip_preview_arms(inst)
+	if w_idx == 13:
+		var gm := inst.find_child("Mag", true, false)
+		if gm:
+			if gm is Node3D: (gm as Node3D).visible = false
+			if gm.get_parent(): gm.get_parent().remove_child(gm)
+			gm.queue_free()
+	var aabb := wb._compute_local_aabb(inst)
+	var max_d := maxf(aabb.size.x, maxf(aabb.size.y, aabb.size.z))
+	var n_sc := clampf(0.96 / maxf(max_d, 0.15), 0.55, 1.45)
+	inst.scale = Vector3.ONE * n_sc
+	inst.position = -aabb.get_center() * n_sc
+	var piv := Node3D.new()
+	piv.position = Vector3(0.0, 0.0, 0.08)
+	piv.rotation.y = PI * 0.5
+	piv.add_child(inst)
+	wb.add_child(piv)
 
 
 func _spawn_trap(parent_grp: Node3D, node_name: String, t_type: String, t_label: String, price: int,
@@ -4710,15 +5130,11 @@ func _spawn_melee_pickup(node_name: String, m_id: String, label: String, pos: Ve
 	}
 	var m_glb: String = str(m_glb_map.get(m_id, "res://assets/models/weapon_melee_axe.glb"))
 	if ResourceLoader.exists(m_glb):
-		var m_pk: PackedScene = load(m_glb)
-		if m_pk:
-			var m_inst := m_pk.instantiate() as Node3D
-			m_inst.scale = Vector3.ONE * (1.25 if m_id == "fire_axe" else 1.30)
-			for mn in m_inst.find_children("*", "MeshInstance3D", true, false):
-				var mi := mn as MeshInstance3D
-				mi.layers = 1
-				mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-			vis.add_child(m_inst)
+		if parent_grp == null or parent_grp == lobby_group or OS.has_feature("web"):
+			_mount_melee_pickup_mesh(vis, m_glb, m_id)
+		else:
+			pk.set_meta(&"deferred_mp_glb", m_glb)
+			pk.visibility_changed.connect(_on_deferred_mp_vis.bind(pk, vis, m_id))
 
 	var glint := OmniLight3D.new()
 	glint.light_color = Color(0.95, 0.82, 0.58)
@@ -4732,11 +5148,36 @@ func _spawn_melee_pickup(node_name: String, m_id: String, label: String, pos: Ve
 	interactables.append(pk)
 
 
+func _on_deferred_mp_vis(pk: InteractableObject, vis: Node3D, m_id: String) -> void:
+	if is_instance_valid(pk) and is_instance_valid(vis) and pk.is_visible_in_tree() and pk.has_meta(&"deferred_mp_glb"):
+		var pth := str(pk.get_meta(&"deferred_mp_glb"))
+		pk.remove_meta(&"deferred_mp_glb")
+		_mount_melee_pickup_mesh(vis, pth, m_id)
+
+
+func _mount_melee_pickup_mesh(vis: Node3D, m_glb: String, m_id: String) -> void:
+	var m_pk := load(m_glb) as PackedScene
+	if m_pk == null:
+		return
+	var m_inst := m_pk.instantiate() as Node3D
+	TextureDedup.dedup_subtree(m_inst)
+	m_inst.scale = Vector3.ONE * (1.25 if m_id == "fire_axe" else 1.30)
+	for mn in m_inst.find_children("*", "MeshInstance3D", true, false):
+		var mi := mn as MeshInstance3D
+		mi.layers = 1
+		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	vis.add_child(m_inst)
+
+
 func _build_snow_particles() -> void:
 	snow_particles = GPUParticles3D.new()
 	snow_particles.name = "NightSnowfall"
 	var is_web := OS.has_feature("web")
-	snow_particles.amount = 180 if is_web else 450
+	# Desktop keeps headroom for courtyard squalls: 600 flakes at a 0.75 ratio is the old 450 at rest, and AsylumLife opens
+	# the ratio to 1.0 while a squall blows through. WebGL2 keeps its 180-flake budget (squalls only change the wind there).
+	snow_particles.amount = 180 if is_web else 600
+	if not is_web:
+		snow_particles.amount_ratio = 0.75
 	snow_particles.lifetime = 6.5
 	snow_particles.preprocess = 0.0 if is_web else 3.0
 	snow_particles.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
@@ -4889,6 +5330,15 @@ func _build_occluders() -> void:
 		_add_box_occluder(occ_root, mo + Vector3(0.0, 4.8, -25.8), Vector3(54.0, 9.2, 0.24))
 
 
+func _load_voxel_gi_data(gi: VoxelGI, gi_key: String) -> void:
+	var res_p := "res://assets/baked/gi_%s.res" % gi_key
+	var usr_p := "user://gi_%s.res" % gi_key
+	if ResourceLoader.exists(res_p):
+		gi.data = load(res_p) as VoxelGIData
+	elif ResourceLoader.exists(usr_p):
+		gi.data = load(usr_p) as VoxelGIData
+
+
 func _build_voxel_gi() -> void:
 	voxel_gis.clear()
 	if _is_compat_renderer():
@@ -4900,18 +5350,16 @@ func _build_voxel_gi() -> void:
 	]
 	for sp in specs:
 		var gi := VoxelGI.new()
-		gi.name = "VoxelGI_" + sp["key"]
+		var gkey := str(sp["key"])
+		gi.name = "VoxelGI_" + gkey
 		gi.position = sp["pos"]
 		gi.size = sp["size"]
 		gi.subdiv = sp["subdiv"]
-		gi.set_meta("gi_key", sp["key"])
+		gi.set_meta("gi_key", gkey)
 		add_child(gi)
-		var res_p := "res://assets/baked/gi_%s.res" % sp["key"]
-		var usr_p := "user://gi_%s.res" % sp["key"]
-		if ResourceLoader.exists(res_p):
-			gi.data = load(res_p) as VoxelGIData
-		elif ResourceLoader.exists(usr_p):
-			gi.data = load(usr_p) as VoxelGIData
+		# Lazy-load tunnel & cabin VoxelGI data only on ULTRA (preset >= 2): saves ~134 MB VRAM on HIGH with 0 visual diff!
+		if gkey == "lobby" or quality_preset >= 2:
+			_load_voxel_gi_data(gi, gkey)
 		voxel_gis.append(gi)
 
 
@@ -4945,7 +5393,9 @@ var nav_region: NavigationRegion3D = null
 
 
 func _has_prop(key: String) -> bool:
-	return glbs.has(key) and glbs[key] != null
+	if glbs.has(key) and glbs[key] != null:
+		return true
+	return not _outdoor_hydrated and _DEFERRED_OUTDOOR_GLBS.has(key) and ResourceLoader.exists("res://assets/models/%s.glb" % key)
 
 
 func _add_blocker(parent: Node3D, pos: Vector3, size: Vector3, rot := Vector3.ZERO, surf := "wood") -> StaticBody3D:
@@ -5062,6 +5512,11 @@ func _spawn_perk(parent_grp: Node3D, node_name: String, perk: String, label: Str
 
 static var _perk_enamel_mats: Dictionary = {}
 
+
+static func release_static_caches() -> void:
+	_perk_enamel_mats.clear()
+	_stair_flights.clear()
+
 func _tame_perk_cabinet_enamel(inst: Node3D) -> void:
 	# The cabinet's off-white enamel (albedo ~0.80) clips to solid white in the hot spot of the 28-energy
 	# player flashlight at arm's length. Pull the paint atlas down to an aged ~0.6 enamel and give the
@@ -5140,20 +5595,23 @@ var intel_dossiers: Array[InteractableObject] = []
 func _build_intel_dossiers() -> void:
 	intel_dossiers.clear()
 	var web := OS.has_feature("web")
+	var dossier_zones: Array[Node3D] = [lobby_group, boiler_group, biolab_group, morgue_group, cabin_group, mall_group]
 	for spec in INTEL_DOSSIERS:
+		var did := int(spec[0])
 		var pos: Vector3 = spec[4]
 		var key := str(spec[3])
 		var it := InteractableObject.new()
-		it.name = "IntelDossier%02d" % int(spec[0])
+		it.name = "IntelDossier%02d" % did
 		it.kind = InteractableObject.Kind.INTEL_DOSSIER
-		it.intel_id = int(spec[0])
+		it.intel_id = did
 		it.intel_title = str(spec[1])
 		it.intel_sector = str(spec[2])
 		it.collision_layer = 16
 		it.collision_mask = 0
-		it.position = pos
-		it.rotation.y = float(spec[5])
-		add_child(it)
+		var zparent: Node3D = dossier_zones[did - 1] if (did >= 1 and did <= dossier_zones.size() and is_instance_valid(dossier_zones[did - 1])) else self
+		zparent.add_child(it)
+		it.global_position = pos
+		it.global_rotation = Vector3(0.0, float(spec[5]), 0.0)
 		var vis: Node3D = null
 		if glbs.has(key) and glbs[key] != null:
 			vis = glbs[key].instantiate() as Node3D
@@ -5314,6 +5772,7 @@ func _build_world_life() -> void:
 	_build_wing_atmosphere()
 	_build_wayfinding()
 	_build_evac_lz()
+	_build_asylum_life()
 
 
 func _light_spill_ok() -> bool:
@@ -5926,7 +6385,7 @@ func _jbox(parent: Node3D, pos: Vector3, yaw: float, size := Vector3(0.22, 0.22,
 	_trim(root, Vector3(0.0, 0.0, size.z * 0.5 + 0.004), Vector3(size.x * 0.9, size.y * 0.9, 0.008), _trim_mat("iron_dark"))
 
 
-func _sag_cable(parent: Node3D, a: Vector3, b: Vector3, sag: float, r := 0.009) -> void:
+func _sag_cable(parent: Node3D, a: Vector3, b: Vector3, sag: float, r := 0.009) -> MeshInstance3D:
 	var pts := PackedVector3Array()
 	var segs := 16
 	for i in range(segs + 1):
@@ -5938,6 +6397,9 @@ func _sag_cable(parent: Node3D, a: Vector3, b: Vector3, sag: float, r := 0.009) 
 	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	mi.visibility_range_end = 36.0
 	parent.add_child(mi)
+	# Slack cables sway in the building's draughts about their own chord (both anchors stay put)
+	_sag_cables.append({"mi": mi, "a": a, "b": b, "sag": sag})
+	return mi
 
 
 func _build_conduits_and_cables() -> void:
@@ -6241,14 +6703,8 @@ func _build_wing_atmosphere() -> void:
 			cur.strips.append(sp)
 		cur.finalize()
 	if boiler_group:
-		# Furnace mouths breathe: light flicker + a warm glow pooled on the floor in front of each firebox
-		if not _furnace_lights.is_empty():
-			var fl := DestructibleProp.Flicker.new()
-			fl.amount = 0.32
-			fl.speed = 7.0
-			for l in _furnace_lights:
-				fl.lights.append(l)
-			boiler_group.add_child(fl)
+		# Furnace mouths breathe: AsylumLife drives the firelight, the firebox face and a warm glow pooled on the floor in
+		# front of each firebox together, so the light, the coals and the floor pool all flare and sink as one fire
 		var puff: Texture2D = load("res://assets/textures/smoke_puff.png") if ResourceLoader.exists("res://assets/textures/smoke_puff.png") else null
 		if puff:
 			var glow := StandardMaterial3D.new()
@@ -6257,13 +6713,14 @@ func _build_wing_atmosphere() -> void:
 			glow.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 			glow.albedo_texture = puff
 			glow.albedo_color = Color(1.0, 0.40, 0.12, 0.42)
+			_furnace_glow_mat = glow
 			for bz: float in [-2.8, 5.8]:
 				_floor_quad(boiler_group, Vector3(21.25, 0.009, bz), Vector2(1.5, 1.15), 0.0, glow, 32.0)
 			for spot in [Vector3(23.6, 3.2, -2.45), Vector3(23.6, 3.2, 6.15), Vector3(22.6, 0.05, 1.5)]:
 				_spawn_steam(boiler_group, spot, puff)
 
 
-func _spawn_steam(parent: Node3D, pos: Vector3, puff: Texture2D) -> void:
+func _spawn_steam(parent: Node3D, pos: Vector3, puff: Texture2D) -> GPUParticles3D:
 	var web := OS.has_feature("web")
 	var p := GPUParticles3D.new()
 	p.amount = 5 if web else 12
@@ -6312,6 +6769,7 @@ func _spawn_steam(parent: Node3D, pos: Vector3, puff: Texture2D) -> void:
 	qm.material = m
 	p.draw_pass_1 = qm
 	parent.add_child(p)
+	return p
 
 
 # ---- Diegetic wayfinding -----------------------------------------------------------------------------------------------
@@ -6753,6 +7211,8 @@ func play_power_surge(dur := 1.2) -> void:
 	var tw := create_tween()
 	tw.tween_method(_surge_step.bind(lights), 0.0, 1.0, dur)
 	tw.tween_callback(_surge_restore.bind(lights))
+	if _life and is_instance_valid(_life):
+		_life.on_power_surge(dur)
 
 
 func _surge_restore(lights: Array[Light3D]) -> void:
@@ -6931,26 +7391,57 @@ func _smooth_path(ctrl: PackedVector2Array, step := 0.55) -> PackedVector2Array:
 
 
 func _dist_to_path(p: Vector2, path: PackedVector2Array) -> float:
-	var best := INF
+	var best_sq := INF
+	var px := p.x
+	var py := p.y
 	for i in range(path.size() - 1):
 		var a := path[i]
-		var ab := path[i + 1] - a
-		var t := clampf((p - a).dot(ab) / maxf(ab.length_squared(), 0.0001), 0.0, 1.0)
-		best = minf(best, p.distance_to(a + ab * t))
-	return best
+		var b := path[i + 1]
+		var abx := b.x - a.x
+		var aby := b.y - a.y
+		var len_sq := abx * abx + aby * aby
+		var t := clampf(((px - a.x) * abx + (py - a.y) * aby) / (len_sq if len_sq > 0.0001 else 0.0001), 0.0, 1.0)
+		var dx := px - (a.x + abx * t)
+		var dy := py - (a.y + aby * t)
+		var dsq := dx * dx + dy * dy
+		if dsq < best_sq:
+			best_sq = dsq
+	return sqrt(best_sq)
+
+
+func _within_path_dist(p: Vector2, path: PackedVector2Array, thresh_sq: float) -> bool:
+	var px := p.x
+	var py := p.y
+	for i in range(path.size() - 1):
+		var a := path[i]
+		var b := path[i + 1]
+		var abx := b.x - a.x
+		var aby := b.y - a.y
+		var len_sq := abx * abx + aby * aby
+		var t := clampf(((px - a.x) * abx + (py - a.y) * aby) / (len_sq if len_sq > 0.0001 else 0.0001), 0.0, 1.0)
+		var dx := px - (a.x + abx * t)
+		var dy := py - (a.y + aby * t)
+		if dx * dx + dy * dy < thresh_sq:
+			return true
+	return false
 
 
 func _forest_blocked(p: Vector2, road_clear := 5.5, creek_clear := 3.2) -> bool:
 	for r: Rect2 in _forest_keepout:
 		if r.has_point(p):
 			return true
+	var px := p.x
+	var py := p.y
 	for kp: Vector3 in _forest_keepout_pts:
-		if p.distance_to(Vector2(kp.x, kp.y)) < kp.z:
+		var dx := px - kp.x
+		var dy := py - kp.y
+		if dx * dx + dy * dy < kp.z * kp.z:
 			return true
+	var r_sq := road_clear * road_clear
 	for road: PackedVector2Array in _forest_roads:
-		if _dist_to_path(p, road) < road_clear:
+		if _within_path_dist(p, road, r_sq):
 			return true
-	if _forest_creek.size() > 1 and _dist_to_path(p, _forest_creek) < creek_clear:
+	if _forest_creek.size() > 1 and _within_path_dist(p, _forest_creek, creek_clear * creek_clear):
 		return true
 	return false
 
@@ -7500,6 +7991,9 @@ func _add_glb_forest_chunks(parent: Node3D, key: String, xfs: Array[Transform3D]
 	# Large-cell MultiMesh chunks for the open forest (few draw calls, per-chunk LOD and distance fade)
 	if xfs.is_empty() or not _has_prop(key):
 		return
+	if (not glbs.has(key) or glbs[key] == null) and not _outdoor_hydrated and _DEFERRED_OUTDOOR_GLBS.has(key):
+		_deferred_outdoor_queue.append({"type": "forest", "parent": parent, "key": key, "xfs": xfs.duplicate(), "cell": cell, "vis_end": vis_end, "lod_bias": lod_bias})
+		return
 	var cells := {}
 	for xf in xfs:
 		var ck := Vector2i(int(floor(xf.origin.x / cell)), int(floor(xf.origin.z / cell)))
@@ -7750,8 +8244,8 @@ func _build_expanded_forest() -> void:
 				cs.position = Vector3(px, ground + 2.82, pz)
 				trunks.add_child(cs)
 	var cell := 26.0 if low else 22.0
-	var vis_end := 60.0 if low else 78.0
-	var bias := 0.7 if low else 1.0
+	var vis_end := 60.0 if low else 72.0
+	var bias := 0.55 if low else 0.55
 	_add_glb_forest_chunks(g, "fir_tree", fir, cell, vis_end, bias)
 	_add_glb_forest_chunks(g, "winter_pine", pines, cell, vis_end, bias)
 	_add_glb_forest_chunks(g, "young_fir", young, cell, vis_end * 0.8, bias)
@@ -7918,6 +8412,7 @@ func _batch_static_world() -> void:
 	# AAA static geometry consolidation: merges static architectural BoxMeshes per material/cell
 	# and hardware-instances repeated static prop meshes into MultiMeshInstance3D batches per zone.
 	# Colliders, destructibles, interactables, lights, particles, and navmesh fingerprint stay 100% intact.
+	var biolab_cell := 9.0 if (OS.has_feature("web") or _is_compat_renderer()) else 0.0
 	var box_targets := [
 		[lobby_group, 0.0],
 		[boiler_group, 0.0],
@@ -7925,8 +8420,8 @@ func _batch_static_world() -> void:
 		[alcove_group, 0.0],
 		[tunnel_group, 0.0],
 		[morgue_group, 0.0],
-		[biolab_group, 9.0],
-		[biolab_shell_group, 9.0],
+		[biolab_group, biolab_cell],
+		[biolab_shell_group, biolab_cell],
 		[cabin_group, 0.0],
 		[sawmill_group, 18.0],
 		[courtyard_group, 22.0],
@@ -7942,7 +8437,7 @@ func _batch_static_world() -> void:
 		[alcove_group, 0.0],
 		[tunnel_group, 0.0],
 		[morgue_group, 0.0],
-		[biolab_group, 9.0],
+		[biolab_group, biolab_cell],
 		[cabin_group, 0.0],
 		[sawmill_group, 20.0],
 		[courtyard_group, 22.0],
@@ -8041,16 +8536,21 @@ func _merge_static_boxes(root: Node3D, cell: float) -> void:
 		if cell > 0.0:
 			key += "_%d_%d" % [floori(xf.origin.x / cell), floori(xf.origin.z / cell)]
 		if not buckets.has(key):
-			buckets[key] = {"st": SurfaceTool.new(), "mat": mat, "shadow": mi.cast_shadow != GeometryInstance3D.SHADOW_CASTING_SETTING_OFF, "vis_end": mi.visibility_range_end, "vis_margin": mi.visibility_range_end_margin, "vis_mode": mi.visibility_range_fade_mode, "count": 0}
-		var b: Dictionary = buckets[key]
-		(b["st"] as SurfaceTool).append_from(mi.mesh, 0, xf)
-		b["count"] = int(b["count"]) + 1
-		merged.append(mi)
+			buckets[key] = {"items": [], "mat": mat, "shadow": mi.cast_shadow != GeometryInstance3D.SHADOW_CASTING_SETTING_OFF, "vis_end": mi.visibility_range_end, "vis_margin": mi.visibility_range_end_margin, "vis_mode": mi.visibility_range_fade_mode}
+		(buckets[key]["items"] as Array).append({"mi": mi, "xf": xf})
 	for key in buckets.keys():
 		var b: Dictionary = buckets[key]
+		var items: Array = b["items"]
+		if items.size() < 2:
+			continue
+		var st := SurfaceTool.new()
+		for item: Dictionary in items:
+			var mi_i := item["mi"] as MeshInstance3D
+			st.append_from(mi_i.mesh, 0, item["xf"] as Transform3D)
+			merged.append(mi_i)
 		var out := MeshInstance3D.new()
 		out.name = "MergedKit"
-		out.mesh = (b["st"] as SurfaceTool).commit()
+		out.mesh = st.commit()
 		out.material_override = b["mat"]
 		out.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if bool(b["shadow"]) else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		var ve := float(b["vis_end"])
@@ -8692,6 +9192,7 @@ func _dress_box_beacon(box: InteractableObject, beam_h := 24.0) -> void:
 			add_child(shaft)
 			shaft.global_position = box.global_position + Vector3(0.0, beam_h * 0.5 + 0.72, 0.0)
 			shaft.global_rotation = Vector3(0.0, box.global_rotation.y + angle, 0.0)
+			_sky_beacons.append(shaft)
 		else:
 			shaft.position.y = beam_h * 0.5 + 0.72
 			shaft.rotation.y = angle
@@ -9344,3 +9845,1198 @@ func _update_plaza_ambient(cam_pos: Vector3) -> void:
 	env.ambient_light_sky_contribution = (1.0-weight)*0.78 if daylight_mode else 0.0
 	env.ambient_light_color = night.lerp(Color(0.88,0.91,1.0), weight)
 	env.ambient_light_energy = lerpf(base_energy, 1.65, weight)
+
+
+# =====================================================================================================================
+# LIVING ASYLUM (Overnight Wave 3C). Horde build only: CampaignWorld builds its own chapters and never reaches here.
+# Every node below is visual: meshes without colliders, materials, particles and accent lights. Nothing adds, moves or
+# resizes a StaticBody3D / CollisionShape3D, so _nav_signature() and the baked navmesh stay exactly as they were.
+# Extra lights exist only where _light_spill_ok() (Forward+ desktop). Compatibility / WebGL2 keeps the emissive half of
+# every effect plus cheap additive floor pools, and the denser desktop particles (firebox embers, cryo bubbles) never
+# reach the web build. Materials reuse feature sets already in the level, so no new shader variants are compiled there.
+# =====================================================================================================================
+
+func _build_asylum_life() -> void:
+	if _life != null and is_instance_valid(_life):
+		return
+	var life := AsylumLife.new()
+	life.name = "AsylumLife"
+	life.setup(self)
+	add_child(life)
+	_life = life
+	var rich := _light_spill_ok()
+	var puff: Texture2D = (load("res://assets/textures/smoke_puff.png") as Texture2D) if ResourceLoader.exists("res://assets/textures/smoke_puff.png") else null
+	var hiss: AudioStream = (load("res://assets/audio/siege_vent.wav") as AudioStream) if ResourceLoader.exists("res://assets/audio/siege_vent.wav") else null
+	var gates := {}
+	for inter: InteractableObject in interactables:
+		if is_instance_valid(inter) and inter.kind == InteractableObject.Kind.BREACH_GATE:
+			gates[inter.gate_id] = inter
+
+	# --- Draughts: every slack cable sways about its own chord; the lobby work lamp and the courtyard lantern swing
+	for c: Dictionary in _sag_cables:
+		life.add_cable(c["mi"] as MeshInstance3D, c["a"], c["b"], float(c["sag"]))
+	if lobby_group and _lobby_work_lamp and is_instance_valid(_lobby_work_lamp):
+		# The work lamp hung 1.5 m short of the 7.0 m ceiling: a ceiling rose and a drop rod now carry it from the plaster
+		var top := _lobby_work_lamp.global_position
+		var rose_y := 7.0
+		_cyl(lobby_group, Vector3(top.x, rose_y - 0.03, top.z), 0.075, 0.06, _trim_mat("iron_dark"), Basis.IDENTITY, 16)
+		var lp := Node3D.new()
+		lp.name = "WorkLampPendulum"
+		lobby_group.add_child(lp)
+		lp.global_position = Vector3(top.x, rose_y - 0.06, top.z)
+		var rod_len := (rose_y - 0.06) - (top.y - 0.01)
+		_cyl(lp, Vector3(0.0, -rod_len * 0.5, 0.0), 0.009, rod_len, _trim_mat("iron_dark"), Basis.IDENTITY, 8)
+		_lobby_work_lamp.reparent(lp, true)
+		life.add_pendulum(lp, 0.011, 3.4, 0.0)
+	if courtyard_group and not _court_lantern_parts.is_empty():
+		var lan := Node3D.new()
+		lan.name = "LanternPendulum"
+		courtyard_group.add_child(lan)
+		lan.global_position = _court_lantern_hook
+		for n: Node3D in _court_lantern_parts:
+			if is_instance_valid(n):
+				n.reparent(lan, true)
+		life.add_pendulum(lan, 0.032, 1.45, 1.0)
+
+	# --- Failing fluorescent ballasts down the Bio-Lab transfer corridor (the original fixture keeps the middle bay)
+	if biolab_group:
+		var t1 := atan2(BIOLAB_CORRIDOR_Y, 7.0)
+		for spec: Vector2 in [Vector2(-24.4, 0.85), Vector2(-36.4, 0.42)]:
+			var bz := spec.x
+			var on_ramp := bz > -27.3
+			var fy := BIOLAB_CORRIDOR_Y * clampf((-20.3 - bz) / 7.0, 0.0, 1.0) if on_ramp else BIOLAB_CORRIDOR_Y
+			_life_ballast(life, biolab_group, Vector3(-30.0, 4.66, bz), 4.9, fy, t1 if on_ramp else 0.0, spec.y, puff)
+
+	# --- Rotating lockdown beacons over every breach gate: amber while the gate is sealed, wound down once it is bought,
+	#     red and racing during a grid blackout, flaring when the director stages an arrival nearby
+	var hm_top := _morgue_floor_h() + 0.03
+	if lobby_group:
+		_life_beacon(life, lobby_group, Vector3(9.95, 4.62, 3.25), -PI * 0.5, 0.20, gates.get("boiler"))
+		_life_beacon(life, lobby_group, Vector3(-9.975, 3.62, -4.6), PI * 0.5, 0.20, gates.get("biolab"))
+	if morgue_group:
+		var h_m := _morgue_floor_h()
+		_life_beacon(life, morgue_group, Vector3(-18.62, h_m + 4.52, -48.5), PI * 0.5, 0.0, gates.get("morgue"))
+		_life_beacon(life, morgue_group, Vector3(-30.35, hm_top + 3.30, -40.6), PI, 0.20, gates.get("biolab_morgue"))
+
+	# --- Furnace firelight (light + firebox face + floor pool as one fire), embers out of the ajar firebox doors
+	life.setup_fire(_furnace_lights, _firebox_mat, _furnace_glow_mat, boiler_group)
+	if boiler_group and puff:
+		for bz2: float in [-2.8, 5.8]:
+			# Safety valves on the drum crowns lift with a hiss now and then (twice in quick succession at times)
+			_life_burst_vent(life, boiler_group, Vector3(23.6, 3.25, bz2 + 0.35), puff, Vector3(0.12, 1.0, 0.05), Vector2(13.0, 27.0), hiss)
+			if rich and not _furnace_lights.is_empty():
+				_life_embers(boiler_group, Vector3(21.72, 1.36, bz2), puff)
+
+	# --- Morgue cold storage: vapour spilling from the open drawer and curling out under the PVC strip curtain
+	if morgue_group and puff:
+		var h_m2 := _morgue_floor_h()
+		# The open cell (unit x = -33, door hinged on its left and swung 30 deg) pours out through the gap at the door's
+		# free edge and sinks as it thins
+		_life_cold_vapor(morgue_group, Vector3(-32.70, h_m2 + 0.62, -55.30), puff, Vector3(0.35, -0.15, 1.0), Vector2(0.10, 0.20), Vector3(0.0, -0.035, 0.0), 2.0, 0.42, 18.0)
+		# Under the strip curtain the draught is broader and better lit: two thin seeps with a smaller albedo lift
+		for cz: float in [-49.3, -47.7]:
+			_life_cold_vapor(morgue_group, Vector3(-18.95, h_m2 + 0.24, cz), puff, Vector3(1.0, 0.02, 0.0), Vector2(0.16, 0.30), Vector3(0.0, -0.012, 0.0), 2.6, 0.42, 30.0, 1.1, 8)
+
+	# --- Bio-containment: breathing cryo vessels, CRT phosphor flicker with rolling scan bars, status lamps, pipe leak
+	if biolab_group:
+		var cg := biolab_group.get_node_or_null("ContainmentGlow") as Light3D
+		life.setup_pods(_biolab_fluid_mat, cg, _biolab_pod_lights, biolab_group, Vector3(-27.0, 0.0, -6.0))
+		life.setup_crt(_biolab_screen_mat, _biolab_lamp_mat, biolab_group)
+		if rich and puff:
+			for pod: Node3D in _life_pods:
+				if is_instance_valid(pod):
+					_life_pod_bubbles(biolab_group, pod, puff)
+		if _biolab_screen_mat != null and not _life_consoles.is_empty():
+			var grad := Gradient.new()
+			grad.set_color(0, Color(1.0, 1.0, 1.0, 0.0))
+			grad.set_color(1, Color(1.0, 1.0, 1.0, 0.0))
+			grad.add_point(0.5, Color(1.0, 1.0, 1.0, 1.0))
+			var band := GradientTexture2D.new()
+			band.gradient = grad
+			band.width = 4
+			band.height = 64
+			band.fill_from = Vector2(0.0, 0.0)
+			band.fill_to = Vector2(0.0, 1.0)
+			var bar_m := StandardMaterial3D.new()
+			bar_m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+			bar_m.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+			bar_m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+			bar_m.albedo_texture = band
+			bar_m.albedo_color = Color(0.62, 1.0, 0.70, 0.16)
+			for cons: Node3D in _life_consoles:
+				if not is_instance_valid(cons):
+					continue
+				# One roll bar per CRT face, inside that face's rounded bezel: the faces are read from the console's own
+				# "Screen" part now, before the static batcher folds the GLB parts into MultiMeshes
+				var ph0 := life.rng.randf()
+				var spd0 := life.rng.randf_range(0.28, 0.40)
+				var fi := 0
+				for face: AABB in _console_crt_faces(cons):
+					if face.size.x < 0.1 or face.size.y < 0.08:
+						continue
+					var inset := 0.012
+					var bh := clampf(face.size.y * 0.1, 0.02, 0.036)
+					var bar_q := QuadMesh.new()
+					bar_q.size = Vector2(face.size.x - inset * 2.0, bh)
+					var bar := MeshInstance3D.new()
+					bar.name = "CRTScanBar"
+					bar.mesh = bar_q
+					bar.material_override = bar_m
+					bar.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+					bar.set_meta(&"no_batch", true)
+					var fc := face.get_center()
+					bar.position = Vector3(fc.x, fc.y, face.end.z + 0.0015)
+					cons.add_child(bar)
+					# Both tubes of a console share the video timing (one roll rate, slightly drifted), not one phase
+					life.add_scan_bar(bar, face.end.y - inset - bh * 0.5, face.position.y + inset + bh * 0.5,
+						fmod(ph0 + 0.37 * fi, 1.0), spd0 * (1.0 + 0.035 * fi))
+					fi += 1
+		if puff:
+			_life_burst_vent(life, biolab_group, Vector3(-32.0, 4.2, -36.6), puff, Vector3(0.55, -0.25, 0.0), Vector2(16.0, 34.0), hiss)
+
+
+func _console_crt_faces(cons: Node3D) -> Array[AABB]:
+	# The tube faces of a console's "Screen" part, in console space: its triangles grouped by touching extent, first
+	# across x and then up y inside each column, so side-by-side and stacked monitors each come out as one box
+	var out: Array[AABB] = []
+	var scr := _find_named(cons, "Screen") as MeshInstance3D
+	if scr == null or scr.mesh == null or not scr.is_inside_tree() or not cons.is_inside_tree():
+		return out
+	var xf := cons.global_transform.affine_inverse() * scr.global_transform
+	var boxes: Array[AABB] = []
+	for s in range(scr.mesh.get_surface_count()):
+		var arr := scr.mesh.surface_get_arrays(s)
+		var vs: PackedVector3Array = arr[Mesh.ARRAY_VERTEX]
+		var idx := PackedInt32Array()
+		if arr[Mesh.ARRAY_INDEX] is PackedInt32Array:
+			idx = arr[Mesh.ARRAY_INDEX]
+		var n := idx.size() if not idx.is_empty() else vs.size()
+		for i in range(0, n - 2, 3):
+			var a := xf * vs[idx[i] if not idx.is_empty() else i]
+			var b := xf * vs[idx[i + 1] if not idx.is_empty() else i + 1]
+			var c := xf * vs[idx[i + 2] if not idx.is_empty() else i + 2]
+			boxes.append(AABB(a, Vector3.ZERO).expand(b).expand(c))
+	boxes.sort_custom(func(p: AABB, q: AABB) -> bool: return p.position.x < q.position.x)
+	var cols: Array[Array] = []
+	var col_end := -INF
+	for bx: AABB in boxes:
+		if cols.is_empty() or bx.position.x > col_end + 0.004:
+			cols.append([bx])
+			col_end = bx.end.x
+		else:
+			cols[cols.size() - 1].append(bx)
+			col_end = maxf(col_end, bx.end.x)
+	for col: Array in cols:
+		col.sort_custom(func(p: AABB, q: AABB) -> bool: return p.position.y < q.position.y)
+		var cur := AABB()
+		var have := false
+		for bx: AABB in col:
+			if have and bx.position.y <= cur.end.y + 0.004:
+				cur = cur.merge(bx)
+			else:
+				if have:
+					out.append(cur)
+				cur = bx
+				have = true
+		if have:
+			out.append(cur)
+	return out
+
+
+func _life_floor_pool(parent: Node3D, pos: Vector3, size: Vector2, tilt: float, col: Color, puff: Texture2D) -> StandardMaterial3D:
+	# Compatibility / WebGL2 stand-in for an accent light: an additive glow pooled on the floor (same material features as
+	# the furnace floor glow, so no new shader variant; no light, so the 8-lights-per-object budget is untouched)
+	var m := StandardMaterial3D.new()
+	m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	m.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	m.albedo_texture = puff
+	m.albedo_color = col
+	var q := _floor_quad(parent, pos, size, 0.0, m, 28.0)
+	q.rotation.x = tilt
+	return m
+
+
+func _life_ballast(life: AsylumLife, parent: Node3D, pos: Vector3, ceil_y: float, floor_y: float, floor_tilt: float, severity: float,
+		puff: Texture2D) -> void:
+	# Twin-tube service fluorescent on drop rods with a wire guard. Its own tube material (so it fails on its own rhythm),
+	# separate cathode-end caps that glow orange while the ballast fights to strike the tube, no collider (ceiling height)
+	var root := Node3D.new()
+	root.name = "FailingBallastFixture"
+	root.position = pos
+	parent.add_child(root)
+	var iron := _trim_mat("iron_dark")
+	_trim(root, Vector3.ZERO, Vector3(1.28, 0.06, 0.20), _trim_mat("enamel"))
+	for ex: float in [-0.655, 0.655]:
+		_trim(root, Vector3(ex, -0.012, 0.0), Vector3(0.03, 0.085, 0.21), iron)
+	var tube := StandardMaterial3D.new()
+	tube.albedo_color = Color(0.86, 1.0, 0.95)
+	tube.emission_enabled = true
+	tube.emission = Color(0.60, 1.0, 0.86)
+	tube.emission_energy_multiplier = 2.6
+	tube.roughness = 0.3
+	var cath := StandardMaterial3D.new()
+	cath.albedo_color = Color(0.80, 0.84, 0.82)
+	cath.emission_enabled = true
+	cath.emission = Color(1.0, 0.46, 0.16)
+	cath.emission_energy_multiplier = 0.0
+	cath.roughness = 0.3
+	for zt: float in [-0.05, 0.05]:
+		_cyl(root, Vector3(0.0, -0.046, zt), 0.0155, 1.12, tube, Basis(Vector3.FORWARD, PI * 0.5), 10)
+		for sx: float in [-0.59, 0.59]:
+			_cyl(root, Vector3(sx, -0.046, zt), 0.0157, 0.06, cath, Basis(Vector3.FORWARD, PI * 0.5), 10)
+	for gz: float in [-0.085, 0.085]:
+		_cyl(root, Vector3(0.0, -0.074, gz), 0.0035, 1.24, iron, Basis(Vector3.FORWARD, PI * 0.5), 6)
+	for gx: float in [-0.42, 0.0, 0.42]:
+		_cyl(root, Vector3(gx, -0.074, 0.0), 0.0035, 0.174, iron, Basis(Vector3.RIGHT, PI * 0.5), 6)
+	var rod_h := maxf(0.05, ceil_y - pos.y - 0.03)
+	for rx: float in [-0.5, 0.5]:
+		_cyl(root, Vector3(rx, 0.03 + rod_h * 0.5, 0.0), 0.005, rod_h, iron, Basis.IDENTITY, 6)
+	var light: OmniLight3D = null
+	var pool: StandardMaterial3D = null
+	if _light_spill_ok():
+		light = OmniLight3D.new()
+		light.name = "BallastLight"
+		light.light_color = Color(0.64, 0.88, 1.0)
+		light.light_energy = 2.3
+		light.omni_range = 7.5
+		light.shadow_enabled = false
+		light.position = Vector3(0.0, -0.22, 0.0)
+		_tag_dynamic(light)
+		root.add_child(light)
+	elif puff:
+		pool = _life_floor_pool(parent, Vector3(pos.x, floor_y + 0.012, pos.z), Vector2(3.0, 2.4), floor_tilt, Color(0.55, 0.86, 1.0, 0.27), puff)
+	life.add_ballast(tube, cath, light, pool, pos, severity, parent)
+
+
+func _life_beacon(life: AsylumLife, parent: Node3D, mount: Vector3, yaw: float, standoff: float, gate: InteractableObject) -> void:
+	# Rotating warning beacon: cast base, amber lens with a domed cap inside a cylindrical wire guard, a mirror and bulb
+	# turning inside. Wall units sit on a steel L-bracket (local +Z points away from the wall); roof units on a base plate.
+	var root := Node3D.new()
+	root.name = "LockdownBeacon"
+	root.position = mount
+	root.rotation.y = yaw
+	parent.add_child(root)
+	var iron := _trim_mat("iron_dark")
+	var steel := _trim_mat("steel")
+	if standoff > 0.01:
+		_trim(root, Vector3(0.0, -0.05, 0.006), Vector3(0.12, 0.15, 0.012), iron)
+		_trim(root, Vector3(0.0, -0.006, standoff * 0.5 + 0.012), Vector3(0.07, 0.012, standoff + 0.06), iron)
+		_trim(root, Vector3(0.0, -0.052, 0.058), Vector3(0.012, 0.012, 0.13), iron, Vector3(-PI * 0.25, 0.0, 0.0))
+	else:
+		_trim(root, Vector3(0.0, 0.006, 0.0), Vector3(0.20, 0.012, 0.20), iron)
+	var base := Node3D.new()
+	base.position = Vector3(0.0, 0.012 if standoff <= 0.01 else 0.0, standoff)
+	root.add_child(base)
+	_cyl(base, Vector3(0.0, 0.03, 0.0), 0.072, 0.06, _trim_mat("powder_black"), Basis.IDENTITY, 20)
+	_cyl(base, Vector3(0.0, 0.066, 0.0), 0.066, 0.012, steel, Basis.IDENTITY, 20)
+	var dome := StandardMaterial3D.new()
+	dome.albedo_color = Color(1.0, 0.56, 0.14, 0.62)
+	dome.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	dome.emission_enabled = true
+	dome.emission = Color(1.0, 0.50, 0.10)
+	dome.emission_energy_multiplier = 1.2
+	dome.roughness = 0.22
+	var lens := MeshInstance3D.new()
+	var lc := CylinderMesh.new()
+	lc.top_radius = 0.062
+	lc.bottom_radius = 0.064
+	lc.height = 0.075
+	lc.radial_segments = 24
+	lc.rings = 1
+	lens.mesh = lc
+	lens.material_override = dome
+	lens.position = Vector3(0.0, 0.1095, 0.0)
+	lens.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	base.add_child(lens)
+	var cap := MeshInstance3D.new()
+	var cs := SphereMesh.new()
+	cs.radius = 0.062
+	cs.height = 0.062
+	cs.is_hemisphere = true
+	cs.radial_segments = 24
+	cs.rings = 6
+	cap.mesh = cs
+	cap.material_override = dome
+	cap.position = Vector3(0.0, 0.147, 0.0)
+	cap.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	base.add_child(cap)
+	for k in range(4):
+		var a := PI * 0.25 + float(k) * PI * 0.5
+		_cyl(base, Vector3(cos(a) * 0.074, 0.142, sin(a) * 0.074), 0.0035, 0.14, iron, Basis.IDENTITY, 6)
+	_trim(base, Vector3(0.0, 0.213, 0.0), Vector3(0.152, 0.006, 0.008), iron, Vector3(0.0, PI * 0.25, 0.0))
+	_trim(base, Vector3(0.0, 0.213, 0.0), Vector3(0.152, 0.006, 0.008), iron, Vector3(0.0, -PI * 0.25, 0.0))
+	var rotor := Node3D.new()
+	rotor.name = "BeaconRotor"
+	rotor.position = Vector3(0.0, 0.112, 0.0)
+	rotor.set_meta(&"no_batch", true)
+	base.add_child(rotor)
+	# Parabolic mirror behind the bulb: the beam throws along the rotor's +X
+	_trim(rotor, Vector3(-0.024, 0.0, 0.0), Vector3(0.005, 0.064, 0.05), steel)
+	_trim(rotor, Vector3(-0.016, 0.0, 0.03), Vector3(0.005, 0.064, 0.02), steel, Vector3(0.0, -0.75, 0.0))
+	_trim(rotor, Vector3(-0.016, 0.0, -0.03), Vector3(0.005, 0.064, 0.02), steel, Vector3(0.0, 0.75, 0.0))
+	var bulb := StandardMaterial3D.new()
+	bulb.albedo_color = Color(1.0, 0.9, 0.7)
+	bulb.emission_enabled = true
+	bulb.emission = Color(1.0, 0.82, 0.55)
+	bulb.emission_energy_multiplier = 3.0
+	bulb.roughness = 0.3
+	var bmi := MeshInstance3D.new()
+	var bs := SphereMesh.new()
+	bs.radius = 0.012
+	bs.height = 0.024
+	bs.radial_segments = 10
+	bs.rings = 5
+	bmi.mesh = bs
+	bmi.material_override = bulb
+	bmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	rotor.add_child(bmi)
+	var spot: SpotLight3D = null
+	if _light_spill_ok():
+		spot = SpotLight3D.new()
+		spot.name = "BeaconBeam"
+		spot.light_color = Color(1.0, 0.52, 0.12)
+		spot.light_energy = 3.2
+		spot.spot_range = 10.0
+		spot.spot_angle = 24.0
+		spot.spot_attenuation = 1.0
+		spot.shadow_enabled = false
+		spot.light_volumetric_fog_energy = 0.45
+		spot.set_meta("keep_vol_fog", true)
+		spot.position = Vector3(0.012, 0.0, 0.0)
+		spot.rotation = Vector3(-0.16, -PI * 0.5, 0.0)
+		_tag_dynamic(spot)
+		rotor.add_child(spot)
+	life.add_beacon(rotor, dome, bulb, spot, gate, base.global_position, parent)
+
+
+func _life_burst_vent(life: AsylumLife, parent: Node3D, pos: Vector3, puff: Texture2D, dir: Vector3, gap: Vector2, hiss: AudioStream) -> void:
+	# One-shot steam burst built on the shared steam emitter (identical material features: no new particle shader)
+	var p := _spawn_steam(parent, pos, puff)
+	p.name = "SteamBurst"
+	p.emitting = false
+	p.one_shot = true
+	p.preprocess = 0.0
+	p.explosiveness = 0.55
+	p.amount = 6 if OS.has_feature("web") else 16
+	p.lifetime = 2.8
+	var pm := p.process_material as ParticleProcessMaterial
+	if pm:
+		pm.direction = dir.normalized()
+		pm.spread = 11.0
+		pm.initial_velocity_min = 1.5
+		pm.initial_velocity_max = 2.6
+		pm.damping_min = 0.9
+		pm.damping_max = 1.5
+		pm.scale_min = 0.9
+		pm.scale_max = 1.7
+		var grt := pm.color_ramp as GradientTexture1D
+		if grt and grt.gradient and grt.gradient.get_point_count() >= 4:
+			grt.gradient.set_color(1, Color(1.0, 1.0, 1.0, 0.34))
+			grt.gradient.set_color(2, Color(1.0, 1.0, 1.0, 0.17))
+	var a: AudioStreamPlayer3D = null
+	if hiss:
+		a = AudioStreamPlayer3D.new()
+		a.name = "VentHiss"
+		a.stream = hiss
+		a.volume_db = -9.0
+		a.unit_size = 4.0
+		a.max_distance = 24.0
+		a.position = pos
+		parent.add_child(a)
+	life.add_vent(p, parent, gap.x, gap.y, a)
+
+
+func _life_cold_vapor(parent: Node3D, pos: Vector3, puff: Texture2D, dir: Vector3, spd: Vector2, grav: Vector3, extent: float,
+		wisp := 0.44, spread := 18.0, bright := 1.25, count := 16) -> void:
+	# Continuous cold vapour: a dense run of small, faint, turning puffs that pours out and sinks as it thins. Still the
+	# shared steam emitter: only sizes, curves, ramps and uniforms differ, so no particle or material shader variant is
+	# added on any renderer. Damping stays below the sink rate, or every puff parks at the nozzle as one bright orb.
+	var p := _spawn_steam(parent, pos, puff)
+	p.name = "ColdVapor"
+	p.amount = maxi(3, roundi(float(count) * 0.375)) if OS.has_feature("web") else count
+	p.lifetime = 4.2
+	p.visibility_aabb = AABB(Vector3(-extent, -1.6, -extent), Vector3(extent * 2.0, 3.2, extent * 2.0))
+	var pm := p.process_material as ParticleProcessMaterial
+	if pm:
+		pm.direction = dir.normalized()
+		pm.spread = spread
+		pm.initial_velocity_min = spd.x
+		pm.initial_velocity_max = spd.y
+		pm.gravity = grav
+		pm.damping_min = 0.0
+		pm.damping_max = 0.015
+		pm.angle_min = 0.0
+		pm.angle_max = 360.0
+		pm.angular_velocity_min = -10.0
+		pm.angular_velocity_max = 10.0
+		pm.scale_min = 0.8
+		pm.scale_max = 1.3
+		# Wisps grow less than boiler steam, so a sinking puff never reaches through the floor while it is still visible
+		var sct := pm.scale_curve as CurveTexture
+		if sct and sct.curve and sct.curve.point_count >= 2:
+			sct.curve.set_point_value(0, 0.45)
+			sct.curve.set_point_value(1, 1.5)
+		var grt := pm.color_ramp as GradientTexture1D
+		if grt and grt.gradient and grt.gradient.get_point_count() >= 4:
+			grt.gradient.set_color(1, Color(1.0, 1.0, 1.0, 0.22))
+			grt.gradient.set_color(2, Color(1.0, 1.0, 1.0, 0.13))
+	var qm := p.draw_pass_1 as QuadMesh
+	if qm:
+		qm.size = Vector2(wisp, wisp)
+		var m := qm.material as StandardMaterial3D
+		if m:
+			# Fine cold droplets scatter more of the room light toward the eye than a lit billboard returns, so vapour in a
+			# dim corner carries a mildly over-unit albedo. It stays lit: it dies with the morgue tubes in a blackout and
+			# wakes in a flashlight beam. It rolls along the drawer face and the floor, so the soft-contact fade is short.
+			m.albedo_color = Color(bright, bright * 1.07, bright * 1.13, 1.0)
+			if m.proximity_fade_enabled:
+				m.proximity_fade_distance = 0.12
+
+
+func _life_embers(parent: Node3D, pos: Vector3, puff: Texture2D) -> void:
+	# Forward+ desktop only: a few hot embers lifting out of the ajar firebox door on the fire's own draught
+	var p := GPUParticles3D.new()
+	p.name = "FireboxEmbers"
+	p.amount = 10
+	p.lifetime = 1.9
+	p.preprocess = 1.0
+	p.visibility_aabb = AABB(Vector3(-2.0, -0.5, -1.5), Vector3(3.0, 4.0, 3.0))
+	p.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	p.position = pos
+	var pm := ParticleProcessMaterial.new()
+	pm.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_BOX
+	pm.emission_box_extents = Vector3(0.04, 0.16, 0.30)
+	pm.direction = Vector3(-1.0, 0.9, 0.0).normalized()
+	pm.spread = 32.0
+	pm.initial_velocity_min = 0.35
+	pm.initial_velocity_max = 1.0
+	pm.gravity = Vector3(0.0, 0.5, 0.0)
+	pm.damping_min = 0.3
+	pm.damping_max = 0.7
+	pm.scale_min = 0.5
+	pm.scale_max = 1.1
+	var gr := Gradient.new()
+	gr.set_color(0, Color(1.0, 0.78, 0.40, 1.0))
+	gr.set_color(1, Color(0.55, 0.08, 0.02, 0.0))
+	gr.add_point(0.45, Color(1.0, 0.42, 0.10, 0.9))
+	var grt := GradientTexture1D.new()
+	grt.gradient = gr
+	pm.color_ramp = grt
+	p.process_material = pm
+	var qm := QuadMesh.new()
+	qm.size = Vector2(0.035, 0.035)
+	var m := StandardMaterial3D.new()
+	m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	m.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	m.billboard_mode = BaseMaterial3D.BILLBOARD_PARTICLES
+	m.vertex_color_use_as_albedo = true
+	m.albedo_texture = puff
+	qm.material = m
+	p.draw_pass_1 = qm
+	parent.add_child(p)
+
+
+func _life_pod_bubbles(parent: Node3D, pod: Node3D, puff: Texture2D) -> void:
+	# Forward+ desktop only: bubble trails rising up the face of the glowing cryo column (inside the clear glass wall)
+	var p := GPUParticles3D.new()
+	p.name = "CryoBubbles"
+	p.amount = 14
+	p.lifetime = 3.2
+	p.preprocess = 3.0
+	p.visibility_aabb = AABB(Vector3(-0.6, -0.2, -0.6), Vector3(1.2, 1.8, 1.2))
+	p.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	parent.add_child(p)
+	p.global_position = pod.global_position + Vector3(0.0, 0.72, 0.0)
+	var pm := ParticleProcessMaterial.new()
+	pm.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_RING
+	pm.emission_ring_axis = Vector3.UP
+	pm.emission_ring_height = 0.06
+	pm.emission_ring_radius = 0.386
+	pm.emission_ring_inner_radius = 0.374
+	pm.direction = Vector3.UP
+	pm.spread = 3.0
+	pm.initial_velocity_min = 0.16
+	pm.initial_velocity_max = 0.27
+	pm.gravity = Vector3(0.0, 0.06, 0.0)
+	pm.scale_min = 0.45
+	pm.scale_max = 1.0
+	var gr := Gradient.new()
+	gr.set_color(0, Color(0.75, 1.0, 0.95, 0.0))
+	gr.set_color(1, Color(0.75, 1.0, 0.95, 0.0))
+	gr.add_point(0.15, Color(0.80, 1.0, 0.96, 0.85))
+	gr.add_point(0.85, Color(0.80, 1.0, 0.96, 0.55))
+	var grt := GradientTexture1D.new()
+	grt.gradient = gr
+	pm.color_ramp = grt
+	p.process_material = pm
+	var qm := QuadMesh.new()
+	qm.size = Vector2(0.026, 0.026)
+	var m := StandardMaterial3D.new()
+	m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	m.billboard_mode = BaseMaterial3D.BILLBOARD_PARTICLES
+	m.vertex_color_use_as_albedo = true
+	m.albedo_texture = puff
+	qm.material = m
+	p.draw_pass_1 = qm
+
+
+## Director hook: an enemy (or a pack) is about to come out of the dark at `pos`. Fixtures near it stutter or drop out,
+## the nearest lockdown beacon flares, steam vents lift and the cryo vessels twitch. Returns how many things reacted
+## (0 when the living-asylum layer is absent, e.g. in a campaign chapter).
+func stage_arrival_cue(pos: Vector3, strength := 1.0) -> int:
+	if _life == null or not is_instance_valid(_life):
+		return 0
+	return _life.arrival_cue(pos, strength)
+
+
+## Census of the living-asylum systems (verification and benchmarks).
+func asylum_life_report() -> Dictionary:
+	if _life == null or not is_instance_valid(_life):
+		return {}
+	return _life.report()
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# AsylumLife: drives everything _build_asylum_life() laid out. Runs from the end of the world build (after the navmesh
+# has been loaded), skips zones the portal culler has hidden, holds still while verification captures deterministic
+# frames, and never writes a light another system owns: DestructibleProp fixtures are only asked to surge_flicker(),
+# grid blackouts are read from blackout_k, lightning goes through GameManager.lightning_flash so its renderer-specific
+# path (Forward+ flash light vs the Compatibility moon fold) stays the only writer of the sky lights.
+# ---------------------------------------------------------------------------------------------------------------------
+
+class AsylumLife extends Node:
+	var w: WorldBuilder = null
+	var web := false
+	var rich := false
+	var started := false
+	var t := 0.0
+	var rng := RandomNumberGenerator.new()
+	var cables: Array[Dictionary] = []
+	var pendulums: Array[Dictionary] = []
+	var ballasts: Array[Dictionary] = []
+	var beacons: Array[Dictionary] = []
+	var scan_bars: Array[Dictionary] = []
+	var vents: Array[Dictionary] = []
+	var fire: Dictionary = {}
+	var pods: Dictionary = {}
+	var crt: Dictionary = {}
+	var snow: Dictionary = {}
+	var storm: Dictionary = {}
+	var stats := {"arrival_cues": 0, "power_surges": 0, "ballast_failures": 0, "vent_bursts": 0, "squalls": 0, "bolts": 0,
+		"return_strokes": 0, "sheet_flashes": 0, "pod_twitches": 0, "crt_dropouts": 0}
+
+	func setup(world: WorldBuilder) -> void:
+		w = world
+		web = OS.has_feature("web")
+		rich = world._light_spill_ok()
+		rng.seed = 33031
+		process_mode = Node.PROCESS_MODE_PAUSABLE
+		set_process(false)
+
+	func start() -> void:
+		started = true
+		set_process(true)
+
+	func _process(delta: float) -> void:
+		if not started or DestructibleProp.is_capture_frozen():
+			return
+		tick(minf(delta, 0.1))
+
+	## One animation step. Verification harnesses call this directly to pose a frame deterministically.
+	func tick(dt: float) -> void:
+		t += dt
+		var bk := w.blackout_k if is_instance_valid(w) else 0.0
+		_tick_cables()
+		_tick_pendulums()
+		_tick_ballasts(dt, bk)
+		_tick_beacons(dt, bk)
+		_tick_fire(dt)
+		_tick_pods(dt, bk)
+		_tick_crt(dt, bk)
+		_tick_vents()
+		_tick_snow(dt)
+		_tick_storm()
+
+	# ---- registration ----------------------------------------------------------------------------------------------
+
+	func add_cable(mi: MeshInstance3D, a: Vector3, b: Vector3, sag: float) -> void:
+		if mi == null or a.distance_to(b) < 0.1:
+			return
+		mi.set_meta(&"no_batch", true)
+		cables.append({"mi": mi, "a": a, "axis": (b - a).normalized(), "amp": clampf(0.045 + sag * 0.14, 0.05, 0.13),
+			"ph": rng.randf() * TAU, "f": rng.randf_range(0.17, 0.29)})
+
+	func add_pendulum(n: Node3D, amp: float, period: float, wind_k: float) -> void:
+		if n == null:
+			return
+		n.set_meta(&"no_batch", true)
+		pendulums.append({"n": n, "rest": n.transform.basis, "amp": amp, "w": TAU / maxf(period, 0.2), "ph": rng.randf() * TAU, "wind": wind_k})
+
+	func add_ballast(tube: StandardMaterial3D, cath: StandardMaterial3D, light: Light3D, pool: StandardMaterial3D, pos: Vector3,
+			severity: float, grp: Node3D) -> void:
+		ballasts.append({"tube": tube, "cath": cath, "light": light, "pool": pool, "pos": pos, "sev": severity, "grp": grp,
+			"tube_e": tube.emission_energy_multiplier, "light_e": light.light_energy if light else 0.0,
+			"pool_c": pool.albedo_color if pool else Color(0, 0, 0, 0), "state": 0, "timer": rng.randf_range(1.5, 5.0),
+			"on": true, "toggle": 0.0})
+
+	func add_beacon(rotor: Node3D, dome: StandardMaterial3D, bulb: StandardMaterial3D, spot: SpotLight3D, gate: Node, pos: Vector3,
+			grp: Node3D) -> void:
+		beacons.append({"rotor": rotor, "dome": dome, "bulb": bulb, "spot": spot, "gate": gate, "pos": pos, "grp": grp,
+			"ang": rng.randf() * TAU, "spd": 0.5, "on": 1.0, "red": 0.0, "flare": 0.0, "spot_e": spot.light_energy if spot else 0.0})
+
+	func add_scan_bar(bar: MeshInstance3D, y_top: float, y_bot: float, ph := -1.0, spd := -1.0) -> void:
+		scan_bars.append({"n": bar, "top": y_top, "bot": y_bot, "ph": ph if ph >= 0.0 else rng.randf(),
+			"spd": spd if spd > 0.0 else rng.randf_range(0.28, 0.40)})
+		crt["bar_mat"] = bar.material_override
+
+	func add_vent(p: GPUParticles3D, grp: Node3D, gap_min: float, gap_max: float, audio: AudioStreamPlayer3D) -> void:
+		vents.append({"p": p, "grp": grp, "min": gap_min, "max": gap_max, "next": rng.randf_range(gap_min * 0.25, gap_max * 0.8),
+			"audio": audio, "chain": 0})
+
+	func setup_fire(lights: Array[Light3D], firebox: StandardMaterial3D, glow: StandardMaterial3D, grp: Node3D) -> void:
+		var base := PackedFloat32Array()
+		var ph := PackedFloat32Array()
+		var pops := PackedFloat32Array()
+		for l in lights:
+			base.append(l.light_energy if is_instance_valid(l) else 0.0)
+			ph.append(rng.randf() * 60.0)
+			pops.append(0.0)
+		fire = {"lights": lights.duplicate(), "base": base, "ph": ph, "pop": pops, "fb": firebox,
+			"fb_e": firebox.emission_energy_multiplier if firebox else 0.0, "glow": glow,
+			"glow_c": glow.albedo_color if glow else Color(0, 0, 0, 0), "grp": grp}
+
+	func setup_pods(fluid: StandardMaterial3D, glow: Light3D, lights: Array[Light3D], grp: Node3D, center: Vector3) -> void:
+		if fluid == null and glow == null:
+			return
+		var le := PackedFloat32Array()
+		for l in lights:
+			le.append(l.light_energy if is_instance_valid(l) else 0.0)
+		pods = {"fluid": fluid, "fluid_e": fluid.emission_energy_multiplier if fluid else 0.0, "glow": glow,
+			"glow_e": glow.light_energy if glow else 0.0, "lights": lights.duplicate(), "light_e": le, "grp": grp, "c": center,
+			"tw": -1.0, "next_tw": rng.randf_range(18.0, 40.0)}
+
+	func setup_crt(screen: StandardMaterial3D, lamps: StandardMaterial3D, grp: Node3D) -> void:
+		if screen == null and lamps == null:
+			return
+		crt["scr"] = screen
+		crt["scr_e"] = screen.emission_energy_multiplier if screen else 0.0
+		crt["lamp"] = lamps
+		crt["lamp_e"] = lamps.emission_energy_multiplier if lamps else 0.0
+		crt["grp"] = grp
+		crt["roll"] = -1.0
+		crt["next_roll"] = rng.randf_range(5.0, 12.0)
+		crt["loss"] = -1.0
+		crt["loss_dur"] = 0.2
+		crt["next_loss"] = rng.randf_range(24.0, 55.0)
+		crt["alarm"] = 0.0
+
+	# ---- external beats --------------------------------------------------------------------------------------------
+
+	func arrival_cue(pos: Vector3, strength: float) -> int:
+		var n := 0
+		var s := clampf(strength, 0.3, 1.6)
+		for b: Dictionary in ballasts:
+			if (b["pos"] as Vector3).distance_to(pos) < 20.0:
+				_ballast_set(b, 2, rng.randf_range(0.5, 1.0) * s)
+				n += 1
+		var best: Dictionary = {}
+		var bd := 28.0
+		for bc: Dictionary in beacons:
+			var d := (bc["pos"] as Vector3).distance_to(pos)
+			if d < bd:
+				bd = d
+				best = bc
+		if not best.is_empty():
+			best["flare"] = maxf(float(best["flare"]), 2.4 * s)
+			n += 1
+		for v: Dictionary in vents:
+			var vp := v["p"] as GPUParticles3D
+			if vp and is_instance_valid(vp) and vp.global_position.distance_to(pos) < 16.0:
+				_burst(v)
+				v["next"] = t + rng.randf_range(float(v["min"]) * 0.5, float(v["max"]))
+				n += 1
+		if not pods.is_empty() and (pods["c"] as Vector3).distance_to(pos) < 20.0:
+			_pod_twitch()
+			n += 1
+		if not crt.is_empty() and (pods.is_empty() or (pods["c"] as Vector3).distance_to(pos) < 26.0):
+			crt["alarm"] = maxf(float(crt["alarm"]), 2.5 * s)
+		# Shootable fixtures near the arrival stutter through DestructibleProp's own surge (tube and linked light in sync)
+		if is_inside_tree():
+			var near: Array = []
+			for node in get_tree().get_nodes_in_group("destructible_props"):
+				var dp := node as DestructibleProp
+				if dp == null or dp.is_broken or not dp.flicker or dp.linked_lights.is_empty():
+					continue
+				var dd := dp.global_position.distance_to(pos)
+				if dd < 15.0:
+					near.append([dd, dp])
+			near.sort_custom(func(a, b): return float(a[0]) < float(b[0]))
+			for i in range(mini(3, near.size())):
+				(near[i][1] as DestructibleProp).surge_flicker(0.45 + 0.35 * s)
+				n += 1
+		stats["arrival_cues"] = int(stats["arrival_cues"]) + 1
+		return n
+
+	func on_power_surge(dur: float) -> void:
+		for b: Dictionary in ballasts:
+			_ballast_set(b, 1, dur * rng.randf_range(0.8, 1.1))
+		for bc: Dictionary in beacons:
+			bc["flare"] = maxf(float(bc["flare"]), dur + 1.2)
+		if not crt.is_empty():
+			crt["loss"] = 0.0
+			crt["loss_dur"] = minf(dur * 0.5, 0.6)
+		_pod_twitch()
+		stats["power_surges"] = int(stats["power_surges"]) + 1
+
+	# ---- draughts ----------------------------------------------------------------------------------------------------
+
+	func _draft() -> float:
+		# Building-wide draught 0..1: long calm stretches with a breath through the halls every few seconds
+		return clampf(0.5 + 0.35 * sin(t * 0.21) * sin(t * 0.113 + 1.7) + 0.25 * sin(t * 0.057 + 0.4), 0.0, 1.0)
+
+	func _tick_cables() -> void:
+		var d := _draft()
+		for c: Dictionary in cables:
+			var mi := c["mi"] as MeshInstance3D
+			if mi == null or not is_instance_valid(mi) or not mi.is_visible_in_tree():
+				continue
+			var ph := float(c["ph"])
+			var f := float(c["f"])
+			var th := float(c["amp"]) * (0.6 + 0.6 * d) * (0.62 * sin(t * TAU * f + ph) + 0.26 * sin(t * TAU * f * 2.31 + ph * 1.7) + 0.12 * sin(t * 0.37 + ph * 0.5))
+			var a: Vector3 = c["a"]
+			var bs := Basis(c["axis"] as Vector3, th)
+			mi.transform = Transform3D(bs, a - bs * a)
+
+	func _tick_pendulums() -> void:
+		var squall := float(snow.get("k", 0.0))
+		var d := _draft()
+		for p: Dictionary in pendulums:
+			var n := p["n"] as Node3D
+			if n == null or not is_instance_valid(n) or not n.is_visible_in_tree():
+				continue
+			var wind := float(p["wind"])
+			var k := (0.7 + 0.6 * d) * (1.0 - wind) + wind * (0.8 + 0.5 * d + 3.4 * squall)
+			var amp := float(p["amp"]) * k
+			var w0 := float(p["w"])
+			var ph := float(p["ph"])
+			var ax := amp * sin(t * w0 + ph) + float(p["amp"]) * 1.8 * squall * wind
+			var az := amp * 0.6 * sin(t * w0 * 0.93 + ph * 2.3 + 0.8)
+			n.transform.basis = (p["rest"] as Basis) * Basis.from_euler(Vector3(ax, 0.0, az))
+
+	# ---- failing fluorescent ballasts ----------------------------------------------------------------------------------
+	# 0 lit (faint hum shimmer), 1 striking (the ballast fights the tube: rapid on / off), 2 out (tube dark, the cathode
+	# ends glowing orange). A failing tube cycles lit -> striking -> (out -> striking ->) lit on its own severity.
+
+	func _ballast_set(b: Dictionary, state: int, dur: float) -> void:
+		b["state"] = state
+		b["timer"] = maxf(dur, 0.05)
+		b["toggle"] = 0.0
+		if state != 0:
+			stats["ballast_failures"] = int(stats["ballast_failures"]) + 1
+
+	func _tick_ballasts(dt: float, bk: float) -> void:
+		for b: Dictionary in ballasts:
+			var grp := b["grp"] as Node3D
+			if grp != null and is_instance_valid(grp) and not grp.is_visible_in_tree():
+				continue
+			var sev := float(b["sev"])
+			var st := int(b["state"])
+			var timer := float(b["timer"]) - dt
+			b["timer"] = timer
+			var k := 1.0
+			var cath := 0.0
+			match st:
+				0:
+					k = 0.965 + 0.035 * sin(t * 47.0 + sev * 9.0) * sin(t * 3.1 + sev)
+					if timer <= 0.0:
+						if rng.randf() < 0.3:
+							_ballast_set(b, 2, rng.randf_range(0.15, 0.6) * (0.6 + sev))
+						else:
+							_ballast_set(b, 1, rng.randf_range(0.35, 1.1) * (0.6 + sev))
+				1:
+					var tg := float(b["toggle"]) - dt
+					if tg <= 0.0:
+						b["on"] = not bool(b["on"])
+						tg = rng.randf_range(0.03, 0.11) if bool(b["on"]) else rng.randf_range(0.02, 0.09)
+					b["toggle"] = tg
+					k = rng.randf_range(0.85, 1.15) if bool(b["on"]) else rng.randf_range(0.0, 0.08)
+					cath = 0.55
+					if timer <= 0.0:
+						if rng.randf() < 0.25 * (0.5 + sev):
+							_ballast_set(b, 2, rng.randf_range(0.2, 0.7))
+						else:
+							b["state"] = 0
+							b["timer"] = lerpf(16.0, 3.5, sev) * rng.randf_range(0.6, 1.4)
+				2:
+					k = 0.0
+					cath = 0.85 + 0.15 * sin(t * 31.0)
+					if timer <= 0.0:
+						_ballast_set(b, 1, rng.randf_range(0.25, 0.8))
+			if bk > 0.0:
+				var flare := 1.0 if fmod(t * 1.7 + sev * 3.0, 2.3) < 0.07 else 0.0
+				k *= lerpf(1.0, 0.04 + 0.5 * flare, bk)
+				cath = maxf(cath, 0.35 * bk)
+			(b["tube"] as StandardMaterial3D).emission_energy_multiplier = float(b["tube_e"]) * k
+			(b["cath"] as StandardMaterial3D).emission_energy_multiplier = 2.2 * cath
+			var l := b["light"] as Light3D
+			if l and is_instance_valid(l):
+				l.light_energy = float(b["light_e"]) * k
+			var pool := b["pool"] as StandardMaterial3D
+			if pool:
+				var pc: Color = b["pool_c"]
+				pool.albedo_color = Color(pc.r, pc.g, pc.b, pc.a * clampf(k, 0.0, 1.2))
+
+	# ---- lockdown beacons ----------------------------------------------------------------------------------------------
+
+	func _tick_beacons(dt: float, bk: float) -> void:
+		var cam: Camera3D = get_viewport().get_camera_3d() if is_inside_tree() else null
+		for b: Dictionary in beacons:
+			var gate := b["gate"] as Node
+			var locked := gate != null and is_instance_valid(gate) and not bool(gate.get("activated"))
+			var flare := maxf(0.0, float(b["flare"]) - dt)
+			b["flare"] = flare
+			var want_on := 1.0 if (locked or bk > 0.02 or flare > 0.0) else 0.0
+			var on := move_toward(float(b["on"]), want_on, dt * (1.6 if want_on > 0.5 else 0.6))
+			b["on"] = on
+			var red := move_toward(float(b["red"]), clampf(maxf(bk * 1.4, minf(flare, 1.0) * 0.3), 0.0, 1.0), dt * 1.5)
+			b["red"] = red
+			var spd := move_toward(float(b["spd"]), (0.5 + 0.55 * red + 0.4 * minf(flare, 1.0)) * on, dt * 0.55)
+			b["spd"] = spd
+			var grp := b["grp"] as Node3D
+			if grp != null and is_instance_valid(grp) and not grp.is_visible_in_tree():
+				continue
+			var ang := wrapf(float(b["ang"]) + spd * TAU * dt, 0.0, TAU)
+			b["ang"] = ang
+			var rotor := b["rotor"] as Node3D
+			if rotor == null or not is_instance_valid(rotor):
+				continue
+			rotor.rotation.y = ang
+			# The lens flashes as the mirror sweeps past the lens: the same read with or without the real beam light
+			var flash := 0.0
+			if cam:
+				var to_cam := cam.global_position - rotor.global_position
+				to_cam.y *= 0.35
+				if to_cam.length_squared() > 0.0001:
+					flash = pow(maxf(0.0, rotor.global_transform.basis.x.normalized().dot(to_cam.normalized())), 10.0)
+			var col := Color(1.0, 0.50, 0.10).lerp(Color(1.0, 0.10, 0.05), red)
+			var dome := b["dome"] as StandardMaterial3D
+			dome.emission = col
+			dome.emission_energy_multiplier = on * (0.9 + 5.5 * flash) * (1.0 + 0.6 * minf(flare, 1.0))
+			dome.albedo_color = Color(1.0, lerpf(0.56, 0.16, red), lerpf(0.14, 0.08, red), 0.62)
+			(b["bulb"] as StandardMaterial3D).emission_energy_multiplier = 3.2 * on
+			var spot := b["spot"] as SpotLight3D
+			if spot and is_instance_valid(spot):
+				var lit := on > 0.02
+				if spot.visible != lit:
+					spot.visible = lit
+				if lit:
+					spot.light_energy = float(b["spot_e"]) * on * (1.0 + 0.5 * minf(flare, 1.0))
+					spot.light_color = col
+
+	# ---- furnace firelight -------------------------------------------------------------------------------------------
+
+	func _tick_fire(dt: float) -> void:
+		if fire.is_empty():
+			return
+		var grp := fire["grp"] as Node3D
+		if grp != null and is_instance_valid(grp) and not grp.is_visible_in_tree():
+			return
+		var lights: Array = fire["lights"]
+		var base: PackedFloat32Array = fire["base"]
+		var ph: PackedFloat32Array = fire["ph"]
+		var pops: PackedFloat32Array = fire["pop"]
+		var acc := 0.0
+		for i in range(lights.size()):
+			# A log settles now and then: a brief flare on top of the coal-bed roll, the flame lick and the crackle
+			var pv := maxf(0.0, pops[i] - dt * 2.6)
+			if rng.randf() < dt * 0.3:
+				pv = rng.randf_range(0.16, 0.38)
+			pops[i] = pv
+			var s := t + ph[i]
+			var nz := 0.55 * sin(s * 1.3) * sin(s * 0.71 + 1.2) + 0.30 * sin(s * 7.3 + sin(s * 2.1) * 1.7) + 0.15 * sin(s * 17.0 + ph[i])
+			var k := 0.86 + 0.16 * nz + pv
+			var l := lights[i] as Light3D
+			if l and is_instance_valid(l) and l.visible:
+				l.light_energy = base[i] * k
+			acc += k
+		fire["pop"] = pops
+		var avg := acc / maxf(1.0, float(lights.size()))
+		var fb := fire["fb"] as StandardMaterial3D
+		if fb:
+			fb.emission_energy_multiplier = float(fire["fb_e"]) * (0.7 + 0.35 * avg)
+		var glow := fire["glow"] as StandardMaterial3D
+		if glow:
+			var gc: Color = fire["glow_c"]
+			glow.albedo_color = Color(gc.r, gc.g, gc.b, gc.a * clampf(avg, 0.4, 1.4))
+
+	# ---- cryo vessels ------------------------------------------------------------------------------------------------
+
+	func _pod_twitch() -> void:
+		if pods.is_empty():
+			return
+		pods["tw"] = 0.0
+		stats["pod_twitches"] = int(stats["pod_twitches"]) + 1
+
+	func _tick_pods(dt: float, bk: float) -> void:
+		if pods.is_empty():
+			return
+		if t >= float(pods["next_tw"]):
+			pods["next_tw"] = t + rng.randf_range(25.0, 60.0)
+			_pod_twitch()
+		var tw := float(pods["tw"])
+		if tw >= 0.0:
+			tw += dt
+			pods["tw"] = tw if tw < 0.85 else -1.0
+		var grp := pods["grp"] as Node3D
+		if grp != null and is_instance_valid(grp) and not grp.is_visible_in_tree():
+			return
+		# Slow breathing, a double heartbeat pulse every 4.6 s, and the specimen's occasional spasm
+		var breath := 0.5 + 0.5 * sin(t * 0.85)
+		var hb_t := fmod(t, 4.6)
+		var hb := 0.20 * exp(-pow((hb_t - 0.10) / 0.06, 2.0)) + 0.12 * exp(-pow((hb_t - 0.36) / 0.07, 2.0))
+		var twk := 0.0
+		if tw >= 0.0:
+			if tw < 0.12:
+				twk = -0.5
+			elif tw < 0.55:
+				twk = 0.35 + 0.25 * sin(tw * 70.0)
+			else:
+				twk = 0.35 * clampf(1.0 - (tw - 0.55) / 0.3, 0.0, 1.0)
+		var k := 0.84 + 0.10 * breath + hb + twk
+		if bk > 0.0:
+			k *= lerpf(1.0, 0.55 + 0.08 * sin(t * 9.0), bk)
+		var fluid := pods["fluid"] as StandardMaterial3D
+		if fluid:
+			fluid.emission_energy_multiplier = float(pods["fluid_e"]) * k
+		var glow := pods["glow"] as Light3D
+		if glow and is_instance_valid(glow):
+			glow.light_energy = float(pods["glow_e"]) * (0.8 + 0.25 * k)
+		var lights: Array = pods["lights"]
+		var le: PackedFloat32Array = pods["light_e"]
+		for i in range(lights.size()):
+			var l := lights[i] as Light3D
+			if l and is_instance_valid(l):
+				l.light_energy = le[i] * k
+
+	# ---- CRT consoles ------------------------------------------------------------------------------------------------
+
+	func _tick_crt(dt: float, bk: float) -> void:
+		if crt.is_empty() or not crt.has("grp"):
+			return
+		var roll := float(crt["roll"])
+		if roll >= 0.0:
+			roll += dt
+			crt["roll"] = roll if roll < 0.6 else -1.0
+		elif t >= float(crt["next_roll"]):
+			crt["roll"] = 0.0
+			crt["next_roll"] = t + rng.randf_range(6.0, 15.0)
+		var loss := float(crt["loss"])
+		if loss >= 0.0:
+			loss += dt
+			crt["loss"] = loss if loss < float(crt["loss_dur"]) + 0.35 else -1.0
+		elif t >= float(crt["next_loss"]):
+			crt["loss"] = 0.0
+			crt["loss_dur"] = rng.randf_range(0.12, 0.35)
+			crt["next_loss"] = t + rng.randf_range(30.0, 70.0)
+			stats["crt_dropouts"] = int(stats["crt_dropouts"]) + 1
+		crt["alarm"] = maxf(0.0, float(crt["alarm"]) - dt)
+		var grp := crt["grp"] as Node3D
+		if grp != null and is_instance_valid(grp) and not grp.is_visible_in_tree():
+			return
+		# Phosphor shimmer, a vertical-hold roll now and then, rare signal loss with an overbright recovery
+		var k := 0.95 + 0.03 * sin(t * 37.0) + 0.02 * sin(t * 113.0)
+		if roll >= 0.0:
+			k *= 1.0 - 0.4 * sin(PI * clampf(roll / 0.6, 0.0, 1.0))
+		if loss >= 0.0:
+			var ld := float(crt["loss_dur"])
+			k = 0.12 if loss < ld else lerpf(1.3, 1.0, clampf((loss - ld) / 0.35, 0.0, 1.0))
+		if bk > 0.0:
+			k *= lerpf(1.0, 0.25 + 0.35 * (0.5 + 0.5 * sin(t * 13.0)), bk)
+		var scr := crt["scr"] as StandardMaterial3D
+		if scr:
+			scr.emission_energy_multiplier = float(crt["scr_e"]) * k
+		var lamp := crt["lamp"] as StandardMaterial3D
+		if lamp:
+			var alarm := float(crt["alarm"]) > 0.0 or bk > 0.2
+			var lit := fmod(t * 6.0, 1.0) < 0.5 if alarm else fmod(t * 1.25, 1.0) < 0.62
+			lamp.emission_energy_multiplier = float(crt["lamp_e"]) * (1.0 if lit else 0.42)
+		var bm := crt.get("bar_mat") as StandardMaterial3D
+		if bm:
+			bm.albedo_color = Color(0.62, 1.0, 0.70, 0.16 * clampf(k, 0.0, 1.2))
+		for sb: Dictionary in scan_bars:
+			var bar := sb["n"] as MeshInstance3D
+			if bar and is_instance_valid(bar):
+				var top := float(sb["top"])
+				bar.position.y = top - fmod(t * float(sb["spd"]) + float(sb["ph"]), 1.0) * (top - float(sb["bot"]))
+
+	# ---- steam vents ---------------------------------------------------------------------------------------------------
+
+	func _burst(v: Dictionary) -> void:
+		var p := v["p"] as GPUParticles3D
+		if p and is_instance_valid(p):
+			p.restart()
+		var a := v["audio"] as AudioStreamPlayer3D
+		if a and is_instance_valid(a) and a.stream and a.is_inside_tree():
+			a.pitch_scale = rng.randf_range(0.88, 1.08)
+			a.play()
+		stats["vent_bursts"] = int(stats["vent_bursts"]) + 1
+
+	func _tick_vents() -> void:
+		for v: Dictionary in vents:
+			if t < float(v["next"]):
+				continue
+			var grp := v["grp"] as Node3D
+			if grp != null and is_instance_valid(grp) and not grp.is_visible_in_tree():
+				v["next"] = t + 2.0
+				continue
+			_burst(v)
+			if int(v["chain"]) == 0 and rng.randf() < 0.4:
+				v["chain"] = 1
+				v["next"] = t + rng.randf_range(0.7, 1.2)
+			else:
+				v["chain"] = 0
+				v["next"] = t + rng.randf_range(float(v["min"]), float(v["max"]))
+
+	# ---- courtyard snow squalls ----------------------------------------------------------------------------------------
+
+	func _tick_snow(dt: float) -> void:
+		var sp := w.snow_particles if is_instance_valid(w) else null
+		if sp == null or not is_instance_valid(sp):
+			return
+		if snow.is_empty():
+			var pm0 := sp.process_material as ParticleProcessMaterial
+			if pm0 == null:
+				return
+			snow = {"pm": pm0, "g": pm0.gravity, "vmin": pm0.initial_velocity_min, "vmax": pm0.initial_velocity_max,
+				"ratio": sp.amount_ratio, "k": 0.0, "target": 0.0, "state": 0, "timer": rng.randf_range(22.0, 45.0),
+				"dir": rng.randf() * TAU, "acc": 0.0, "written": 0.0, "bolt_at": -1.0}
+		var st := int(snow["state"])
+		var k := float(snow["k"])
+		var timer := float(snow["timer"]) - dt
+		match st:
+			0:
+				if timer <= 0.0:
+					st = 1
+					snow["target"] = rng.randf_range(0.7, 1.0)
+					timer = rng.randf_range(5.0, 9.0)
+					snow["dir"] = float(snow["dir"]) + rng.randf_range(-1.2, 1.2)
+					stats["squalls"] = int(stats["squalls"]) + 1
+					if rng.randf() < 0.5:
+						snow["bolt_at"] = t + rng.randf_range(2.0, 5.0)
+			1:
+				k = move_toward(k, float(snow["target"]), dt * 0.35)
+				if k < float(snow["target"]) - 0.02:
+					timer += dt
+				if timer <= 0.0:
+					st = 2
+			2:
+				k = move_toward(k, 0.0, dt * 0.22)
+				if k <= 0.0:
+					st = 0
+					timer = rng.randf_range(35.0, 75.0)
+		snow["state"] = st
+		snow["k"] = k
+		snow["timer"] = timer
+		var acc := float(snow["acc"]) + dt
+		if acc < 0.05:
+			snow["acc"] = acc
+			return
+		snow["acc"] = 0.0
+		if k <= 0.0 and float(snow["written"]) <= 0.0:
+			return
+		var pm := snow["pm"] as ParticleProcessMaterial
+		var dir := float(snow["dir"]) + 0.25 * sin(t * 0.3)
+		var gust := 0.5 + 0.5 * sin(t * 1.9) * sin(t * 0.77 + 0.6)
+		var wind := Vector3(cos(dir), 0.0, sin(dir)) * (k * (1.9 + 1.1 * gust))
+		pm.gravity = (snow["g"] as Vector3) + wind + Vector3(0.0, -0.35 * k, 0.0)
+		pm.initial_velocity_min = float(snow["vmin"]) * (1.0 + 0.5 * k)
+		pm.initial_velocity_max = float(snow["vmax"]) * (1.0 + 0.5 * k)
+		if not web:
+			sp.amount_ratio = lerpf(float(snow["ratio"]), 1.0, k)
+		snow["written"] = k
+
+	# ---- storm: multi-stroke bolts, distant sheet lightning, the sky lifting with each flash ----------------------------
+
+	func _outdoor_w() -> float:
+		var cam: Camera3D = get_viewport().get_camera_3d() if is_inside_tree() else null
+		if cam == null:
+			return 0.0
+		return smoothstep(-25.0, -30.5, cam.global_position.z)
+
+	func _tick_storm() -> void:
+		var gm := DestructibleProp.game_manager
+		if gm == null or not is_instance_valid(gm) or not is_instance_valid(w):
+			return
+		if storm.is_empty():
+			storm = {"last": 0.0, "seq": [], "next_far": t + rng.randf_range(8.0, 16.0), "bg_base": 0.0, "bg_mod": false}
+		var night := not w.daylight_mode and gm.get("campaign") == null
+		var f := float(gm.get("lightning_flash"))
+		var outdoor := _outdoor_w()
+		if night:
+			var seq: Array = storm["seq"]
+			# The GameManager's bolt: two or three return strokes follow it down the same channel
+			if f >= 0.95 and float(storm["last"]) < 0.6 and seq.is_empty():
+				var tt := t + rng.randf_range(0.10, 0.17)
+				seq.append([tt, rng.randf_range(0.55, 0.85)])
+				if rng.randf() < 0.7:
+					seq.append([tt + rng.randf_range(0.16, 0.30), rng.randf_range(0.35, 0.65)])
+				if rng.randf() < 0.35:
+					seq.append([tt + rng.randf_range(0.45, 0.70), rng.randf_range(0.20, 0.40)])
+				stats["bolts"] = int(stats["bolts"]) + 1
+			while not seq.is_empty() and float((seq[0] as Array)[0]) <= t:
+				var s: Array = seq.pop_front()
+				f = maxf(f, float(s[1]))
+				gm.set("lightning_flash", f)
+				stats["return_strokes"] = int(stats["return_strokes"]) + 1
+			storm["seq"] = seq
+			# A squall drags a bolt in behind it; between bolts the horizon flickers with distant sheet lightning
+			var bolt_at := float(snow.get("bolt_at", -1.0))
+			if bolt_at > 0.0 and t >= bolt_at:
+				snow["bolt_at"] = -1.0
+				if f <= 0.0:
+					f = 1.0
+					gm.set("lightning_flash", f)
+			if t >= float(storm["next_far"]):
+				var sq := float(snow.get("k", 0.0))
+				storm["next_far"] = t + rng.randf_range(7.0, 16.0) * (1.0 - 0.5 * sq)
+				if f <= 0.0 and outdoor > 0.05:
+					f = rng.randf_range(0.12, 0.26) * (1.0 + 0.6 * sq)
+					gm.set("lightning_flash", f)
+					stats["sheet_flashes"] = int(stats["sheet_flashes"]) + 1
+			storm["last"] = f
+		var env := w.world_env.environment if w.world_env else null
+		if env == null:
+			return
+		if night and f > 0.005 and outdoor > 0.01:
+			if not bool(storm["bg_mod"]):
+				storm["bg_base"] = env.background_energy_multiplier
+				storm["bg_mod"] = true
+			env.background_energy_multiplier = float(storm["bg_base"]) * (1.0 + 3.2 * f * outdoor)
+		elif bool(storm["bg_mod"]):
+			# Restore only at night: a daylight switch mid-flash has already written its own sky energy
+			if night:
+				env.background_energy_multiplier = float(storm["bg_base"])
+			storm["bg_mod"] = false
+
+	# ---- census --------------------------------------------------------------------------------------------------------
+
+	func report() -> Dictionary:
+		var lights := 0
+		for b: Dictionary in ballasts:
+			if b["light"] != null:
+				lights += 1
+		for bc: Dictionary in beacons:
+			if bc["spot"] != null:
+				lights += 1
+		var lit_beacons := 0
+		for bc2: Dictionary in beacons:
+			if float(bc2["on"]) > 0.5:
+				lit_beacons += 1
+		return {"started": started, "t": snappedf(t, 0.01), "rich": rich, "web": web, "cables": cables.size(),
+			"pendulums": pendulums.size(), "ballasts": ballasts.size(), "beacons": beacons.size(), "beacons_lit": lit_beacons,
+			"scan_bars": scan_bars.size(), "vents": vents.size(), "fire_lights": (fire.get("lights", []) as Array).size(),
+			"pods": not pods.is_empty(), "crt": crt.has("grp"), "snow_k": snappedf(float(snow.get("k", 0.0)), 0.01),
+			"new_lights": lights, "stats": stats.duplicate()}

@@ -37,11 +37,13 @@ func _notification(what: int) -> void:
 		_last_usec = Time.get_ticks_usec()
 
 
-## Loads (and on web registers) the OGGs of the given lines while the screen is black.
+## Loads (and on web registers) the OGGs of the given lines while the screen is black (desktop streams lazily on demand).
 func preregister(line_ids: Array) -> void:
+	if not OS.has_feature("web"):
+		return
 	for id: String in line_ids:
 		var s := _stream_of(id)
-		if s != null and OS.has_feature("web"):
+		if s != null:
 			AudioServer.register_stream_as_sample(s)
 
 
