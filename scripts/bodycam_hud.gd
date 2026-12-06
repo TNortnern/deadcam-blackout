@@ -1368,7 +1368,6 @@ func finish_loading_overlay() -> void:
 		var wtree := get_tree()
 		if wtree:
 			await wtree.process_frame
-			await wtree.process_frame
 		_signal_web_loader_ready()
 		_web_html_boot_active = false
 		_web_initial_boot_done = true

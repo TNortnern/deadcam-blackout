@@ -94,6 +94,10 @@ var _staged_steps: Array = []
 var _staged_step_idx: int = 0
 var _staged_pending_glbs: Array[Array] = []
 var _staged_batched_rooms: Dictionary = {}
+var _staged_materials_partial: bool = false
+var _staged_glbs_queued: bool = false
+var _deferred_title_props: Array[Dictionary] = []
+var _deferred_title_decals: Array[Dictionary] = []
 var _room_specs: Array = []
 var _portals: Array = []
 ## {node, rooms}: what two rooms share (their dividing walls, doors, anything reaching across) is culled apart from
@@ -150,6 +154,10 @@ func build_world_title_stage() -> bool:
 	staged_complete = false
 	_staged_batched_rooms.clear()
 	_staged_pending_glbs.clear()
+	_staged_materials_partial = false
+	_staged_glbs_queued = false
+	_deferred_title_props.clear()
+	_deferred_title_decals.clear()
 	_load_campaign_assets_staged()
 	_setup_environment()
 	chapter.call("build_title_stage", self)
@@ -172,15 +180,51 @@ func build_world_title_stage() -> bool:
 
 
 ## Advances the staged world build by one micro-step (one hidden room or finish pass). Returns true when complete.
-func advance_staged_build() -> bool:
+## `max_glbs_per_step > 0` paces GLB decoding across frames (used on WebGL2 Title idle so the Title stays 60 FPS).
+func advance_staged_build(max_glbs_per_step: int = 0) -> bool:
 	if staged_complete:
 		return true
+	if _staged_materials_partial:
+		_ensure_remaining_campaign_materials()
+		return false
+	if not _staged_glbs_queued:
+		_staged_glbs_queued = true
+		var seen: Dictionary = {}
+		for gname: String in chapter.glb_list():
+			var gp := "res://assets/models/%s.glb" % gname
+			if seen.has(gp) or not ResourceLoader.exists(gp):
+				continue
+			seen[gp] = true
+			if not glbs.has(gname):
+				_staged_pending_glbs.append([gname, gp])
 	if not _staged_pending_glbs.is_empty():
-		# Claim remaining prefetched GLBs once before building hidden rooms
+		if max_glbs_per_step > 0 and _staged_pending_glbs.size() > max_glbs_per_step:
+			for _gi in range(max_glbs_per_step):
+				var item: Array = _staged_pending_glbs.pop_front()
+				glbs[str(item[0])] = TextureDedup.claim(str(item[1]))
+			return false
 		var pending := _staged_pending_glbs
 		_staged_pending_glbs = []
 		for item: Array in pending:
 			glbs[str(item[0])] = TextureDedup.claim(str(item[1]))
+		return false
+	if not _deferred_title_props.is_empty():
+		var dprops := _deferred_title_props
+		_deferred_title_props = []
+		for dp: Dictionary in dprops:
+			var rm := dp["room"] as Node3D
+			if rm != null and is_instance_valid(rm):
+				var placed := prop(rm, str(dp["key"]), dp["pos"] as Vector3, float(dp["yaw"]), dp["scl"] as Vector3, dp["col"] as Vector3, dp["tilt"] as Vector3)
+				if placed != null:
+					_limit_small_props(placed)
+		return false
+	if not _deferred_title_decals.is_empty():
+		var ddecs := _deferred_title_decals
+		_deferred_title_decals = []
+		for dd: Dictionary in ddecs:
+			var rm := dd["room"] as Node3D
+			if rm != null and is_instance_valid(rm):
+				decal(rm, dd["pos"] as Vector3, dd["normal"] as Vector3, dd["size"] as Vector2, str(dd["tex_path"]), dd["tint"] as Color, float(dd["roll"]), float(dd["rough"]))
 		return false
 	if _staged_step_idx < _staged_steps.size():
 		var step: Array = _staged_steps[_staged_step_idx]
@@ -198,33 +242,46 @@ func finish_staged_build_now() -> void:
 
 
 func _load_campaign_assets_staged() -> void:
+	var ch1_pack_present := ResourceLoader.exists("res://assets/models/prop_gurney.glb") \
+		and ResourceLoader.exists("res://assets/textures/campaign_steel_albedo.jpg")
+	if not ch1_pack_present:
+		# Ultra-Slim Web Title-Boot pack (index.<hash>.pck alone): build ONLY Cell 04 / Solitary Row materials!
+		# Remaining materials (mud/steel/wood) & Ch1 props load smoothly the moment pack_ch1.<hash>.pck mounts.
+		_staged_materials_partial = true
+		_staged_glbs_queued = false
+		_build_campaign_materials(true)
+		return
+	_staged_glbs_queued = true
 	var title_glbs: Array = chapter.call("title_glb_list")
 	var title_set: Dictionary = {}
 	for tg: String in title_glbs:
 		title_set[tg] = true
 	var seen_paths: Dictionary = {}
 	# Prefetch all shared textures + all chapter GLBs + hero props across worker threads immediately!
-	for tp: String in _CAMPAIGN_TEX_PREFETCH:
-		TextureDedup.prefetch(tp)
+	if not OS.has_feature("web"):
+		for tp: String in _CAMPAIGN_TEX_PREFETCH:
+			TextureDedup.prefetch(tp)
 	var title_pending: Array[Array] = []
 	for gname: String in chapter.glb_list():
 		var gp := "res://assets/models/%s.glb" % gname
 		if seen_paths.has(gp) or not ResourceLoader.exists(gp):
 			continue
 		seen_paths[gp] = true
-		TextureDedup.prefetch(gp, "PackedScene")
+		if not OS.has_feature("web"):
+			TextureDedup.prefetch(gp, "PackedScene")
 		if title_set.has(gname):
 			title_pending.append([gname, gp])
 		else:
 			_staged_pending_glbs.append([gname, gp])
-	var hero_kinds: Array = CHAPTER_HERO_PREFETCH.get(chapter_id, [])
-	for hk: String in hero_kinds:
-		var hp_path := str(HERO_PROP_GLBS.get(hk, ""))
-		if hp_path != "" and not seen_paths.has(hp_path):
-			seen_paths[hp_path] = true
-			TextureDedup.prefetch(hp_path, "PackedScene")
+	if not OS.has_feature("web"):
+		var hero_kinds: Array = CHAPTER_HERO_PREFETCH.get(chapter_id, [])
+		for hk: String in hero_kinds:
+			var hp_path := str(HERO_PROP_GLBS.get(hk, ""))
+			if hp_path != "" and not seen_paths.has(hp_path):
+				seen_paths[hp_path] = true
+				TextureDedup.prefetch(hp_path, "PackedScene")
 	# Build shared materials while title GLBs decode in parallel, then claim ONLY the 6 tiny Title GLBs!
-	_build_campaign_materials()
+	_build_campaign_materials(false)
 	for item: Array in title_pending:
 		glbs[str(item[0])] = TextureDedup.claim(str(item[1]))
 
@@ -382,7 +439,8 @@ func _load_campaign_assets() -> void:
 
 
 ## The shared campaign set (the snow, foliage and parquet sets stay unloaded, which keeps video memory low).
-func _build_campaign_materials() -> void:
+## When `title_only` is true (Web Title-Boot pack before pack_ch1 mounts), skips mud/steel/wood (unused in Cell 04/Row).
+func _build_campaign_materials(title_only := false) -> void:
 	# Hewn limestone ashlar: the coursed relief of the vault brick under a smooth stone skin
 	var ashlar := _make_weathered("brick_vault", Color(0.86, 0.82, 0.74), 0.27, 1.0, 2.5, 0.92, 0.50, 1.05, 0.46, 0.020, true)
 	ashlar.set_shader_parameter("albedo_tex", load("res://assets/textures/plaster_smooth_albedo.jpg"))
@@ -398,12 +456,10 @@ func _build_campaign_materials() -> void:
 	mats["brick"] = _make_weathered("brick_vault", Color(0.66, 0.58, 0.52), 0.44, 1.02, 2.45, 0.80, 0.55, 1.15, 0.52, 0.022, true)
 	mats["floor"] = _make_weathered("tunnel_rubble", Color(0.52, 0.50, 0.46), 0.52, 1.25, 2.50, 0.60, 0.34, 0.35, 0.72, 0.0, false)
 	mats["slabfloor"] = _make_weathered("plaster_smooth", Color(0.42, 0.40, 0.36), 0.46, 1.1, 2.2, 0.80, 0.60, 0.20, 0.70, 0.0, false)
-	mats["mud"] = _make_weathered("mud_rocks", Color(0.55, 0.52, 0.46), 0.46, 1.1, 2.2, 0.70, 0.40, 0.30, 0.80, 0.0, false)
-	mats["metal"] = _make_pbr("metal_tactical", 0.48, 0.78, Color(0.42, 0.43, 0.44), Vector3(1.0, 1.0, 1.0), 1.25, false)
+	var web_tri := OS.has_feature("web")
+	mats["metal"] = _make_pbr("metal_tactical", 0.48, 0.78, Color(0.42, 0.43, 0.44), Vector3(1.0, 1.0, 1.0), 1.25, web_tri)
 	mats["rust"] = _make_pbr("metal_tactical", 0.76, 0.52, Color(0.36, 0.25, 0.17), Vector3(1.6, 1.6, 1.6), 1.6, true)
 	mats["iron"] = _make_pbr("metal_tactical", 0.60, 0.70, Color(0.22, 0.20, 0.18), Vector3(1.3, 1.3, 1.3), 1.7, true)
-	mats["steel"] = _make_painted_steel()
-	mats["wood"] = _make_pbr("timber_weathered", 0.86, 0.0, Color(0.56, 0.48, 0.38), Vector3(1.4, 1.4, 1.4), 1.5, true)
 	# Door boards run upright; the beam timber set above has its grain lying flat
 	var planks := StandardMaterial3D.new()
 	planks.albedo_texture = load("res://assets/textures/cabin_plank_albedo.jpg")
@@ -414,7 +470,7 @@ func _build_campaign_materials() -> void:
 	planks.uv1_world_triplanar = true
 	planks.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS_ANISOTROPIC
 	mats["planks"] = planks
-	var brass := _make_pbr("metal_tactical", 0.34, 0.92, Color(0.78, 0.58, 0.24), Vector3(3.0, 3.0, 3.0), 0.8, false)
+	var brass := _make_pbr("metal_tactical", 0.34, 0.92, Color(0.78, 0.58, 0.24), Vector3(3.0, 3.0, 3.0), 0.8, web_tri)
 	mats["brass"] = brass
 	var water := StandardMaterial3D.new()
 	water.albedo_color = Color(0.016, 0.021, 0.017, 0.80)
@@ -430,9 +486,24 @@ func _build_campaign_materials() -> void:
 	water.uv1_world_triplanar = true
 	mats["water"] = water
 	for pair in [["ashlar", "stone"], ["ashlar_vault", "stone"], ["rough", "stone"], ["brick", "brick"], ["floor", "stone"],
-			["slabfloor", "stone"], ["mud", "stone"], ["metal", "metal"], ["rust", "metal"], ["iron", "metal"], ["wood", "wood"], ["planks", "wood"], ["steel", "metal"],
+			["slabfloor", "stone"], ["metal", "metal"], ["rust", "metal"], ["iron", "metal"], ["planks", "wood"],
 			["brass", "metal"], ["water", "water"]]:
 		(mats[pair[0]] as Material).set_meta(&"surface", pair[1])
+	if not title_only:
+		_ensure_remaining_campaign_materials()
+
+
+func _ensure_remaining_campaign_materials() -> void:
+	_staged_materials_partial = false
+	if not mats.has("mud"):
+		mats["mud"] = _make_weathered("mud_rocks", Color(0.55, 0.52, 0.46), 0.46, 1.1, 2.2, 0.70, 0.40, 0.30, 0.80, 0.0, false)
+		(mats["mud"] as Material).set_meta(&"surface", "stone")
+	if not mats.has("steel"):
+		mats["steel"] = _make_painted_steel()
+		(mats["steel"] as Material).set_meta(&"surface", "metal")
+	if not mats.has("wood"):
+		mats["wood"] = _make_pbr("timber_weathered", 0.86, 0.0, Color(0.56, 0.48, 0.38), Vector3(1.4, 1.4, 1.4), 1.5, true)
+		(mats["wood"] as Material).set_meta(&"surface", "wood")
 
 
 ## Chipped olive-drab paint over steel (tools/build_campaign_steel.py). Projected in object space, so a sliding door
@@ -521,10 +592,11 @@ func compact(inst: Node3D) -> void:
 
 ## Pitch black underground, or moonlit snow sky when spec.outdoor is true.
 func _setup_environment() -> void:
-	super._setup_environment()
 	var spec: Dictionary = chapter.environment()
-	var env := world_env.environment
 	var outdoor := bool(spec.get("outdoor", false))
+	_skip_sky_on_setup = not outdoor
+	super._setup_environment()
+	var env := world_env.environment
 	if outdoor:
 		env.background_mode = Environment.BG_SKY
 		env.ambient_light_sky_contribution = float(spec.get("sky_ambient", 0.35))
@@ -532,8 +604,6 @@ func _setup_environment() -> void:
 	else:
 		env.background_mode = Environment.BG_COLOR
 		env.background_color = Color(0.0, 0.0, 0.0)
-		# The Sky resource stays assigned but unused (flat background, no reflections, no ambient share): dropping it leaks
-		# its radiance textures at exit on the Compatibility renderer
 		env.ambient_light_sky_contribution = 0.0
 		env.reflected_light_source = Environment.REFLECTION_SOURCE_DISABLED
 	env.ambient_light_color = spec.get("ambient", Color(0.05, 0.055, 0.07))
@@ -876,11 +946,14 @@ func vault(g: Node3D, center: float, a0: float, a1: float, half_width: float, sp
 ## A flat stain / hole / inscription quad on a surface; `normal` points out of the surface.
 func decal(g: Node3D, pos: Vector3, normal: Vector3, size: Vector2, tex_path: String, tint := Color.WHITE, roll := 0.0,
 		rough := 0.9) -> MeshInstance3D:
+	var canon_path := TextureDedup.canonical_path(tex_path)
+	if not staged_complete and not ResourceLoader.exists(canon_path):
+		_deferred_title_decals.append({"room": g, "pos": pos, "normal": normal, "size": size, "tex_path": tex_path, "tint": tint, "roll": roll, "rough": rough})
+		return null
 	var mi := MeshInstance3D.new()
 	var qm := QuadMesh.new()
 	qm.size = size
 	mi.mesh = qm
-	var canon_path := TextureDedup.canonical_path(tex_path)
 	var dkey := "%s|%s|%.2f" % [canon_path, tint.to_html(), rough]
 	var m: StandardMaterial3D = _decal_mats.get(dkey)
 	if m == null:
@@ -909,6 +982,10 @@ func decal(g: Node3D, pos: Vector3, normal: Vector3, size: Vector2, tex_path: St
 
 ## A prop GLB with an optional upright collision box (its base at the prop's origin).
 func prop(g: Node3D, key: String, pos: Vector3, yaw := 0.0, scl := Vector3.ONE, col := Vector3.ZERO, tilt := Vector3.ZERO) -> Node3D:
+	if not glbs.has(key) and not _compacted_props.has(key) and not staged_complete:
+		if not ResourceLoader.exists("res://assets/models/%s.glb" % key):
+			_deferred_title_props.append({"room": g, "key": key, "pos": pos, "yaw": yaw, "scl": scl, "col": col, "tilt": tilt})
+			return null
 	if _compacted_props.has(key):
 		var cached: Array = _compacted_props[key]
 		if not cached.is_empty():
@@ -1006,6 +1083,10 @@ func emissive(color: Color, energy: float) -> StandardMaterial3D:
 	m.emission_enabled = true
 	m.emission = color
 	m.emission_energy_multiplier = energy
+	if OS.has_feature("web"):
+		# Collapse emissive fixtures/beacons into the exact same triplanar StandardMaterial3D shader as iron/rust/metal!
+		m.uv1_triplanar = true
+		m.uv1_world_triplanar = true
 	return m
 
 

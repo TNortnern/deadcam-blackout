@@ -162,7 +162,8 @@ func _exit_tree() -> void:
 		instance = null
 
 func _ready() -> void:
-	_allocate_beam_dust()
+	if not (defer_pool_init and OS.has_feature("web")):
+		_allocate_beam_dust()
 	if not defer_pool_init:
 		ensure_combat_pools()
 
@@ -170,6 +171,8 @@ func ensure_combat_pools() -> void:
 	if _pools_ready:
 		return
 	_pools_ready = true
+	if _motes_mmi == null:
+		_allocate_beam_dust()
 	_load_resources()
 	_allocate_pools()
 	_allocate_combat_atmosphere()

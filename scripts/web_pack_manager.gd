@@ -1,21 +1,22 @@
 class_name WebPackManager
-## On-demand + silent background split-pack streamer for WebGL2 builds.
+## On-demand + silent background 4-pack streamer for WebGL2 builds.
 ##
-## Web builds partition assets losslessly into three content-hashed PCKs:
-##   1. index.<hash>.pck        (Core + Chapter 1 — initial fast boot, ~20-26 MB Brotli!)
-##   2. pack_ch2_5.<hash>.pck   (Chapters 2-5 props, hero pieces, weapons, kits, navmeshes & VO)
-##   3. pack_horde.<hash>.pck   (Horde asylum, outdoor forest/mall, remaining weapons & bosses)
+## Web builds partition assets losslessly with zero duplication into four content-hashed PCKs:
+##   1. index.<hash>.pck        (Ultra-Slim Title-Boot: scripts, shaders, UI & Cell 04/Row arch, ~2.8-3.5 MB Br!)
+##   2. pack_ch1.<hash>.pck     (Chapter 1 gameplay: zombies, shrouds, G17/Knife/Crowbar, Ch1 props, nav & audio)
+##   3. pack_ch2_5.<hash>.pck   (Chapters 2-5 props, hero pieces, weapons, kits, navmeshes, snow & VO)
+##   4. pack_horde.<hash>.pck   (Horde asylum, outdoor forest/mall, remaining weapons & bosses)
 ##
 ## On Desktop (Forward+ / Compatibility), every method is a zero-cost no-op returning true.
 ## On Web:
-##   - Once the Title Screen / Ch1 is live, start_background_prefetch() silently streams pack_ch2_5
-##     straight into the browser's OPFS disk cache (zero JS RAM overhead) while the player explores Ch1.
-##   - Entering Chapters 2-5 or switching to Horde Mode calls ensure_pack(), which mounts the pack
-##     into res:// via ProjectSettings.load_resource_pack("/packs/<key>.pck", false) (instant from OPFS
-##     if already prefetched, or streaming from CDN with live progress updates otherwise).
+##   - The exact millisecond index.<hash>.pck finishes downloading, web_shell.html starts streaming pack_ch1
+##     in the background while Godot boots and renders the live 60 FPS Title Screen.
+##   - poll_auto_mount("ch1") mounts pack_ch1 into res:// in 1 frame the moment JS finishes staging it.
+##   - Once Ch1 is ready, start_background_prefetch() silently streams pack_ch2_5 into OPFS disk cache.
+##   - Entering Ch1 early, Ch2-5, or Horde Mode calls ensure_pack(), mounting prerequisites in order.
 
 static var _mounted: Dictionary = {}
-static var _prefetch_started: bool = false
+static var _prefetch_started: Dictionary = {}
 
 
 static func is_web() -> bool:
@@ -37,42 +38,127 @@ static func is_mounted(pack_key: String) -> bool:
 	if _mounted.get(pack_key, false):
 		return true
 	if not has_pack_manifest(pack_key):
-		# Legacy single-pack Web export (no split packs in DEADCAM_BUILD.packs): everything is already in mainPack
+		# Legacy single-pack or 3-pack Web export without this key in DEADCAM_BUILD.packs
 		_mounted[pack_key] = true
 		return true
 	return false
 
 
-## Quietly starts streaming Chapters 2-5 into OPFS disk storage once Ch1 / Title Screen is live.
-static func start_background_prefetch() -> void:
-	if _prefetch_started or not is_web():
+## Requests JS to download `pack_key` and stage it into Emscripten FS in the background (non-blocking).
+static func request_background_mount(pack_key: String) -> void:
+	if not is_web() or is_mounted(pack_key):
 		return
-	_prefetch_started = true
-	if is_mounted("ch2_5"):
-		return
-	JavaScriptBridge.eval("window.__deadcamPrefetchPack && window.__deadcamPrefetchPack('ch2_5')", true)
+	JavaScriptBridge.eval(
+		"window.__deadcamRequestPack && window.__deadcamRequestPack(%s)" % JSON.stringify(pack_key), true
+	)
 
 
-## Ensures `pack_key` (and any prerequisite pack) is downloaded, copied into Emscripten FS, and mounted into res://.
+## Non-blocking per-frame poll: if JS finished staging `pack_key` into Emscripten FS, mounts it into res:// right now.
+## Returns true once mounted.
+static func poll_auto_mount(pack_key: String) -> bool:
+	if is_mounted(pack_key):
+		return true
+	var raw_json: Variant = JavaScriptBridge.eval(
+		"(window.__deadcamPackStatus ? window.__deadcamPackStatus(%s) : '')" % JSON.stringify(pack_key), true
+	)
+	var parsed: Variant = JSON.parse_string(str(raw_json)) if typeof(raw_json) == TYPE_STRING and str(raw_json) != "" else null
+	if not (parsed is Dictionary):
+		return false
+	var st: Dictionary = parsed
+	if str(st.get("state", "idle")) != "ready":
+		return false
+	var fs_path := str(st.get("path", "/packs/%s.pck" % pack_key))
+	var ok := ProjectSettings.load_resource_pack(fs_path, false)
+	if not ok:
+		push_error("WebPackManager: auto-mount load_resource_pack failed for %s (%s)" % [pack_key, fs_path])
+		return false
+	_mounted[pack_key] = true
+	_on_pack_mounted(pack_key)
+	return true
+
+
+## Quietly starts streaming a deferred pack (default: Chapters 2-5) into OPFS disk storage in the background.
+static func start_background_prefetch(pack_key: String = "ch2_5") -> void:
+	if _prefetch_started.get(pack_key, false) or not is_web():
+		return
+	_prefetch_started[pack_key] = true
+	if is_mounted(pack_key):
+		return
+	JavaScriptBridge.eval(
+		"window.__deadcamPrefetchPack && window.__deadcamPrefetchPack(%s)" % JSON.stringify(pack_key), true
+	)
+
+
+## Returns the prerequisite packs that must be mounted before `pack_key` (zero-duplication hierarchy).
+static func _prerequisites_for(pack_key: String) -> Array[String]:
+	match pack_key:
+		"ch2_5":
+			return ["ch1"]
+		"horde":
+			return ["ch1", "ch2_5"]
+		_:
+			return []
+
+
+## Ensures `pack_key` (and every prerequisite pack) is downloaded, copied into Emscripten FS, and mounted into res://.
 ## `on_progress` receives (frac: float [0..1], detail: String). Returns true on success.
 static func ensure_pack(tree: SceneTree, pack_key: String, on_progress: Callable = Callable()) -> bool:
 	if not is_web():
 		return true
-	# Horde shares Ch2-5 weapons/kits/foliage (zero duplication across packs), so mount ch2_5 first.
-	if pack_key == "horde" and not is_mounted("ch2_5"):
-		var cb_dep := Callable()
+	var needed: Array[String] = []
+	for dep: String in _prerequisites_for(pack_key):
+		if not is_mounted(dep):
+			needed.append(dep)
+	if not is_mounted(pack_key):
+		needed.append(pack_key)
+	if needed.is_empty():
 		if on_progress.is_valid():
-			cb_dep = func(f: float, det: String) -> void:
-				on_progress.call(f * 0.45, det)
-		var ok_dep := await _ensure_single_pack(tree, "ch2_5", cb_dep)
-		if not ok_dep:
+			on_progress.call(1.0, "SECTOR PACK MOUNTED")
+		return true
+	var count := needed.size()
+	for idx in range(count):
+		var k := needed[idx]
+		var base_f := float(idx) / float(count)
+		var span_f := 1.0 / float(count)
+		var cb := Callable()
+		if on_progress.is_valid():
+			cb = func(f: float, det: String) -> void:
+				on_progress.call(base_f + f * span_f, det)
+		var ok := await _ensure_single_pack(tree, k, cb)
+		if not ok:
 			return false
-		var cb_main := Callable()
-		if on_progress.is_valid():
-			cb_main = func(f: float, det: String) -> void:
-				on_progress.call(0.45 + f * 0.55, det)
-		return await _ensure_single_pack(tree, "horde", cb_main)
-	return await _ensure_single_pack(tree, pack_key, on_progress)
+	return true
+
+
+static func _pack_label(pack_key: String) -> String:
+	match pack_key:
+		"ch1":
+			return "CHAPTER 1"
+		"ch2_5":
+			return "CHAPTERS 2-5"
+		"horde":
+			return "HORDE SECTOR"
+		_:
+			return pack_key.to_upper()
+
+
+static func _on_pack_mounted(pack_key: String) -> void:
+	# Refresh cached audio tables when higher-tier packs mount mid-session so newly unlocked weapons/enemies
+	# immediately find their WAVs without requiring a scene reload.
+	# Dynamic load keeps WebPackManager zero-dependency for the ultra-slim Title-Boot PCK before pack_ch1 mounts!
+	if pack_key == "ch2_5" or pack_key == "horde":
+		if ResourceLoader.exists("res://scripts/zombie_ai.gd"):
+			var z_scr := load("res://scripts/zombie_ai.gd") as GDScript
+			if z_scr:
+				z_scr.set("_extra_audio_loaded", false)
+				z_scr.call("_ensure_extra_audio")
+		var ml := Engine.get_main_loop()
+		if ml is SceneTree:
+			var root := (ml as SceneTree).root
+			if root:
+				for p in root.find_children("Player", "", true, false):
+					if p.has_method("refresh_mounted_pack_audio"):
+						p.call("refresh_mounted_pack_audio")
 
 
 static func _ensure_single_pack(tree: SceneTree, pack_key: String, on_progress: Callable) -> bool:
@@ -85,7 +171,7 @@ static func _ensure_single_pack(tree: SceneTree, pack_key: String, on_progress: 
 		"window.__deadcamRequestPack && window.__deadcamRequestPack(%s)" % JSON.stringify(pack_key), true
 	)
 
-	var label := "CHAPTERS 2-5" if pack_key == "ch2_5" else "HORDE SECTOR"
+	var label := _pack_label(pack_key)
 	var last_detail := ""
 	var last_frac := -1.0
 	var start_ms := Time.get_ticks_msec()
@@ -129,6 +215,7 @@ static func _ensure_single_pack(tree: SceneTree, pack_key: String, on_progress: 
 					push_error("WebPackManager: load_resource_pack failed for %s (%s)" % [pack_key, fs_path])
 					return false
 				_mounted[pack_key] = true
+				_on_pack_mounted(pack_key)
 				if on_progress.is_valid():
 					on_progress.call(1.0, "%s READY" % label)
 				return true

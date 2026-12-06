@@ -1502,6 +1502,7 @@ func _ready() -> void:
 ## Title Screen idle or synchronously if the player clicks Play immediately).
 func finish_deferred_combat_init(step := -1) -> void:
 	if (step == -1 or step == 0) and not _combat_fx_loaded:
+		_preload_flashlight_click()
 		_preload_combat_fx()
 		if sfx_heart and _sfx_heartbeat and sfx_heart.stream == null:
 			if _sfx_heartbeat is AudioStreamWAV:
@@ -1515,10 +1516,31 @@ func finish_deferred_combat_init(step := -1) -> void:
 		_load_surface_footsteps()
 	if (step == -1 or step == 2) and not _initial_weapon_built:
 		_initial_weapon_built = true
+		if dust_motes == null:
+			_build_dust_motes()
+		if muzzle_flash_rig == null:
+			_build_muzzle_flash_rig()
+		if muzzle_smoke == null:
+			_build_muzzle_smoke()
 		_prebuild_weapon_rigs()
 		_equip_weapon(0)
 		if weapon_rig_holder and not input_enabled:
 			weapon_rig_holder.visible = false
+
+
+## Refreshes combat, surface footstep & weapon audio after a deferred Web split pack (ch2_5 / horde) mounts mid-session.
+func refresh_mounted_pack_audio() -> void:
+	_sfx_hit_flesh.clear()
+	_sfx_hit_head.clear()
+	_sfx_shell_clink.clear()
+	_sfx_player_slash.clear()
+	_combat_fx_loaded = false
+	_preload_flashlight_click()
+	_preload_combat_fx()
+	_load_surface_footsteps()
+	for wi in range(_weapon_audio.size()):
+		if _weapon_audio[wi] == null:
+			_ensure_weapon_audio(wi)
 
 
 static func _load_sfx_opt(stem: String) -> AudioStream:
@@ -1809,13 +1831,14 @@ func _build_rig() -> void:
 	# WebGL2 / Compatibility keeps a plain projector-free spot for rock-solid stability.
 	flashlight.light_projector = null
 	if not is_compat and not OS.has_feature("web"):
-		var gobo_tex := load("res://assets/textures/flashlight_gobo.png") as Texture2D
-		if gobo_tex == null:
+		var gobo_tex: Texture2D = load("res://assets/textures/flashlight_gobo.png") as Texture2D if ResourceLoader.exists("res://assets/textures/flashlight_gobo.png") else null
+		if gobo_tex == null and ResourceLoader.exists("res://assets/textures/flashlight_cookie.png"):
 			gobo_tex = load("res://assets/textures/flashlight_cookie.png") as Texture2D
 		flashlight.light_projector = gobo_tex
 	flashlight.position = Vector3(0.09, -0.07, -0.44)
 	camera.add_child(flashlight)
-	_preload_flashlight_click() # first F press must not hit the disk mid-fight
+	if not defer_combat_init:
+		_preload_flashlight_click() # first F press must not hit the disk mid-fight
 
 	# Outer spill: Forward+ keeps it disabled (the gobo carries the reflector halo). Compatibility / WebGL2 has no gobo:
 	# there it is a wide soft unshadowed spot riding the weapon light (_update_flashlight_spill), always visible at zero
@@ -1875,7 +1898,9 @@ func _build_rig() -> void:
 	camera.add_child(flashlight_cone)
 
 	# Camera-following ambient floating dust motes (lit strictly by real flashlight/lamps!)
-	_build_dust_motes()
+	# Deferred on staged Title boot: GPUParticles3D triggers ~2.9s of cold ANGLE shader linking + gunsmoke_wisp load!
+	if not defer_combat_init:
+		_build_dust_motes()
 
 	# World muzzle flash light + dedicated viewmodel flash light
 	# On gl_compatibility (WebGL2), keep pooled dynamic lights visible with energy=0.0 so firing, grenades &
@@ -1962,8 +1987,9 @@ func _build_rig() -> void:
 		add_child(_pool_fire_light)
 		_pool_fire_light.global_transform = Transform3D(Basis(Vector3.RIGHT, -PI * 0.5), Vector3(0.0, -200.0, 0.0))
 
-	_build_muzzle_flash_rig()
-	_build_muzzle_smoke()
+	if not defer_combat_init:
+		_build_muzzle_flash_rig()
+		_build_muzzle_smoke()
 
 	var master_idx := AudioServer.get_bus_index("Master")
 	if master_idx >= 0 and not OS.has_feature("web"):
@@ -2267,12 +2293,31 @@ func _build_dust_motes() -> void:
 	qm.size = Vector2(0.013, 0.013)
 	var sm := StandardMaterial3D.new()
 	sm.shading_mode = BaseMaterial3D.SHADING_MODE_PER_VERTEX
-	sm.albedo_texture = load("res://assets/textures/gunsmoke_wisp.png")
+	if ResourceLoader.exists("res://assets/textures/gunsmoke_wisp.png"):
+		sm.albedo_texture = load("res://assets/textures/gunsmoke_wisp.png")
 	sm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	sm.billboard_mode = BaseMaterial3D.BILLBOARD_PARTICLES
 	qm.material = sm
 	dust_motes.draw_pass_1 = qm
 	camera.add_child(dust_motes)
+
+
+## WebGL2 Title Frame-1 shader deduplication: positions the existing zero-energy _fx_flash_spot behind the Title camera
+## so every visible surface in Cell 04 / Solitary Row stays in the ADDITIVE_SPOT shader permutation (0.0 light added,
+## prevents compiling duplicate DISABLE_LIGHT_SPOT permutations on Frame 1!).
+func align_web_title_spot_guard(active: bool) -> void:
+	if _fx_flash_spot == null or not is_instance_valid(_fx_flash_spot):
+		return
+	if active and camera != null and is_instance_valid(camera):
+		var cxf := camera.global_transform
+		_fx_flash_spot.light_energy = 0.0
+		_fx_flash_spot.spot_range = 34.0
+		_fx_flash_spot.spot_angle = 88.0
+		_fx_flash_spot.global_transform = Transform3D(cxf.basis, cxf.origin + cxf.basis.z * 2.5)
+	else:
+		_fx_flash_spot.light_energy = 0.0
+		_fx_flash_spot.spot_range = 18.0
+		_fx_flash_spot.spot_angle = 88.0
 
 
 func _build_muzzle_flash_rig() -> void:
@@ -2403,7 +2448,8 @@ func _prep_viewmodel_node(n: Node) -> void:
 				continue
 			if mname.begins_with("arms"):
 				var cloth := source.duplicate() as StandardMaterial3D
-				cloth.albedo_texture = preload("res://assets/textures/field_glove_albedo.jpg")
+				if ResourceLoader.exists("res://assets/textures/field_glove_albedo.jpg"):
+					cloth.albedo_texture = load("res://assets/textures/field_glove_albedo.jpg")
 				cloth.albedo_color = Color(0.56, 0.56, 0.54)
 				cloth.normal_scale = 1.35
 				cloth.roughness = 0.92
@@ -4238,8 +4284,10 @@ func _equip_weapon(idx: int, force_preview: bool = false) -> void:
 			camera.fov = base_fov
 	muzzle_light.position = w["muzzle"]
 	muzzle_vm_light.position = w["muzzle"]
-	muzzle_flash_rig.position = w["muzzle"]
-	muzzle_smoke.position = w["muzzle"]
+	if muzzle_flash_rig:
+		muzzle_flash_rig.position = w["muzzle"]
+	if muzzle_smoke:
+		muzzle_smoke.position = w["muzzle"]
 	if idx < _weapon_audio.size() and _weapon_audio[idx]:
 		sfx_gun.stream = _weapon_audio[idx]
 	emit_signal("weapon_changed", idx, w["name"])
@@ -6636,10 +6684,11 @@ func set_deterministic_view(pos: Vector3, look_yaw: float, look_pitch: float, we
 	muzzle_vm_light.light_energy = minf(flash_energy * 0.45, 1.4)
 	muzzle_vm_light.visible = flash_energy > 0.05
 	muzzle_flash_timer = 0.025 if flash_energy > 0.1 else 0.0
-	muzzle_flash_rig.visible = flash_energy > 0.1
+	if muzzle_flash_rig:
+		muzzle_flash_rig.visible = flash_energy > 0.1
 	for fm in _flash_mats:
 		fm.set_shader_parameter("cool_t", 0.0)
-	if flash_energy > 0.1:
+	if flash_energy > 0.1 and muzzle_flash_rig:
 		var fs: float = w["flash_scale"]
 		muzzle_flash_rig.scale = Vector3.ONE * fs
 	damage_flash = 0.0
@@ -6883,7 +6932,7 @@ func _ensure_snow_fx_assets() -> void:
 
 
 func _preload_flashlight_click() -> void:
-	if _sfx_flashlight_click == null:
+	if _sfx_flashlight_click == null and ResourceLoader.exists("res://assets/audio/flashlight_click.wav"):
 		_sfx_flashlight_click = load("res://assets/audio/flashlight_click.wav")
 
 
@@ -7416,7 +7465,7 @@ func _process(delta: float) -> void:
 		var cool := clampf(1.0 - muzzle_flash_timer / 0.036, 0.0, 1.0)
 		for fm in _flash_mats:
 			fm.set_shader_parameter("cool_t", cool)
-		if muzzle_flash_timer <= 0.0:
+		if muzzle_flash_timer <= 0.0 and muzzle_flash_rig:
 			muzzle_flash_rig.visible = false
 
 	if _barrel_heat_timer > 0.0 and muzzle_smoke:

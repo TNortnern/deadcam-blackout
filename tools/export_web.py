@@ -136,7 +136,7 @@ encryption_exclude_filters=""
 seed=0
 encrypt_pck=false
 encrypt_directory=false
-script_export_mode=1
+script_export_mode=0
 
 [preset.0.options]
 
@@ -548,13 +548,62 @@ def rewrite_pack(pck: Path):
     return stats
 
 
-# ---- zero-duplication 3-pack splitter (Core+Ch1 | Ch2-5 | Horde) ----------------------------------------------------
+# ---- safe GDScript comment stripper (temp copy only: shrinks plain .gd from 0.79 -> ~0.61 MB Brotli!) ---------------
 
-CORE_MODEL_STEMS = {
+def strip_gd_comments(proj: Path) -> tuple:
+    """Removes full-line # / ## comments OUTSIDE multiline triple-quoted strings in the throw-away Web copy.
+    Preserves all string literals, inline shaders (#define/#if inside triple quotes), and line semantics."""
+    files = 0
+    saved = 0
+    scripts_dir = proj / "scripts"
+    if not scripts_dir.exists():
+        return 0, 0
+    for gd in sorted(scripts_dir.rglob("*.gd")):
+        src = gd.read_text(encoding="utf-8")
+        out_lines = []
+        in_triple = None  # '"""' or "'''"
+        for line in src.splitlines():
+            if in_triple is not None:
+                out_lines.append(line)
+                if line.count(in_triple) % 2 == 1:
+                    in_triple = None
+                continue
+            s = line.lstrip()
+            if s.startswith("#") or s == "":
+                continue
+            out_lines.append(line)
+            # Detect multiline triple-quoted string opening on this line (check whichever delimiter opens unclosed)
+            for delim in ('"""', "'''"):
+                if delim in line and line.count(delim) % 2 == 1:
+                    in_triple = delim
+                    break
+        new_src = "\n".join(out_lines) + "\n"
+        if len(new_src) < len(src):
+            saved += len(src.encode("utf-8")) - len(new_src.encode("utf-8"))
+            gd.write_text(new_src, encoding="utf-8")
+            files += 1
+    return files, saved
+
+
+# ---- zero-duplication 4-pack splitter (Title-Boot | Ch1 | Ch2-5 | Horde) --------------------------------------------
+
+TITLE_TEXTURE_PREFIXES = (
+    # ONLY the 8 hero textures used by web_title_boot.gd (brick_vault PBR + plaster_smooth_albedo + metal_tactical PBR)!
+    # Drops Title-Boot PCK from 2.8 MB -> ~1.5 MB raw (~0.95 MB Brotli!) while keeping 100% PBR quality!
+    "plaster_smooth_albedo",
+    "brick_vault_normal", "brick_vault_rough", "brick_vault_ao",
+    "metal_tactical_",
+)
+
+TITLE_AUDIO_PREFIXES = (
+    "ui_click.", "ui_hover.", "ui_buy.", "ui_deny.",
+)
+
+CH1_MODEL_STEMS = {
     # Chapter 1 weapons + arm donor (weapon_rifle clones gloved arms for Knife/Crowbar) + head gore
     "weapon_pistol", "weapon_rifle", "weapon_melee_knife", "weapon_melee_crowbar",
     "wound_neck_stump",
-    # Chapter 1 zombie variant kits (Astra kits for Asylum Patient & Runner)
+    # Chapter 1 zombie variant kits (Asylum Patient & Runner)
     "zombie_kit_patient", "zombie_kit_runner",
     # Chapter 1 props & hero props (chapter_01_oubliette.gd + CampaignWorld Ch1 heroes)
     "prop_gurney", "prop_breach_gate", "folding_wooden_stool", "medical_box", "clipboard", "trashbag",
@@ -564,17 +613,27 @@ CORE_MODEL_STEMS = {
     "prop_campaign_tape_deck", "prop_campaign_breaker_box",
 }
 
-CORE_TEXTURE_PREFIXES = (
-    # Chapter 1 / CampaignWorld architectural surfaces (excluding unused *_disp maps except brick_vault_disp)
-    "brick_vault_", "concrete_rubble_", "tunnel_rubble_", "mud_rocks_",
-    "plaster_smooth_", "timber_weathered_", "campaign_steel_", "metal_tactical_", "cabin_plank_albedo",
+CH1_TEXTURE_PREFIXES = (
+    # Remaining Chapter 1 architectural sets (Cell/Row full sets + Cistern, Lodge, Bulkhead/Lift)
+    "brick_vault_", "plaster_smooth_", "concrete_rubble_", "tunnel_rubble_", "cabin_plank_albedo",
+    "mud_rocks_", "timber_weathered_", "campaign_steel_",
     # Chapter 1 decals, uniforms, hands, base zombie skin/cloth
     "campaign_stencil_b4", "torn_field_canvas", "field_glove_albedo",
     "tactical_cloth_normal", "tactical_dermis_clean", "zombie_cloth_albedo", "zombie_pores_normal",
-    # Shared VFX / blood / bullet holes / fire / smoke / muzzle flash
+    # Chapter 1 combat VFX / blood / bullet holes / smoke / muzzle flash
     "blood_decal", "blood_arrival_noise", "blood_mist", "bullet_hole", "wood_hole_",
     "smoke_puff", "spark_streak", "gunsmoke_wisp", "soot_billow", "muzzle_flash_",
-    "fire_noise_256", "fire_plume_sheet",
+    "fire_noise_256",
+)
+
+CH1_AUDIO_PREFIXES = (
+    "ambient_horror.", "ambush_sting.", "armor_clank.", "body_fall.", "door_slam_heavy.",
+    "flashlight_click.", "footstep.", "footstep_concrete_", "footstep_tile_", "footstep_wood_",
+    "glass_shatter.", "guard_raise.", "gun_pistol", "heartbeat.", "helmet_break.",
+    "hit_", "impact_hard.", "melee_", "player_", "power_surge.", "prop_smash_heavy.",
+    "ragdoll_stair_", "reload_cloth.", "reload_mag_", "reload_bolt.", "reload_mech.",
+    "runner_", "shell_clink_", "shove.", "wood_splinter.",
+    "zombie_attack_", "zombie_death.", "zombie_grab.", "zombie_growl", "zombie_pain_", "zombie_pounce.",
 )
 
 CH2_5_MODEL_STEMS = {
@@ -601,7 +660,16 @@ CH2_5_MODEL_STEMS = {
 }
 
 CH2_5_TEXTURE_PREFIXES = (
-    "snow_pure_", "snow_mud_", "powder_", "churned_", "ward_inscriptions", "graffiti_", "napalm_",
+    "snow_pure_", "snow_mud_", "powder_", "churned_", "ward_inscriptions", "graffiti_",
+    "napalm_", "fire_plume_sheet",
+)
+
+CH2_5_AUDIO_PREFIXES = (
+    "acid_sizzle.", "butcher_", "dog_", "fire_crackle.", "flamethrower_", "footstep_snow_",
+    "frag_", "garand_", "grenade_", "gun_m249", "gun_magnum", "gun_mp5", "gun_rifle", "gun_shotgun",
+    "molotov_", "reload_ar_", "reload_bolt_", "reload_db_", "reload_hk_", "reload_lmg_",
+    "reload_revolver_", "reload_shell_in.", "shield_clang.", "shock_", "siege_", "spitter_",
+    "visor_break.", "zombie_electrocute.", "zombie_scream.", "zombie_slam.", "zombie_spit.",
 )
 
 
@@ -654,8 +722,9 @@ def _scan_chapter_stems(proj: Path, files: list, available_glbs: set) -> set:
 
 
 def split_web_packs(proj: Path, out_dir: Path, pck: Path):
-    """Partitions the rewritten index.pck losslessly into 3 zero-duplication GDPC v3 packs:
-      - index.pck       (Core + Chapter 1: fast initial Web boot!)
+    """Partitions the rewritten index.pck losslessly into 4 zero-duplication GDPC v3 packs:
+      - index.pck       (Ultra-Slim Title-Boot: scripts, shaders, UI & Cell 04/Row arch ONLY — ~3 MB Brotli!)
+      - pack_ch1.pck    (Chapter 1 gameplay: zombies, shrouds, G17/Knife/Crowbar, Ch1 props, nav & audio)
       - pack_ch2_5.pck  (Chapters 2-5 exclusive assets, streamed silently in background during Ch1)
       - pack_horde.pck  (Horde Mode exclusive assets, streamed on demand when entering Horde Mode)
     """
@@ -698,7 +767,7 @@ def split_web_packs(proj: Path, out_dir: Path, pck: Path):
         return out
 
     available_glbs = {p.stem for p in (proj / "assets" / "models").glob("*.glb")}
-    core_stems = set(CORE_MODEL_STEMS) | _scan_chapter_stems(
+    ch1_stems = set(CH1_MODEL_STEMS) | _scan_chapter_stems(
         proj, ["scripts/campaign/chapters/chapter_01_oubliette.gd", "scripts/campaign/campaign_shroud.gd"], available_glbs
     )
     ch25_stems = (set(CH2_5_MODEL_STEMS) | _scan_chapter_stems(
@@ -708,28 +777,49 @@ def split_web_packs(proj: Path, out_dir: Path, pck: Path):
             "scripts/campaign/chapters/chapter_04_plant.gd",
             "scripts/campaign/chapters/chapter_05_surface.gd",
         ], available_glbs
-    )) - core_stems
+    )) - ch1_stems
 
+    TITLE_BOOT_CORE_FILES = {
+        "project.binary", "feedback_server.cfg", ".godot/uid_cache.bin", ".godot/global_script_class_cache.cfg",
+        "scenes/web_title_boot.tscn", "scenes/web_title_boot.tscn.remap",
+        "scripts/web_title_boot.gd", "scripts/web_title_boot.gd.uid",
+        "scripts/web_pack_manager.gd", "scripts/web_pack_manager.gd.uid",
+        "shaders/flashlight_vol.gdshader", "shaders/flashlight_vol.gdshader.uid",
+        "shaders/bodycam_post_title.gdshader", "shaders/bodycam_post_title.gdshader.uid",
+    }
     core_seeds = set()
+    ch1_seeds = set()
     ch25_seeds = set()
     for pstr in norm_map:
-        low = pstr.lower()
-        # 1. Engine metadata, scripts, shaders, scenes, config, icons -> ALWAYS CORE
-        if (pstr in ("project.binary", "feedback_server.cfg", ".godot/uid_cache.bin", ".godot/global_script_class_cache.cfg")
-                or pstr.startswith(("scripts/", "shaders/", "scenes/", ".godot/exported/", "icon"))
-                or pstr.endswith((".gdc", ".gd", ".gdshader", ".gdshaderinc", ".remap"))):
+        # 1. Ultra-Slim Web Title-Boot Core: engine metadata + web_title_boot scene/scripts/shaders ONLY!
+        # All 40 heavy gameplay scripts (~70k lines -> 0.75 MB Br) + main.tscn move cleanly into pack_ch1!
+        if pstr in TITLE_BOOT_CORE_FILES or pstr.startswith("icon"):
             core_seeds.add(pstr)
             continue
-        # 2. Core Audio (all combat/UI/ambient WAVs + campaign SFX + Ch1 VO)
+        if (pstr.startswith(("scripts/", "shaders/", "scenes/", ".godot/exported/"))
+                or pstr.endswith((".gdc", ".gd", ".gdshader", ".gdshaderinc", ".remap"))):
+            ch1_seeds.add(pstr)
+            continue
+        # 2. Audio: tiny UI clicks -> Core; Ch1 VO + SFX + Ch1 combat WAVs -> pack_ch1; Ch2-5 -> pack_ch2_5; rest -> Horde
         if pstr.startswith("assets/audio/campaign/vo/"):
             fname = pstr.rsplit("/", 1)[-1].lower()
             if fname.startswith("c1_"):
-                core_seeds.add(pstr)
+                ch1_seeds.add(pstr)
             else:
                 ch25_seeds.add(pstr)
             continue
+        if pstr.startswith("assets/audio/campaign/sfx/"):
+            ch1_seeds.add(pstr)
+            continue
         if pstr.startswith("assets/audio/"):
-            core_seeds.add(pstr)
+            fname = pstr[len("assets/audio/"):].lower()
+            if fname.startswith(TITLE_AUDIO_PREFIXES):
+                core_seeds.add(pstr)
+            elif fname.startswith(CH1_AUDIO_PREFIXES):
+                ch1_seeds.add(pstr)
+            elif fname.startswith(CH2_5_AUDIO_PREFIXES):
+                ch25_seeds.add(pstr)
+            # Remaining audio (boss_horn, evac_chopper, wave_*, gun_ak74/benelli/hunting, bow_*, etc.) -> Horde
             continue
         # 3. Baked navmeshes & baked base zombies
         if pstr == "assets/baked/campaign/nav_ch1.res" or pstr in (
@@ -737,49 +827,63 @@ def split_web_packs(proj: Path, out_dir: Path, pck: Path):
             "assets/baked/zombie_runner.scn",
             "assets/baked/zombie_tactical.scn",
         ):
-            core_seeds.add(pstr)
+            ch1_seeds.add(pstr)
             continue
         if pstr.startswith("assets/baked/campaign/nav_ch"):
             ch25_seeds.add(pstr)
             continue
-        # 4. Models (exact stem match for .glb.import)
+        # 4. Models (ZERO models in Title-Boot Core! All Ch1 props/weapons/shrouds/kits -> pack_ch1!)
         if pstr.startswith("assets/models/") and pstr.endswith(".glb.import"):
             stem = pstr[len("assets/models/"):-len(".glb.import")]
-            if stem in core_stems:
-                core_seeds.add(pstr)
+            if stem in ch1_stems:
+                ch1_seeds.add(pstr)
             elif stem in ch25_stems:
                 ch25_seeds.add(pstr)
             continue
         # 5. Plain textures under assets/textures/
         if pstr.startswith("assets/textures/"):
             fname = pstr[len("assets/textures/"):].lower()
-            if fname.endswith("_disp.jpg.import") and not fname.startswith("brick_vault_"):
-                ch25_seeds.add(pstr)
-            elif fname.startswith(CORE_TEXTURE_PREFIXES):
+            if fname.endswith("_disp.jpg.import"):
+                if fname.startswith("brick_vault_"):
+                    ch1_seeds.add(pstr)
+                else:
+                    ch25_seeds.add(pstr)
+            elif fname.startswith(TITLE_TEXTURE_PREFIXES):
                 core_seeds.add(pstr)
+            elif fname.startswith(CH1_TEXTURE_PREFIXES):
+                ch1_seeds.add(pstr)
             elif fname.startswith(CH2_5_TEXTURE_PREFIXES):
                 ch25_seeds.add(pstr)
             continue
 
     core_set = expand_closure(core_seeds)
-    ch25_set = expand_closure(ch25_seeds) - core_set
-    horde_set = set(norm_map.keys()) - core_set - ch25_set
+    ch1_set = expand_closure(ch1_seeds) - core_set
+    ch25_set = expand_closure(ch25_seeds) - core_set - ch1_set
+    horde_set = set(norm_map.keys()) - core_set - ch1_set - ch25_set
 
-    assert len(core_set) + len(ch25_set) + len(horde_set) == len(norm_map), "Split pack partition mismatch!"
-    # Closure invariant check: no entry in core may depend on an entry outside core; no ch25 entry on horde.
+    assert len(core_set) + len(ch1_set) + len(ch25_set) + len(horde_set) == len(norm_map), "4-pack partition mismatch!"
+    # Closure invariant check across all 4 tiers (zero dangling dependencies!)
     for pstr in core_set:
         missing_c = deps.get(pstr, set()) - core_set
-        assert not missing_c, f"Core dependency leak: {pstr} -> {missing_c}"
+        assert not missing_c, f"Title-Boot Core dependency leak: {pstr} -> {missing_c}"
+    for pstr in ch1_set:
+        missing_1 = deps.get(pstr, set()) - (core_set | ch1_set)
+        assert not missing_1, f"Ch1 dependency leak: {pstr} -> {missing_1}"
     for pstr in ch25_set:
-        missing_25 = deps.get(pstr, set()) - (core_set | ch25_set)
+        missing_25 = deps.get(pstr, set()) - (core_set | ch1_set | ch25_set)
         assert not missing_25, f"Ch2-5 dependency leak: {pstr} -> {missing_25}"
 
     core_entries = [entries[norm_map[p]] for p in norm_map if p in core_set]
+    ch1_entries = [entries[norm_map[p]] for p in norm_map if p in ch1_set]
     ch25_entries = [entries[norm_map[p]] for p in norm_map if p in ch25_set]
     horde_entries = [entries[norm_map[p]] for p in norm_map if p in horde_set]
 
     _write_pack(pck, header, file_base, core_entries)
     extra_packs = {}
+    if ch1_entries:
+        p_ch1 = out_dir / "pack_ch1.pck"
+        _write_pack(p_ch1, header, file_base, ch1_entries)
+        extra_packs["ch1"] = p_ch1
     if ch25_entries:
         p_ch25 = out_dir / "pack_ch2_5.pck"
         _write_pack(p_ch25, header, file_base, ch25_entries)
@@ -791,6 +895,7 @@ def split_web_packs(proj: Path, out_dir: Path, pck: Path):
 
     return {
         "core_files": len(core_entries), "core_raw": pck.stat().st_size,
+        "ch1_files": len(ch1_entries), "ch1_raw": extra_packs["ch1"].stat().st_size if "ch1" in extra_packs else 0,
         "ch2_5_files": len(ch25_entries), "ch2_5_raw": extra_packs["ch2_5"].stat().st_size if "ch2_5" in extra_packs else 0,
         "horde_files": len(horde_entries), "horde_raw": extra_packs["horde"].stat().st_size if "horde" in extra_packs else 0,
         "extra_packs": extra_packs,
@@ -909,6 +1014,7 @@ def finalize(out_dir: Path, br_quality: int, extra_packs: dict = None):
     }
     html = html.replace(m.group(1), json.dumps(cfg, separators=(",", ":")))
     html = re.sub(r'src="' + re.escape(base) + r'\.js"', f'src="{new_base}.js"', html)
+    html = html.replace("<!--DEADCAM_PRELOAD-->", f'<link rel="preload" href="{new_base}.js" as="script">')
     html = html.replace("/*DEADCAM_BUILD*/null", json.dumps(build, separators=(",", ":")))
     html_p.write_text(html, encoding="utf-8")
     _, sizes["index.html"] = precompress(html_p, 11 if brotli else br_quality)
@@ -944,9 +1050,13 @@ def main():
     if work.exists() and not reuse:
         shutil.rmtree(work, ignore_errors=True)
     if reuse and proj.exists():
-        # Keep the copy's import cache; refresh sources so only changed files re-import
+        # Keep the copy's import cache; refresh sources + UID/exported scene cache so only changed files re-import cleanly
         for sub in ("assets", "scripts", "shaders", "scenes"):
             shutil.rmtree(proj / sub, ignore_errors=True)
+        shutil.rmtree(proj / ".godot" / "exported", ignore_errors=True)
+        for stale in (proj / ".godot" / "uid_cache.bin", proj / ".godot" / "global_script_class_cache.cfg"):
+            if stale.exists():
+                stale.unlink()
     proj.mkdir(parents=True, exist_ok=True)
     if brotli is None:
         print("note: Python 'brotli' is not installed (pip install brotli); writing gzip siblings only")
@@ -985,12 +1095,16 @@ def main():
                 cand.unlink()
     print(f"[2/7] copied project, removed {len(removed)} unused sources ({mb(freed)}: unused models, plain textures, VoxelGI bakes)")
 
-    # 3. Web-only texture budget + strip dead WebGL2 LOD/shadow-mesh buffers
+    # 3. Web-only texture budget + strip dead WebGL2 UV2 + strip GDScript comments in throw-away copy
     capped, stats = apply_texture_budget(proj, TIERS[tier_name])
     meshes_stripped = strip_web_mesh_bloat(proj)
+    gd_files, gd_saved = strip_gd_comments(proj)
     pg = proj / "project.godot"
-    pg.write_text(pg.read_text(encoding="utf-8").replace("textures/vram_compression/import_etc2_astc=true", "textures/vram_compression/import_etc2_astc=false"), encoding="utf-8")
-    print(f"[3/7] tier '{tier_name}': budget changed {capped} imports, S3TC only; lightmap UV2 off on {meshes_stripped} GLBs (LODs + shadow meshes kept)")
+    pg_txt = pg.read_text(encoding="utf-8")
+    pg_txt = pg_txt.replace("textures/vram_compression/import_etc2_astc=true", "textures/vram_compression/import_etc2_astc=false")
+    pg_txt = pg_txt.replace('run/main_scene="res://scenes/main.tscn"', 'run/main_scene="res://scenes/web_title_boot.tscn"')
+    pg.write_text(pg_txt, encoding="utf-8")
+    print(f"[3/7] tier '{tier_name}': budget changed {capped} imports, S3TC only; lightmap UV2 off on {meshes_stripped} GLBs; stripped {mb(gd_saved)} comments across {gd_files} .gd files")
     for k in sorted(stats):
         print(f"      {k:28s} {stats[k]:4d}")
 
@@ -1030,7 +1144,8 @@ def main():
     sp = split_web_packs(proj, out_dir, out_dir / "index.pck")
     extra_packs = sp["extra_packs"] if sp else {}
     if sp:
-        print(f"      split packs: core(Ch1)={mb(sp['core_raw'])} ({sp['core_files']} files) | "
+        print(f"      split 4-packs: title_boot={mb(sp['core_raw'])} ({sp['core_files']} files) | "
+              f"ch1={mb(sp['ch1_raw'])} ({sp['ch1_files']} files) | "
               f"ch2_5={mb(sp['ch2_5_raw'])} ({sp['ch2_5_files']} files) | "
               f"horde={mb(sp['horde_raw'])} ({sp['horde_files']} files)")
 

@@ -10,6 +10,7 @@ var interactables: Array[InteractableObject] = []
 var world_env: WorldEnvironment
 var moon_light: DirectionalLight3D
 var lightning_light: DirectionalLight3D
+var _skip_sky_on_setup: bool = false
 var _is_compat_cached: bool = false
 # WebGL2 / Compatibility: lobby parquet material lift (salvaged_parquet.gdshader compat_lift), fitted on frame-mean luma
 # against Forward+ at 1.0 / 1.5 / 2.5 m with the weapon light (wave E; replaces the old per-ray beam gain on floors)
@@ -1382,27 +1383,30 @@ func _apply_mat_recursive(n: Node, mat: Material) -> void:
 func _setup_environment() -> void:
 	world_env = WorldEnvironment.new()
 	var env := Environment.new()
-
-	var sky := Sky.new()
-	var sky_mat := ProceduralSkyMaterial.new()
-	sky_mat.sky_top_color = Color(0.002, 0.004, 0.008)
-	sky_mat.sky_horizon_color = Color(0.018, 0.024, 0.036)
-	sky_mat.ground_bottom_color = Color(0.001, 0.001, 0.002)
-	sky_mat.ground_horizon_color = Color(0.004, 0.006, 0.009)
-	sky_mat.sky_curve = 0.22
-	sky_mat.energy_multiplier = 0.28
-	sky_mat.sun_angle_max = 0.0
-	sky.sky_material = sky_mat
-
 	var is_compat := _is_compat_renderer()
-	env.background_mode = Environment.BG_SKY
-	env.sky = sky
+	if _skip_sky_on_setup:
+		env.background_mode = Environment.BG_COLOR
+		env.background_color = Color(0.0, 0.0, 0.0)
+		env.reflected_light_source = Environment.REFLECTION_SOURCE_DISABLED
+	else:
+		var sky := Sky.new()
+		var sky_mat := ProceduralSkyMaterial.new()
+		sky_mat.sky_top_color = Color(0.002, 0.004, 0.008)
+		sky_mat.sky_horizon_color = Color(0.018, 0.024, 0.036)
+		sky_mat.ground_bottom_color = Color(0.001, 0.001, 0.002)
+		sky_mat.ground_horizon_color = Color(0.004, 0.006, 0.009)
+		sky_mat.sky_curve = 0.22
+		sky_mat.energy_multiplier = 0.28
+		sky_mat.sun_angle_max = 0.0
+		sky.sky_material = sky_mat
+		env.background_mode = Environment.BG_SKY
+		env.sky = sky
+		env.reflected_light_source = Environment.REFLECTION_SOURCE_SKY
 	env.background_energy_multiplier = 0.14 if is_compat else 0.10
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
 	env.ambient_light_color = Color(0.018, 0.022, 0.030) if is_compat else Color(0.008, 0.010, 0.014)
 	env.ambient_light_energy = 0.055 if is_compat else 0.002
 	env.ambient_light_sky_contribution = 0.0
-	env.reflected_light_source = Environment.REFLECTION_SOURCE_SKY
 
 	env.tonemap_mode = Environment.TONE_MAPPER_AGX
 	env.tonemap_exposure = 1.24 if is_compat else 1.08
@@ -2469,7 +2473,7 @@ func _sample_disp_height(img: Image, u: float, v: float) -> float:
 
 func _build_tunnel_vault_mesh(z_start := -7.7, z_end := -28.3, radius := 2.28, spring_y := 1.15, a_segs := 36, z_segs := 56) -> ArrayMesh:
 	var d_img: Image = null
-	if not OS.has_feature("web"):
+	if not OS.has_feature("web") and ResourceLoader.exists("res://assets/textures/brick_vault_disp.jpg"):
 		var disp_tex := load("res://assets/textures/brick_vault_disp.jpg") as Texture2D
 		d_img = disp_tex.get_image() if disp_tex else null
 		if d_img and d_img.is_compressed():

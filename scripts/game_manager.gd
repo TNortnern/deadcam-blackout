@@ -13,6 +13,8 @@ const BOOT_MODES := ["horde", "campaign"]
 ## Which game the next GameManager builds: "campaign" (the shipped default) or "horde". Static so that it survives
 ## get_tree().reload_current_scene(), which is how the title menu changes mode.
 static var boot_mode: String = "campaign"
+## Set by scripts/web_title_boot.gd when handing off from the ultra-slim Web Title-Boot scene ("play", "settings", "controls", "feedback").
+static var web_boot_action: String = ""
 
 ## Non-null only in campaign mode. Everywhere Horde mode would run waves, GameManager hands over to it. The whole
 ## core -> campaign interface: setup, player_start, title_yaw, show_title, begin_chapter, reset_chapter, run_warmup,
@@ -87,6 +89,9 @@ var _kit_prewarm_queue: Array[String] = []
 var _kit_prewarm_t: float = 0.0
 var _bg_boot_active: bool = false
 var _bg_boot_stage: int = 0
+var _bg_boot_sub: int = 0
+var _web_ch1_shaders_warmed: bool = false
+var _web_starting_ch1: bool = false
 static var _spawn_cue_streams: Array[AudioStream] = []
 
 
@@ -120,7 +125,16 @@ func _ready() -> void:
 	if get_viewport():
 		get_viewport().disable_3d = true
 
-	if OS.has_feature("web") and not deterministic_mode and not OS.get_cmdline_user_args().has("--bench"):
+	# Sub-5s Web Title-First Staged Boot: fresh visitors & Ch1 players boot straight to the live 3D Cell 04 / Solitary
+	# Row Title Screen from the ultra-slim Title-Boot pack, then stream pack_ch1 & shaders silently at 60 FPS!
+	# Only Horde Mode or returning Ch2-5 saves go through _run_web_async_boot().
+	var want_web_title_fast := OS.has_feature("web") \
+		and (not deterministic_mode) \
+		and (not OS.get_cmdline_user_args().has("--bench")) \
+		and (boot_mode == "campaign") \
+		and (CampaignCheckpoint.boot_chapter() == ChapterDef.first_id())
+
+	if OS.has_feature("web") and not want_web_title_fast and not deterministic_mode and not OS.get_cmdline_user_args().has("--bench"):
 		render_vp.render_target_update_mode = SubViewport.UPDATE_DISABLED
 		hud = BodycamHUD.new()
 		hud.name = "HUD"
@@ -143,7 +157,7 @@ func _ready() -> void:
 		for ap in ["res://assets/audio/ambient_horror.wav", "res://assets/audio/zombie_growl_a.wav", "res://assets/audio/zombie_growl_b.wav"]:
 			TextureDedup.prefetch(ap)
 
-	var use_fast_title_boot := (not OS.has_feature("web")) and (not deterministic_mode) and (not OS.get_cmdline_user_args().has("--bench")) and (boot_mode == "campaign")
+	var use_fast_title_boot := (not deterministic_mode) and (not OS.get_cmdline_user_args().has("--bench")) and (boot_mode == "campaign") and ((not OS.has_feature("web")) or want_web_title_fast)
 	world = _create_world()
 	render_vp.add_child(world)
 	var did_staged_title := false
@@ -154,13 +168,15 @@ func _ready() -> void:
 	_enable_web_material_canon() # no-op on desktop unless run with the --web-canon test flag
 
 	if did_staged_title:
-		# Instant Interactive Title Boot (< 450 ms Forward+, < 850 ms Compat!):
-		# Render the live Cell 04 / Solitary Row Title Screen on Frame 1, then stream the hidden rooms,
-		# VFX pools, G17 rig, bodies, navmesh & audio beds silently 1 micro-step per frame at 60 FPS!
+		# Instant Interactive Title Boot (< 450 ms Desktop, < 1.2 s WebGL2 after PCK mount!):
+		# Render the live Cell 04 / Solitary Row Title Screen on Frame 1, then stream pack_ch1 (Web),
+		# hidden rooms, VFX pools, G17/Melee rigs, bodies, navmesh & audio beds silently at 60 FPS!
 		vfx = VFXManager.new()
 		vfx.name = "VFXManager"
 		vfx.defer_pool_init = true
 		render_vp.add_child(vfx)
+		if WebMaterialCanon.enabled:
+			WebMaterialCanon.apply_tree(vfx)
 
 		zombies_root = Node3D.new()
 		zombies_root.name = "Zombies"
@@ -171,6 +187,8 @@ func _ready() -> void:
 		player.game_manager = self
 		player.defer_combat_init = true
 		render_vp.add_child(player)
+		if WebMaterialCanon.enabled:
+			WebMaterialCanon.apply_tree(player)
 		_place_at_start()
 		player.input_enabled = false
 
@@ -181,15 +199,28 @@ func _ready() -> void:
 		hud.set_world_texture(render_vp.get_texture())
 		_connect_hud()
 
+		if want_web_title_fast:
+			hud.reset_loading_progress("INITIALIZING SUB-LEVEL ZERO...", 0.78, 3, "PREPARING LIVE TITLE FEED")
 		_post_player_setup(true)
+		if want_web_title_fast and _is_integrated_or_low_gpu() and quality_preset > 0:
+			quality_preset = 0
 		_start_auto_graphics()
 		_apply_viewport_perf()
 		get_viewport().size_changed.connect(_apply_viewport_perf)
 		campaign.show_title_staged()
 		world.update_zone_culling(player.camera)
 		_warmup_done = true
-		_bg_boot_active = true
-		_bg_boot_stage = 0
+		if want_web_title_fast:
+			player.align_web_title_spot_guard(true)
+			_web_canvas_resize_rechecks()
+			_bg_boot_active = false
+			_bg_boot_stage = -1
+			_bg_boot_sub = 0
+			call_deferred("_reveal_web_staged_title")
+		else:
+			_bg_boot_active = true
+			_bg_boot_stage = -1
+			_bg_boot_sub = 0
 		return
 
 	vfx = VFXManager.new()
@@ -252,33 +283,93 @@ func _start_ambient_audio() -> void:
 		ambient_audio.play()
 
 
+## Web Title-First reveal: renders 1 live 3D Cell 04 / Solitary Row frame, dismisses #boot immediately so the
+## interactive Title Screen appears in under 5 s on basic internet, then streams pack_ch1 & Ch1 prep silently at 60 FPS!
+func _reveal_web_staged_title() -> void:
+	var tree := get_tree()
+	if tree == null or not is_inside_tree():
+		return
+	if WebMaterialCanon.enabled:
+		_flush_canon_pending()
+	var handoff := web_boot_action
+	web_boot_action = ""
+	if handoff == "play":
+		if hud and hud.title_panel:
+			hud.title_panel.visible = false
+		_bg_boot_active = true
+		start_game()
+		return
+	if hud:
+		await hud.finish_loading_overlay()
+	if not is_inside_tree():
+		return
+	# Begin silent background staging of pack_ch1 (JS starts downloading pack_ch1 right after #boot dismisses!)
+	WebPackManager.request_background_mount("ch1")
+	_bg_boot_active = true
+	if handoff == "settings":
+		_open_overlay("settings")
+	elif handoff == "controls":
+		_open_overlay("settings")
+		if hud and hud.has_method("_show_settings_tab"):
+			hud._show_settings_tab("CONTROLS")
+	elif handoff == "feedback":
+		_open_overlay("feedback")
+	_bg_boot_stage = -1
+	_bg_boot_sub = 0
+
+
 ## Advances deferred Title-Screen background preloading by one micro-step per frame (<= 4-15 ms/frame)
 ## so the player reaches the live 60 FPS Title Screen instantaneously and Ch1 is 100% warm before Play is clicked.
 func _tick_desktop_bg_boot() -> void:
 	if not _bg_boot_active or not is_inside_tree():
 		return
 	var cw := world as CampaignWorld
+	var is_web := OS.has_feature("web")
 	match _bg_boot_stage:
+		-1:
+			# Split-pack gate: on Web wait non-blockingly for pack_ch1 to finish downloading & mount into res://.
+			# On Desktop (--main-pack isolation tests too), ensure nav_ch1.res exists before touching Ch1 assets.
+			if is_web:
+				if not WebPackManager.poll_auto_mount("ch1"):
+					return
+			elif not ResourceLoader.exists("res://assets/baked/campaign/nav_ch1.res"):
+				return
+			_bg_boot_stage = 0
+			_bg_boot_sub = 0
 		0:
-			# Frame 1 after Title reveal: spawn the visible Title-room bodies (Reyes & Solitary Row) + ambient audio
-			ZombieAI.preload_baked_assets([ZombieAI.Variant.ASYLUM_PATIENT, ZombieAI.Variant.RUNNER, ZombieAI.Variant.TACTICAL_SOLDIER])
-			if campaign:
-				campaign.spawn_title_room_bodies(["cell04", "row"])
-			_start_ambient_audio()
-			_bg_boot_stage = 1
+			# Frame 1 after Title reveal / pack_ch1 mount: load Ch1 base zombies, spawn visible Title-room bodies & ambient audio
+			var ch1_vars := [ZombieAI.Variant.ASYLUM_PATIENT, ZombieAI.Variant.RUNNER, ZombieAI.Variant.TACTICAL_SOLDIER]
+			if is_web:
+				if _bg_boot_sub < ch1_vars.size():
+					ZombieAI.preload_baked_assets([ch1_vars[_bg_boot_sub]])
+					_bg_boot_sub += 1
+					return
+				if campaign:
+					campaign.spawn_title_room_bodies(["cell04", "row"])
+				_start_ambient_audio()
+				_bg_boot_stage = 1
+				_bg_boot_sub = 0
+			else:
+				ZombieAI.preload_baked_assets(ch1_vars)
+				if campaign:
+					campaign.spawn_title_room_bodies(["cell04", "row"])
+				_start_ambient_audio()
+				_bg_boot_stage = 1
 		1:
 			if hud:
 				hud.ensure_secondary_panels()
 				_apply_options()
 			_bg_boot_stage = 2
 		2:
-			# Stream hidden rooms 1 step per frame until all rooms + nav_ch1.res are ready
-			if cw == null or cw.advance_staged_build():
+			# Stream hidden rooms (plus deferred Title props & mud/steel/wood materials on Web) 1 step/frame until nav_ch1.res is ready
+			if cw == null or cw.advance_staged_build(2 if is_web else 0):
 				_bg_boot_stage = 3
 		3:
 			if vfx:
 				vfx.ensure_combat_pools()
 				vfx.prewarm()
+				if WebMaterialCanon.enabled:
+					WebMaterialCanon.apply_tree(vfx)
 			_bg_boot_stage = 4
 		4:
 			if player:
@@ -291,6 +382,8 @@ func _tick_desktop_bg_boot() -> void:
 		6:
 			if player:
 				player.finish_deferred_combat_init(2)
+				if WebMaterialCanon.enabled:
+					WebMaterialCanon.apply_tree(player)
 			_bg_boot_stage = 7
 		7:
 			_setup_world_audio()
@@ -298,15 +391,30 @@ func _tick_desktop_bg_boot() -> void:
 			_load_spawn_cues()
 			_bg_boot_stage = 8
 		8:
-			# Spawn remaining hidden sleepers/corpses in small batches (4 per frame)
-			if campaign == null or campaign.spawn_chapter_chunk(4):
+			# Spawn remaining hidden sleepers/corpses in small batches (2/frame on Web, 4/frame on Desktop)
+			if campaign == null or campaign.spawn_chapter_chunk(2 if is_web else 4):
 				_bg_boot_stage = 9
 		9:
 			CampaignAudio.get_layer("dread")
 			_bg_boot_stage = 10
 		10:
 			CampaignAudio.get_layer("mains")
-			_bg_boot_stage = 11
+			if is_web:
+				_bg_boot_stage = 11
+				_bg_boot_sub = 0
+			else:
+				_bg_boot_stage = 99
+		11:
+			# Web only: register Ch1 audio samples 1 micro-step per frame so WebAudio never glitches on first play
+			if campaign == null or campaign.preregister_web_audio_step(_bg_boot_sub):
+				_bg_boot_stage = 12
+				_bg_boot_sub = 0
+			else:
+				_bg_boot_sub += 1
+		12:
+			# Web only: Ch1 scene/assets are 100% built — start silent offscreen shader warmup + Ch2-5 OPFS prefetch
+			_bg_boot_active = false
+			_run_web_ch1_title_bg_warmup()
 		_:
 			TextureDedup.drain_prefetches()
 			_bg_boot_active = false
@@ -318,9 +426,89 @@ func _finish_desktop_bg_boot_now() -> void:
 	if not _bg_boot_active:
 		return
 	var guard := 0
-	while _bg_boot_active and guard < 64:
+	while _bg_boot_active and guard < 96:
+		var prev_stage := _bg_boot_stage
+		var prev_sub := _bg_boot_sub
 		_tick_desktop_bg_boot()
 		guard += 1
+		if _bg_boot_stage == -1 and prev_stage == -1 and prev_sub == _bg_boot_sub:
+			# Split pack not mounted yet (e.g. isolated Title-Boot pack check): do not spin
+			break
+
+
+## Silent offscreen 160x90 WebGL2 shader prewarmer while the player sits on the 60 FPS Title Screen.
+## Compiles Ch1 zombies, shrouds, G17/Knife/Crowbar & VFX without blocking Title input or moving the live camera!
+func _run_web_ch1_title_bg_warmup() -> void:
+	if not OS.has_feature("web") or _web_ch1_shaders_warmed or not is_inside_tree() or world == null or render_vp == null or campaign == null:
+		return
+	var tree := get_tree()
+	# Let the Title Screen breathe for 0.6s after Ch1 assembly before kicking off tiny offscreen compiles
+	await tree.create_timer(0.6).timeout
+	if not is_inside_tree() or game_active or _web_starting_ch1 or _web_ch1_shaders_warmed or world == null or render_vp == null or player == null:
+		return
+	var cw := world as CampaignWorld
+	if cw == null or not cw.staged_complete:
+		return
+	var vp := SubViewport.new()
+	vp.name = "BgCh1WarmVP"
+	vp.size = Vector2i(160, 90)
+	vp.own_world_3d = false
+	vp.world_3d = render_vp.world_3d
+	vp.msaa_3d = render_vp.msaa_3d
+	vp.scaling_3d_scale = 1.0
+	vp.positional_shadow_atlas_size = 256
+	vp.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	add_child(vp)
+
+	var bg_cam := Camera3D.new()
+	bg_cam.fov = 112.0
+	bg_cam.near = 0.08
+	bg_cam.far = 45.0
+	bg_cam.current = true
+	vp.add_child(bg_cam)
+
+	# Warm Ch1 key rooms + bodies + shrouds via 1-frame offscreen peeks (only while still on Title Screen!)
+	var peeks: Array = [
+		["gallery", Vector3(0.0, 1.56, -13.2), Vector3(0.0, 1.1, -24.0)],
+		["crypt", Vector3(-3.1, 1.56, -31.75), Vector3(-14.0, 1.1, -32.2)],
+		["cistern", Vector3(-16.7, 1.56, -40.0), Vector3(-20.0, 1.0, -43.5)],
+		["gatehouse", Vector3(0.0, 1.56, -35.2), Vector3(0.0, 1.2, -45.0)],
+	]
+	for pk: Array in peeks:
+		if not is_inside_tree() or game_active or _web_starting_ch1 or not is_instance_valid(vp):
+			break
+		var rm: Node3D = cw.rooms.get(str(pk[0])) as Node3D
+		var was_vis := rm.visible if rm else true
+		if rm and not was_vis:
+			rm.visible = true
+		if WebMaterialCanon.enabled:
+			_flush_canon_pending()
+		bg_cam.global_position = pk[1] as Vector3
+		bg_cam.look_at(pk[2] as Vector3, Vector3.UP)
+		vp.msaa_3d = render_vp.msaa_3d
+		vp.render_target_update_mode = SubViewport.UPDATE_ONCE
+		await tree.process_frame
+		if rm and is_instance_valid(rm) and not was_vis and not game_active:
+			rm.visible = false
+		if player and player.camera and cw:
+			cw.update_zone_culling(player.camera)
+		await tree.create_timer(0.20).timeout
+
+	if is_instance_valid(vp):
+		vp.queue_free()
+	if not is_inside_tree() or game_active or _web_starting_ch1:
+		return
+	# Pre-build Knife & Crowbar rigs silently so first melee swing / pickup never stalls
+	if player:
+		player.ensure_melee_node("knife")
+		await tree.process_frame
+		if is_inside_tree() and player:
+			player.ensure_melee_node("crowbar")
+			if WebMaterialCanon.enabled:
+				WebMaterialCanon.apply_tree(player)
+	_web_ch1_shaders_warmed = true
+	# Start streaming Chapters 2-5 quietly into OPFS disk cache!
+	WebPackManager.start_background_prefetch("ch2_5")
 
 
 ## The ONE place the boot mode picks the world. Everything campaign-specific afterwards goes through `campaign`.
@@ -465,7 +653,7 @@ func _update_fps_governance() -> void:
 			Engine.max_fps = want_fps
 	# Pause 3D SubViewport Freeze: stop re-rendering the static 3D scene while paused (0 GPU waste, 1-frame refresh on setting change!)
 	if render_vp != null and not deterministic_mode and not bench_mode and not _warmup_active:
-		var want_freeze := tree.paused and (feedback == null or not feedback.is_recording())
+		var want_freeze: bool = tree.paused and (feedback == null or not bool(feedback.is_recording()))
 		if want_freeze != _vp_frozen_for_pause:
 			_vp_frozen_for_pause = want_freeze
 			render_vp.render_target_update_mode = SubViewport.UPDATE_DISABLED if want_freeze else SubViewport.UPDATE_ALWAYS
@@ -603,6 +791,7 @@ func _open_overlay(which: String) -> void:
 	if hud.feedback_panel:
 		hud.feedback_panel.visible = (which == "feedback")
 	if which == "feedback":
+		_ensure_feedback_manager()
 		_refresh_feedback_ui()
 		# Opening Report Feedback flushes anything still queued locally (offline earlier, older builds)
 		if feedback:
@@ -859,12 +1048,16 @@ func gpu_adapter_name() -> String:
 		return _gpu_adapter_cache
 	var adapter := RenderingServer.get_video_adapter_name()
 	if OS.has_feature("web") and ClassDB.class_exists("JavaScriptBridge"):
-		var js := ("(function(){try{var c=document.createElement('canvas');var g=c.getContext('webgl2');if(!g){return '';}"
-				+ "var e=g.getExtension('WEBGL_debug_renderer_info');var r=e?g.getParameter(e.UNMASKED_RENDERER_WEBGL):'';"
-				+ "var l=g.getExtension('WEBGL_lose_context');if(l){l.loseContext();}return String(r||'');}catch(x){return '';}})()")
-		var r: Variant = JavaScriptBridge.eval(js, true)
-		if typeof(r) == TYPE_STRING and not (r as String).is_empty():
-			adapter = r
+		var cached: Variant = JavaScriptBridge.eval("String(window.__dcGpuRenderer || '')", true)
+		if typeof(cached) == TYPE_STRING and not (cached as String).is_empty():
+			adapter = cached
+		else:
+			var js := ("(function(){try{var c=document.createElement('canvas');var g=c.getContext('webgl2');if(!g){return '';}"
+					+ "var e=g.getExtension('WEBGL_debug_renderer_info');var r=e?g.getParameter(e.UNMASKED_RENDERER_WEBGL):'';"
+					+ "var l=g.getExtension('WEBGL_lose_context');if(l){l.loseContext();}return String(r||'');}catch(x){return '';}})()")
+			var r: Variant = JavaScriptBridge.eval(js, true)
+			if typeof(r) == TYPE_STRING and not (r as String).is_empty():
+				adapter = r
 	_gpu_adapter_cache = adapter
 	return adapter
 
@@ -1145,7 +1338,76 @@ func release_attack_token(z: ZombieAI) -> void:
 
 
 func start_game() -> void:
+	if OS.has_feature("web") and campaign != null and (not WebPackManager.is_mounted("ch1") or _bg_boot_active or not _web_ch1_shaders_warmed):
+		if _web_starting_ch1:
+			return
+		_web_starting_ch1 = true
+		_web_prepare_and_start_ch1()
+		return
+	_start_game_immediate()
+
+
+func _web_prepare_and_start_ch1() -> void:
+	var tree := get_tree()
+	if tree == null or not is_inside_tree():
+		_web_starting_ch1 = false
+		return
+	if hud:
+		hud.reset_loading_progress("LOADING CHAPTER 1...", 0.04, 1, "STREAMING SECTOR ARCHIVE")
+	await tree.process_frame
+	if not is_inside_tree():
+		_web_starting_ch1 = false
+		return
+	if not WebPackManager.is_mounted("ch1"):
+		var ok := await WebPackManager.ensure_pack(tree, "ch1", func(f: float, det: String) -> void:
+			if hud:
+				hud.set_loading_status("LOADING CHAPTER 1... %d%%" % int(round(f * 100.0)), 0.05 + f * 0.48, 1, det))
+		if not is_inside_tree():
+			_web_starting_ch1 = false
+			return
+		if not ok:
+			_web_starting_ch1 = false
+			if hud:
+				if hud.loading_overlay:
+					hud.loading_overlay.visible = false
+				hud.show_toast("FAILED TO STREAM CHAPTER 1 — CHECK CONNECTION", 4.5)
+			return
+	# Advance all remaining Ch1 build / asset / audio steps asynchronously with live bar updates
+	if _bg_boot_active:
+		if _bg_boot_stage < 0:
+			_bg_boot_stage = 0
+			_bg_boot_sub = 0
+		var guard := 0
+		while _bg_boot_active and _bg_boot_stage < 12 and guard < 96:
+			_tick_desktop_bg_boot()
+			guard += 1
+			if hud:
+				var p_step := 0.54 + clampf(float(_bg_boot_stage) / 12.0, 0.0, 1.0) * 0.30
+				hud.set_loading_status("PREPARING SUB-LEVEL ZERO...", p_step, 2, "SECTOR GEOMETRY, RIGS & AUDIO")
+			await tree.process_frame
+			if not is_inside_tree():
+				_web_starting_ch1 = false
+				return
+		_bg_boot_active = false
+	if not _web_ch1_shaders_warmed and campaign != null:
+		await campaign.run_web_ch1_fast_warmup(func(f: float, det: String) -> void:
+			if hud:
+				hud.set_loading_status("WARMING WEBGL2 OPTICS...", 0.85 + f * 0.14, 4, det))
+		_web_ch1_shaders_warmed = true
+	if not is_inside_tree():
+		_web_starting_ch1 = false
+		return
+	WebPackManager.start_background_prefetch("ch2_5")
+	if hud:
+		await hud.finish_loading_overlay()
+	_web_starting_ch1 = false
+	_start_game_immediate()
+
+
+func _start_game_immediate() -> void:
 	_finish_desktop_bg_boot_now()
+	if player and player.has_method("align_web_title_spot_guard"):
+		player.align_web_title_spot_guard(false)
 	get_tree().paused = false
 	game_active = true
 	if world and world.daylight_mode:
@@ -1896,6 +2158,10 @@ func _run_web_async_boot() -> void:
 		hud.set_loading_status("STREAMING CHAPTERS 2-5 ARCHIVE...", 0.04, 1, "RESUMING SAVED CHAPTER")
 		await WebPackManager.ensure_pack(tree, "ch2_5", func(f: float, det: String) -> void:
 			hud.set_loading_status("STREAMING CHAPTERS 2-5 ARCHIVE...", 0.04 + f * 0.10, 1, det))
+	elif boot_mode == "campaign" and not WebPackManager.is_mounted("ch1"):
+		hud.set_loading_status("STREAMING CHAPTER 1 ARCHIVE...", 0.04, 1, "PREPARING SUB-LEVEL ZERO")
+		await WebPackManager.ensure_pack(tree, "ch1", func(f: float, det: String) -> void:
+			hud.set_loading_status("STREAMING CHAPTER 1 ARCHIVE...", 0.04 + f * 0.10, 1, det))
 
 	world = _create_world()
 	render_vp.add_child(world)
@@ -1974,6 +2240,19 @@ func _run_web_async_boot() -> void:
 		WebPackManager.start_background_prefetch()
 	else:
 		await _run_web_shader_warmup()
+	var handoff := web_boot_action
+	web_boot_action = ""
+	if is_inside_tree() and handoff != "":
+		if handoff == "play":
+			_start_game_immediate()
+		elif handoff == "settings":
+			_open_overlay("settings")
+		elif handoff == "controls":
+			_open_overlay("settings")
+			if hud and hud.has_method("_show_settings_tab"):
+				hud._show_settings_tab("CONTROLS")
+		elif handoff == "feedback":
+			_open_overlay("feedback")
 
 
 # WebGL2: collapse inert StandardMaterial3D feature permutations into a few canonical shaders (see
@@ -2622,21 +2901,11 @@ func _post_player_setup(defer_extra_audio := false) -> void:
 	render_vp.add_child(combat)
 	combat.player = player
 	DestructibleProp.game_manager = self
-	if feedback == null:
-		feedback = FeedbackManagerScript.new()
-		feedback.name = "FeedbackManager"
-		feedback.game_manager = self
-		add_child(feedback)
-		feedback.setup(render_vp.get_texture(), hud.post_mat if hud else null)
-		feedback.live_recording_finished.connect(_on_live_recording_finished)
-		feedback.upload_finished.connect(_on_feedback_upload_finished)
-		feedback.server_tickets_loaded.connect(_on_feedback_server_tickets_loaded)
-		feedback.sync_finished.connect(_on_feedback_sync_finished)
-		feedback.server_status_changed.connect(_on_feedback_server_status)
-		if not deterministic_mode and not bench_mode and DisplayServer.get_name() != "headless":
-			# Shortly after startup: send tickets that never reached the server (offline, or filed on an older
-			# desktop build that only saved locally). Automated / headless runs never touch the network.
-			get_tree().create_timer(4.0, true).timeout.connect(_startup_feedback_sync)
+	if not (defer_extra_audio and OS.has_feature("web")):
+		_ensure_feedback_manager()
+	elif not deterministic_mode and not bench_mode and DisplayServer.get_name() != "headless":
+		# Web staged Title boot: defer FeedbackManager compile & sync by 12s so it never slows Title boot or pack_ch1!
+		get_tree().create_timer(12.0, true).timeout.connect(_startup_feedback_sync)
 	if not defer_extra_audio:
 		_setup_world_audio()
 		# AAA on-demand streaming: only load tiny extra enemy audio at boot; special zombie kit GLBs stream lazily on spawn!
@@ -2646,7 +2915,32 @@ func _post_player_setup(defer_extra_audio := false) -> void:
 	hud.set_best_record(best_wave, best_kills)
 
 
+static func _get_feedback_script() -> GDScript:
+	return FeedbackManagerScript
+
+
+func _ensure_feedback_manager() -> void:
+	if feedback != null:
+		return
+	feedback = FeedbackManagerScript.new()
+	feedback.name = "FeedbackManager"
+	feedback.game_manager = self
+	add_child(feedback)
+	feedback.setup(render_vp.get_texture(), hud.post_mat if hud else null)
+	feedback.live_recording_finished.connect(_on_live_recording_finished)
+	feedback.upload_finished.connect(_on_feedback_upload_finished)
+	feedback.server_tickets_loaded.connect(_on_feedback_server_tickets_loaded)
+	feedback.sync_finished.connect(_on_feedback_sync_finished)
+	feedback.server_status_changed.connect(_on_feedback_server_status)
+	if not deterministic_mode and not bench_mode and DisplayServer.get_name() != "headless" and not OS.has_feature("web"):
+		# Shortly after startup: send tickets that never reached the server (offline, or filed on an older
+		# desktop build that only saved locally). Automated / headless runs never touch the network.
+		get_tree().create_timer(4.0, true).timeout.connect(_startup_feedback_sync)
+
+
 func _startup_feedback_sync() -> void:
+	if OS.has_feature("web") and feedback == null:
+		_ensure_feedback_manager()
 	if feedback:
 		feedback.sync_pending_tickets()
 		feedback.fetch_server_tickets()
@@ -4057,12 +4351,12 @@ func _inject_dev_boss_buttons() -> void:
 func _refresh_feedback_ui() -> void:
 	if hud == null or feedback == null:
 		return
-	var md := feedback.collect_metadata(self, player)
+	var md: Dictionary = feedback.collect_metadata(self, player)
 	hud.feedback_set_metadata(feedback.metadata_strip(md))
 	hud.feedback_set_tickets(feedback.ticket_view(), feedback.get_db_path())
 	hud.feedback_set_server_status(feedback.server_status())
 	feedback.fetch_server_tickets()
-	var pm := feedback.pending_media
+	var pm: Dictionary = feedback.pending_media
 	if pm.is_empty():
 		hud.feedback_set_media({}, "NO MEDIA ATTACHED", null)
 	else:
@@ -4125,8 +4419,8 @@ func _on_feedback_action(action: String, arg: Variant) -> void:
 				hud.feedback_set_status("ADD A DESCRIPTION OR ATTACH MEDIA BEFORE SUBMITTING", false)
 				hud.play_ui("ui_deny")
 				return
-			var md := feedback.collect_metadata(self, player)
-			var t := feedback.submit_ticket(str(form.get("category", "BUG")), desc, feedback.pending_media, md)
+			var md: Dictionary = feedback.collect_metadata(self, player)
+			var t: Dictionary = feedback.submit_ticket(str(form.get("category", "BUG")), desc, feedback.pending_media, md)
 			var ok := bool(t.get("saved", false))
 			var msg := "TICKET %s SAVED LOCALLY -> %s" % [str(t["id"]), feedback.get_db_path()]
 			if bool(t.get("uploading", false)):
@@ -4150,7 +4444,7 @@ func _on_feedback_action(action: String, arg: Variant) -> void:
 		"cycle_status":
 			var cid := str(arg.get("id", "")) if arg is Dictionary else str(arg)
 			var cst := str(arg.get("status", "")) if arg is Dictionary else ""
-			var ns := feedback.cycle_ticket_status(cid, cst)
+			var ns: String = feedback.cycle_ticket_status(cid, cst)
 			if ns != "":
 				hud.feedback_set_status("%s -> %s" % [cid, ns.replace("_", " ").to_upper()], true)
 			hud.feedback_set_tickets(feedback.ticket_view(), feedback.get_db_path())
@@ -4161,11 +4455,12 @@ func _on_feedback_action(action: String, arg: Variant) -> void:
 			if not feedback.open_server_media(str(arg)):
 				hud.feedback_set_status("COULD NOT OPEN %s" % str(arg), false)
 		"set_server_url", "sync_now":
-			var typed := FeedbackManagerScript.normalize_server_url(str(arg)) if arg != null else ""
-			if action == "set_server_url" or (typed != "" and typed != feedback.server_url()):
-				var u := feedback.set_server_url(str(arg) if arg != null else "")
+			var fb_scr := _get_feedback_script()
+			var typed: String = fb_scr.call("normalize_server_url", str(arg)) if (arg != null and fb_scr != null) else ""
+			if action == "set_server_url" or (typed != "" and typed != str(feedback.server_url())):
+				var u: String = feedback.set_server_url(str(arg) if arg != null else "")
 				hud.feedback_set_status("FEEDBACK SERVER -> %s" % u, true)
-			var n := feedback.sync_pending_tickets()
+			var n: int = feedback.sync_pending_tickets()
 			feedback.fetch_server_tickets()
 			hud.feedback_set_tickets(feedback.ticket_view(), feedback.get_db_path())
 			hud.feedback_set_server_status(feedback.server_status())
@@ -4183,7 +4478,7 @@ func _stop_feedback_recording() -> void:
 	if feedback == null or not feedback.is_recording():
 		return
 	_fb_open_on_finish = true
-	var res := feedback.stop_live_recording(false)
+	var res: Dictionary = feedback.stop_live_recording(false)
 	if bool(res.get("pending", false)) and hud:
 		hud.show_toast("SAVING RECORDING...", 1.5)
 

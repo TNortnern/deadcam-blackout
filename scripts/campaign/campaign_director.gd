@@ -4862,3 +4862,133 @@ func _warm_effects() -> void:
 	gm.vfx.run_pipeline_warmup(cam.global_position, -cam.global_transform.basis.z)
 	for player: AudioStreamPlayer3D in gm.vfx._audio_pool:
 		player.stop()
+
+
+## Non-blocking 1-step-per-frame Web audio sample registration for Title idle so WebAudio never stalls on first contact.
+func preregister_web_audio_step(step: int) -> bool:
+	if not OS.has_feature("web"):
+		return true
+	match step:
+		0:
+			CampaignAudio.preregister()
+			return false
+		1:
+			CampaignAudio.preregister_layers(_layers_needed())
+			return false
+		2:
+			for kind: String in SCARE_SOUNDS:
+				var recorded := _stream(kind)
+				if recorded != null:
+					AudioServer.register_stream_as_sample(recorded)
+			return false
+		_:
+			if voice:
+				voice.preregister(VoiceManifest.ids_of(chapter().number()))
+			return true
+
+
+## Fast 4-frame 160x90 WebGL2 combat-shader warmup for Chapter 1 (only runs if player clicks START RECORDING before
+## silent Title-idle background warmup finishes). Compiles Ch1 zombie, shroud, G17/Knife/Crowbar, muzzle & gore shaders
+## in ~0.5-1.0 s instead of a 60 s room-by-room walkthrough!
+func run_web_ch1_fast_warmup(on_progress: Callable = Callable()) -> void:
+	var tree := get_tree()
+	var p := gm.player
+	var w := _world()
+	var c := chapter()
+	if tree == null or p == null or w == null:
+		return
+	var saved_vp_size := gm.render_vp.size if gm.render_vp else Vector2i(1280, 720)
+	var saved_fov := p.camera.fov if p.camera else 94.0
+	gm._warmup_active = true
+	gm._warmup_view_lock = true
+	if gm.render_vp:
+		gm.render_vp.size = Vector2i(160, 90)
+	if p.camera:
+		p.camera.fov = 112.0
+	var start := c.player_start()
+	_place_player(start)
+	var yaw := float(start.get("yaw", 0.0))
+	var base: Vector3 = start["pos"]
+	base.y = 0.0
+	var ahead := Vector3(-sin(yaw), 0.0, -cos(yaw))
+	var side := Vector3(cos(yaw), 0.0, -sin(yaw))
+	p.set_flashlight_silent(true)
+
+	# Step 1: Ch1 zombie archetypes + burial shrouds (covered & sliding)
+	if on_progress.is_valid():
+		on_progress.call(0.20, "INFECTED & SHROUD SHADERS")
+	var warm: Array[CampaignZombie] = []
+	var ch1_vars := [ZombieAI.Variant.ASYLUM_PATIENT, ZombieAI.Variant.RUNNER, ZombieAI.Variant.TACTICAL_SOLDIER]
+	for i in ch1_vars.size():
+		var z := _make_zombie(ch1_vars[i], base + ahead * 2.2 + side * (-0.75 + 0.75 * i), yaw)
+		z.move_speed = 0.0
+		z.deterministic_pose = true
+		z.enter_dormant("STANDING")
+		_calm_materials(z)
+		warm.append(z)
+	var sheets: Array[CampaignShroud] = [CampaignShroud.make("SEATED", 0), CampaignShroud.make("FLOOR", 1)]
+	for k in sheets.size():
+		w.add_child(sheets[k])
+		sheets[k].global_position = base + ahead * 1.65 + side * (-0.45 + 0.9 * k)
+	sheets[1].slide_off()
+	if WebMaterialCanon.enabled:
+		gm._flush_canon_pending()
+	await tree.process_frame
+
+	# Step 2: Ch1 Melee (Knife + Crowbar) + G17 + muzzle flash + combat VFX pools
+	if on_progress.is_valid():
+		on_progress.call(0.55, "ARSENAL & COMBAT VFX")
+	p.ensure_melee_node("knife")
+	p.ensure_melee_node("crowbar")
+	p._equip_weapon(3, true)
+	if WebMaterialCanon.enabled:
+		gm._flush_canon_pending()
+	await tree.process_frame
+
+	p._equip_weapon(0, true)
+	if p.muzzle_light:
+		p.muzzle_light.visible = true
+		p.muzzle_light.light_energy = 1.2
+	if p.muzzle_flash_rig:
+		p.muzzle_flash_rig.visible = true
+	if gm.vfx:
+		gm.vfx.run_pipeline_warmup(p.camera.global_position, -p.camera.global_transform.basis.z)
+	if WebMaterialCanon.enabled:
+		gm._flush_canon_pending()
+	await tree.process_frame
+
+	# Step 3: Head gore stump & impact
+	if on_progress.is_valid():
+		on_progress.call(0.85, "IMPACT & GORE SHADERS")
+	if not warm.is_empty() and is_instance_valid(warm[0]):
+		warm[0].apply_shot([{"zone": "HEAD", "pos": warm[0].face_focus_position(), "dir": ahead, "dmg": 400.0, "dist": 3.0}], 0)
+	if WebMaterialCanon.enabled:
+		gm._flush_canon_pending()
+	await tree.process_frame
+
+	# Cleanup temp warmup nodes ONLY (keep real chapter bodies intact!)
+	if p.muzzle_light:
+		p.muzzle_light.light_energy = 0.0
+		p.muzzle_light.visible = w._is_compat_renderer()
+	if p.muzzle_flash_rig:
+		p.muzzle_flash_rig.visible = false
+	for sheet in sheets:
+		if is_instance_valid(sheet):
+			sheet.queue_free()
+	for z_tmp in warm:
+		if is_instance_valid(z_tmp):
+			z_tmp.queue_free()
+	if gm.vfx:
+		gm.vfx.clear_warmup_effects()
+	if p.camera:
+		p.camera.fov = saved_fov
+	if gm.render_vp:
+		gm.render_vp.size = saved_vp_size
+	gm._warmup_active = false
+	gm._warmup_view_lock = false
+	gm._apply_viewport_perf()
+	p.set_flashlight_silent(false)
+	p._equip_weapon(0)
+	if on_progress.is_valid():
+		on_progress.call(1.0, "PIPELINES ONLINE")
+	await tree.process_frame

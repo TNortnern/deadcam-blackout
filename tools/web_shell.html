@@ -6,6 +6,10 @@
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#07090C">
 <title>$GODOT_PROJECT_NAME</title>
+<!--DEADCAM_PRELOAD-->
+<script>
+const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
+</script>
 <script>
 // ---- Mobile touch detection + backing-store cap (runs before index.js sizes the canvas) --------------------------
 // Coarse touch-primary devices only (phones / tablets): desktop browsers, touch laptops with a mouse and hover-capable
@@ -95,7 +99,16 @@
 			if (o.desynchronized === undefined) {
 				o.desynchronized = false;
 			}
-			return getContext.call(this, type, o);
+			var gl = getContext.call(this, type, o);
+			if (gl && !window.__dcGpuRenderer) {
+				try {
+					var dbg = gl.getExtension('WEBGL_debug_renderer_info');
+					if (dbg) {
+						window.__dcGpuRenderer = String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || '');
+					}
+				} catch (e) {}
+			}
+			return gl;
 		}
 		return getContext.apply(this, arguments);
 	};
@@ -122,6 +135,75 @@
 		['pointerdown', 'keydown', 'touchstart', 'touchend', 'click'].forEach(function (ev) {
 			window.addEventListener(ev, unlock, { capture: true, passive: true });
 		});
+	}
+}());
+</script>
+<script>
+// ---- Zero-waterfall parallel early fetch (starts WASM + Title-Boot PCK at t=0ms alongside index.js!) -------------
+// Checks Cache Storage (.wasm) / OPFS (.pck) first so repeat visits never hit the network; on cold visits both
+// files download simultaneously from t=0ms with zero waterfall waiting for index.js to finish parsing!
+(function () {
+	'use strict';
+	if (!DEADCAM_BUILD || !DEADCAM_BUILD.wasm || !DEADCAM_BUILD.pck) {
+		return;
+	}
+	var isMobileOS = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || '');
+	if (isMobileOS && window.__dcTouch && window.__dcTouch.mobile) {
+		return; // mobile phones run S3TC preflight before spending cellular data
+	}
+	var CACHE_NAME = 'deadcam-archive-v2';
+	var rawFetch = window.fetch.bind(window);
+	var early = window.__dcEarlyFetch = {};
+	var sizes = DEADCAM_BUILD.sizes || {};
+	var hasCacheHint = false;
+	try { hasCacheHint = window.localStorage.getItem('dc_c') === DEADCAM_BUILD.hash; } catch (e) { hasCacheHint = false; }
+
+	// 1. WASM: on cold first visit launch high-priority streaming fetch synchronously at t=0.1ms (zero IDB/Cache open stall!);
+	// on repeat visit read Cache Storage immediately with 0 network traffic!
+	if (!hasCacheHint) {
+		early[DEADCAM_BUILD.wasm] = rawFetch(DEADCAM_BUILD.wasm, { priority: 'high' }).then(function (resp) {
+			return { resp: resp, fromCache: false };
+		});
+		early[DEADCAM_BUILD.pck] = rawFetch(DEADCAM_BUILD.pck, { priority: 'high' }).then(function (resp) {
+			return { resp: resp, fromCache: false };
+		});
+	} else {
+		early[DEADCAM_BUILD.wasm] = (async function () {
+			if ('caches' in window) {
+				try {
+					var cache = await caches.open(CACHE_NAME);
+					var hit = await cache.match(DEADCAM_BUILD.wasm);
+					if (hit) {
+						return { resp: hit, fromCache: true };
+					}
+				} catch (e) {}
+			}
+			var resp = await rawFetch(DEADCAM_BUILD.wasm, { priority: 'high' });
+			return { resp: resp, fromCache: false };
+		}());
+
+		early[DEADCAM_BUILD.pck] = (async function () {
+			var expected = sizes[DEADCAM_BUILD.pck] ? sizes[DEADCAM_BUILD.pck].raw : 0;
+			if (navigator.storage && typeof navigator.storage.getDirectory === 'function') {
+				try {
+					var dir = await navigator.storage.getDirectory();
+					var fh = await dir.getFileHandle(DEADCAM_BUILD.pck);
+					var file = await fh.getFile();
+					if (file.size > 0 && (expected === 0 || file.size === expected)) {
+						return {
+							resp: new Response(file.stream(), {
+								status: 200,
+								headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': String(file.size) },
+							}),
+							fromCache: true,
+						};
+					}
+					await dir.removeEntry(DEADCAM_BUILD.pck).catch(function () {});
+				} catch (e) {}
+			}
+			var resp = await rawFetch(DEADCAM_BUILD.pck, { priority: 'high' });
+			return { resp: resp, fromCache: false };
+		}());
 	}
 }());
 </script>
@@ -510,7 +592,7 @@ html, body {
 	font-stretch: 85%;
 	-webkit-font-smoothing: antialiased;
 	user-select: none;
-	transition: opacity 0.38s ease;
+	transition: opacity 0.05s ease;
 }
 #boot.out { opacity: 0; pointer-events: none; }
 
@@ -1011,7 +1093,6 @@ $GODOT_HEAD_INCLUDE
 <script>
 const GODOT_CONFIG = $GODOT_CONFIG;
 const GODOT_THREADS_ENABLED = $GODOT_THREADS_ENABLED;
-const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 
 (function () {
 	'use strict';
@@ -1073,23 +1154,6 @@ const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 		return;
 	}
 
-	function hasWebGL2() {
-		try {
-			const c = document.createElement('canvas');
-			const gl = c.getContext('webgl2');
-			if (!gl) {
-				return false;
-			}
-			const lose = gl.getExtension('WEBGL_lose_context');
-			if (lose) {
-				lose.loseContext();
-			}
-			return true;
-		} catch (e) {
-			return false;
-		}
-	}
-
 	const missing = Engine.getMissingFeatures({ threads: GODOT_THREADS_ENABLED });
 	if (missing.length !== 0 && missing.every((m) => /WebGL/i.test(m))) {
 		fail('NO WEBGL2 SIGNAL',
@@ -1104,12 +1168,6 @@ const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 				? 'This build needs a cross-origin isolated page (COOP same-origin + COEP require-corp). Serve it with serve_web.py or a host that sends those headers.'
 				: 'This browser is missing features the game needs. Use a current Chrome, Edge, Firefox or Safari.',
 			'Missing: ' + missing.join(', '));
-		return;
-	}
-	if (!hasWebGL2()) {
-		fail('NO WEBGL2 SIGNAL',
-			'WebGL2 is unavailable. Enable hardware acceleration in the browser settings, update the graphics driver, or use a current Chrome, Edge, Firefox or Safari.',
-			navigator.userAgent);
 		return;
 	}
 
@@ -1157,6 +1215,14 @@ const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 			return false;
 		}
 	}
+	let earlyCh1Triggered = false;
+	function triggerEarlyCh1Prefetch() {
+		if (earlyCh1Triggered) { return; }
+		earlyCh1Triggered = true;
+		if (typeof window.__deadcamPrefetchPack === 'function' && packManifest && packManifest.ch1) {
+			window.__deadcamPrefetchPack('ch1');
+		}
+	}
 	if (canCache || canOpfs) {
 		window.fetch = async function (input, init) {
 			const name = archiveName(input, init);
@@ -1165,8 +1231,26 @@ const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 			}
 			const isPck = Boolean(DEADCAM_BUILD && name === DEADCAM_BUILD.pck);
 			const type = name.endsWith('.wasm') ? 'application/wasm' : 'application/octet-stream';
-			// 1. Check local archive first (OPFS for .pck, Cache Storage for .wasm)
-			if (isPck && canOpfs) {
+			// 0. Consume zero-waterfall early parallel fetch started in <head> at t=0ms!
+			let earlyResp = null;
+			if (window.__dcEarlyFetch && window.__dcEarlyFetch[name]) {
+				const ep = window.__dcEarlyFetch[name];
+				delete window.__dcEarlyFetch[name];
+				try {
+					const got = await ep;
+					if (got && got.resp) {
+						if (got.fromCache) {
+							if (isPck) {
+								fromCache = true;
+							}
+							return got.resp;
+						}
+						earlyResp = got.resp;
+					}
+				} catch (e) { earlyResp = null; }
+			}
+			// 1. Check local archive first (OPFS for .pck, Cache Storage for .wasm) when early fetch was skipped (e.g. mobile)
+			if (!earlyResp && isPck && canOpfs) {
 				try {
 					const dir = await navigator.storage.getDirectory();
 					const fh = await dir.getFileHandle(name);
@@ -1179,7 +1263,7 @@ const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 					// Truncated or foreign archive under the current name: drop it and download again.
 					await dir.removeEntry(name).catch(() => {});
 				} catch (e) { /* miss */ }
-			} else if (!isPck && canCache) {
+			} else if (!earlyResp && !isPck && canCache) {
 				try {
 					const cache = await caches.open(CACHE_NAME);
 					const hit = await cache.match(name);
@@ -1189,12 +1273,18 @@ const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 				} catch (e) { /* miss */ }
 			}
 			// 2. Network download — stream directly to Godot with ZERO tee() memory doubling!
-			const resp = await nativeFetch(input, init);
+			const resp = earlyResp || await nativeFetch(input, init);
 			if (!resp.ok || !resp.body) {
 				return resp;
 			}
+			if (isPck) {
+				const encHdr = resp.headers.get('Content-Encoding');
+				if (encHdr) {
+					useEncoding(encHdr.toLowerCase());
+				}
+			}
 			if (!isPck && canCache) {
-				// .wasm is small (~8 MB): safe to clone into Cache Storage
+				// .wasm is small (~6.9 MB Br): safe to clone into Cache Storage
 				try {
 					const cache = await caches.open(CACHE_NAME);
 					cache.put(name, resp.clone()).catch(() => {});
@@ -1202,10 +1292,7 @@ const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 				return resp;
 			}
 			if (isPck && canOpfs && await hasOpfsQuota()) {
-				// Stream every chunk to Godot immediately and copy it into a temp OPFS file in ~2 MB batches. Writes are
-				// bounded by BYTES in flight (not call count, which tripped on fast links and left a 0-byte .part):
-				// past 24 MB pending the stream waits for the disk to catch up instead of aborting the archive. The
-				// .part only becomes the archive after its size matches the decoded pack size.
+				// Stream every chunk to Godot immediately and copy it into a temp OPFS file in ~2 MB batches.
 				const expected = (DEADCAM_BUILD.sizes && DEADCAM_BUILD.sizes[name]) ? DEADCAM_BUILD.sizes[name].raw : 0;
 				const tmpName = name + '.part';
 				let writer = null;
@@ -1300,6 +1387,7 @@ const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 										const f = await tmpFh.getFile();
 										if (f.size > 0 && f.size === written && (expected === 0 || f.size === expected)) {
 											await tmpFh.move(name);
+											try { window.localStorage.setItem('dc_c', DEADCAM_BUILD.hash); } catch (e3) {}
 										} else {
 											await dir.removeEntry(tmpName).catch(() => {});
 										}
@@ -1331,8 +1419,6 @@ const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 							dropArchive();
 						}
 					});
-					// Keep the response metadata Godot's loader reads. Content-Length is the decoded pack size when the
-					// build manifest knows it (the wire length of a compressed response would overshoot 100%).
 					const headers = new Headers(resp.headers);
 					headers.set('Content-Type', type);
 					headers.delete('Content-Encoding');
@@ -1341,6 +1427,27 @@ const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 					}
 					return new Response(passThrough, { status: resp.status, statusText: resp.statusText, headers: headers });
 				}
+			}
+			// Fallback path without OPFS (e.g. incognito): still trigger pack_ch1 prefetch right after Title-Boot PCK finishes!
+			if (isPck) {
+				const r2 = resp.body.getReader();
+				const pt2 = new ReadableStream({
+					async pull(controller) {
+						const res = await r2.read();
+						if (res.done) {
+							controller.close();
+							return;
+						}
+						controller.enqueue(res.value);
+					},
+					cancel(reason) { r2.cancel(reason).catch(() => {}); }
+				});
+				const h2 = new Headers(resp.headers);
+				h2.set('Content-Type', type);
+				h2.delete('Content-Encoding');
+				const exp2 = (DEADCAM_BUILD.sizes && DEADCAM_BUILD.sizes[name]) ? DEADCAM_BUILD.sizes[name].raw : 0;
+				if (exp2 > 0) { h2.set('Content-Length', String(exp2)); }
+				return new Response(pt2, { status: resp.status, statusText: resp.statusText, headers: h2 });
 			}
 			return resp;
 		};
@@ -1383,7 +1490,6 @@ const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 			}
 		}).catch(() => {});
 	}
-	pruneOpfs();
 	const canvasEl = $('canvas');
 	if (canvasEl) {
 		canvasEl.addEventListener('webglcontextlost', (ev) => {
@@ -1394,9 +1500,7 @@ const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 		}, false);
 	}
 
-	// ---- single unified progress accounting (0..62% download, 62..65% WASM init, 65..100% Godot warmup -> live!) --
-	// Godot reports decoded bytes. The wire carries Brotli / gzip, so MB and rate are scaled by the served
-	// encoding's size ratio (exact at 0% and 100%); a HEAD request tells which encoding this browser gets.
+	// ---- single unified progress accounting (0..72% download, 72..78% WASM init, 78..100% Title feed -> live!) ----
 	const files = DEADCAM_BUILD ? DEADCAM_BUILD.sizes : null;
 	let servedEnc = 'br';
 	let rawTotal = 0;
@@ -1418,15 +1522,10 @@ const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 		});
 	}
 	useEncoding('br');
-	if (DEADCAM_BUILD) {
-		nativeFetch(DEADCAM_BUILD.pck, { method: 'HEAD', cache: 'no-store' }).then((r) => {
-			useEncoding((r.headers.get('Content-Encoding') || 'identity').toLowerCase());
-		}).catch(() => {});
-	}
 	const samples = [];
 	let lastRateUpdate = 0;
 	let lastOverall = 0;
-	const DL_WEIGHT = 0.62;
+	const DL_WEIGHT = 0.72;
 	function fmtMB(bytes) {
 		return (bytes / 1e6).toFixed(1);
 	}
@@ -1510,20 +1609,19 @@ const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 		setOverall(1.0);
 		ui.rate.textContent = 'LIVE';
 		ui.sig.textContent = 'SIGNAL  LOCKED';
-		pruneArchive();
-		requestAnimationFrame(() => {
-			boot.classList.remove('working');
-			boot.classList.add('out');
-			const canvas = $('canvas');
-			if (canvas) {
-				canvas.focus();
+		boot.classList.remove('working');
+		boot.classList.add('out');
+		const canvas = $('canvas');
+		if (canvas) {
+			canvas.focus();
+		}
+		setTimeout(() => {
+			if (boot.parentNode) {
+				boot.remove();
 			}
-			setTimeout(() => {
-				if (boot.parentNode) {
-					boot.remove();
-				}
-			}, 420);
-		});
+			triggerEarlyCh1Prefetch();
+		}, 55);
+		setTimeout(pruneArchive, 1500);
 	}
 	window.__deadcamBootActive = function () {
 		return !finished && !failed && Boolean(boot && boot.parentNode);
@@ -1535,7 +1633,7 @@ const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 		godotBridged = true;
 		armFallback(60000);
 		const p = Math.max(0, Math.min(1, Number(pct01) || 0));
-		setOverall(0.64 + p * 0.35);
+		setOverall(0.74 + p * 0.25);
 		if (phaseLabel) {
 			setPhase(String(phaseLabel));
 		}
@@ -1576,7 +1674,8 @@ const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 	// ---- start engine ---------------------------------------------------------------------------------------------
 	const engine = new Engine(GODOT_CONFIG);
 	const touchInfo = window.__dcTouch || {};
-	if (touchInfo.mobile && !hasS3TC()) {
+	const isMobileOS = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || '');
+	if (isMobileOS && touchInfo.mobile && !hasS3TC()) {
 		// Not fatal: warn before spending mobile data, and let the player go ahead anyway
 		setPhase('MOBILE GPU CHECK...');
 		boot.classList.add('warned');
@@ -1591,15 +1690,30 @@ const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 	} else {
 		startEngine();
 	}
+	let engineStarted = false;
 	function startEngine() {
 		boot.classList.add('working');
 		engine.startGame({ onProgress: onProgress }).then(() => {
+			engineStarted = true;
+			// Flush any early-prefetched pack (pack_ch1) already buffered in memory straight into Emscripten FS!
+			Object.keys(packStates).forEach((k) => {
+				const st = packStates[k];
+				if (st && st.pendingBuf && st.state !== 'ready') {
+					try {
+						st.state = 'copying';
+						engine.copyToFS(st.path, st.pendingBuf);
+						st.pendingBuf = null;
+						st.state = 'ready';
+						st.frac = 1;
+					} catch (e) { /* will retry via requestPack */ }
+				}
+			});
 			if (failed || finished) {
 				return;
 			}
-			// Keep this SINGLE unified loader visible while Godot builds the scene & warms WebGL2 pipelines!
+			// Keep this SINGLE unified loader visible while Godot renders the first live 3D Title frame!
 			// Godot calls window.__deadcamProgress(...) and window.__deadcamReady() when the live Title Screen renders.
-			setOverall(0.64);
+			setOverall(0.74);
 			if (!godotBridged) {
 				setPhase('INITIALIZING SUB-LEVEL ZERO...');
 				ui.rate.textContent = 'ENGINE INIT';
@@ -1612,7 +1726,7 @@ const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 		});
 	}
 
-	// ---- split-pack streamer + OPFS disk cache (Chapters 2-5 + Horde Mode) ----------------------------------------
+	// ---- 4-pack streamer + OPFS disk cache (pack_ch1 + pack_ch2_5 + pack_horde) -----------------------------------
 	const packStates = {};
 	function packWireBytes(info) {
 		if (!info) { return 0; }
@@ -1633,6 +1747,7 @@ const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 				path: '/packs/' + key + '.pck',
 				error: '',
 				opfsReady: false,
+				pendingBuf: null,
 				dlPromise: null,
 				mountPromise: null,
 			};
@@ -1796,10 +1911,24 @@ const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 		return Boolean(packManifest && packManifest[key] && packManifest[key].file);
 	};
 	window.__deadcamPrefetchPack = function (key) {
-		if (!window.__deadcamHasPack(key) || !canOpfs) { return; }
+		if (!window.__deadcamHasPack(key)) { return; }
+		const keepInMem = (key === 'ch1');
+		if (!keepInMem && !canOpfs) { return; }
 		const st = getPackState(key);
-		if (st.state === 'ready' || st.opfsReady || st.dlPromise || st.mountPromise) { return; }
-		st.dlPromise = downloadPack(key, false).catch(() => null).finally(() => {
+		if (st.state === 'ready' || st.pendingBuf || st.opfsReady || st.dlPromise || st.mountPromise) { return; }
+		st.dlPromise = downloadPack(key, keepInMem).then((buf) => {
+			if (keepInMem && buf && st.state !== 'ready') {
+				if (engineStarted) {
+					st.state = 'copying';
+					engine.copyToFS(st.path, buf);
+					st.state = 'ready';
+					st.frac = 1;
+				} else {
+					st.pendingBuf = buf;
+				}
+			}
+			return null;
+		}).catch(() => null).finally(() => {
 			st.dlPromise = null;
 			if (st.state === 'downloading') { st.state = 'idle'; }
 		});
@@ -1810,11 +1939,18 @@ const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 		if (st.state === 'ready' || st.mountPromise) { return; }
 		st.mountPromise = (async () => {
 			try {
-				// If a silent background prefetch is already downloading to OPFS, let it finish instead of fetching twice!
+				// If a silent background prefetch is already downloading, let it finish instead of fetching twice!
 				if (st.dlPromise) {
 					await st.dlPromise;
 				}
-				const buf = await downloadPack(key, true);
+				if (st.state === 'ready') {
+					return;
+				}
+				let buf = st.pendingBuf;
+				st.pendingBuf = null;
+				if (!buf) {
+					buf = await downloadPack(key, true);
+				}
 				if (!buf) {
 					throw new Error('Empty pack buffer for ' + key);
 				}
