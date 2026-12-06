@@ -21,7 +21,11 @@
 	}
 	var auto = (navigator.maxTouchPoints || 0) > 0 && mm('(pointer: coarse)') && mm('(hover: none)');
 	var mobile = ov === '1' || (ov !== '0' && auto);
-	var T = window.__dcTouch = { mobile: mobile, auto: auto, cssW: window.innerWidth, cssH: window.innerHeight };
+	var T = window.__dcTouch = { mobile: mobile, auto: auto, cssW: window.innerWidth, cssH: window.innerHeight, fingers: 0 };
+	var syncFingers = function (e) { T.fingers = e && e.touches ? e.touches.length : 0; };
+	window.addEventListener('touchstart', syncFingers, { capture: true, passive: true });
+	window.addEventListener('touchend', syncFingers, { capture: true, passive: true });
+	window.addEventListener('touchcancel', syncFingers, { capture: true, passive: true });
 	var syncSize = function () {
 		T.cssW = window.innerWidth;
 		T.cssH = window.innerHeight;

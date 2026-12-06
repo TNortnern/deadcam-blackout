@@ -5163,7 +5163,7 @@ func apply_look_delta(rel: Vector2) -> void:
 func _unhandled_input(event: InputEvent) -> void:
 	if not input_enabled or dead or deterministic_camera:
 		return
-	if event is InputEventMouseMotion and Input.get_mouse_mode() == Input.MOUSE_MODE_CAPTURED:
+	if event is InputEventMouseMotion and Input.get_mouse_mode() == Input.MOUSE_MODE_CAPTURED and not TouchControls.active:
 		apply_look_delta(event.relative)
 	elif event is InputEventKey:
 		var lean_d := _lean_dir_of(event)

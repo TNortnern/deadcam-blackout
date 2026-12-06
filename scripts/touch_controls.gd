@@ -22,13 +22,16 @@ const MOUSE_ISOLATED_ACTIONS: Array[String] = ["fire", "aim", "melee"]
 const STICK_R_PT := 52.0
 const SPRINT_K := 1.35 # dragging past 1.35x the stick radius deliberately engages sprint
 const STICK_DEADZONE := 0.10
-const STICK_ZONE_W := 0.42 # left 42 % of the screen...
-const STICK_ZONE_TOP := 0.20 # ...below its top 20 %
+const STICK_ZONE_W := 0.48 # entire left 48 % of the screen is movement/flashlight only — NEVER camera look
+const STICK_ZONE_TOP := 0.08 # keep only the very top strip clear of stick starts
 const HIT_SLOP := 1.25
 const TAP_HOLD_S := 0.09 # synthesized taps stay down long enough for process and physics frames to see them
 ## Touch look in mouse-pixel equivalents per CSS point (mouse_sens is 0.0022 rad/px x the user sensitivity, so one
 ## point of drag turns 0.0055 rad = 0.32 degrees at sensitivity 1.0)
 const LOOK_PER_PT := 2.5
+## Guard against browser/WebGL touch-teleport jumps on multi-touch or first-move frames (in CSS points per event)
+const LOOK_JUMP_REJECT_PT := 160.0
+const LOOK_STEP_CLAMP_PT := 64.0
 
 const COL_RING := Color(0.92, 0.93, 0.90)
 const COL_AMBER := Color(1.0, 0.71, 0.28)
@@ -50,15 +53,21 @@ var _look_gain := 1.0
 var _stick_r := 52.0
 ## id -> {"c": Vector2, "r": float, "rect": Rect2 (rect buttons), "label": String}
 var _btns: Dictionary = {}
-var _own: Dictionary = {} # finger index -> {"kind": "stick" | "look" | "btn", "id": String}
+var _own: Dictionary = {} # finger index -> {"kind": "stick" | "look" | "btn" | "ignore", "id": String}
+var _last_pos: Dictionary = {} # finger index -> last Vector2 position in viewport coords (avoids spiky Web sd.relative)
 var _held_actions: Dictionary = {} # action -> true (pressed through Input.action_press)
 var _held_keys: Dictionary = {} # Key -> true (synthesized physical key down)
 var _tap_release: Dictionary = {} # Key -> seconds left before its synthesized release
 var _btn_down: Dictionary = {} # id -> finger index
 
+var _has_stick := false
 var _stick_finger := -1
+var _has_look := false
+var _look_finger := -1
+var _stick_home := Vector2.ZERO
 var _stick_origin := Vector2.ZERO
 var _stick_vec := Vector2.ZERO # raw offset in logical px
+var _zero_finger_s := 0.0
 var _sprinting := false
 var _ads_latched := false
 var _crouch_latched := false
@@ -160,7 +169,7 @@ static func mode_label() -> String:
 ## The page's size in CSS points (the unit touch targets are designed in)
 static func css_size() -> Vector2:
 	if OS.has_feature("web") and ClassDB.class_exists("JavaScriptBridge"):
-		var r: Variant = JavaScriptBridge.eval("(function(){var t=window.__dcTouch;return (t&&t.cssW?t.cssW:innerWidth)+'x'+(t&&t.cssH?t.cssH:innerHeight);})()", true)
+		var r: Variant = JavaScriptBridge.eval("(function(){return Math.max(1,window.innerWidth||0)+'x'+Math.max(1,window.innerHeight||0);})()", true)
 		if typeof(r) == TYPE_STRING:
 			var p := (r as String).split("x")
 			if p.size() == 2 and float(p[0]) > 0.0 and float(p[1]) > 0.0:
@@ -267,6 +276,7 @@ func _relayout() -> void:
 	_u = _vr.x / maxf(css.x, 1.0)
 	_look_gain = LOOK_PER_PT / _u
 	_stick_r = STICK_R_PT * _u
+	_stick_home = Vector2(92.0 * _u, _vr.y - 96.0 * _u)
 	var u := _u
 	var fire := Vector2(_vr.x - 66.0 * u, _vr.y - 74.0 * u)
 	_btns.clear()
@@ -336,7 +346,7 @@ func _input(event: InputEvent) -> void:
 		return
 	if event is InputEventScreenTouch:
 		var st := event as InputEventScreenTouch
-		if st.pressed:
+		if st.pressed and not st.canceled:
 			_finger_down(st.index, st.position)
 		else:
 			_finger_up(st.index)
@@ -350,24 +360,37 @@ func _input(event: InputEvent) -> void:
 func _finger_down(idx: int, pos: Vector2) -> void:
 	if _own.has(idx):
 		_finger_up(idx)
+	_last_pos[idx] = pos
+	_zero_finger_s = 0.0
 	var id := _hit_button(pos)
 	if id != "":
 		_own[idx] = {"kind": "btn", "id": id}
 		_btn_down[id] = idx
 		_on_button(id, true)
-	elif _in_stick_zone(pos) and _stick_finger < 0:
-		_own[idx] = {"kind": "stick", "id": ""}
-		_stick_finger = idx
-		_stick_origin = pos
-		_stick_vec = Vector2.ZERO
-		_apply_stick()
-	else:
+	elif pos.x < _vr.x * STICK_ZONE_W:
+		# Entire left 48 % of screen belongs exclusively to movement (never falls through to camera look, so a palm
+		# graze, re-touch or upper-left thumb placement can NEVER make the camera spaz).
+		if pos.y > _vr.y * STICK_ZONE_TOP and not _has_stick:
+			_own[idx] = {"kind": "stick", "id": ""}
+			_has_stick = true
+			_stick_finger = idx
+			_stick_origin = pos
+			_stick_vec = Vector2.ZERO
+			_apply_stick()
+		else:
+			_own[idx] = {"kind": "ignore", "id": ""}
+	elif not _has_look:
 		_own[idx] = {"kind": "look", "id": ""}
+		_has_look = true
+		_look_finger = idx
+	else:
+		_own[idx] = {"kind": "ignore", "id": ""}
 	_sig = ""
 	queue_redraw()
 
 
 func _finger_up(idx: int) -> void:
+	_last_pos.erase(idx)
 	if not _own.has(idx):
 		return
 	var o: Dictionary = _own[idx]
@@ -378,27 +401,44 @@ func _finger_up(idx: int) -> void:
 			_btn_down.erase(id)
 			_on_button(id, false)
 		"stick":
-			_stick_finger = -1
-			_stick_vec = Vector2.ZERO
-			_apply_stick()
+			if _has_stick and _stick_finger == idx:
+				_has_stick = false
+				_stick_finger = -1
+				_stick_vec = Vector2.ZERO
+				_apply_stick()
+		"look":
+			if _has_look and _look_finger == idx:
+				_has_look = false
+				_look_finger = -1
 	_sig = ""
 	queue_redraw()
 
 
-func _finger_drag(idx: int, pos: Vector2, rel: Vector2) -> void:
+func _finger_drag(idx: int, pos: Vector2, _rel: Vector2) -> void:
 	if not _own.has(idx):
 		return
+	var prev: Vector2 = _last_pos.get(idx, pos)
+	var step := pos - prev
+	_last_pos[idx] = pos
 	var o: Dictionary = _own[idx]
 	var kind := str(o["kind"])
 	if kind == "stick":
+		if not _has_stick or _stick_finger != idx:
+			return
 		_stick_vec = pos - _stick_origin
 		_apply_stick()
 		queue_redraw()
-	elif kind == "look" or (kind == "btn" and str(o["id"]) == "fire"):
+	elif (kind == "look" and _has_look and _look_finger == idx) or (kind == "btn" and str(o["id"]) == "fire"):
+		# Compute delta strictly from our own per-finger position history (never Godot Web's spiky sd.relative) and
+		# reject/clamp bogus single-frame teleports that mobile browsers emit on multitouch index shifts.
+		var max_jump := LOOK_JUMP_REJECT_PT * _u
+		if step.length_squared() > max_jump * max_jump:
+			return
+		step = step.limit_length(LOOK_STEP_CLAMP_PT * _u)
 		# Drags on the FIRE finger also look, so a target can be tracked while firing
 		var p := _player()
-		if p:
-			var d := rel * _look_gain
+		if p and step.length_squared() > 0.0:
+			var d := step * _look_gain
 			p.apply_look_delta(d)
 			dbg_look_events += 1
 			dbg_last_look = d
@@ -407,7 +447,7 @@ func _finger_drag(idx: int, pos: Vector2, rel: Vector2) -> void:
 func _apply_stick() -> void:
 	var v := Vector2.ZERO
 	var dist := _stick_vec.length()
-	if _stick_finger >= 0 and dist > 0.0:
+	if _has_stick and dist > 0.0:
 		var t := clampf(dist / _stick_r, 0.0, 1.0)
 		if t > STICK_DEADZONE:
 			# Pre-scale past the action deadzone so Input.get_vector's rescale gives a linear response from the edge of
@@ -419,7 +459,7 @@ func _apply_stick() -> void:
 	_set_action("move_backward", maxf(0.0, v.y))
 	_set_action("move_left", maxf(0.0, -v.x))
 	_set_action("move_right", maxf(0.0, v.x))
-	var sprint := _stick_finger >= 0 and dist > _stick_r * SPRINT_K
+	var sprint := _has_stick and dist > _stick_r * SPRINT_K
 	if sprint != _sprinting:
 		_sprinting = sprint
 		_set_action("sprint", 1.0 if sprint else 0.0)
@@ -527,9 +567,14 @@ func _release_all() -> void:
 	_held_keys.clear()
 	_tap_release.clear()
 	_own.clear()
+	_last_pos.clear()
 	_btn_down.clear()
+	_has_stick = false
 	_stick_finger = -1
+	_has_look = false
+	_look_finger = -1
 	_stick_vec = Vector2.ZERO
+	_zero_finger_s = 0.0
 	_sprinting = false
 	_ads_latched = false
 	_crouch_latched = false
@@ -561,6 +606,22 @@ func _process(delta: float) -> void:
 			_sig = "off"
 			queue_redraw()
 		return
+	# Keep layout synced if viewport resized asynchronously (e.g. mobile fullscreen / orientation transition)
+	if get_viewport().get_visible_rect().size != _vr:
+		_relayout()
+	# Web watchdog: if the browser dropped a touchend (edge-swipe / OS interruption) and reports 0 active fingers
+	# while we still hold a finger in _own, release cleanly so stick/look can never stay stuck.
+	if not _own.is_empty() and OS.has_feature("web") and ClassDB.class_exists("JavaScriptBridge"):
+		var fc: Variant = JavaScriptBridge.eval("(function(){var t=window.__dcTouch;return (t&&typeof t.fingers==='number')?t.fingers:-1;})()", true)
+		if typeof(fc) == TYPE_INT or typeof(fc) == TYPE_FLOAT:
+			if int(fc) == 0:
+				_zero_finger_s += delta
+				if _zero_finger_s >= 0.15:
+					_release_all()
+			else:
+				_zero_finger_s = 0.0
+	else:
+		_zero_finger_s = 0.0
 	_use_vis = hud != null and hud.prompt_label != null and hud.prompt_label.text != ""
 	var guard := _holding_melee()
 	if guard != _guard_mode:
@@ -592,7 +653,7 @@ func _draw() -> void:
 		if not _btn_visible(id):
 			continue
 		_draw_button(id, lw)
-	if _stick_finger >= 0:
+	if _has_stick:
 		var hot := _sprinting
 		var col := COL_AMBER if hot else COL_RING
 		draw_circle(_stick_origin, _stick_r, Color(COL_FILL, 0.16))
@@ -603,6 +664,12 @@ func _draw() -> void:
 		draw_arc(nub, 22.0 * _u, 0.0, TAU, 32, Color(col, 0.9), lw, true)
 		if hot:
 			_label(_stick_origin + Vector2(0.0, -_stick_r * SPRINT_K - 8.0 * _u), "SPRINT", COL_AMBER, 0.95, 9.0)
+	else:
+		# Subtle resting left-stick home ring so players know immediately where to place their left thumb
+		draw_circle(_stick_home, _stick_r, Color(COL_FILL, 0.08))
+		draw_arc(_stick_home, _stick_r, 0.0, TAU, 48, Color(COL_RING, 0.20), lw, true)
+		draw_circle(_stick_home, 18.0 * _u, Color(COL_RING, 0.12))
+		draw_arc(_stick_home, 18.0 * _u, 0.0, TAU, 32, Color(COL_RING, 0.24), lw * 0.85, true)
 
 
 func _draw_button(id: String, lw: float) -> void:
