@@ -307,6 +307,28 @@ func _build() -> void:
 	_takedown.visible = false
 
 	_build_card()
+	if TouchControls.active and hud:
+		apply_touch_layout(true)
+		set_touch_side_inset(hud.touch_side_inset)
+
+
+## Touch mode (BodycamHUD.apply_touch_layout): debrief buttons at least 40 pt tall
+func apply_touch_layout(on: bool) -> void:
+	var tap_h := 40.0 * (hud.touch_u if hud else 1.0)
+	for b in [_continue_btn, replay_btn, title_btn]:
+		if b:
+			(b as Button).custom_minimum_size = Vector2(170, maxf(38.0, tap_h) if on else 38.0)
+
+
+## Touch mode: subtitles stay clear of the right thumb arc (symmetrically, so they stay centred)
+func set_touch_side_inset(inset: float) -> void:
+	if _sub_root == null:
+		return
+	var host: Node = self if is_inside_tree() else hud # setup() builds before the overlay joins the tree
+	var w := host.get_viewport().get_visible_rect().size.x if host != null and host.is_inside_tree() else 1280.0
+	var extra := maxf(0.0, inset - w * 0.14 + (24.0 if inset > 0.0 else 0.0))
+	_sub_root.offset_left = extra
+	_sub_root.offset_right = -extra
 
 
 func _build_card() -> void:
@@ -511,6 +533,8 @@ func objective_text() -> String:
 # ---- takedown hint ---------------------------------------------------------------------------------------------------
 
 func show_takedown(line: String) -> void:
+	if TouchControls.active:
+		line = BodycamHUD._strip_key_tokens(line)
 	if line != "":
 		if _takedown.text != line:
 			_takedown.text = line

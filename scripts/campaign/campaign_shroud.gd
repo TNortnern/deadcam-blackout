@@ -218,10 +218,16 @@ static func _zip_mesh(p_pose: String) -> ArrayMesh:
 	var uv: PackedVector2Array = arrays[Mesh.ARRAY_TEX_UV]
 	var body := AABB()
 	var first := true
+	var cloth_idx := PackedInt32Array()
+	cloth_idx.resize(verts.size())
+	var cn := 0
 	for i in verts.size():
 		if uv[i].y <= LIMB_V:
+			cloth_idx[cn] = i
+			cn += 1
 			body = AABB(verts[i], Vector3.ZERO) if first else body.expand(verts[i])
 			first = false
+	cloth_idx.resize(cn)
 	var along := 0 if body.size.x >= body.size.z else 2
 	var across := 2 - along
 	const BINS := 28
@@ -234,12 +240,15 @@ static func _zip_mesh(p_pose: String) -> ArrayMesh:
 	var bin_cnt := PackedInt32Array()
 	bin_cnt.resize(BINS)
 	bin_cnt.fill(0)
-	for i in verts.size():
-		if uv[i].y <= LIMB_V:
-			var bi := int(floor((verts[i][along] - span_start) * inv_step))
-			if bi >= 0 and bi < BINS:
-				bin_sum[bi] += verts[i][across]
-				bin_cnt[bi] += 1
+	var vert_bin := PackedInt32Array()
+	vert_bin.resize(cn)
+	for k in cn:
+		var v := verts[cloth_idx[k]]
+		var bi := int(floor((v[along] - span_start) * inv_step))
+		vert_bin[k] = bi
+		if bi >= 0 and bi < BINS:
+			bin_sum[bi] += v[across]
+			bin_cnt[bi] += 1
 	var bin_centre := PackedFloat32Array()
 	bin_centre.resize(BINS)
 	var bin_top := PackedFloat32Array()
@@ -247,13 +256,12 @@ static func _zip_mesh(p_pose: String) -> ArrayMesh:
 	bin_top.fill(-INF)
 	for b in BINS:
 		bin_centre[b] = bin_sum[b] / float(bin_cnt[b]) if bin_cnt[b] > 0 else 0.0
-	for i in verts.size():
-		if uv[i].y <= LIMB_V:
-			var bi := int(floor((verts[i][along] - span_start) * inv_step))
-			if bi >= 0 and bi < BINS and bin_cnt[bi] > 0 and absf(verts[i][across] - bin_centre[bi]) < 0.07:
-				var vy := verts[i].y
-				if vy > bin_top[bi]:
-					bin_top[bi] = vy
+	for k in cn:
+		var bi := vert_bin[k]
+		if bi >= 0 and bi < BINS and bin_cnt[bi] > 0:
+			var v := verts[cloth_idx[k]]
+			if absf(v[across] - bin_centre[bi]) < 0.07 and v.y > bin_top[bi]:
+				bin_top[bi] = v.y
 	var ridge: Array[Vector3] = []
 	var step_len := span_len / float(BINS)
 	for b in BINS:
@@ -381,10 +389,21 @@ static func _heap_mesh(p: String) -> ArrayMesh:
 static func _without_limbs(arrays: Array) -> Array:
 	var uv: PackedVector2Array = arrays[Mesh.ARRAY_TEX_UV]
 	var index: PackedInt32Array = arrays[Mesh.ARRAY_INDEX]
+	var n := index.size()
 	var kept := PackedInt32Array()
-	for t in range(0, index.size(), 3):
-		if (uv[index[t]].y + uv[index[t + 1]].y + uv[index[t + 2]].y) / 3.0 <= LIMB_V:
-			kept.append_array(index.slice(t, t + 3))
+	kept.resize(n)
+	var w := 0
+	var lim3 := LIMB_V * 3.0
+	for t in range(0, n, 3):
+		var i0 := index[t]
+		var i1 := index[t + 1]
+		var i2 := index[t + 2]
+		if uv[i0].y + uv[i1].y + uv[i2].y <= lim3:
+			kept[w] = i0
+			kept[w + 1] = i1
+			kept[w + 2] = i2
+			w += 3
+	kept.resize(w)
 	var out := arrays.duplicate()
 	out[Mesh.ARRAY_INDEX] = kept
 	return out
@@ -513,10 +532,18 @@ func stain(world_point: Vector3) -> void:
 	var cols: PackedColorArray = (arrays[Mesh.ARRAY_COLOR] as PackedColorArray).duplicate()
 	var rng := RandomNumberGenerator.new()
 	rng.seed = hash(world_point)
+	var lx := local.x
+	var lz := local.z
 	for i in verts.size():
 		if uv[i].y > LIMB_V:
 			continue
-		var d := Vector2(verts[i].x - local.x, verts[i].z - local.z).length() + rng.randf_range(-0.025, 0.025)
+		var vx := verts[i].x - lx
+		if vx > 0.21 or vx < -0.21:
+			continue
+		var vz := verts[i].z - lz
+		if vz > 0.21 or vz < -0.21:
+			continue
+		var d := sqrt(vx * vx + vz * vz) + rng.randf_range(-0.025, 0.025)
 		var k := 1.0 - smoothstep(0.06, 0.17, d)
 		if k > 0.0:
 			cols[i] = cols[i].lerp(Color(0.30, 0.025, 0.015), k * 0.94)

@@ -1106,13 +1106,9 @@ func _build_fittings(w: Node3D) -> void:
 
 ## Merged mesh from [[Mesh, Transform3D], ...] under one material.
 func _merged(parent: Node3D, parts: Array, mat: Material, node_name: String) -> MeshInstance3D:
-	var st := SurfaceTool.new()
-	st.begin(Mesh.PRIMITIVE_TRIANGLES)
-	for p: Array in parts:
-		st.append_from(p[0], 0, p[1])
 	var mi := MeshInstance3D.new()
 	mi.name = node_name
-	mi.mesh = st.commit()
+	mi.mesh = FastMeshBatch.merge_pairs(parts)
 	mi.material_override = mat
 	mi.set_meta("no_batch", true)
 	parent.add_child(mi)

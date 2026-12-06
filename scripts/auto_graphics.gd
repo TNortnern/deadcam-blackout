@@ -108,6 +108,15 @@ static func tier_for_adapter(adapter_name: String) -> int:
 	return BALANCED # unknown or withheld by the browser
 
 
+## Starting tier on the web: the adapter's tier, at most BALANCED on phones and tablets (mobile GPUs, "Apple GPU"
+## included, never start at FULL)
+static func start_tier_for(adapter_name: String) -> int:
+	var t := tier_for_adapter(adapter_name)
+	if TouchControls.is_mobile_web():
+		t = mini(t, BALANCED)
+	return t
+
+
 func begin(start_tier: int) -> void:
 	set_tier(start_tier)
 	ceiling = tier

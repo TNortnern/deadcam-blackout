@@ -89,6 +89,11 @@ var _portal_redo := 0 # calls for which the test is repeated after a group is sh
 var _eye := Vector3.INF # the camera the culling last ran for, and the doorway pyramids from there
 var _eye_paths: Dictionary = {}
 var nav_loaded_from_disk: bool = false
+var staged_complete: bool = true
+var _staged_steps: Array = []
+var _staged_step_idx: int = 0
+var _staged_pending_glbs: Array[Array] = []
+var _staged_batched_rooms: Dictionary = {}
 var _room_specs: Array = []
 var _portals: Array = []
 ## {node, rooms}: what two rooms share (their dividing walls, doors, anything reaching across) is culled apart from
@@ -118,6 +123,7 @@ static func release_campaign_caches() -> void:
 # ---- build -----------------------------------------------------------------------------------------------------------
 
 func build_world() -> void:
+	staged_complete = true
 	_begin_build()
 	_load_campaign_assets()
 	_setup_environment()
@@ -125,6 +131,132 @@ func build_world() -> void:
 		(step[1] as Callable).call()
 	_finish_build()
 	build_navigation()
+
+
+## Fast Title-first staged build (Desktop non-deterministic boot): builds ONLY the rooms visible on the
+## Title Screen so the live interactive Title Screen appears in < 400 ms, then finishes remaining rooms
+## silently 1 step per frame while sitting on the 60 FPS Title Screen (or synchronously on Play click).
+func build_world_title_stage() -> bool:
+	_begin_build()
+	if not chapter.has_method("supports_title_staged_build") or not bool(chapter.call("supports_title_staged_build")):
+		_load_campaign_assets()
+		_setup_environment()
+		for step: Array in chapter.build_steps(self):
+			(step[1] as Callable).call()
+		_finish_build()
+		build_navigation()
+		staged_complete = true
+		return false
+	staged_complete = false
+	_staged_batched_rooms.clear()
+	_staged_pending_glbs.clear()
+	_load_campaign_assets_staged()
+	_setup_environment()
+	chapter.call("build_title_stage", self)
+	var title_rooms: Array[String] = ["cell04", "row"]
+	var shared_title := _split_shared(["cell04", "row", "gallery"])
+	for rk in title_rooms:
+		var g: Node3D = rooms[rk]
+		_merge_clustered(g)
+		_limit_small_props(g)
+		_staged_batched_rooms[rk] = true
+	for sg: Node3D in shared_title:
+		_merge_clustered(sg)
+		_limit_small_props(sg)
+	_optimize_lights_recursive(self)
+	apply_graphics_toggles()
+	_collect_portal_items()
+	_staged_steps = chapter.call("remaining_build_steps", self)
+	_staged_step_idx = 0
+	return true
+
+
+## Advances the staged world build by one micro-step (one hidden room or finish pass). Returns true when complete.
+func advance_staged_build() -> bool:
+	if staged_complete:
+		return true
+	if not _staged_pending_glbs.is_empty():
+		# Claim remaining prefetched GLBs once before building hidden rooms
+		var pending := _staged_pending_glbs
+		_staged_pending_glbs = []
+		for item: Array in pending:
+			glbs[str(item[0])] = TextureDedup.claim(str(item[1]))
+		return false
+	if _staged_step_idx < _staged_steps.size():
+		var step: Array = _staged_steps[_staged_step_idx]
+		_staged_step_idx += 1
+		(step[1] as Callable).call()
+		return false
+	_finish_staged_build()
+	return true
+
+
+## Finishes all remaining staged world steps synchronously (called if the player clicks Play before idle preload finishes).
+func finish_staged_build_now() -> void:
+	while not staged_complete:
+		advance_staged_build()
+
+
+func _load_campaign_assets_staged() -> void:
+	var title_glbs: Array = chapter.call("title_glb_list")
+	var title_set: Dictionary = {}
+	for tg: String in title_glbs:
+		title_set[tg] = true
+	var seen_paths: Dictionary = {}
+	# Prefetch all shared textures + all chapter GLBs + hero props across worker threads immediately!
+	for tp: String in _CAMPAIGN_TEX_PREFETCH:
+		TextureDedup.prefetch(tp)
+	var title_pending: Array[Array] = []
+	for gname: String in chapter.glb_list():
+		var gp := "res://assets/models/%s.glb" % gname
+		if seen_paths.has(gp) or not ResourceLoader.exists(gp):
+			continue
+		seen_paths[gp] = true
+		TextureDedup.prefetch(gp, "PackedScene")
+		if title_set.has(gname):
+			title_pending.append([gname, gp])
+		else:
+			_staged_pending_glbs.append([gname, gp])
+	var hero_kinds: Array = CHAPTER_HERO_PREFETCH.get(chapter_id, [])
+	for hk: String in hero_kinds:
+		var hp_path := str(HERO_PROP_GLBS.get(hk, ""))
+		if hp_path != "" and not seen_paths.has(hp_path):
+			seen_paths[hp_path] = true
+			TextureDedup.prefetch(hp_path, "PackedScene")
+	# Build shared materials while title GLBs decode in parallel, then claim ONLY the 6 tiny Title GLBs!
+	_build_campaign_materials()
+	for item: Array in title_pending:
+		glbs[str(item[0])] = TextureDedup.claim(str(item[1]))
+
+
+func _finish_staged_build() -> void:
+	if staged_complete:
+		return
+	var rem_keys: Array[String] = []
+	var batched: Array = []
+	for k: String in rooms:
+		if not _staged_batched_rooms.has(k):
+			rem_keys.append(k)
+			batched.append(rooms[k])
+	batched.append_array(_split_shared(rem_keys))
+	for g: Node3D in batched:
+		_merge_clustered(g)
+		_limit_small_props(g)
+	_build_light_groups()
+	_build_beacons()
+	_build_strobes()
+	_apply_case_locks()
+	_optimize_lights_recursive(self)
+	apply_graphics_toggles()
+	_collect_portal_items()
+	glbs.clear()
+	_glb_compact_cache.clear()
+	_compacted_props.clear()
+	_decal_mats.clear()
+	build_navigation()
+	_staged_steps.clear()
+	_staged_batched_rooms.clear()
+	staged_complete = true
 
 
 func build_world_web_async(hud: BodycamHUD = null) -> void:
@@ -347,7 +479,7 @@ func compact(inst: Node3D) -> void:
 	if surfaces <= tools.size():
 		return
 	for mat: Material in tools:
-		tools[mat] = {"st": SurfaceTool.new(), "source": null}
+		tools[mat] = {"items": [], "source": null}
 	for n2 in meshes:
 		var part := n2 as MeshInstance3D
 		var xf := Transform3D.IDENTITY
@@ -357,14 +489,14 @@ func compact(inst: Node3D) -> void:
 			q = q.get_parent() as Node3D
 		for s2 in part.mesh.get_surface_count():
 			var entry: Dictionary = tools[part.get_active_material(s2)]
-			(entry["st"] as SurfaceTool).append_from(part.mesh, s2, xf)
+			(entry["items"] as Array).append({"mesh": part.mesh, "surface": s2, "xf": xf})
 			if entry["source"] == null:
 				entry["source"] = part
 	for mat2: Material in tools:
 		var src := tools[mat2]["source"] as MeshInstance3D
 		var out := MeshInstance3D.new()
 		out.name = "Welded"
-		out.mesh = (tools[mat2]["st"] as SurfaceTool).commit()
+		out.mesh = FastMeshBatch.merge_items(tools[mat2]["items"] as Array)
 		out.material_override = mat2
 		out.cast_shadow = src.cast_shadow
 		out.visibility_range_end = src.visibility_range_end
@@ -465,9 +597,12 @@ func _finish_build() -> void:
 
 ## Moves every piece that reaches into a second room into a group for that set of rooms (before batching, so no batch
 ## mixes shared and private stonework). Without this a boundary wall vanishes whenever its owner room is culled.
-func _split_shared() -> Array:
+func _split_shared(room_keys: Array = []) -> Array:
 	var groups := {} # "a_b" -> Node3D
-	for key: String in rooms:
+	var scan_keys: Array = rooms.keys() if room_keys.is_empty() else room_keys
+	for key: String in scan_keys:
+		if not rooms.has(key):
+			continue
 		for child in (rooms[key] as Node3D).get_children():
 			if not child is Node3D or child is Light3D or child is CampaignInteractable:
 				continue
@@ -576,10 +711,12 @@ func _merge_clustered(root: Node3D) -> void:
 				var sole := (items[0]["mi"] as MeshInstance3D)
 				sole.set_meta("batched", true)
 				continue
-			var st := SurfaceTool.new()
-			for item: Dictionary in items:
+			var batch_items: Array[Dictionary] = []
+			batch_items.resize(items.size())
+			for bi in items.size():
+				var item: Dictionary = items[bi]
 				var mi_i := item["mi"] as MeshInstance3D
-				st.append_from(mi_i.mesh, 0, item["xf"])
+				batch_items[bi] = {"mesh": mi_i.mesh, "surface": 0, "xf": item["xf"]}
 				merged_originals.append(mi_i)
 			var first: Dictionary = items[0]
 			var src := first["mi"] as MeshInstance3D
@@ -587,7 +724,7 @@ func _merge_clustered(root: Node3D) -> void:
 			var out := MeshInstance3D.new()
 			out.name = "MergedKit"
 			out.set_meta("batched", true)
-			out.mesh = st.commit()
+			out.mesh = FastMeshBatch.merge_items(batch_items)
 			out.material_override = first["mat"]
 			out.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if casts else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 			if src.visibility_range_end > 0.0:
@@ -991,41 +1128,39 @@ func _ensure_tube_meshes() -> void:
 		return
 	var hm := ArrayMesh.new()
 	# Surface 0: steel tray
-	var st_steel := SurfaceTool.new()
 	var bm_tray := BoxMesh.new(); bm_tray.size = Vector3(1.30, 0.045, 0.22)
-	st_steel.append_from(bm_tray, 0, Transform3D(Basis.IDENTITY, Vector3(0.0, 0.035, 0.0)))
-	st_steel.commit(hm)
+	FastMeshBatch.merge_pairs_into(hm, [[bm_tray, Transform3D(Basis.IDENTITY, Vector3(0.0, 0.035, 0.0))]])
 	# Surface 1: 2 metal reflectors
-	var st_metal := SurfaceTool.new()
 	var bm_ref := BoxMesh.new(); bm_ref.size = Vector3(1.26, 0.006, 0.06)
+	var p_metal: Array = []
 	for tilt: float in [-1.0, 1.0]:
-		st_metal.append_from(bm_ref, 0, Transform3D(Basis.from_euler(Vector3(tilt * 0.55, 0.0, 0.0)), Vector3(0.0, 0.0, tilt * 0.095)))
-	st_metal.commit(hm)
+		p_metal.append([bm_ref, Transform3D(Basis.from_euler(Vector3(tilt * 0.55, 0.0, 0.0)), Vector3(0.0, 0.0, tilt * 0.095))])
+	FastMeshBatch.merge_pairs_into(hm, p_metal)
 	# Surface 2: 2 iron end blocks + 2 iron hanger rods
-	var st_iron := SurfaceTool.new()
 	var bm_end := BoxMesh.new(); bm_end.size = Vector3(0.055, 0.055, 0.17)
 	var cm_hang := CylinderMesh.new(); cm_hang.top_radius = 0.006; cm_hang.bottom_radius = 0.006; cm_hang.height = 0.14; cm_hang.radial_segments = 8; cm_hang.rings = 1
+	var p_iron: Array = []
 	for end: float in [-1.0, 1.0]:
-		st_iron.append_from(bm_end, 0, Transform3D(Basis.IDENTITY, Vector3(end * 0.625, -0.008, 0.0)))
-		st_iron.append_from(cm_hang, 0, Transform3D(Basis.IDENTITY, Vector3(end * 0.45, 0.12, 0.0)))
-	st_iron.commit(hm)
+		p_iron.append([bm_end, Transform3D(Basis.IDENTITY, Vector3(end * 0.625, -0.008, 0.0))])
+		p_iron.append([cm_hang, Transform3D(Basis.IDENTITY, Vector3(end * 0.45, 0.12, 0.0))])
+	FastMeshBatch.merge_pairs_into(hm, p_iron)
 	# Surface 3: 5 rust wire-guard rods
-	var st_rust := SurfaceTool.new()
 	var cm_cross := CylinderMesh.new(); cm_cross.top_radius = 0.004; cm_cross.bottom_radius = 0.004; cm_cross.height = 0.2; cm_cross.radial_segments = 8; cm_cross.rings = 1
 	var b_back := Basis(Quaternion(Vector3.UP, Vector3.BACK))
+	var p_rust: Array = []
 	for k in 4:
-		st_rust.append_from(cm_cross, 0, Transform3D(b_back, Vector3(-0.42 + 0.28 * k, -0.045, 0.0)))
+		p_rust.append([cm_cross, Transform3D(b_back, Vector3(-0.42 + 0.28 * k, -0.045, 0.0))])
 	var cm_long := CylinderMesh.new(); cm_long.top_radius = 0.004; cm_long.bottom_radius = 0.004; cm_long.height = 1.22; cm_long.radial_segments = 8; cm_long.rings = 1
-	st_rust.append_from(cm_long, 0, Transform3D(Basis(Quaternion(Vector3.UP, Vector3.RIGHT)), Vector3(0.0, -0.047, 0.0)))
-	st_rust.commit(hm)
+	p_rust.append([cm_long, Transform3D(Basis(Quaternion(Vector3.UP, Vector3.RIGHT)), Vector3(0.0, -0.047, 0.0))])
+	FastMeshBatch.merge_pairs_into(hm, p_rust)
 	_tube_housing_mesh = hm
 	# Merged 2-tube breakable mesh (preserves exact 1.18m x 0.118m x 0.034m AABB for CampaignFixture._lamp_kind!)
-	var st_tubes := SurfaceTool.new()
 	var cm_tube := CylinderMesh.new(); cm_tube.top_radius = 0.017; cm_tube.bottom_radius = 0.017; cm_tube.height = 1.18; cm_tube.radial_segments = 8; cm_tube.rings = 1
 	var b_right := Basis(Quaternion(Vector3.UP, Vector3.RIGHT))
+	var p_tubes: Array = []
 	for tilt2: float in [-1.0, 1.0]:
-		st_tubes.append_from(cm_tube, 0, Transform3D(b_right, Vector3(0.0, -0.012, tilt2 * 0.042)))
-	_tube_bulbs_mesh = st_tubes.commit()
+		p_tubes.append([cm_tube, Transform3D(b_right, Vector3(0.0, -0.012, tilt2 * 0.042))])
+	_tube_bulbs_mesh = FastMeshBatch.merge_pairs(p_tubes)
 
 
 ## A two-tube fluorescent batten hung just under the ceiling: steel tray, end blocks, bare tubes, wire guard.
@@ -1076,17 +1211,17 @@ func _ensure_lamp_head_meshes() -> void:
 	var bm_rot := BoxMesh.new()
 	bm_rot.size = Vector3(0.05, 0.04, 0.004)
 	_lamp_rotor_mesh = bm_rot
-	var st := SurfaceTool.new()
+	var cage_parts: Array = []
 	var cm_v := CylinderMesh.new(); cm_v.top_radius = 0.0045; cm_v.bottom_radius = 0.0045; cm_v.height = 0.085; cm_v.radial_segments = 8; cm_v.rings = 1
 	for k in 4:
 		var a := TAU * float(k) / 4.0 + PI * 0.25
-		st.append_from(cm_v, 0, Transform3D(Basis.IDENTITY, Vector3(cos(a) * 0.074, -0.08, sin(a) * 0.074)))
+		cage_parts.append([cm_v, Transform3D(Basis.IDENTITY, Vector3(cos(a) * 0.074, -0.08, sin(a) * 0.074))])
 	var cm_r := CylinderMesh.new(); cm_r.top_radius = 0.0042; cm_r.bottom_radius = 0.0042; cm_r.height = 0.058; cm_r.radial_segments = 8; cm_r.rings = 1
 	for k2 in 8:
 		var a2 := TAU * float(k2) / 8.0
 		var tangent := Vector3(-sin(a2), 0.0, cos(a2)).normalized()
-		st.append_from(cm_r, 0, Transform3D(Basis(Quaternion(Vector3.UP, tangent)), Vector3(cos(a2) * 0.07, -0.12, sin(a2) * 0.07)))
-	_lamp_cage_mesh = st.commit()
+		cage_parts.append([cm_r, Transform3D(Basis(Quaternion(Vector3.UP, tangent)), Vector3(cos(a2) * 0.07, -0.12, sin(a2) * 0.07))])
+	_lamp_cage_mesh = FastMeshBatch.merge_pairs(cage_parts)
 
 
 ## Emergency beacons: a cast base, a red dome in a wire guard and (turning ones) a reflector inside.

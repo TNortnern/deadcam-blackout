@@ -85,6 +85,8 @@ var assume_web_for_tests: bool = false # lets a desktop harness exercise the web
 # Wave intermission: special-zombie kits for the coming waves load here, one per tick, instead of on first spawn
 var _kit_prewarm_queue: Array[String] = []
 var _kit_prewarm_t: float = 0.0
+var _bg_boot_active: bool = false
+var _bg_boot_stage: int = 0
 static var _spawn_cue_streams: Array[AudioStream] = []
 
 
@@ -131,7 +133,7 @@ func _ready() -> void:
 		return
 
 	# 12-Core Pipelined Boot: decode VFX, Weapon 0, HUD, Audio & core Zombie assets on worker threads
-	# concurrently while world.build_world() constructs geometry on the main thread!
+	# concurrently while world geometry builds on the main thread!
 	if not OS.has_feature("web"):
 		VFXManager.prefetch_resources()
 		PlayerBodycam.prefetch_boot_assets()
@@ -141,10 +143,54 @@ func _ready() -> void:
 		for ap in ["res://assets/audio/ambient_horror.wav", "res://assets/audio/zombie_growl_a.wav", "res://assets/audio/zombie_growl_b.wav"]:
 			TextureDedup.prefetch(ap)
 
+	var use_fast_title_boot := (not OS.has_feature("web")) and (not deterministic_mode) and (not OS.get_cmdline_user_args().has("--bench")) and (boot_mode == "campaign")
 	world = _create_world()
 	render_vp.add_child(world)
-	world.build_world()
+	var did_staged_title := false
+	if use_fast_title_boot and world is CampaignWorld:
+		did_staged_title = (world as CampaignWorld).build_world_title_stage()
+	else:
+		world.build_world()
 	_enable_web_material_canon() # no-op on desktop unless run with the --web-canon test flag
+
+	if did_staged_title:
+		# Instant Interactive Title Boot (< 450 ms Forward+, < 850 ms Compat!):
+		# Render the live Cell 04 / Solitary Row Title Screen on Frame 1, then stream the hidden rooms,
+		# VFX pools, G17 rig, bodies, navmesh & audio beds silently 1 micro-step per frame at 60 FPS!
+		vfx = VFXManager.new()
+		vfx.name = "VFXManager"
+		vfx.defer_pool_init = true
+		render_vp.add_child(vfx)
+
+		zombies_root = Node3D.new()
+		zombies_root.name = "Zombies"
+		render_vp.add_child(zombies_root)
+
+		player = PlayerBodycam.new()
+		player.name = "Player"
+		player.game_manager = self
+		player.defer_combat_init = true
+		render_vp.add_child(player)
+		_place_at_start()
+		player.input_enabled = false
+
+		hud = BodycamHUD.new()
+		hud.name = "HUD"
+		hud.defer_secondary_panels = true
+		add_child(hud)
+		hud.set_world_texture(render_vp.get_texture())
+		_connect_hud()
+
+		_post_player_setup(true)
+		_start_auto_graphics()
+		_apply_viewport_perf()
+		get_viewport().size_changed.connect(_apply_viewport_perf)
+		campaign.show_title_staged()
+		world.update_zone_culling(player.camera)
+		_warmup_done = true
+		_bg_boot_active = true
+		_bg_boot_stage = 0
+		return
 
 	vfx = VFXManager.new()
 	vfx.name = "VFXManager"
@@ -172,18 +218,7 @@ func _ready() -> void:
 	_post_player_setup()
 
 	_load_spawn_cues()
-
-	ambient_audio = AudioStreamPlayer.new()
-	var amb := TextureDedup.claim("res://assets/audio/ambient_horror.wav")
-	if amb:
-		if amb is AudioStreamWAV:
-			amb.loop_mode = AudioStreamWAV.LOOP_FORWARD
-			var full_len := int(round(amb.get_length() * float(amb.mix_rate)))
-			amb.loop_end = full_len if full_len > 44100 else int(44100 * 4.0)
-		ambient_audio.stream = amb
-		ambient_audio.volume_db = -14.0
-		add_child(ambient_audio)
-		ambient_audio.play()
+	_start_ambient_audio()
 
 	_start_auto_graphics()
 	_apply_viewport_perf()
@@ -199,6 +234,93 @@ func _ready() -> void:
 		call_deferred("_run_startup_warmup")
 	elif not OS.has_feature("web"):
 		call_deferred("_refresh_probes_all_zones")
+
+
+func _start_ambient_audio() -> void:
+	if ambient_audio != null and is_instance_valid(ambient_audio):
+		return
+	ambient_audio = AudioStreamPlayer.new()
+	var amb := TextureDedup.claim("res://assets/audio/ambient_horror.wav")
+	if amb:
+		if amb is AudioStreamWAV:
+			amb.loop_mode = AudioStreamWAV.LOOP_FORWARD
+			var full_len := int(round(amb.get_length() * float(amb.mix_rate)))
+			amb.loop_end = full_len if full_len > 44100 else int(44100 * 4.0)
+		ambient_audio.stream = amb
+		ambient_audio.volume_db = -14.0
+		add_child(ambient_audio)
+		ambient_audio.play()
+
+
+## Advances deferred Title-Screen background preloading by one micro-step per frame (<= 4-15 ms/frame)
+## so the player reaches the live 60 FPS Title Screen instantaneously and Ch1 is 100% warm before Play is clicked.
+func _tick_desktop_bg_boot() -> void:
+	if not _bg_boot_active or not is_inside_tree():
+		return
+	var cw := world as CampaignWorld
+	match _bg_boot_stage:
+		0:
+			# Frame 1 after Title reveal: spawn the visible Title-room bodies (Reyes & Solitary Row) + ambient audio
+			ZombieAI.preload_baked_assets([ZombieAI.Variant.ASYLUM_PATIENT, ZombieAI.Variant.RUNNER, ZombieAI.Variant.TACTICAL_SOLDIER])
+			if campaign:
+				campaign.spawn_title_room_bodies(["cell04", "row"])
+			_start_ambient_audio()
+			_bg_boot_stage = 1
+		1:
+			if hud:
+				hud.ensure_secondary_panels()
+				_apply_options()
+			_bg_boot_stage = 2
+		2:
+			# Stream hidden rooms 1 step per frame until all rooms + nav_ch1.res are ready
+			if cw == null or cw.advance_staged_build():
+				_bg_boot_stage = 3
+		3:
+			if vfx:
+				vfx.ensure_combat_pools()
+				vfx.prewarm()
+			_bg_boot_stage = 4
+		4:
+			if player:
+				player.finish_deferred_combat_init(0)
+			_bg_boot_stage = 5
+		5:
+			if player:
+				player.finish_deferred_combat_init(1)
+			_bg_boot_stage = 6
+		6:
+			if player:
+				player.finish_deferred_combat_init(2)
+			_bg_boot_stage = 7
+		7:
+			_setup_world_audio()
+			ZombieAI._ensure_extra_audio()
+			_load_spawn_cues()
+			_bg_boot_stage = 8
+		8:
+			# Spawn remaining hidden sleepers/corpses in small batches (4 per frame)
+			if campaign == null or campaign.spawn_chapter_chunk(4):
+				_bg_boot_stage = 9
+		9:
+			CampaignAudio.get_layer("dread")
+			_bg_boot_stage = 10
+		10:
+			CampaignAudio.get_layer("mains")
+			_bg_boot_stage = 11
+		_:
+			TextureDedup.drain_prefetches()
+			_bg_boot_active = false
+
+
+## Synchronous completion barrier: if the player clicks PLAY (or test harness calls start_game()) immediately
+## on Frame 1 before idle background ticks finish, complete all remaining steps cleanly right now.
+func _finish_desktop_bg_boot_now() -> void:
+	if not _bg_boot_active:
+		return
+	var guard := 0
+	while _bg_boot_active and guard < 64:
+		_tick_desktop_bg_boot()
+		guard += 1
 
 
 ## The ONE place the boot mode picks the world. Everything campaign-specific afterwards goes through `campaign`.
@@ -235,6 +357,7 @@ func switch_boot_mode(mode: String) -> bool:
 	if _switching_mode or not BOOT_MODES.has(mode) or mode == boot_mode or not is_inside_tree():
 		return false
 	_switching_mode = true
+	_bg_boot_active = false
 	var previous := boot_mode
 	boot_mode = mode
 	game_active = false
@@ -257,6 +380,20 @@ func _reload_for_boot_mode(previous: String) -> void:
 		await tree.process_frame
 	if not is_inside_tree():
 		return
+	if OS.has_feature("web") and boot_mode == "horde" and not WebPackManager.is_mounted("horde"):
+		var ok_pack := await WebPackManager.ensure_pack(tree, "horde", func(f: float, det: String) -> void:
+			if hud:
+				hud.set_loading_status("STREAMING HORDE SECTOR ARCHIVE...", 0.05 + f * 0.85, 1, det))
+		if not is_inside_tree():
+			return
+		if not ok_pack:
+			boot_mode = previous
+			_switching_mode = false
+			if hud:
+				if hud.loading_overlay:
+					hud.loading_overlay.visible = false
+				hud.show_toast("FAILED TO STREAM HORDE SECTOR — CHECK CONNECTION", 4.5)
+			return
 	var err := tree.reload_current_scene()
 	if err != OK:
 		push_error("Mode switch failed to reload the scene (%s)" % error_string(err))
@@ -273,7 +410,7 @@ func _run_campaign_warmup() -> void:
 		return
 	_warmup_view_lock = true
 	render_vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS
-	if hud.loading_overlay and hud.loading_overlay.visible:
+	if hud.is_loading_active():
 		await campaign.run_warmup()
 		_warmup_view_lock = false
 		_apply_viewport_perf()
@@ -301,6 +438,7 @@ func _exit_tree() -> void:
 	InteractableObject.release_static_caches()
 	VFXManager.release_static_caches()
 	BodycamHUD.release_static_caches()
+	FastMeshBatch.release_caches()
 	TextureDedup.release()
 	var tree := get_tree()
 	if tree and tree.node_added.is_connected(_on_canon_node_added):
@@ -373,7 +511,7 @@ func _sync_hud_graphics_state() -> void:
 		"preset": QUALITY_NAMES[quality_preset],
 		"upscaler": up_lbl,
 		"res_scale": RES_SCALE_NAMES[res_scale_idx],
-		"vsync": ("BROWSER LOCKED" if OS.has_feature("web") else opt_vsync),
+		"vsync": (TouchControls.mode_label() if TouchControls.settings_row_enabled() else ("BROWSER LOCKED" if OS.has_feature("web") else opt_vsync)),
 		"ssr": world.user_ssr_enabled,
 		"ssao": world.user_ssao_enabled,
 		"vol_fog": world.user_vol_fog_enabled,
@@ -401,7 +539,15 @@ func _on_hud_graphics_action(key: String) -> void:
 			res_scale_idx = (res_scale_idx + 1) % RES_SCALE_VALS.size()
 			_apply_viewport_perf()
 		"vsync":
-			if OS.has_feature("web"):
+			if TouchControls.settings_row_enabled():
+				# The web-only (browser-locked) V-SYNC row is the TOUCH CONTROLS switch: AUTO -> ON -> OFF
+				TouchControls.save_mode((TouchControls.load_mode() + 1) % TouchControls.MODE_NAMES.size())
+				if hud:
+					hud.refresh_touch_controls()
+					hud.show_toast("TOUCH CONTROLS: %s" % TouchControls.mode_label(), 2.4)
+				if not TouchControls.active and game_active and player and not player.dead and not _is_any_overlay_open():
+					capture_pointer()
+			elif OS.has_feature("web"):
 				if hud:
 					hud.show_toast("V-SYNC IS CONTROLLED BY THE BROWSER ON WEB", 2.4)
 			else:
@@ -445,6 +591,8 @@ func _is_any_overlay_open() -> bool:
 func _open_overlay(which: String) -> void:
 	if hud == null:
 		return
+	if which == "settings":
+		hud.ensure_secondary_panels()
 	if hud.settings_panel:
 		hud.settings_panel.visible = (which == "settings")
 	if hud.inventory_panel:
@@ -499,7 +647,7 @@ func _close_all_overlays() -> void:
 	get_tree().paused = false
 	if game_active and player and not player.dead and (hud == null or not hud.title_panel.visible):
 		player.input_enabled = true
-		Input.set_mouse_mode(Input.MOUSE_MODE_CAPTURED)
+		capture_pointer()
 
 
 func _on_settings_closed() -> void:
@@ -681,6 +829,10 @@ func _is_integrated_or_low_gpu() -> bool:
 	if _gpu_tier_checked:
 		return _is_low_gpu
 	_gpu_tier_checked = true
+	# Phones and tablets (coarse touch-primary browsers) count as low-GPU whatever they report, "Apple GPU" included
+	if OS.has_feature("web") and TouchControls.is_mobile_web():
+		_is_low_gpu = true
+		return true
 	var adapter := gpu_adapter_name().to_lower()
 	if adapter.is_empty():
 		_is_low_gpu = OS.has_feature("web")
@@ -723,7 +875,7 @@ func _start_auto_graphics() -> void:
 	AutoGraphics.reset()
 	if not opt_auto_graphics or deterministic_mode or OS.get_cmdline_user_args().has("--bench"):
 		return
-	var start := AutoGraphics.tier_for_adapter(gpu_adapter_name()) if OS.has_feature("web") else AutoGraphics.FULL
+	var start := AutoGraphics.start_tier_for(gpu_adapter_name()) if OS.has_feature("web") else AutoGraphics.FULL
 	auto_gfx.begin(start)
 	AutoGraphics.commit_transition()
 	_apply_auto_knobs()
@@ -759,7 +911,7 @@ func _on_web() -> bool:
 func set_auto_graphics(on: bool, persist: bool = true) -> void:
 	opt_auto_graphics = on
 	if on:
-		auto_gfx.begin(AutoGraphics.tier_for_adapter(gpu_adapter_name()) if _on_web() else AutoGraphics.FULL)
+		auto_gfx.begin(AutoGraphics.start_tier_for(gpu_adapter_name()) if _on_web() else AutoGraphics.FULL)
 	else:
 		AutoGraphics.set_tier(AutoGraphics.FULL) # live knobs only
 	_apply_auto_knobs()
@@ -993,6 +1145,7 @@ func release_attack_token(z: ZombieAI) -> void:
 
 
 func start_game() -> void:
+	_finish_desktop_bg_boot_now()
 	get_tree().paused = false
 	game_active = true
 	if world and world.daylight_mode:
@@ -1000,7 +1153,8 @@ func start_game() -> void:
 	if ambient_audio and not ambient_audio.playing:
 		ambient_audio.play()
 	hud.title_panel.visible = false
-	hud.defeat_panel.visible = false
+	if hud.defeat_panel:
+		hud.defeat_panel.visible = false
 	if player.weapon_rig_holder:
 		player.weapon_rig_holder.visible = true
 	player.head.rotation.x = 0.0
@@ -1009,7 +1163,7 @@ func start_game() -> void:
 	if hud.dev_panel: hud.dev_panel.visible = false
 	if hud.feedback_panel: hud.feedback_panel.visible = false
 	player.input_enabled = true
-	Input.set_mouse_mode(Input.MOUSE_MODE_CAPTURED)
+	capture_pointer()
 	run_time = 0.0
 	points_earned = 0
 	if hud.victory_panel: hud.victory_panel.visible = false
@@ -1017,7 +1171,8 @@ func start_game() -> void:
 		campaign.begin_chapter()
 	else:
 		_start_wave(1)
-		hud.show_toast("[I] LOADOUT    [G] GRENADE    [V] MELEE    [ESC] PAUSE", 6.0)
+		if not TouchControls.active: # keyboard-only start hints
+			hud.show_toast("[I] LOADOUT    [G] GRENADE    [V] MELEE    [ESC] PAUSE", 6.0)
 	_maybe_play_boot()
 
 
@@ -1042,7 +1197,8 @@ func start_game_daylight() -> void:
 	if ambient_audio and not ambient_audio.playing:
 		ambient_audio.play()
 	hud.title_panel.visible = false
-	hud.defeat_panel.visible = false
+	if hud.defeat_panel:
+		hud.defeat_panel.visible = false
 	if player.weapon_rig_holder:
 		player.weapon_rig_holder.visible = true
 	player.head.rotation.x = 0.0
@@ -1051,7 +1207,7 @@ func start_game_daylight() -> void:
 	if hud.dev_panel: hud.dev_panel.visible = false
 	if hud.feedback_panel: hud.feedback_panel.visible = false
 	player.input_enabled = true
-	Input.set_mouse_mode(Input.MOUSE_MODE_CAPTURED)
+	capture_pointer()
 	run_time = 0.0
 	points_earned = 0
 	if hud.victory_panel: hud.victory_panel.visible = false
@@ -1063,6 +1219,7 @@ func start_game_daylight() -> void:
 func restart_game() -> void:
 	if zombies_root == null or player == null or world == null:
 		return
+	_finish_desktop_bg_boot_now()
 	var keep_daylight := world.daylight_mode
 	get_tree().paused = false
 	_reset_run_state()
@@ -1072,10 +1229,22 @@ func restart_game() -> void:
 		start_game()
 
 
+## Pointer lock for mouse look. The touch layer looks by dragging and never captures (a captured pointer would hide
+## the emulated cursor that drives the menus).
+func capture_pointer() -> void:
+	if TouchControls.active:
+		return
+	Input.set_mouse_mode(Input.MOUSE_MODE_CAPTURED)
+
+
 func _unhandled_input(event: InputEvent) -> void:
 	if deterministic_mode:
 		return
-	if world == null or player == null or (hud != null and hud.loading_overlay != null and hud.loading_overlay.visible):
+	# Touch-to-mouse emulation (device -1) only exists to drive the GUI; gameplay reads touch through TouchControls.
+	# Menus take their input in the GUI pass before this point, so they are never blocked.
+	if TouchControls.active and event is InputEventMouse and event.device == InputEvent.DEVICE_ID_EMULATION:
+		return
+	if world == null or player == null or (hud != null and hud.is_loading_active()):
 		return
 	if hud != null and hud.victory_panel != null and hud.victory_panel.visible:
 		return
@@ -1132,25 +1301,27 @@ func _unhandled_input(event: InputEvent) -> void:
 			if any_overlay:
 				_close_all_overlays()
 				return
-			elif hud and hud.settings_panel:
-				# Grab the clean gameplay frame before the pause overlay is drawn (Report Feedback screenshot)
-				if feedback:
-					if game_active and not OS.has_feature("web"):
-						feedback.capture_pre_pause()
-					elif game_active:
-						# WebGL2: a full-window glReadPixels on every ESC stalls the GPU pipeline. The report screenshot
-						# is taken from the world view only when REPORT FEEDBACK is actually opened.
-						feedback.invalidate_pre_pause()
-					else:
-						# Title / defeat screen: no gameplay frame to keep, the screenshot falls back to the clean world view
-						feedback.invalidate_pre_pause()
-				_open_overlay("settings")
-				return
+			elif hud:
+				hud.ensure_secondary_panels()
+				if hud.settings_panel:
+					# Grab the clean gameplay frame before the pause overlay is drawn (Report Feedback screenshot)
+					if feedback:
+						if game_active and not OS.has_feature("web"):
+							feedback.capture_pre_pause()
+						elif game_active:
+							# WebGL2: a full-window glReadPixels on every ESC stalls the GPU pipeline. The report screenshot
+							# is taken from the world view only when REPORT FEEDBACK is actually opened.
+							feedback.invalidate_pre_pause()
+						else:
+							# Title / defeat screen: no gameplay frame to keep, the screenshot falls back to the clean world view
+							feedback.invalidate_pre_pause()
+					_open_overlay("settings")
+					return
 	elif event is InputEventMouseButton and event.pressed and game_active and not player.dead:
 		if any_overlay or (hud and hud.title_panel.visible):
 			return
 		if Input.get_mouse_mode() != Input.MOUSE_MODE_CAPTURED:
-			Input.set_mouse_mode(Input.MOUSE_MODE_CAPTURED)
+			capture_pointer()
 	if not any_overlay and not get_tree().paused and player and is_instance_valid(player):
 		player._unhandled_input(event)
 
@@ -1525,6 +1696,8 @@ func _on_player_died() -> void:
 func _process(delta: float) -> void:
 	if world == null or player == null or hud == null:
 		return
+	if _bg_boot_active:
+		_tick_desktop_bg_boot()
 	_update_fps_governance()
 	if not get_tree().paused and world and player and player.camera:
 		world.update_zone_culling(player.camera)
@@ -1714,6 +1887,16 @@ func _run_web_async_boot() -> void:
 	var tree := get_tree()
 	await tree.process_frame
 
+	# Ensure required split pack is mounted before building the world (Ch1 runs 100% from core pack!)
+	if boot_mode == "horde" and not WebPackManager.is_mounted("horde"):
+		hud.set_loading_status("STREAMING HORDE SECTOR ARCHIVE...", 0.04, 1, "PREPARING HORDE DATA")
+		await WebPackManager.ensure_pack(tree, "horde", func(f: float, det: String) -> void:
+			hud.set_loading_status("STREAMING HORDE SECTOR ARCHIVE...", 0.04 + f * 0.10, 1, det))
+	elif boot_mode == "campaign" and CampaignCheckpoint.boot_chapter() != ChapterDef.first_id() and not WebPackManager.is_mounted("ch2_5"):
+		hud.set_loading_status("STREAMING CHAPTERS 2-5 ARCHIVE...", 0.04, 1, "RESUMING SAVED CHAPTER")
+		await WebPackManager.ensure_pack(tree, "ch2_5", func(f: float, det: String) -> void:
+			hud.set_loading_status("STREAMING CHAPTERS 2-5 ARCHIVE...", 0.04 + f * 0.10, 1, det))
+
 	world = _create_world()
 	render_vp.add_child(world)
 	await world.build_world_web_async(hud)
@@ -1732,15 +1915,23 @@ func _run_web_async_boot() -> void:
 	zombies_root.name = "Zombies"
 	render_vp.add_child(zombies_root)
 	ZombieAI._ensure_audio_loaded()
-	var z_idx := 0
-	var z_total := maxi(ZombieAI.BAKED_PATHS.size(), 1)
+	# Deduplicate baked zombie paths (all 10 variants share 3 base .scn files — skips 7 redundant yields!)
+	var unique_paths: Dictionary = {}
 	for v in ZombieAI.BAKED_PATHS.keys():
+		var bp: String = ZombieAI.BAKED_PATHS[v]
+		if not unique_paths.has(bp):
+			unique_paths[bp] = []
+		(unique_paths[bp] as Array).append(v)
+	var z_idx := 0
+	var z_total := maxi(unique_paths.size(), 1)
+	for bp: String in unique_paths.keys():
 		z_idx += 1
 		var z_pct := 0.46 + (float(z_idx) / float(z_total)) * 0.08
-		hud.set_loading_status("LOADING INFECTED ARCHETYPES...", z_pct, 2, "%d / %d HOSTILE MODELS" % [z_idx, z_total])
-		var bp: String = ZombieAI.BAKED_PATHS[v]
-		if not ZombieAI._baked_scene_cache.has(v) and ResourceLoader.exists(bp):
-			ZombieAI._baked_scene_cache[v] = load(bp)
+		hud.set_loading_status("LOADING INFECTED ARCHETYPES...", z_pct, 2, "%d / %d BASE RIGS" % [z_idx, z_total])
+		if ResourceLoader.exists(bp):
+			var scn: Resource = load(bp)
+			for v in (unique_paths[bp] as Array):
+				ZombieAI._baked_scene_cache[v] = scn
 		await tree.process_frame
 
 	player = PlayerBodycam.new()
@@ -1779,6 +1970,8 @@ func _run_web_async_boot() -> void:
 	world.update_zone_culling(player.camera)
 	if campaign:
 		await _run_campaign_warmup()
+		# Silently prefetch Chapters 2-5 into browser OPFS disk cache while player explores Title / Ch1!
+		WebPackManager.start_background_prefetch()
 	else:
 		await _run_web_shader_warmup()
 
@@ -2415,7 +2608,7 @@ func _connect_hud() -> void:
 	hud.boot_mode_requested.connect(switch_boot_mode)
 
 
-func _post_player_setup() -> void:
+func _post_player_setup(defer_extra_audio := false) -> void:
 	player.player_died.connect(_on_player_died)
 	player.hit_confirmed.connect(_on_hit_confirmed)
 	player.status_message.connect(func(msg):
@@ -2444,9 +2637,10 @@ func _post_player_setup() -> void:
 			# Shortly after startup: send tickets that never reached the server (offline, or filed on an older
 			# desktop build that only saved locally). Automated / headless runs never touch the network.
 			get_tree().create_timer(4.0, true).timeout.connect(_startup_feedback_sync)
-	_setup_world_audio()
-	# AAA on-demand streaming: only load tiny extra enemy audio at boot; special zombie kit GLBs stream lazily on spawn!
-	ZombieAI._ensure_extra_audio()
+	if not defer_extra_audio:
+		_setup_world_audio()
+		# AAA on-demand streaming: only load tiny extra enemy audio at boot; special zombie kit GLBs stream lazily on spawn!
+		ZombieAI._ensure_extra_audio()
 	_load_settings()
 	_apply_options()
 	hud.set_best_record(best_wave, best_kills)
@@ -2608,7 +2802,8 @@ func quit_to_title() -> void:
 	get_tree().paused = false
 	game_active = false
 	_reset_run_state()
-	hud.defeat_panel.visible = false
+	if hud.defeat_panel:
+		hud.defeat_panel.visible = false
 	if hud.victory_panel: hud.victory_panel.visible = false
 	if hud.settings_panel: hud.settings_panel.visible = false
 	if hud.inventory_panel: hud.inventory_panel.visible = false
@@ -3415,7 +3610,7 @@ func continue_endless() -> void:
 	get_tree().paused = false
 	if game_active and player and not player.dead:
 		player.input_enabled = true
-		Input.set_mouse_mode(Input.MOUSE_MODE_CAPTURED)
+		capture_pointer()
 	if hud:
 		hud.show_banner("PUSHING DEEPER", "NEXT EXTRACTION WINDOW: WAVE %d  ·  THE BOSSES GROW BOLDER" % _next_extraction_wave, Color(0.95, 0.30, 0.24), 3.6)
 

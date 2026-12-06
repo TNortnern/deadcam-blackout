@@ -1261,6 +1261,10 @@ var mouse_sens: float = 0.0022
 var input_enabled: bool = true
 var deterministic_camera: bool = false
 var skip_initial_weapon_prebuild: bool = false
+var defer_combat_init: bool = false
+var _combat_fx_loaded: bool = false
+var _surface_steps_loaded: bool = false
+var _initial_weapon_built: bool = false
 
 # ---------------------------------------------------------------------------------------------------------------------
 # Bodycam animation layers (all inert while deterministic_camera is true; _process returns before any of them run)
@@ -1486,10 +1490,35 @@ func _ready() -> void:
 	_noise = FastNoiseLite.new()
 	_noise.seed = 4077
 	_noise.frequency = 1.8
-	_preload_combat_fx()
+	if not defer_combat_init:
+		_preload_combat_fx()
 	_build_rig()
-	if not skip_initial_weapon_prebuild:
+	if not skip_initial_weapon_prebuild and not defer_combat_init:
 		_equip_weapon(0)
+		_initial_weapon_built = true
+
+
+## Completes deferred combat SFX, surface footsteps, and G17 viewmodel rig (called incrementally during
+## Title Screen idle or synchronously if the player clicks Play immediately).
+func finish_deferred_combat_init(step := -1) -> void:
+	if (step == -1 or step == 0) and not _combat_fx_loaded:
+		_preload_combat_fx()
+		if sfx_heart and _sfx_heartbeat and sfx_heart.stream == null:
+			if _sfx_heartbeat is AudioStreamWAV:
+				(_sfx_heartbeat as AudioStreamWAV).loop_mode = AudioStreamWAV.LOOP_FORWARD
+				(_sfx_heartbeat as AudioStreamWAV).loop_end = int(round(_sfx_heartbeat.get_length() * float((_sfx_heartbeat as AudioStreamWAV).mix_rate)))
+			sfx_heart.stream = _sfx_heartbeat
+	if (step == -1 or step == 1) and not _surface_steps_loaded:
+		_surface_steps_loaded = true
+		if sfx_step and sfx_step.stream == null and ResourceLoader.exists("res://assets/audio/footstep.wav"):
+			sfx_step.stream = TextureDedup.claim("res://assets/audio/footstep.wav")
+		_load_surface_footsteps()
+	if (step == -1 or step == 2) and not _initial_weapon_built:
+		_initial_weapon_built = true
+		_prebuild_weapon_rigs()
+		_equip_weapon(0)
+		if weapon_rig_holder and not input_enabled:
+			weapon_rig_holder.visible = false
 
 
 static func _load_sfx_opt(stem: String) -> AudioStream:
@@ -1498,6 +1527,9 @@ static func _load_sfx_opt(stem: String) -> AudioStream:
 
 
 func _preload_combat_fx() -> void:
+	if _combat_fx_loaded:
+		return
+	_combat_fx_loaded = true
 	for p in ["res://assets/audio/hit_flesh_a.wav", "res://assets/audio/hit_flesh_b.wav"]:
 		if ResourceLoader.exists(p):
 			_sfx_hit_flesh.append(load(p))
@@ -2008,10 +2040,12 @@ func _build_rig() -> void:
 		add_child(_flame_light)
 
 	sfx_step = AudioStreamPlayer.new()
-	sfx_step.stream = load("res://assets/audio/footstep.wav")
 	sfx_step.volume_db = -10.5
 	add_child(sfx_step)
-	_load_surface_footsteps()
+	if not defer_combat_init:
+		sfx_step.stream = TextureDedup.claim("res://assets/audio/footstep.wav")
+		_surface_steps_loaded = true
+		_load_surface_footsteps()
 
 	sfx_armor_fb = AudioStreamPlayer.new()
 	sfx_armor_fb.volume_db = -7.0
@@ -2055,8 +2089,9 @@ func _build_rig() -> void:
 	add_child(sfx_heart)
 	_setup_room_audio()
 
-	if not skip_initial_weapon_prebuild:
+	if not skip_initial_weapon_prebuild and not defer_combat_init:
 		_prebuild_weapon_rigs()
+		_initial_weapon_built = true
 
 
 func _setup_room_audio() -> void:
@@ -3937,14 +3972,16 @@ func _weld_static_weapon_parts(weapon_idx: int, holder: Node3D, parts: Dictionar
 		var items: Array = groups[gk]
 		if items.size() < 2:
 			continue
-		var st := SurfaceTool.new()
-		for item: Dictionary in items:
+		var batch_items: Array[Dictionary] = []
+		batch_items.resize(items.size())
+		for bi in items.size():
+			var item: Dictionary = items[bi]
 			var mi_i := item["mi"] as MeshInstance3D
-			st.append_from(mi_i.mesh, 0, item["xf"] as Transform3D)
+			batch_items[bi] = {"mesh": mi_i.mesh, "surface": 0, "xf": item["xf"] as Transform3D}
 			candidate_mis.append(mi_i)
 		var out := MeshInstance3D.new()
 		out.name = "StaticReceiver_%s" % gk
-		out.mesh = st.commit()
+		out.mesh = FastMeshBatch.merge_items(batch_items)
 		out.material_override = items[0]["mat"] as Material
 		out.layers = int(items[0]["layers"])
 		out.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
@@ -3990,7 +4027,8 @@ func release_unowned_weapon_rigs() -> void:
 func prebuild_weapon_rigs_web_async(hud: BodycamHUD = null) -> void:
 	_init_weapon_rig_slots()
 	var tree := get_tree()
-	var core_rigs := [0, 1, 2, 3]
+	# Campaign Ch1 only needs G17 (0), M16A2 arm donor (1), and Knife/Melee (3) — M870 & grenades stream in pack_ch2_5!
+	var core_rigs := [0, 1, 3] if GameManager.boot_mode == "campaign" else [0, 1, 2, 3]
 	var total := core_rigs.size()
 	for ci in range(total):
 		var i: int = core_rigs[ci]
@@ -4002,8 +4040,10 @@ func prebuild_weapon_rigs_web_async(hud: BodycamHUD = null) -> void:
 			hud.set_loading_status("PREPARING CORE ARSENAL...", pct, 3, "%d / %d  ·  %s" % [ci + 1, total, wname])
 		_build_single_weapon_rig(i)
 		await tree.process_frame
-	_build_grenade_viewmodel_rig()
+	if GameManager.boot_mode != "campaign":
+		_build_grenade_viewmodel_rig()
 	_equip_weapon(0)
+	_initial_weapon_built = true
 
 
 func _pose_part(grp: String, delta_pos: Vector3, delta_rot := Vector3.ZERO, pivot := Vector3.ZERO, is_vis := true) -> void:
@@ -5107,18 +5147,24 @@ func _cycle_owned_weapon(dir: int) -> void:
 	_equip_weapon(owned[(pos + dir + owned.size()) % owned.size()])
 
 
+## One look step in mouse pixels. Captured mouse motion and TouchControls drag look share this path (the touch layer
+## converts its drag to the same pixel scale), so sensitivity, ADS / scope scaling, grab damping and sway match.
+func apply_look_delta(rel: Vector2) -> void:
+	var sens := mouse_sens * (0.35 if (current_weapon == 7 and sniper_scope_alpha > 0.5) else (ads_sens_mult if is_ads else 1.0))
+	if grabbed_by != null:
+		sens *= 0.55
+	var dx: float = -rel.x * sens
+	var dy: float = -rel.y * sens * (-1.0 if invert_y else 1.0)
+	_apply_free_aim_input(dx, dy)
+	sway_offset.x = clamp(sway_offset.x + dx * 1.6, -0.065, 0.065)
+	sway_offset.y = clamp(sway_offset.y + dy * 1.6, -0.055, 0.055)
+
+
 func _unhandled_input(event: InputEvent) -> void:
 	if not input_enabled or dead or deterministic_camera:
 		return
 	if event is InputEventMouseMotion and Input.get_mouse_mode() == Input.MOUSE_MODE_CAPTURED:
-		var sens := mouse_sens * (0.35 if (current_weapon == 7 and sniper_scope_alpha > 0.5) else (ads_sens_mult if is_ads else 1.0))
-		if grabbed_by != null:
-			sens *= 0.55
-		var dx: float = -event.relative.x * sens
-		var dy: float = -event.relative.y * sens * (-1.0 if invert_y else 1.0)
-		_apply_free_aim_input(dx, dy)
-		sway_offset.x = clamp(sway_offset.x + dx * 1.6, -0.065, 0.065)
-		sway_offset.y = clamp(sway_offset.y + dy * 1.6, -0.055, 0.055)
+		apply_look_delta(event.relative)
 	elif event is InputEventKey:
 		var lean_d := _lean_dir_of(event)
 		if lean_d != 0:

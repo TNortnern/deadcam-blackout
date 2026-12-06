@@ -151,6 +151,8 @@ var _air_t := 0.0
 var _thin_beam: MeshInstance3D = null # desktop campaign: the haze cone drawn where the engine fog is too thin to show a shaft
 var _thin_air := 0.0
 var _thin_air_t := 0.0
+var defer_pool_init: bool = false
+var _pools_ready: bool = false
 
 func _enter_tree() -> void:
 	instance = self
@@ -160,9 +162,17 @@ func _exit_tree() -> void:
 		instance = null
 
 func _ready() -> void:
+	_allocate_beam_dust()
+	if not defer_pool_init:
+		ensure_combat_pools()
+
+func ensure_combat_pools() -> void:
+	if _pools_ready:
+		return
+	_pools_ready = true
 	_load_resources()
 	_allocate_pools()
-	_allocate_atmosphere()
+	_allocate_combat_atmosphere()
 
 func _load_resources() -> void:
 	_tex_blood_decal = TextureDedup.claim("res://assets/textures/blood_decal.png")
@@ -688,6 +698,8 @@ func _orient_quad_normal(pos: Vector3, normal: Vector3, yaw_rand: float) -> Tran
 	return Transform3D(b, pos + n * 0.007)
 
 func spawn_blood_impact(pos: Vector3, shot_dir: Vector3, intensity: float = 1.0, is_headshot: bool = false, is_close: bool = false, skip_floor_drip: bool = false) -> void:
+	if not _pools_ready:
+		ensure_combat_pools()
 	var dir := shot_dir.normalized()
 	if dir.length_squared() < 0.001:
 		dir = Vector3.FORWARD
@@ -804,6 +816,8 @@ func spawn_blood_impact(pos: Vector3, shot_dir: Vector3, intensity: float = 1.0,
 			spawn_blood_decal(f_pos, f_hit["normal"], f_size, f_tan)
 
 func spawn_dismember_burst(pos: Vector3, shot_dir: Vector3, is_head: bool = false) -> void:
+	if not _pools_ready:
+		ensure_combat_pools()
 	var dir := shot_dir.normalized()
 	if dir.length_squared() < 0.001:
 		dir = Vector3.UP
@@ -834,6 +848,8 @@ func spawn_dismember_burst(pos: Vector3, shot_dir: Vector3, is_head: bool = fals
 			spawn_blood_pool(f_hit["position"], f_hit["normal"], 1.85 if is_head else 1.45, 0.42)
 
 func spawn_blood_decal(pos: Vector3, normal: Vector3, size_vec: Vector3, tangent_hint: Vector3 = Vector3.ZERO) -> Node3D:
+	if not _pools_ready:
+		ensure_combat_pools()
 	if normal.y > 0.45:
 		var st := WorldBuilder.stair_tread_at(pos)
 		if not st.is_empty():
@@ -868,6 +884,8 @@ func spawn_blood_decal(pos: Vector3, normal: Vector3, size_vec: Vector3, tangent
 	return d
 
 func spawn_blood_pool(floor_pos: Vector3, normal: Vector3 = Vector3.UP, target_size: float = 1.65, speed: float = 0.32) -> MeshInstance3D:
+	if not _pools_ready:
+		ensure_combat_pools()
 	if _blood_pools.is_empty():
 		return null
 	var entry: Dictionary = _blood_pools[_blood_pool_idx % _ring(_blood_pools.size())]
@@ -1106,6 +1124,8 @@ func _update_compat_burn_lights(delta: float) -> void:
 
 
 func spawn_muzzle_sparks(pos: Vector3, fwd_dir: Vector3, is_shotgun: bool = false) -> void:
+	if not _pools_ready:
+		ensure_combat_pools()
 	if _muzzle_spark_pool.is_empty():
 		return
 	var p := _muzzle_spark_pool[_muzzle_spark_idx % _muzzle_spark_pool.size()]
@@ -1120,6 +1140,8 @@ func spawn_muzzle_sparks(pos: Vector3, fwd_dir: Vector3, is_shotgun: bool = fals
 
 func spawn_parry_sparks(pos: Vector3, dir: Vector3) -> void:
 	# Steel deflection: a slow, wide fan of sparks that hangs in front of the camera long enough to read
+	if not _pools_ready:
+		ensure_combat_pools()
 	if _muzzle_spark_pool.is_empty():
 		return
 	for k in range(2):
@@ -1135,6 +1157,8 @@ func spawn_parry_sparks(pos: Vector3, dir: Vector3) -> void:
 		p.emitting = true
 
 func spawn_surface_impact(pos: Vector3, normal: Vector3, incident_dir: Vector3, collider: Object, weapon_idx: int) -> void:
+	if not _pools_ready:
+		ensure_combat_pools()
 	var surface := "plaster"
 	if collider is Node and (collider as Node).has_meta(&"surface"):
 		surface = str((collider as Node).get_meta(&"surface"))
@@ -1252,6 +1276,8 @@ func spawn_surface_impact(pos: Vector3, normal: Vector3, incident_dir: Vector3, 
 
 func spawn_tinted_mist(pos: Vector3, dir: Vector3, tint: Color, intensity: float = 1.0) -> void:
 	# Generic lit puff from the pooled dust emitters (acid splashes, slam dust, shattered visors)
+	if not _pools_ready:
+		ensure_combat_pools()
 	if _dust_pool.is_empty():
 		return
 	var d_dir := dir.normalized() if dir.length_squared() > 0.001 else Vector3.UP
@@ -1269,6 +1295,8 @@ func spawn_tinted_mist(pos: Vector3, dir: Vector3, tint: Color, intensity: float
 
 
 func run_pipeline_warmup(cam_pos: Vector3, cam_fwd: Vector3) -> void:
+	if not _pools_ready:
+		ensure_combat_pools()
 	var target_pos := cam_pos + cam_fwd.normalized() * 3.0
 	# Warm EVERY GPUParticles3D pool slot (not just slot 0!) so WebGL2 Transform Feedback VAOs & shaders
 	# never stall mid-gunfight on shots #2, #3, #4!
@@ -1321,6 +1349,8 @@ func _ring(size: int) -> int:
 
 ## Called when the performance tier changes: marks beyond the shorter rings would never be recycled, so hide them.
 func apply_auto_caps() -> void:
+	if not _pools_ready:
+		return
 	for pool: Array in [_blood_splats, _blood_decals, _impact_decals]:
 		for i in range(_ring(pool.size()), pool.size()):
 			(pool[i] as Node3D).visible = false
@@ -1462,7 +1492,7 @@ void fragment() {
 """
 
 
-func _allocate_atmosphere() -> void:
+func _allocate_beam_dust() -> void:
 	_is_web = OS.has_feature("web")
 	_is_compat = _is_web or RenderingServer.get_current_rendering_method() == "gl_compatibility"
 	# Beam dust field
@@ -1500,6 +1530,8 @@ func _allocate_atmosphere() -> void:
 	_motes_mmi.visible = false
 	add_child(_motes_mmi)
 
+
+func _allocate_combat_atmosphere() -> void:
 	# Hot fragments / embers: CPU-simulated (they bounce on the real floor), drawn as one MultiMesh
 	_ember_cap = EMBERS_WEB if _is_web else EMBERS_DESKTOP
 	var eq := QuadMesh.new()
@@ -1653,12 +1685,16 @@ func _update_atmosphere(delta: float) -> void:
 	if p != null and p.is_inside_tree():
 		_update_beam_dust(p)
 		_update_beam_cone(p)
+		if not _pools_ready:
+			return
 		_update_gunsmoke(p, delta)
 		_hz_scan_t -= delta
 		if _hz_scan_t <= 0.0:
 			_hz_scan_t = 0.1
 			_scan_hazards(p, 0.1)
 		_tick_fire_embers(p, delta)
+	if not _pools_ready:
+		return
 	_tick_embers(delta)
 	_pool_age_t -= delta
 	if _pool_age_t <= 0.0:

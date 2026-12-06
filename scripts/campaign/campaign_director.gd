@@ -366,6 +366,62 @@ func on_prop_broken(prop: Node, _at_pos: Vector3) -> void:
 
 # ---- chapter lifecycle -----------------------------------------------------------------------------------------------
 
+## Behind the menu: staged instant Title view — sets up UI, camera & flashlight immediately without blocking
+## on spawning all 24 chapter bodies (which stream in quietly 4-at-a-time during Title idle or on Play click).
+func show_title_staged() -> void:
+	if _switching or gm.player == null or _world() == null:
+		return
+	_ensure_ui()
+	reset_chapter()
+	_place_player(chapter().title_view())
+	gm.player.set_flashlight_silent(true)
+	_pristine = true
+	_world().update_zone_culling(gm.player.camera)
+	_label_title.call_deferred()
+
+
+## Spawns up to `max_count` not-yet-spawned sleepers/corpses (visible Title-room bodies first). Returns true when all spawned.
+func spawn_chapter_chunk(max_count: int = 4) -> bool:
+	var w := _world()
+	if w == null:
+		return true
+	for id in w.items:
+		(w.items[id] as CampaignInteractable).director = self
+	var spawned_now := 0
+	for spec: Dictionary in chapter().sleepers():
+		var sid := str(spec["id"])
+		if bodies.has(sid):
+			continue
+		_spawn_body(spec, false)
+		spawned_now += 1
+		if max_count > 0 and spawned_now >= max_count:
+			return false
+	for spec2: Dictionary in chapter().corpses():
+		var cid := str(spec2["id"])
+		if bodies.has(cid):
+			continue
+		_spawn_body(spec2, true)
+		spawned_now += 1
+		if max_count > 0 and spawned_now >= max_count:
+			return false
+	return true
+
+
+## Spawns ONLY the bodies inside the visible Title rooms (e.g. cell04 & row) so Title visual parity is 100% immediate.
+func spawn_title_room_bodies(room_ids: Array[String]) -> void:
+	var w := _world()
+	if w == null:
+		return
+	for spec: Dictionary in chapter().sleepers():
+		var sid := str(spec["id"])
+		if not bodies.has(sid) and room_ids.has(w.room_at(spec["pos"])):
+			_spawn_body(spec, false)
+	for spec2: Dictionary in chapter().corpses():
+		var cid := str(spec2["id"])
+		if not bodies.has(cid) and room_ids.has(w.room_at(spec2["pos"])):
+			_spawn_body(spec2, true)
+
+
 ## Behind the menu: the chapter staged and the player's lamp on its title view, so the feed shows where the story starts.
 func show_title() -> void:
 	if _switching or gm.player == null or _world() == null:
@@ -429,8 +485,10 @@ func _load(save: Dictionary, generation: int) -> void:
 	if generation != _generation or not is_inside_tree():
 		return
 	var w := _world()
-	if bodies.is_empty():
-		_spawn_chapter()
+	if w != null and not w.staged_complete:
+		w.finish_staged_build_now()
+	if not _all_bodies_spawned():
+		spawn_chapter_chunk(-1)
 	_build_ambience()
 	if save.is_empty():
 		# booted straight into the chapter after a finished one (quit on its debrief card): its kit still comes along
@@ -653,14 +711,13 @@ func _ensure_ui() -> void:
 
 # ---- bodies ----------------------------------------------------------------------------------------------------------
 
+func _all_bodies_spawned() -> bool:
+	var want := chapter().sleepers().size() + chapter().corpses().size()
+	return bodies.size() >= want
+
+
 func _spawn_chapter() -> void:
-	var w := _world()
-	for id in w.items:
-		(w.items[id] as CampaignInteractable).director = self
-	for spec: Dictionary in chapter().sleepers():
-		_spawn_body(spec, false)
-	for spec2: Dictionary in chapter().corpses():
-		_spawn_body(spec2, true)
+	spawn_chapter_chunk(-1)
 
 
 func _make_zombie(variant: int, pos: Vector3, yaw: float, covered := false) -> CampaignZombie:
@@ -3498,6 +3555,10 @@ func _change_chapter(to: String, carry: Dictionary) -> void:
 	_transit_progress(0.08, def.text("load_assets_detail"))
 	_unload_chapter()
 	await tree.process_frame
+	if to != ChapterDef.first_id() and OS.has_feature("web") and not WebPackManager.is_mounted("ch2_5"):
+		_transit_progress(0.10, "STREAMING CHAPTERS 2-5 ARCHIVE...")
+		await WebPackManager.ensure_pack(tree, "ch2_5", func(f: float, det: String) -> void:
+			_transit_progress(0.10 + f * 0.10, det))
 	_transit_progress(0.2, def.text("load_build"))
 	await tree.process_frame
 	await _build_chapter_world(to)
@@ -3517,7 +3578,7 @@ func _clear_screen() -> void:
 	if gm.player.weapon_rig_holder:
 		gm.player.weapon_rig_holder.visible = true
 	# still inside the press that asked for the change, which is what a browser needs to capture the pointer
-	Input.set_mouse_mode(Input.MOUSE_MODE_CAPTURED)
+	gm.capture_pointer()
 
 
 func _transit_progress(value: float, detail: String) -> void:
@@ -3623,7 +3684,7 @@ func _enter_chapter(carry: Dictionary) -> void:
 	_switching = false
 	gm.game_active = true
 	p.input_enabled = true
-	Input.set_mouse_mode(Input.MOUSE_MODE_CAPTURED)
+	gm.capture_pointer()
 	chapter_changed.emit(w.chapter_id)
 	chapter_ready.emit()
 

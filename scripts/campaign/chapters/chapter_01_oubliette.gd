@@ -526,6 +526,52 @@ func build_steps(world: Node3D) -> Array:
 	]
 
 
+func supports_title_staged_build() -> bool:
+	return true
+
+
+func title_glb_list() -> Array:
+	return ["prop_gurney", "folding_wooden_stool", "clipboard", "medical_box", "trashbag", "vault_brickfall"]
+
+
+## Builds ONLY Holding Cell 04, Solitary Row, and the closed iron-bound gallery door + red lock lamp
+## visible from title_view(), so Desktop reaches the live interactive Title Screen in < 400 ms!
+func build_title_stage(w: Node3D) -> void:
+	_build_cell(w)
+	_build_row(w)
+	# South wall of gallery framing d_gallery + sill + closed door + red lock lamp
+	_wall_x(w, w.room("gallery"), -12.3, -12.0, -3.4, 3.4, [[-1.0, 1.0, 2.3]], w.mats["ashlar"])
+	w.slab(w.room("gallery"), Vector3(-1.0, -0.3, -12.3), Vector3(1.0, 0.0, -12.0), w.mats["slabfloor"])
+	for spec: Dictionary in doors():
+		if str(spec["id"]) == "d_gallery":
+			var d: CampaignDoor = w.make_door(str(spec["room"]), spec)
+			d.set_meta(&"initial", float(spec.get("initial", 0.0)))
+			_door_gallery(w, d)
+			d.set_fraction(float(spec.get("initial", 0.0)))
+			break
+	var row: Node3D = w.room("row")
+	_wall_lamp(w, row, Vector3(0.0, 2.50, -11.96), Vector3.BACK, Color(1.0, 0.09, 0.04), 1.0)
+	var lamp: OmniLight3D = w.omni(row, Vector3(0.0, 2.38, -11.55), Color(1.0, 0.10, 0.05), 0.9, 1.25, 3.4)
+	lamp.name = "RowLamp"
+	for sx: float in [-1.09, 1.09]:
+		w.box(row, Vector3(sx, 1.17, -11.97), Vector3(0.17, 2.34, 0.07), w.mats["rough"])
+	w.box(row, Vector3(0.0, 2.36, -11.97), Vector3(2.35, 0.14, 0.07), w.mats["rough"])
+	w.set_meta(&"title_staged_fittings", true)
+
+
+func remaining_build_steps(world: Node3D) -> Array:
+	return [
+		["OUBLIETTE GALLERY", _build_gallery.bind(world)],
+		["CRYPT PASSAGE", _build_crypt.bind(world)],
+		["CISTERN", _build_cistern.bind(world)],
+		["DRAINAGE CULVERT", _build_culvert.bind(world)],
+		["TURNKEY'S LODGE", _build_lodge.bind(world)],
+		["GATEHOUSE", _build_gatehouse.bind(world)],
+		["SERVICE LIFT", _build_vestibule.bind(world)],
+		["DOORS AND FITTINGS", _build_fittings.bind(world)],
+	]
+
+
 func build(world: Node3D) -> void:
 	for step: Array in build_steps(world):
 		(step[1] as Callable).call()
@@ -692,7 +738,8 @@ func _build_row(w: Node3D) -> void:
 func _build_gallery(w: Node3D) -> void:
 	var g: Node3D = w.room("gallery")
 	w.slab(g, Vector3(-2.3, -0.3, -34.0), Vector3(2.3, 0.0, -12.3), w.mats["floor"])
-	_wall_x(w, g, -12.3, -12.0, -3.4, 3.4, [[-1.0, 1.0, 2.3]], w.mats["ashlar"])
+	if not bool(w.get_meta(&"title_staged_fittings", false)):
+		_wall_x(w, g, -12.3, -12.0, -3.4, 3.4, [[-1.0, 1.0, 2.3]], w.mats["ashlar"])
 	var west: Array = []
 	var east: Array = []
 	for cz: float in GALLERY_NICHES_Z:
@@ -1159,13 +1206,9 @@ func _lift_fittings(w: Node3D, g: Node3D) -> void:
 
 ## Merged mesh from [[Mesh, Transform3D], ...] under one material.
 func _merged(parent: Node3D, parts: Array, mat: Material, node_name := "Merged") -> MeshInstance3D:
-	var st := SurfaceTool.new()
-	st.begin(Mesh.PRIMITIVE_TRIANGLES)
-	for p: Array in parts:
-		st.append_from(p[0], 0, p[1])
 	var mi := MeshInstance3D.new()
 	mi.name = node_name
-	mi.mesh = st.commit()
+	mi.mesh = FastMeshBatch.merge_pairs(parts)
 	mi.material_override = mat
 	mi.set_meta("no_batch", true)
 	parent.add_child(mi)
@@ -1249,11 +1292,17 @@ func _timber_leaf(w: Node3D, width: float, height: float) -> Node3D:
 
 
 func _build_fittings(w: Node3D) -> void:
+	var staged := bool(w.get_meta(&"title_staged_fittings", false))
 	# Sills under the doorways that pierce a wall: without them the navigation mesh stops at every one
 	for sill: Array in [["gallery", -1.0, 1.0, -12.3, -12.0], ["gallery", -1.0, 1.0, -34.3, -34.0],
 			["cistern", -17.8, -15.8, -39.3, -39.0], ["gatehouse", -1.3, 1.3, -46.3, -46.0]]:
+		if staged and str(sill[0]) == "gallery" and is_equal_approx(float(sill[3]), -12.3):
+			continue
 		w.slab(w.room(sill[0]), Vector3(sill[1], -0.3, sill[3]), Vector3(sill[2], 0.0, sill[4]), w.mats["slabfloor"])
 	for spec: Dictionary in doors():
+		var did := str(spec["id"])
+		if staged and w.doors.has(did):
+			continue
 		var d: CampaignDoor = w.make_door(str(spec["room"]), spec)
 		d.set_meta(&"initial", float(spec.get("initial", 0.0)))
 		match d.door_id:
@@ -1273,14 +1322,15 @@ func _build_fittings(w: Node3D) -> void:
 	for spec2: Dictionary in items():
 		var it: CampaignInteractable = w.make_item(str(spec2["room"]), spec2)
 		_item_visual(w, it)
-	# The red lock lamp that draws the eye down the row
-	var row: Node3D = w.room("row")
-	_wall_lamp(w, row, Vector3(0.0, 2.50, -11.96), Vector3.BACK, Color(1.0, 0.09, 0.04), 1.0)
-	var lamp: OmniLight3D = w.omni(row, Vector3(0.0, 2.38, -11.55), Color(1.0, 0.10, 0.05), 0.9, 1.25, 3.4)
-	lamp.name = "RowLamp"
-	for sx: float in [-1.09, 1.09]:
-		w.box(row, Vector3(sx, 1.17, -11.97), Vector3(0.17, 2.34, 0.07), w.mats["rough"])
-	w.box(row, Vector3(0.0, 2.36, -11.97), Vector3(2.35, 0.14, 0.07), w.mats["rough"])
+	if not staged:
+		# The red lock lamp that draws the eye down the row
+		var row: Node3D = w.room("row")
+		_wall_lamp(w, row, Vector3(0.0, 2.50, -11.96), Vector3.BACK, Color(1.0, 0.09, 0.04), 1.0)
+		var lamp: OmniLight3D = w.omni(row, Vector3(0.0, 2.38, -11.55), Color(1.0, 0.10, 0.05), 0.9, 1.25, 3.4)
+		lamp.name = "RowLamp"
+		for sx: float in [-1.09, 1.09]:
+			w.box(row, Vector3(sx, 1.17, -11.97), Vector3(0.17, 2.34, 0.07), w.mats["rough"])
+		w.box(row, Vector3(0.0, 2.36, -11.97), Vector3(2.35, 0.14, 0.07), w.mats["rough"])
 
 
 func _door_gallery(w: Node3D, d: CampaignDoor) -> void:

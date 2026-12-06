@@ -419,6 +419,18 @@ var _unit_stamp: String = ""
 ## Empty full-screen layer for the story campaign's own UI (subtitles, comms, objective cards, fades): above the
 ## gameplay HUD, below every menu. It pauses with the game and never takes input itself.
 var campaign_overlay_mount: Control
+## Mobile-web touch layer (TouchControls), mounted right after campaign_overlay_mount so every menu draws above it.
+## Null on desktop browsers and native builds.
+var touch_controls: TouchControls
+## Logical px the bottom-corner HUD blocks (and campaign subtitles) keep clear of the touch thumb arc. 0 = desktop.
+var touch_side_inset: float = 0.0
+## Logical px per CSS point while the touch layer is active (touch targets are sized in points)
+var touch_u: float = 1.0
+var _touch_btns: Array[Control] = [] # menu buttons boosted to a comfortable tap height in touch mode
+var _touch_hide: Array[Control] = [] # keyboard / desktop-only menu items hidden in touch mode
+var _touch_relabel: Array = [] # [Button, desktop text, touch text]
+var _touch_rows: Array = [] # [option row, option key]: left half steps down, right half steps up in touch mode
+var _settings_body: Control
 var _title_tick_t: float = 0.0
 var _title_t0_ms: int = 0
 var _sb_pill: StyleBoxFlat
@@ -448,6 +460,10 @@ var _strip_t: float = 0.0
 var _inv_tabs: Dictionary = {}
 var _inv_tab_btns: Dictionary = {}
 var _intel_body: VBoxContainer
+static var _web_initial_boot_done: bool = false
+var _web_html_boot_active: bool = false
+var defer_secondary_panels: bool = false
+var _secondary_panels_built: bool = false
 
 
 func _ready() -> void:
@@ -568,13 +584,128 @@ func _ready() -> void:
 	campaign_overlay_mount.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	campaign_overlay_mount.process_mode = Node.PROCESS_MODE_PAUSABLE
 	add_child(campaign_overlay_mount)
+	if TouchControls.detect():
+		_mount_touch_controls()
 
 	_build_title_overlay()
+	_build_loading_overlay()
+	if not defer_secondary_panels:
+		ensure_secondary_panels()
+	_set_gameplay_layers_visible(false)
+	if touch_controls:
+		apply_touch_layout(true)
+
+
+func _mount_touch_controls() -> void:
+	if touch_controls:
+		return
+	touch_controls = TouchControls.new()
+	touch_controls.hud = self
+	add_child(touch_controls)
+	move_child(touch_controls, campaign_overlay_mount.get_index() + 1)
+
+
+## Re-evaluates the TOUCH CONTROLS setting at runtime: mounts or removes the touch layer and re-lays out the menus
+func refresh_touch_controls() -> void:
+	var want := TouchControls.detect()
+	if want and touch_controls == null:
+		_mount_touch_controls()
+		apply_touch_layout(true)
+	elif not want and touch_controls != null:
+		var tc := touch_controls
+		touch_controls = null
+		tc.shutdown()
+		remove_child(tc)
+		tc.queue_free()
+		apply_touch_layout(false)
+
+
+## Called by TouchControls on every layout: inset of the bottom-corner HUD blocks, and the point scale for menus
+func set_touch_side_inset(inset: float, u: float = -1.0) -> void:
+	touch_side_inset = inset
+	if u > 0.0 and absf(u - touch_u) > 0.01:
+		touch_u = u
+		if touch_controls:
+			apply_touch_layout(true)
+	for c in campaign_overlay_mount.get_children():
+		if c.has_method("set_touch_side_inset"):
+			c.set_touch_side_inset(inset)
+	_sig = -1
+	if _panels:
+		_panels.queue_redraw()
+
+
+## Touch mode menus: critical buttons at least 40 pt tall, keyboard-only hints and Report Feedback hidden, option rows
+## tappable by halves. `on` false restores the desktop layout exactly (only ever reached after touch mode was on).
+func apply_touch_layout(on: bool) -> void:
+	if on:
+		touch_u = TouchControls.css_size().x
+		touch_u = get_viewport().get_visible_rect().size.x / maxf(touch_u, 1.0)
+	var tap_h := 40.0 * touch_u
+	for b in _touch_btns:
+		if b == null or not is_instance_valid(b):
+			continue
+		if not b.has_meta("_touch_base"):
+			b.set_meta("_touch_base", b.custom_minimum_size)
+		var base: Vector2 = b.get_meta("_touch_base")
+		b.custom_minimum_size = Vector2(base.x, maxf(base.y, tap_h)) if on else base
+	for c in _touch_hide:
+		if c == null or not is_instance_valid(c):
+			continue
+		if on:
+			if not c.has_meta("_touch_vis"):
+				c.set_meta("_touch_vis", c.visible)
+			c.visible = false
+		elif c.has_meta("_touch_vis"):
+			c.visible = bool(c.get_meta("_touch_vis"))
+			c.remove_meta("_touch_vis")
+	for e in _touch_relabel:
+		var c: Control = e[0]
+		if c and is_instance_valid(c):
+			c.set("text", str(e[2]) if on else str(e[1]))
+	for e in _touch_rows:
+		var row: Control = e[0]
+		if row == null or not is_instance_valid(row):
+			continue
+		if on and not row.has_meta("_touch_wired"):
+			row.set_meta("_touch_wired", true)
+			var key := str(e[1])
+			row.gui_input.connect(func(ev: InputEvent): _touch_row_input(ev, row, key))
+		if on:
+			row.mouse_filter = Control.MOUSE_FILTER_STOP
+	if _settings_body:
+		# The taller RESUME bar comes out of the tab body (the card itself keeps its 1280x720-safe size)
+		if not _settings_body.has_meta("_touch_base"):
+			_settings_body.set_meta("_touch_base", _settings_body.custom_minimum_size)
+		var bb: Vector2 = _settings_body.get_meta("_touch_base")
+		_settings_body.custom_minimum_size = Vector2(bb.x, bb.y - maxf(0.0, tap_h - 40.0)) if on else bb
+	for c in campaign_overlay_mount.get_children():
+		if c.has_method("apply_touch_layout"):
+			c.apply_touch_layout(on)
+	if title_panel:
+		title_panel.queue_redraw()
+
+
+func _touch_row_input(ev: InputEvent, row: Control, key: String) -> void:
+	if not TouchControls.active:
+		return
+	if ev is InputEventMouseButton and (ev as InputEventMouseButton).pressed and (ev as InputEventMouseButton).button_index == MOUSE_BUTTON_LEFT:
+		emit_signal("option_action", key, -1 if (ev as InputEventMouseButton).position.x < row.size.x * 0.5 else 1)
+		play_ui("ui_click")
+		row.accept_event()
+
+
+func ensure_secondary_panels() -> void:
+	if _secondary_panels_built:
+		return
+	_secondary_panels_built = true
 	_build_defeat_overlay()
 	_build_victory_overlay()
 	_build_settings_overlay()
-	_build_loading_overlay()
-	_set_gameplay_layers_visible(false)
+	if loading_overlay and loading_overlay.get_parent() == self:
+		move_child(loading_overlay, get_child_count() - 1)
+	if touch_controls:
+		apply_touch_layout(true)
 
 
 func _make_layer(kind: int) -> DrawLayer:
@@ -863,6 +994,7 @@ func _build_title_overlay() -> void:
 		if not _title_input_blocked():
 			emit_signal("start_requested"))
 	rail.add_child(_title_start_btn)
+	_touch_btns.append(_title_start_btn)
 	var day_btn := _rail_button("ALT DEPLOY  ·  WINTER DAYLIGHT", false, 11)
 	day_btn.custom_minimum_size = Vector2(400, 30)
 	day_btn.pressed.connect(func():
@@ -870,6 +1002,7 @@ func _build_title_overlay() -> void:
 			emit_signal("start_daylight_requested"))
 	day_btn.visible = not story # there is no daylight underground
 	rail.add_child(day_btn)
+	_touch_btns.append(day_btn)
 	if story:
 		# The column is centred: hold the missing row's height, so the mode chips stay under the pointer on a switch
 		var day_gap := Control.new()
@@ -884,17 +1017,20 @@ func _build_title_overlay() -> void:
 			emit_signal("open_settings_requested")
 			_show_settings_tab("GAME"))
 	rail.add_child(cfg_btn)
+	_touch_btns.append(cfg_btn)
 	var ctl_btn := _rail_button("CONTROLS")
 	ctl_btn.pressed.connect(func():
 		if not _title_input_blocked():
 			emit_signal("open_settings_requested")
 			_show_settings_tab("CONTROLS"))
 	rail.add_child(ctl_btn)
+	_touch_hide.append(ctl_btn) # keyboard bindings page
 	var fb_btn := _rail_button("REPORT FEEDBACK")
 	fb_btn.pressed.connect(func():
 		if not _title_input_blocked():
 			emit_signal("open_feedback_requested"))
 	rail.add_child(fb_btn)
+	_touch_hide.append(fb_btn)
 	if not OS.has_feature("web"):
 		var quit_btn := _rail_button("QUIT TO DESKTOP", false, 12)
 		quit_btn.custom_minimum_size = Vector2(400, 34)
@@ -936,6 +1072,7 @@ func _mode_chip(mode: String, text: String, width: float) -> Button:
 	b.name = "Mode_%s" % mode
 	b.text = text
 	b.custom_minimum_size = Vector2(width, 30)
+	_touch_btns.append(b)
 	var rest := _box(Color(COL_AMBER, 0.94) if active else Color(0.02, 0.024, 0.03, 0.62),
 			Color(1.0, 0.90, 0.62) if active else Color(1.0, 1.0, 1.0, 0.20), 1, 5.0)
 	var hot := _box(Color(COL_AMBER, 0.94) if active else Color(COL_AMBER, 0.16), COL_AMBER, 2, 5.0)
@@ -968,6 +1105,8 @@ func _mode_chip(mode: String, text: String, width: float) -> Button:
 ## A title button only acts while the title is the top-most screen (a focused rail row must not fire under Settings)
 func _title_input_blocked() -> bool:
 	if not title_panel.visible:
+		return true
+	if _web_html_boot_active:
 		return true
 	if (settings_panel and settings_panel.visible) or (feedback_panel and feedback_panel.visible):
 		return true
@@ -1059,8 +1198,9 @@ func _draw_title_stamp(ci: Control) -> void:
 	var clk := _incident_clock(el)
 	_txt(ci, _font_wide, Vector2(rx - _tw(_font_wide, clk, 11), y + 36.0), clk, 11, Color(COL_DIM, 0.80))
 	# Bottom-right: key hints
-	var hint := "ENTER  SELECT     UP / DOWN  NAVIGATE     ESC  SETTINGS"
-	_txt(ci, _font_wide, Vector2(rx - _tw(_font_wide, hint, 10), h - 48.0), hint, 10, Color(COL_DIM, 0.62))
+	if not TouchControls.active: # keyboard-only hints
+		var hint := "ENTER  SELECT     UP / DOWN  NAVIGATE     ESC  SETTINGS"
+		_txt(ci, _font_wide, Vector2(rx - _tw(_font_wide, hint, 10), h - 48.0), hint, 10, Color(COL_DIM, 0.62))
 
 
 func _controls_grid() -> GridContainer:
@@ -1138,6 +1278,25 @@ func _build_loading_overlay() -> void:
 	add_child(loading_overlay)
 
 
+func _push_web_loader_progress(pct: float, msg: String, detail: String, stage: int) -> void:
+	if not OS.has_feature("web") or not ClassDB.class_exists("JavaScriptBridge"):
+		return
+	var js := "window.__deadcamProgress && window.__deadcamProgress(%s, %s, %s, %d)" % [
+		str(clampf(pct, 0.0, 1.0)), JSON.stringify(msg), JSON.stringify(detail), stage
+	]
+	JavaScriptBridge.eval(js, true)
+
+
+func is_loading_active() -> bool:
+	return _web_html_boot_active or (loading_overlay != null and loading_overlay.visible)
+
+
+func _signal_web_loader_ready() -> void:
+	if not OS.has_feature("web") or not ClassDB.class_exists("JavaScriptBridge"):
+		return
+	JavaScriptBridge.eval("window.__deadcamReady && window.__deadcamReady()", true)
+
+
 func reset_loading_progress(initial_msg := "INITIALIZING OPTICS...", initial_pct := 0.03, stage := 0, detail := "") -> void:
 	_loading_finishing = false
 	_loading_target_pct = clampf(initial_pct, 0.0, 1.0)
@@ -1152,6 +1311,19 @@ func reset_loading_progress(initial_msg := "INITIALIZING OPTICS...", initial_pct
 		_loading_label.text = _loading_msg
 	if _loading_tip:
 		_loading_tip.text = "TIP   " + str(TIPS[_loading_tip_idx])
+	# On initial Web boot, keep the SINGLE unified HTML loader (#boot) covering the screen and drive it via JS
+	# so the player NEVER sees a second loading screen pop up after the first!
+	if OS.has_feature("web") and not _web_initial_boot_done:
+		var html_alive := true
+		if ClassDB.class_exists("JavaScriptBridge"):
+			html_alive = bool(JavaScriptBridge.eval("Boolean(!window.__deadcamBootActive || window.__deadcamBootActive())", true))
+		if html_alive:
+			_web_html_boot_active = true
+			if loading_overlay:
+				loading_overlay.visible = false
+			_push_web_loader_progress(_loading_target_pct, _loading_msg, _loading_detail, _loading_stage)
+			return
+		_web_initial_boot_done = true
 	if loading_overlay:
 		loading_overlay.modulate.a = 1.0
 		loading_overlay.visible = true
@@ -1175,6 +1347,9 @@ func set_loading_status(msg: String, progress: float = -1.0, stage: int = -1, de
 		_loading_target_pct = maxf(_loading_target_pct, clampf(progress, 0.0, 1.0))
 	elif _loading_target_pct < 0.03:
 		_loading_target_pct = 0.03
+	if _web_html_boot_active:
+		_push_web_loader_progress(_loading_target_pct, _loading_msg, _loading_detail, _loading_stage)
+		return
 	# Snap visual progress forward gently when a major jump happens so every yielded frame reflects progress immediately
 	if _loading_vis_pct < _loading_target_pct:
 		_loading_vis_pct = lerpf(_loading_vis_pct, _loading_target_pct, 0.45)
@@ -1185,6 +1360,22 @@ func set_loading_status(msg: String, progress: float = -1.0, stage: int = -1, de
 
 
 func finish_loading_overlay() -> void:
+	if _web_html_boot_active:
+		_loading_finishing = true
+		_loading_target_pct = 1.0
+		_loading_vis_pct = 1.0
+		_push_web_loader_progress(1.0, "LIVE FEED ONLINE", "ALL PIPELINES READY", LOADING_STAGES.size())
+		var wtree := get_tree()
+		if wtree:
+			await wtree.process_frame
+			await wtree.process_frame
+		_signal_web_loader_ready()
+		_web_html_boot_active = false
+		_web_initial_boot_done = true
+		_loading_finishing = false
+		if is_instance_valid(loading_overlay):
+			loading_overlay.visible = false
+		return
 	if loading_overlay == null or not loading_overlay.visible:
 		return
 	_loading_finishing = true
@@ -1464,6 +1655,8 @@ func _build_settings_overlay() -> void:
 		tb.pressed.connect(func(): _show_settings_tab(cap_t))
 		tab_row.add_child(tb)
 		_settings_tab_btns[tname] = tb
+		if tname == "CONTROLS":
+			_touch_hide.append(tb) # keyboard bindings page
 	var tab_sp := Control.new()
 	tab_sp.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	tab_row.add_child(tab_sp)
@@ -1473,12 +1666,14 @@ func _build_settings_overlay() -> void:
 	_style_button(_settings_fb_btn, true, 13)
 	_settings_fb_btn.pressed.connect(func(): emit_signal("open_feedback_requested"))
 	tab_row.add_child(_settings_fb_btn)
+	_touch_hide.append(_settings_fb_btn)
 	vb.add_child(tab_row)
 	vb.add_child(_rule())
 
 	var body := Control.new()
 	body.custom_minimum_size = Vector2(620, 414)
 	body.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_settings_body = body
 
 	# GAME tab
 	var game_tab := VBoxContainer.new()
@@ -1511,6 +1706,8 @@ func _build_settings_overlay() -> void:
 		b.pressed.connect(func(): emit_signal("graphics_action", captured_k))
 		gfx_tab.add_child(b)
 		_settings_btns[k] = b
+		if k == "telemetry":
+			_touch_hide.append(b) # F3 desktop telemetry overlay
 	body.add_child(gfx_tab)
 	_settings_tabs["GRAPHICS"] = gfx_tab
 
@@ -1552,24 +1749,30 @@ func _build_settings_overlay() -> void:
 	_style_button(close_btn, true)
 	close_btn.pressed.connect(func(): emit_signal("settings_closed"))
 	btn_row.add_child(close_btn)
+	_touch_btns.append(close_btn)
+	_touch_relabel.append([close_btn, "RESUME  [ESC]", "RESUME"])
 	_settings_inv_btn = Button.new()
 	_settings_inv_btn.text = "LOADOUT  [I]"
 	_settings_inv_btn.custom_minimum_size = Vector2(140, 40)
 	_style_button(_settings_inv_btn)
 	_settings_inv_btn.pressed.connect(func(): emit_signal("open_inventory_requested"))
 	btn_row.add_child(_settings_inv_btn)
+	_touch_btns.append(_settings_inv_btn)
+	_touch_relabel.append([_settings_inv_btn, "LOADOUT  [I]", "LOADOUT"])
 	_settings_rst_btn = Button.new()
 	_settings_rst_btn.text = "RESTART RUN"
 	_settings_rst_btn.custom_minimum_size = Vector2(140, 40)
 	_style_button(_settings_rst_btn)
 	_settings_rst_btn.pressed.connect(func(): emit_signal("restart_requested"))
 	btn_row.add_child(_settings_rst_btn)
+	_touch_btns.append(_settings_rst_btn)
 	_settings_title_btn = Button.new()
 	_settings_title_btn.text = "MAIN MENU"
 	_settings_title_btn.custom_minimum_size = Vector2(130, 40)
 	_style_button(_settings_title_btn)
 	_settings_title_btn.pressed.connect(func(): emit_signal("quit_to_title_requested"))
 	btn_row.add_child(_settings_title_btn)
+	_touch_btns.append(_settings_title_btn)
 	vb.add_child(btn_row)
 
 	card.add_child(vb)
@@ -1588,6 +1791,8 @@ func _option_row(key: String, title: String) -> HBoxContainer:
 	var l := _label(title, 13, COL_TEXT)
 	l.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	row.add_child(l)
+	if key == "sens":
+		_touch_relabel.append([l, title, "LOOK SENSITIVITY"])
 	var dn := Button.new()
 	dn.text = "‹"
 	dn.custom_minimum_size = Vector2(38, 28)
@@ -1607,6 +1812,7 @@ func _option_row(key: String, title: String) -> HBoxContainer:
 	_compact_button(up)
 	up.pressed.connect(func(): emit_signal("option_action", key, 1))
 	row.add_child(up)
+	_touch_rows.append([row, key])
 	return row
 
 
@@ -1623,6 +1829,7 @@ func _compact_button(b: Button) -> void:
 
 
 func _show_settings_tab(tname: String) -> void:
+	ensure_secondary_panels()
 	for k in _settings_tabs.keys():
 		(_settings_tabs[k] as Control).visible = (str(k) == tname)
 	for k in _settings_tab_btns.keys():
@@ -1669,12 +1876,15 @@ func update_settings_labels(state: Dictionary) -> void:
 		"vsync": "V-SYNC", "ssr": "SCREEN-SPACE REFLECTIONS", "ssao": "AMBIENT OCCLUSION", "vol_fog": "VOLUMETRIC FOG",
 		"voxel_gi": "VOXEL GI INDIRECT BOUNCE", "pom": "PARALLAX BRICK & GROUND", "telemetry": "PERFORMANCE TELEMETRY  [F3]",
 	}
+	if TouchControls.settings_row_enabled():
+		rows["vsync"] = "TOUCH CONTROLS" # the web-only V-SYNC row (browser locked) doubles as the touch switch
 	for k in rows.keys():
 		if not _settings_btns.has(k):
 			continue
 		var v = state.get(k, "")
 		var vs: String = on_off.call(v) if v is bool else str(v)
-		(_settings_btns[k] as Button).text = "%s     %s" % [str(rows[k]), vs]
+		var title := str(rows[k]) if not TouchControls.active else _strip_key_tokens(str(rows[k])) # no [F8] / [F3] on touch
+		(_settings_btns[k] as Button).text = "%s     %s" % [title, vs]
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -2139,12 +2349,14 @@ func _build_defeat_overlay() -> void:
 	_style_button(btn, true, 16)
 	btn.pressed.connect(func(): emit_signal("restart_requested"))
 	row.add_child(btn)
+	_touch_btns.append(btn)
 	var tb := Button.new()
 	tb.text = "MAIN MENU"
 	tb.custom_minimum_size = Vector2(160, 46)
 	_style_button(tb)
 	tb.pressed.connect(func(): emit_signal("quit_to_title_requested"))
 	row.add_child(tb)
+	_touch_btns.append(tb)
 	vb.add_child(row)
 
 	card.add_child(vb)
@@ -2155,6 +2367,7 @@ func _build_defeat_overlay() -> void:
 ## `title` and `rows` ([label, value] pairs) replace the Horde debrief when given; the line under the title then comes
 ## from stats["info"].
 func show_defeat(stats: Dictionary, title: String = "", rows: Array = []) -> void:
+	ensure_secondary_panels()
 	for ch in _defeat_grid.get_children():
 		ch.queue_free()
 	var custom := title != "" or not rows.is_empty()
@@ -2231,12 +2444,14 @@ func _build_victory_overlay() -> void:
 	_style_button(cont, true, 16)
 	cont.pressed.connect(func(): emit_signal("continue_endless_requested"))
 	row.add_child(cont)
+	_touch_btns.append(cont)
 	var nr := Button.new()
 	nr.text = "[NEW RUN]"
 	nr.custom_minimum_size = Vector2(180, 46)
 	_style_button(nr)
 	nr.pressed.connect(func(): emit_signal("new_run_requested"))
 	row.add_child(nr)
+	_touch_btns.append(nr)
 	vb.add_child(row)
 
 	card.add_child(vb)
@@ -2245,6 +2460,7 @@ func _build_victory_overlay() -> void:
 
 
 func show_victory(stats: Dictionary) -> void:
+	ensure_secondary_panels()
 	for ch in _victory_grid.get_children():
 		ch.queue_free()
 	var rows := [
@@ -2339,6 +2555,8 @@ func set_capture_mode(clean: bool) -> void:
 
 ## good = true draws a green confirmation toast (ticket saved / sent) instead of the amber info style
 func show_toast(msg: String, dur := 3.2, good := false) -> void:
+	if TouchControls.active:
+		msg = _strip_key_tokens(msg) # "[I] LOADOUT" style keyboard hints mean nothing on a touch screen
 	if msg == "":
 		return
 	toast_label.text = msg
@@ -2355,6 +2573,15 @@ func show_toast(msg: String, dur := 3.2, good := false) -> void:
 		_toasts.pop_back()
 	if _banners:
 		_banners.queue_redraw()
+
+
+static var _key_token_re: RegEx
+
+
+static func _strip_key_tokens(msg: String) -> String:
+	if _key_token_re == null:
+		_key_token_re = RegEx.create_from_string("\\[(?:[A-Z0-9]{1,2}|F[0-9]{1,2}|ESC|LMB|RMB|SHIFT|CTRL|SPACE|TAB)\\]\\s*")
+	return _key_token_re.sub(msg, "", true).strip_edges()
 
 
 func show_banner(title: String, sub: String, col := COL_TEXT, dur := 3.2) -> void:
@@ -2392,7 +2619,7 @@ func push_points(amount: int, label: String = "") -> void:
 
 
 func is_any_menu_open() -> bool:
-	return title_panel.visible or defeat_panel.visible or settings_panel.visible or inventory_panel.visible or dev_panel.visible or (victory_panel != null and victory_panel.visible) or (feedback_panel != null and feedback_panel.visible)
+	return (title_panel != null and title_panel.visible) or (defeat_panel != null and defeat_panel.visible) or (settings_panel != null and settings_panel.visible) or (inventory_panel != null and inventory_panel.visible) or (dev_panel != null and dev_panel.visible) or (victory_panel != null and victory_panel.visible) or (feedback_panel != null and feedback_panel.visible)
 
 
 func update_hud(delta: float, player: PlayerBodycam, wave: int, points: int, zombies_left: int, active_zombies: int = -1, ctx: Dictionary = {}) -> void:
@@ -2434,7 +2661,7 @@ func update_hud(delta: float, player: PlayerBodycam, wave: int, points: int, zom
 		_intel_found = int(ctx.get("intel_found", _intel_logs.size()))
 		_intel_total = int(ctx.get("intel_total", _intel_total))
 
-	var in_run := not _clean_capture and not title_panel.visible and not defeat_panel.visible and not (loading_overlay and loading_overlay.visible) and not (victory_panel and victory_panel.visible)
+	var in_run := not _clean_capture and not (title_panel and title_panel.visible) and not (defeat_panel and defeat_panel.visible) and not _web_html_boot_active and not (loading_overlay and loading_overlay.visible) and not (victory_panel and victory_panel.visible)
 	var want_panels := in_run and not immersive_hud
 	if _panels.visible != want_panels:
 		_panels.visible = want_panels
@@ -2715,7 +2942,9 @@ func _tw(font: Font, text: String, size: int) -> float:
 
 
 func _keycap(ci: CanvasItem, pos: Vector2, key: String, size := 12, col := COL_AMBER) -> float:
-	# Draws a key legend box with its left-middle at pos; returns the width used
+	# Draws a key legend box with its left-middle at pos; returns the width used (nothing in touch mode)
+	if TouchControls.active:
+		return 0.0
 	var w := maxf(_tw(_font_b, key, size) + 10.0, 20.0)
 	var r := Rect2(pos.x, pos.y - 10.0, w, 20.0)
 	ci.draw_rect(r, Color(0.02, 0.025, 0.03, 0.78), true)
@@ -2898,7 +3127,7 @@ func _draw_panels(ci: CanvasItem) -> void:
 		_pill(ci, Vector2(pkx + 2.0, pky), "GOD MODE", COL_AMBER, 9)
 
 	# ---- Bottom-right: equipment line, ammunition, weapon + mastery, points, slot strip ----
-	var rx := w - MARGIN
+	var rx := w - MARGIN - touch_side_inset
 	var ey := by - 8.0
 	var ex := rx
 	# Flashlight status: [F] + a lit / hollow dot
@@ -3043,7 +3272,7 @@ func _draw_raw_panels(ci: CanvasItem) -> void:
 		ci.draw_rect(cr, Color(0.0, 0.0, 0.0, 0.34), true)
 		ci.draw_rect(Rect2(cr.position.x, cr.position.y, 2.0, cr.size.y), Color(COL_AMBER, 0.85), true)
 		_txt(ci, _font_wide, Vector2(cr.position.x + 10.0, cr.position.y + 12.5), ct, 9, Color(mono, 0.86))
-	var rx := sz.x - MARGIN
+	var rx := sz.x - MARGIN - touch_side_inset
 	var by := sz.y - MARGIN
 	if not _is_melee:
 		var empty := _mag <= 0 and not _reloading
@@ -3103,6 +3332,8 @@ func _draw_mastery(ci: CanvasItem, right_x: float, base_y: float) -> void:
 
 
 func _keycap_w(key: String, size := 12) -> float:
+	if TouchControls.active:
+		return 0.0
 	return maxf(_tw(_font_b, key, size) + 10.0, 20.0)
 
 
@@ -3683,7 +3914,7 @@ func _draw_reticle(ci: CanvasItem) -> void:
 		var acc := Color(0.86, 0.30, 0.26) if locked else COL_AMBER
 		var main_w := _tw(_font_b, txt, 15)
 		var price_w := (_tw(_font_c, price, 15) + 26.0) if price != "" else 0.0
-		var key_w := (_keycap_w("E", 13) + 12.0) if has_key else 0.0
+		var key_w := (_keycap_w("E", 13) + 12.0) if (has_key and not TouchControls.active) else 0.0
 		var total := key_w + main_w + price_w + 40.0
 		var y := clampf(sz.y * 0.70, c.y + 96.0, sz.y - 190.0)
 		var r := Rect2(c.x - total * 0.5, y - 17.0, total, 34.0)

@@ -136,7 +136,7 @@ encryption_exclude_filters=""
 seed=0
 encrypt_pck=false
 encrypt_directory=false
-script_export_mode=2
+script_export_mode=1
 
 [preset.0.options]
 
@@ -475,12 +475,11 @@ def store_rscc(b: bytes):
             + b"".join(frames))
 
 
-def rewrite_pack(pck: Path):
-    """Rewrites a Godot 4 pack: RSCC resources re-stored with raw blocks, identical files stored once. Returns stats."""
+def _read_pack(pck: Path):
     data = pck.read_bytes()
     magic, ver, _maj, _min, _pat, flags, file_base, dir_off = struct.unpack("<4sIIIIIQQ", data[:40])
     if magic != b"GDPC" or ver < 3 or not (flags & 2) or (flags & 1):
-        return None  # unknown layout or encrypted directory: leave the pack alone
+        return None
     pos = dir_off
     n = struct.unpack_from("<I", data, pos)[0]
     pos += 4
@@ -493,26 +492,21 @@ def rewrite_pack(pck: Path):
         fflags = struct.unpack_from("<I", data, pos + 32)[0]
         pos += 36
         entries.append([path, data[file_base + off:file_base + off + size], fflags])
-    stats = {"files": n, "rscc": 0, "rscc_in": 0, "rscc_out": 0, "dupes": 0, "dupe_bytes": 0}
-    for e in entries:
-        body = e[1]
-        if body[:4] == b"RSCC" and not e[2] and (zstandard or struct.unpack_from("<I", body, 4)[0] in (1, 3)):
-            stored = store_rscc(body)
-            if stored is not None:
-                stats["rscc"] += 1
-                stats["rscc_in"] += len(body)
-                stats["rscc_out"] += len(stored)
-                e[1] = stored
-    header = bytearray(data[:file_base])
+    return bytearray(data[:file_base]), file_base, entries
+
+
+def _write_pack(dest: Path, header_template: bytearray, file_base: int, entries: list):
+    header = bytearray(header_template)
     blob = bytearray()
     where = {}
     rows = []
-    # Group identical content next to each other (also helps the compressor) while keeping first-seen order
+    dupes = 0
+    dupe_bytes = 0
     for path, body, fflags in entries:
         digest = hashlib.md5(body).digest()
         if digest in where:
-            stats["dupes"] += 1
-            stats["dupe_bytes"] += len(body)
+            dupes += 1
+            dupe_bytes += len(body)
         else:
             blob += b"\0" * (-len(blob) % 16)
             where[digest] = len(blob)
@@ -523,13 +517,284 @@ def rewrite_pack(pck: Path):
     for path, off, size, digest, fflags in rows:
         directory += struct.pack("<I", len(path)) + path + struct.pack("<QQ", off, size) + digest + struct.pack("<I", fflags)
     struct.pack_into("<Q", header, 32, file_base + len(blob))
-    tmp = pck.with_suffix(".tmp")
+    tmp = dest.with_suffix(dest.suffix + ".tmp")
     with open(tmp, "wb") as f:
         f.write(header)
         f.write(blob)
         f.write(directory)
-    tmp.replace(pck)
+    tmp.replace(dest)
+    return dupes, dupe_bytes
+
+
+def rewrite_pack(pck: Path):
+    """Rewrites a Godot 4 pack: RSCC resources re-stored with raw blocks, identical files stored once. Returns stats."""
+    parsed = _read_pack(pck)
+    if parsed is None:
+        return None  # unknown layout or encrypted directory: leave the pack alone
+    header, file_base, entries = parsed
+    stats = {"files": len(entries), "rscc": 0, "rscc_in": 0, "rscc_out": 0, "dupes": 0, "dupe_bytes": 0}
+    for e in entries:
+        body = e[1]
+        if body[:4] == b"RSCC" and not e[2] and (zstandard or struct.unpack_from("<I", body, 4)[0] in (1, 3)):
+            stored = store_rscc(body)
+            if stored is not None:
+                stats["rscc"] += 1
+                stats["rscc_in"] += len(body)
+                stats["rscc_out"] += len(stored)
+                e[1] = stored
+    dupes, dupe_bytes = _write_pack(pck, header, file_base, entries)
+    stats["dupes"] = dupes
+    stats["dupe_bytes"] = dupe_bytes
     return stats
+
+
+# ---- zero-duplication 3-pack splitter (Core+Ch1 | Ch2-5 | Horde) ----------------------------------------------------
+
+CORE_MODEL_STEMS = {
+    # Chapter 1 weapons + arm donor (weapon_rifle clones gloved arms for Knife/Crowbar) + head gore
+    "weapon_pistol", "weapon_rifle", "weapon_melee_knife", "weapon_melee_crowbar",
+    "wound_neck_stump",
+    # Chapter 1 zombie variant kits (Astra kits for Asylum Patient & Runner)
+    "zombie_kit_patient", "zombie_kit_runner",
+    # Chapter 1 props & hero props (chapter_01_oubliette.gd + CampaignWorld Ch1 heroes)
+    "prop_gurney", "prop_breach_gate", "folding_wooden_stool", "medical_box", "clipboard", "trashbag",
+    "wooden_table", "wooden_crate", "wine_barrel", "wooden_lantern", "ammo_box", "vault_brickfall",
+    "prop_campaign_shroud_seated", "prop_campaign_shroud_floor", "prop_campaign_shroud_heap",
+    "prop_campaign_winch", "prop_campaign_valve_wheel", "prop_campaign_medkit",
+    "prop_campaign_tape_deck", "prop_campaign_breaker_box",
+}
+
+CORE_TEXTURE_PREFIXES = (
+    # Chapter 1 / CampaignWorld architectural surfaces (excluding unused *_disp maps except brick_vault_disp)
+    "brick_vault_", "concrete_rubble_", "tunnel_rubble_", "mud_rocks_",
+    "plaster_smooth_", "timber_weathered_", "campaign_steel_", "metal_tactical_", "cabin_plank_albedo",
+    # Chapter 1 decals, uniforms, hands, base zombie skin/cloth
+    "campaign_stencil_b4", "torn_field_canvas", "field_glove_albedo",
+    "tactical_cloth_normal", "tactical_dermis_clean", "zombie_cloth_albedo", "zombie_pores_normal",
+    # Shared VFX / blood / bullet holes / fire / smoke / muzzle flash
+    "blood_decal", "blood_arrival_noise", "blood_mist", "bullet_hole", "wood_hole_",
+    "smoke_puff", "spark_streak", "gunsmoke_wisp", "soot_billow", "muzzle_flash_",
+    "fire_noise_256", "fire_plume_sheet",
+)
+
+CH2_5_MODEL_STEMS = {
+    # Ch2-5 hero props & shared combat FX attachments/debris
+    "optic_reflex_rmr", "debris_blast_chips",
+    "prop_campaign_flare_crate", "prop_campaign_furnace", "prop_campaign_generator",
+    "prop_campaign_gun_rack", "prop_campaign_radio", "prop_campaign_turbine",
+    # Ch2-5 world props
+    "binder_notebook", "caged_sconce", "cardboard_box", "coast_rocks", "dead_winter_tree",
+    "diesel_generator_aaa", "drawer_cabinet", "evidence_chest_aaa", "fallen_spruce", "fir_tree",
+    "hanging_industrial_lamp", "military_crate", "modular_pipes", "office_notepads",
+    "prop_bio_pod", "prop_boiler", "prop_control_console", "prop_decon_arch",
+    "prop_morgue_drawers", "prop_morgue_table", "prop_trap_flame", "prop_trap_switch",
+    "rubble_boulder", "sawmill_log_stack", "sawmill_shed_aaa", "trash_can", "upgrade_bench_aaa",
+    "vintage_lamp", "watchtower_aaa", "wheelchair", "winter_pine", "wooden_chair",
+    # Ch2-5 weapons & throwables
+    "weapon_shotgun", "weapon_mp5", "weapon_flamethrower", "weapon_garand", "weapon_m249",
+    "weapon_magnum", "weapon_melee_axe", "weapon_melee_machete",
+    "weapon_grenade_frag", "weapon_grenade_molotov", "weapon_grenade_shock",
+    # Ch2-5 special zombie kits & hellhound
+    "zombie_kit_screamer", "zombie_kit_bloater", "zombie_kit_spitter", "zombie_kit_spitter_hazmat",
+    "zombie_kit_riot", "zombie_kit_butcher", "zombie_kit_siege", "zombie_kit_shield",
+    "zombie_hellhound",
+}
+
+CH2_5_TEXTURE_PREFIXES = (
+    "snow_pure_", "snow_mud_", "powder_", "churned_", "ward_inscriptions", "graffiti_", "napalm_",
+)
+
+
+def _unwrap_rscc_bytes(b: bytes) -> bytes:
+    """Reassemble raw payload bytes of an RSCC resource so res:// strings crossing 4 KB blocks are never split."""
+    if b[:4] != b"RSCC" or len(b) < 20:
+        return b
+    cmode, block, total = struct.unpack_from("<III", b, 4)
+    if block == 0 or block > 128 * 1024:
+        return b
+    nblocks = total // block + 1
+    hdr_end = 16 + 4 * nblocks
+    if hdr_end > len(b):
+        return b
+    sizes = struct.unpack_from(f"<{nblocks}I", b, 16)
+    pos = hdr_end
+    zd = zstandard.ZstdDecompressor() if zstandard else None
+    out = bytearray()
+    for i, s in enumerate(sizes):
+        chunk = b[pos:pos + s]
+        pos += s
+        want = block if i < nblocks - 1 else total - block * (nblocks - 1)
+        if want == 0:
+            continue
+        try:
+            if cmode == 2 and zd:
+                out.extend(zd.decompress(chunk, max_output_size=want))
+            elif cmode in (1, 3):
+                out.extend(zlib.decompress(chunk, 47))
+            else:
+                out.extend(chunk)
+        except Exception:
+            out.extend(chunk)
+    return bytes(out)
+
+
+def _scan_chapter_stems(proj: Path, files: list, available_glbs: set) -> set:
+    found = set()
+    for rel in files:
+        p = proj / rel
+        if not p.exists():
+            continue
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        for s in re.findall(r'["\']([a-z0-9_]+)(?:\.glb)?["\']', txt):
+            if s in available_glbs:
+                found.add(s)
+            elif f"prop_campaign_{s}" in available_glbs:
+                found.add(f"prop_campaign_{s}")
+    return found
+
+
+def split_web_packs(proj: Path, out_dir: Path, pck: Path):
+    """Partitions the rewritten index.pck losslessly into 3 zero-duplication GDPC v3 packs:
+      - index.pck       (Core + Chapter 1: fast initial Web boot!)
+      - pack_ch2_5.pck  (Chapters 2-5 exclusive assets, streamed silently in background during Ch1)
+      - pack_horde.pck  (Horde Mode exclusive assets, streamed on demand when entering Horde Mode)
+    """
+    parsed = _read_pack(pck)
+    if parsed is None:
+        return None
+    header, file_base, entries = parsed
+
+    norm_map = {}
+    for idx, (raw_path, body, fflags) in enumerate(entries):
+        pstr = raw_path.rstrip(b"\x00").decode("utf-8", "replace")
+        norm_map[pstr] = idx
+
+    # Build exact transitive dependency graph from .import/.remap and unwrapped RSCC .scn/.res/.mesh files
+    res_re = re.compile(rb"res://([A-Za-z0-9_./-]+)")
+    deps = {p: set() for p in norm_map}
+    for pstr, idx in norm_map.items():
+        if pstr.endswith((".import", ".remap", ".scn", ".res", ".tres", ".tscn", ".mesh")):
+            body = _unwrap_rscc_bytes(entries[idx][1])
+            for m in res_re.finditer(body):
+                ref = m.group(1).decode("utf-8", "ignore")
+                if ref in norm_map:
+                    deps[pstr].add(ref)
+                if (ref + ".import") in norm_map:
+                    deps[pstr].add(ref + ".import")
+                if (ref + ".remap") in norm_map:
+                    deps[pstr].add(ref + ".remap")
+
+    def expand_closure(seeds: set) -> set:
+        out = set()
+        stack = [s for s in seeds if s in norm_map]
+        while stack:
+            cur = stack.pop()
+            if cur in out:
+                continue
+            out.add(cur)
+            for nxt in deps.get(cur, ()):
+                if nxt not in out:
+                    stack.append(nxt)
+        return out
+
+    available_glbs = {p.stem for p in (proj / "assets" / "models").glob("*.glb")}
+    core_stems = set(CORE_MODEL_STEMS) | _scan_chapter_stems(
+        proj, ["scripts/campaign/chapters/chapter_01_oubliette.gd", "scripts/campaign/campaign_shroud.gd"], available_glbs
+    )
+    ch25_stems = (set(CH2_5_MODEL_STEMS) | _scan_chapter_stems(
+        proj, [
+            "scripts/campaign/chapters/chapter_02_cellblock.gd",
+            "scripts/campaign/chapters/chapter_03_cold_storage.gd",
+            "scripts/campaign/chapters/chapter_04_plant.gd",
+            "scripts/campaign/chapters/chapter_05_surface.gd",
+        ], available_glbs
+    )) - core_stems
+
+    core_seeds = set()
+    ch25_seeds = set()
+    for pstr in norm_map:
+        low = pstr.lower()
+        # 1. Engine metadata, scripts, shaders, scenes, config, icons -> ALWAYS CORE
+        if (pstr in ("project.binary", "feedback_server.cfg", ".godot/uid_cache.bin", ".godot/global_script_class_cache.cfg")
+                or pstr.startswith(("scripts/", "shaders/", "scenes/", ".godot/exported/", "icon"))
+                or pstr.endswith((".gdc", ".gd", ".gdshader", ".gdshaderinc", ".remap"))):
+            core_seeds.add(pstr)
+            continue
+        # 2. Core Audio (all combat/UI/ambient WAVs + campaign SFX + Ch1 VO)
+        if pstr.startswith("assets/audio/campaign/vo/"):
+            fname = pstr.rsplit("/", 1)[-1].lower()
+            if fname.startswith("c1_"):
+                core_seeds.add(pstr)
+            else:
+                ch25_seeds.add(pstr)
+            continue
+        if pstr.startswith("assets/audio/"):
+            core_seeds.add(pstr)
+            continue
+        # 3. Baked navmeshes & baked base zombies
+        if pstr == "assets/baked/campaign/nav_ch1.res" or pstr in (
+            "assets/baked/zombie_patient.scn",
+            "assets/baked/zombie_runner.scn",
+            "assets/baked/zombie_tactical.scn",
+        ):
+            core_seeds.add(pstr)
+            continue
+        if pstr.startswith("assets/baked/campaign/nav_ch"):
+            ch25_seeds.add(pstr)
+            continue
+        # 4. Models (exact stem match for .glb.import)
+        if pstr.startswith("assets/models/") and pstr.endswith(".glb.import"):
+            stem = pstr[len("assets/models/"):-len(".glb.import")]
+            if stem in core_stems:
+                core_seeds.add(pstr)
+            elif stem in ch25_stems:
+                ch25_seeds.add(pstr)
+            continue
+        # 5. Plain textures under assets/textures/
+        if pstr.startswith("assets/textures/"):
+            fname = pstr[len("assets/textures/"):].lower()
+            if fname.endswith("_disp.jpg.import") and not fname.startswith("brick_vault_"):
+                ch25_seeds.add(pstr)
+            elif fname.startswith(CORE_TEXTURE_PREFIXES):
+                core_seeds.add(pstr)
+            elif fname.startswith(CH2_5_TEXTURE_PREFIXES):
+                ch25_seeds.add(pstr)
+            continue
+
+    core_set = expand_closure(core_seeds)
+    ch25_set = expand_closure(ch25_seeds) - core_set
+    horde_set = set(norm_map.keys()) - core_set - ch25_set
+
+    assert len(core_set) + len(ch25_set) + len(horde_set) == len(norm_map), "Split pack partition mismatch!"
+    # Closure invariant check: no entry in core may depend on an entry outside core; no ch25 entry on horde.
+    for pstr in core_set:
+        missing_c = deps.get(pstr, set()) - core_set
+        assert not missing_c, f"Core dependency leak: {pstr} -> {missing_c}"
+    for pstr in ch25_set:
+        missing_25 = deps.get(pstr, set()) - (core_set | ch25_set)
+        assert not missing_25, f"Ch2-5 dependency leak: {pstr} -> {missing_25}"
+
+    core_entries = [entries[norm_map[p]] for p in norm_map if p in core_set]
+    ch25_entries = [entries[norm_map[p]] for p in norm_map if p in ch25_set]
+    horde_entries = [entries[norm_map[p]] for p in norm_map if p in horde_set]
+
+    _write_pack(pck, header, file_base, core_entries)
+    extra_packs = {}
+    if ch25_entries:
+        p_ch25 = out_dir / "pack_ch2_5.pck"
+        _write_pack(p_ch25, header, file_base, ch25_entries)
+        extra_packs["ch2_5"] = p_ch25
+    if horde_entries:
+        p_horde = out_dir / "pack_horde.pck"
+        _write_pack(p_horde, header, file_base, horde_entries)
+        extra_packs["horde"] = p_horde
+
+    return {
+        "core_files": len(core_entries), "core_raw": pck.stat().st_size,
+        "ch2_5_files": len(ch25_entries), "ch2_5_raw": extra_packs["ch2_5"].stat().st_size if "ch2_5" in extra_packs else 0,
+        "horde_files": len(horde_entries), "horde_raw": extra_packs["horde"].stat().st_size if "horde" in extra_packs else 0,
+        "extra_packs": extra_packs,
+    }
 
 
 # ---- compression ----------------------------------------------------------------------------------------------------
@@ -594,8 +859,8 @@ def patch_web_audio_js(out_dir: Path, base: str) -> None:
     print(f"      patched WebAudio sample runtime ({applied}/{len(patches)} fixes) in {js_p.name}")
 
 
-def finalize(out_dir: Path, br_quality: int):
-    """Content-hash engine + pack names, pre-compress them, then write index.html with the new names and sizes."""
+def finalize(out_dir: Path, br_quality: int, extra_packs: dict = None):
+    """Content-hash engine + split pack names, pre-compress them, then write index.html with the new names and sizes."""
     html_p = out_dir / "index.html"
     html = html_p.read_text(encoding="utf-8")
     m = re.search(r"const GODOT_CONFIG = (\{.*?\});\n", html)
@@ -613,9 +878,18 @@ def finalize(out_dir: Path, br_quality: int):
     pack_name = f"{base}.{ph}.pck"
     (out_dir / f"{base}.pck").rename(out_dir / pack_name)
 
+    hashed_extra = {}
+    for key, ppath in (extra_packs or {}).items():
+        if ppath and ppath.exists():
+            xh = short_hash(ppath)
+            hname = f"pack_{key}.{xh}.pck"
+            ppath.rename(out_dir / hname)
+            hashed_extra[key] = hname
+
     sizes = {}
-    targets = [p for p in out_dir.iterdir() if p.name.startswith(new_base) or p.name == pack_name]
-    # The pack dominates; compress everything concurrently (zlib and brotli release the GIL)
+    extra_names = set(hashed_extra.values())
+    targets = [p for p in out_dir.iterdir() if p.name.startswith(new_base) or p.name == pack_name or p.name in extra_names]
+    # Compress engine + all split packs concurrently (zlib and brotli release the GIL)
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         for name, s in pool.map(lambda p: precompress(p, br_quality), sorted(targets, key=lambda p: -p.stat().st_size)):
             sizes[name] = s
@@ -623,17 +897,22 @@ def finalize(out_dir: Path, br_quality: int):
     cfg["executable"] = new_base
     cfg["mainPack"] = pack_name
     cfg["fileSizes"] = {f"{new_base}.wasm": sizes[f"{new_base}.wasm"]["raw"], pack_name: sizes[pack_name]["raw"]}
+    packs_manifest = {}
+    for key, hname in hashed_extra.items():
+        s = sizes[hname]
+        packs_manifest[key] = {"file": hname, **s}
     build = {
         "hash": f"{eh}-{ph}",
         "wasm": f"{new_base}.wasm", "pck": pack_name,
         "sizes": {k: sizes[k] for k in (f"{new_base}.wasm", pack_name)},
+        "packs": packs_manifest,
     }
     html = html.replace(m.group(1), json.dumps(cfg, separators=(",", ":")))
     html = re.sub(r'src="' + re.escape(base) + r'\.js"', f'src="{new_base}.js"', html)
     html = html.replace("/*DEADCAM_BUILD*/null", json.dumps(build, separators=(",", ":")))
     html_p.write_text(html, encoding="utf-8")
     _, sizes["index.html"] = precompress(html_p, 11 if brotli else br_quality)
-    (out_dir / "build.json").write_text(json.dumps({"build": build["hash"], "files": sizes}, indent=2), encoding="utf-8")
+    (out_dir / "build.json").write_text(json.dumps({"build": build["hash"], "packs": packs_manifest, "files": sizes}, indent=2), encoding="utf-8")
     return build, sizes
 
 
@@ -717,13 +996,18 @@ def main():
 
     # 4. Import, then export with the custom shell
     out_dir.mkdir(parents=True, exist_ok=True)
-    for old in list(out_dir.glob("index*")) + [out_dir / "build.json"]:
+    for old in list(out_dir.glob("index*")) + list(out_dir.glob("pack_*")) + [out_dir / "build.json"]:
         if old.is_file():
             old.unlink()
     shutil.copy2(SHELL, proj / "web_shell.html")
     (proj / "export_presets.cfg").write_text(PRESET.format(out=str(out_dir).replace("\\", "/"), shell="res://web_shell.html"), encoding="utf-8")
     rc, log, secs = run([godot, "--headless", "--path", str(proj), "--import"])
     print(f"[4/7] import rc={rc} in {secs:.0f}s")
+    # Post-import pass: catch GLB-extracted roughness/ARM textures that Godot extracted during --import as lossless!
+    capped2, stats2 = apply_texture_budget(proj, TIERS[tier_name])
+    if capped2 > 0:
+        rc2, _, secs2 = run([godot, "--headless", "--path", str(proj), "--import"])
+        print(f"      post-import S3TC pass converted/capped {capped2} GLB-extracted textures (rc={rc2} in {secs2:.0f}s)")
     rc, log, secs = run([godot, "--headless", "--path", str(proj), "--export-release", "Web", str(out_dir / "index.html")])
     errs = [l for l in log.splitlines() if "ERROR" in l or "SCRIPT ERROR" in l]
     print(f"[5/7] export rc={rc} in {secs:.0f}s, error lines={len(errs)}")
@@ -734,7 +1018,7 @@ def main():
         print(log[-3000:])
         return 1
 
-    # 5. Pack rewrite (lossless)
+    # 5. Pack rewrite (lossless) + 3-way zero-duplication split (Core+Ch1 | Ch2-5 | Horde)
     before = (out_dir / "index.pck").stat().st_size
     st = rewrite_pack(out_dir / "index.pck")
     if st:
@@ -743,20 +1027,34 @@ def main():
     else:
         print("[6/7] pack layout not recognised; left as exported")
 
+    sp = split_web_packs(proj, out_dir, out_dir / "index.pck")
+    extra_packs = sp["extra_packs"] if sp else {}
+    if sp:
+        print(f"      split packs: core(Ch1)={mb(sp['core_raw'])} ({sp['core_files']} files) | "
+              f"ch2_5={mb(sp['ch2_5_raw'])} ({sp['ch2_5_files']} files) | "
+              f"horde={mb(sp['horde_raw'])} ({sp['horde_files']} files)")
+
     # 6. Hashed names, Brotli + gzip siblings, final index.html
     t0 = time.time()
-    build, sizes = finalize(out_dir, br_quality)
+    build, sizes = finalize(out_dir, br_quality, extra_packs)
+    extra_set = {info["file"] for info in build.get("packs", {}).values()}
+    boot_tot = {"raw": 0, "gz": 0, "br": 0}
     tot = {"raw": 0, "gz": 0, "br": 0}
     for name, s in sorted(sizes.items(), key=lambda kv: -kv[1]["raw"]):
         for k in tot:
-            tot[k] += s.get(k, s["gz"] if k == "br" else s["raw"])
-        print(f"      {name:44s} {mb(s['raw']):>10s} -> gzip {mb(s['gz']):>9s}" + (f"  br {mb(s['br']):>9s}" if "br" in s else ""))
+            val = s.get(k, s["gz"] if k == "br" else s["raw"])
+            tot[k] += val
+            if name not in extra_set:
+                boot_tot[k] += val
+        tag = " [deferred]" if name in extra_set else ""
+        print(f"      {name:44s} {mb(s['raw']):>10s} -> gzip {mb(s['gz']):>9s}" + (f"  br {mb(s['br']):>9s}" if "br" in s else "") + tag)
     for f in out_dir.iterdir():
         if f.is_file() and f.suffix == ".png" and f.name.startswith("index"):
             for k in tot:
                 tot[k] += f.stat().st_size
-    print(f"[7/7] WEB BUILD {build['hash']} raw={mb(tot['raw'])}  gzip={mb(tot['gz'])}  brotli={mb(tot['br'])}  "
-          f"(compressed in {time.time() - t0:.0f}s) -> {out_dir}")
+                boot_tot[k] += f.stat().st_size
+    print(f"[7/7] WEB BUILD {build['hash']} INITIAL_BOOT raw={mb(boot_tot['raw'])}  gzip={mb(boot_tot['gz'])}  brotli={mb(boot_tot['br'])}  "
+          f"(ALL_PACKS brotli={mb(tot['br'])}, compressed in {time.time() - t0:.0f}s) -> {out_dir}")
     if (REPO / "export_presets.cfg").exists():
         print("WARNING: export_presets.cfg exists in the repository; it was not written by this tool")
     if not keep:

@@ -1149,10 +1149,12 @@ func _get_compacted_glb_parts(key: String) -> Array:
 				m_out = items[0]["mesh"] as Mesh
 				xf_out = items[0]["xf"] as Transform3D
 			else:
-				var st := SurfaceTool.new()
-				for item: Dictionary in items:
-					st.append_from(item["mesh"] as Mesh, int(item["si"]), item["xf"] as Transform3D)
-				m_out = st.commit()
+				var batch_items: Array[Dictionary] = []
+				batch_items.resize(items.size())
+				for bi in items.size():
+					var item: Dictionary = items[bi]
+					batch_items[bi] = {"mesh": item["mesh"] as Mesh, "surface": int(item["si"]), "xf": item["xf"] as Transform3D}
+				m_out = FastMeshBatch.merge_items(batch_items)
 			out_parts.append({
 				"mesh": m_out, "mat": grp["mat"] as Material, "xf": xf_out,
 				"cast_shadow": int(src.cast_shadow), "lod_bias": src.lod_bias,
@@ -8543,14 +8545,16 @@ func _merge_static_boxes(root: Node3D, cell: float) -> void:
 		var items: Array = b["items"]
 		if items.size() < 2:
 			continue
-		var st := SurfaceTool.new()
-		for item: Dictionary in items:
+		var batch_items: Array[Dictionary] = []
+		batch_items.resize(items.size())
+		for bi in items.size():
+			var item: Dictionary = items[bi]
 			var mi_i := item["mi"] as MeshInstance3D
-			st.append_from(mi_i.mesh, 0, item["xf"] as Transform3D)
+			batch_items[bi] = {"mesh": mi_i.mesh, "surface": 0, "xf": item["xf"] as Transform3D}
 			merged.append(mi_i)
 		var out := MeshInstance3D.new()
 		out.name = "MergedKit"
-		out.mesh = st.commit()
+		out.mesh = FastMeshBatch.merge_items(batch_items)
 		out.material_override = b["mat"]
 		out.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if bool(b["shadow"]) else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		var ve := float(b["vis_end"])

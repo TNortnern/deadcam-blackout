@@ -2,10 +2,79 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#07090C">
 <title>$GODOT_PROJECT_NAME</title>
+<script>
+// ---- Mobile touch detection + backing-store cap (runs before index.js sizes the canvas) --------------------------
+// Coarse touch-primary devices only (phones / tablets): desktop browsers, touch laptops with a mouse and hover-capable
+// pointers stay on the desktop path untouched. Overrides: ?touch=1 / ?touch=0, or localStorage 'deadcam.touch'
+// ('1' / '0', mirrored by the in-game TOUCH CONTROLS setting). Godot reads window.__dcTouch (TouchControls.detect).
+(function () {
+	'use strict';
+	var mm = function (q) { return Boolean(window.matchMedia && window.matchMedia(q).matches); };
+	var ov = null;
+	try { ov = new URLSearchParams(window.location.search).get('touch'); } catch (e) { ov = null; }
+	if (ov !== '1' && ov !== '0') {
+		try { ov = window.localStorage.getItem('deadcam.touch'); } catch (e) { ov = null; }
+	}
+	var auto = (navigator.maxTouchPoints || 0) > 0 && mm('(pointer: coarse)') && mm('(hover: none)');
+	var mobile = ov === '1' || (ov !== '0' && auto);
+	var T = window.__dcTouch = { mobile: mobile, auto: auto, cssW: window.innerWidth, cssH: window.innerHeight };
+	var syncSize = function () {
+		T.cssW = window.innerWidth;
+		T.cssH = window.innerHeight;
+	};
+	window.addEventListener('resize', syncSize);
+	window.addEventListener('orientationchange', function () {
+		syncSize();
+		setTimeout(syncSize, 250); // iOS reports the new inner size a beat after the event
+	});
+	if (!mobile) {
+		return;
+	}
+	document.documentElement.classList.add('touch');
+	// Phones report DPR 3+: keep the canvas backing store's short side at or under 900 device px (fill rate, memory)
+	var realDpr = window.devicePixelRatio || 1;
+	T.dprReal = realDpr;
+	try {
+		Object.defineProperty(window, 'devicePixelRatio', {
+			configurable: true,
+			get: function () {
+				return Math.max(1, Math.min(realDpr, 900 / Math.max(1, Math.min(window.innerWidth, window.innerHeight))));
+			}
+		});
+	} catch (e) { /* read-only on this browser: leave the native ratio */ }
+	document.addEventListener('contextmenu', function (e) { e.preventDefault(); }, { capture: true });
+	document.addEventListener('gesturestart', function (e) { e.preventDefault(); }, { capture: true, passive: false });
+	// First tap: fullscreen + landscape lock where the browser allows it (iPhone Safari has neither; both fail silently)
+	var asked = false;
+	document.addEventListener('touchend', function () {
+		if (asked) {
+			return;
+		}
+		asked = true;
+		var lock = function () {
+			try {
+				if (window.screen && screen.orientation && typeof screen.orientation.lock === 'function') {
+					screen.orientation.lock('landscape').catch(function () {});
+				}
+			} catch (e) { /* unsupported */ }
+		};
+		try {
+			var el = document.documentElement;
+			var rf = el.requestFullscreen || el.webkitRequestFullscreen;
+			var pr = (rf && !document.fullscreenElement) ? rf.call(el, { navigationUI: 'hide' }) : null;
+			if (pr && typeof pr.then === 'function') {
+				pr.then(lock, function () {});
+			} else {
+				lock();
+			}
+		} catch (e) { /* unsupported */ }
+	}, { capture: true, passive: true });
+}());
+</script>
 <script>
 // Ask for the high-performance GPU before index.js creates its context. Emscripten always passes powerPreference
 // 'default', which counts as unspecified, so dual-GPU laptops would render on the integrated chip. An explicit
@@ -45,7 +114,8 @@
 				}
 			}
 		};
-		['pointerdown', 'keydown', 'touchstart'].forEach(function (ev) {
+		// iOS Safari only unlocks WebAudio from touchend / click, not touchstart
+		['pointerdown', 'keydown', 'touchstart', 'touchend', 'click'].forEach(function (ev) {
 			window.addEventListener(ev, unlock, { capture: true, passive: true });
 		});
 	}
@@ -436,7 +506,7 @@ html, body {
 	font-stretch: 85%;
 	-webkit-font-smoothing: antialiased;
 	user-select: none;
-	transition: opacity 0.7s ease;
+	transition: opacity 0.38s ease;
 }
 #boot.out { opacity: 0; pointer-events: none; }
 
@@ -756,6 +826,115 @@ h1 span { color: var(--amber); text-shadow: 0 0 18px var(--amber-glow); }
 	.load { margin-top: 18px; }
 	.selftest { display: none; }
 }
+/* Mobile GPU preflight: non-fatal amber card (the download waits for CONTINUE ANYWAY) */
+#gpuwarn {
+	position: absolute;
+	left: 50%;
+	top: 50%;
+	transform: translate(-50%, -50%);
+	width: min(500px, calc(100vw - 32px));
+	box-sizing: border-box;
+	padding: 22px 24px 20px;
+	background: rgba(12, 14, 18, 0.96);
+	border: 1px solid rgba(255, 181, 71, 0.6);
+	box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.6), 0 18px 60px rgba(0, 0, 0, 0.6);
+	font-family: var(--mono);
+	color: var(--ink);
+}
+#gpuwarn[hidden] { display: none; }
+#gpuwarn .head {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	font-family: var(--display);
+	font-size: 22px;
+	font-weight: 700;
+	font-stretch: 75%;
+	letter-spacing: 0.1em;
+	color: var(--amber);
+}
+#gpuwarn .head i { width: 0; height: 0; border-left: 8px solid transparent; border-right: 8px solid transparent; border-bottom: 14px solid var(--amber); }
+#gpuwarn p { margin: 12px 0 0; font-size: 13px; line-height: 1.55; letter-spacing: 0.02em; }
+#gpuwarn button {
+	margin-top: 16px;
+	min-height: 44px;
+	padding: 10px 20px;
+	font: 600 12px var(--mono);
+	letter-spacing: 0.18em;
+	color: var(--bg);
+	background: var(--amber);
+	border: 0;
+	cursor: pointer;
+}
+#boot.warned .center { opacity: 0.12; filter: blur(3px); }
+
+/* Touch devices (html.touch, set by the detection script): no overscroll, callouts, selection or tap flashes */
+html.touch, html.touch body {
+	overscroll-behavior: none;
+	-webkit-touch-callout: none;
+	-webkit-user-select: none;
+	user-select: none;
+}
+html.touch #canvas {
+	-webkit-tap-highlight-color: transparent;
+	-webkit-touch-callout: none;
+	-webkit-user-select: none;
+	user-select: none;
+}
+/* Portrait prompt: CSS-only, disappears by itself in landscape; tap to dismiss */
+#rotate { display: none; }
+@media (orientation: portrait) {
+	html.touch:not(.rotate-ok) #rotate {
+		position: fixed;
+		inset: 0;
+		z-index: 30;
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		justify-content: center;
+		gap: 18px;
+		padding: 24px;
+		box-sizing: border-box;
+		background: rgba(7, 9, 12, 0.94);
+		font-family: var(--display);
+		font-stretch: 85%;
+		text-align: center;
+		color: var(--ink);
+	}
+}
+#rotate .phone {
+	width: 34px;
+	height: 58px;
+	border: 3px solid var(--ink);
+	border-radius: 6px;
+	position: relative;
+	animation: rotate-hint 2.4s ease-in-out infinite;
+}
+#rotate .phone::after {
+	content: "";
+	position: absolute;
+	left: 50%;
+	bottom: 4px;
+	width: 8px;
+	height: 2px;
+	margin-left: -4px;
+	background: var(--amber);
+	box-shadow: 0 0 6px var(--amber-glow);
+}
+#rotate b { font-size: 22px; font-weight: 700; letter-spacing: 0.14em; }
+#rotate small { font-family: var(--mono); font-size: 11px; letter-spacing: 0.16em; color: var(--dim); }
+#rotate button {
+	margin-top: 6px;
+	min-height: 44px;
+	padding: 10px 18px;
+	font: 600 11px var(--mono);
+	letter-spacing: 0.18em;
+	color: var(--ink);
+	background: transparent;
+	border: 1px solid var(--faint);
+}
+@keyframes rotate-hint { 0%, 25% { transform: rotate(0deg); } 55%, 80% { transform: rotate(-90deg); } 100% { transform: rotate(0deg); } }
+
 @media (prefers-reduced-motion: reduce) {
 	#boot .scan, #boot .band, #boot .grain, .rec i, #phase::after, #boot.working .bar::after, .selftest li[data-s="run"] b { animation: none; }
 }
@@ -803,12 +982,25 @@ $GODOT_HEAD_INCLUDE
 		</div>
 	</div>
 
+	<div id="gpuwarn" role="alertdialog" aria-labelledby="gpuwarn-title" hidden>
+		<div class="head"><i></i><span id="gpuwarn-title">MOBILE GPU WARNING</span></div>
+		<p>Mobile GPU lacks S3TC desktop texture support &mdash; visuals/memory may fail.</p>
+		<button type="button" id="gpuwarn-go">CONTINUE ANYWAY</button>
+	</div>
+
 	<div id="err" role="alert" hidden>
 		<div class="head"><i></i><span id="err-title">FEED LOST</span></div>
 		<p id="err-msg"></p>
 		<pre id="err-detail" hidden></pre>
 		<button type="button" id="err-retry">RETRY CONNECTION</button>
 	</div>
+</div>
+
+<div id="rotate" aria-live="polite">
+	<i class="phone"></i>
+	<b>ROTATE TO LANDSCAPE</b>
+	<small>BODYCAM FEED IS RECORDED SIDEWAYS</small>
+	<button type="button" onclick="document.documentElement.classList.add('rotate-ok')">CONTINUE IN PORTRAIT</button>
 </div>
 
 <script src="$GODOT_URL"></script>
@@ -920,11 +1112,18 @@ const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 	// ---- local archive (zero-RAM-spike OPFS for .pck + Cache Storage for .wasm) ----------------------------------
 	// Never use resp.body.tee() on large .pck files: on 8 GB laptops Chrome's backpressure-coupled Cache Storage
 	// write buffers 2x the pack in JS RAM and can deadlock halfway through download. Instead:
-	//   * .wasm (~8 MB) uses Cache Storage (tiny, safe)
-	//   * .pck streams straight to Godot with ZERO memory doubling, while writing each chunk independently to OPFS
-	//     (Origin Private File System) only when >= 1.5 GB quota is free. Any failure falls back cleanly to network.
+	//   * .wasm (~7 MB) uses Cache Storage (tiny, safe)
+	//   * Core .pck streams straight to Godot with ZERO memory doubling, while writing each chunk independently to OPFS
+	//     (Origin Private File System) only when >= 600 MB quota is free. Any failure falls back cleanly to network.
+	//   * Secondary split packs (pack_ch2_5 / pack_horde) stream silently to OPFS in the background and mount on demand.
 	const CACHE_NAME = 'deadcam-archive-v2';
+	const packManifest = (DEADCAM_BUILD && DEADCAM_BUILD.packs) ? DEADCAM_BUILD.packs : {};
 	const archived = DEADCAM_BUILD ? [DEADCAM_BUILD.pck, DEADCAM_BUILD.wasm] : [];
+	Object.keys(packManifest).forEach((k) => {
+		if (packManifest[k] && packManifest[k].file) {
+			archived.push(packManifest[k].file);
+		}
+	});
 	const canCache = archived.length > 0 && 'caches' in window;
 	const canOpfs = Boolean(DEADCAM_BUILD && navigator.storage && typeof navigator.storage.getDirectory === 'function' && typeof ReadableStream !== 'undefined');
 	let fromCache = false;
@@ -935,14 +1134,17 @@ const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 		}
 		const url = typeof input === 'string' ? input : ((input && input.url) || '');
 		const name = url.split('?')[0].split('#')[0].split('/').pop();
-		return archived.indexOf(name) >= 0 ? name : null;
+		if (DEADCAM_BUILD && (name === DEADCAM_BUILD.pck || name === DEADCAM_BUILD.wasm)) {
+			return name;
+		}
+		return null;
 	}
 	async function hasOpfsQuota() {
 		try {
 			if (navigator.storage && navigator.storage.estimate) {
 				const est = await navigator.storage.estimate();
 				const free = (est.quota || 0) - (est.usage || 0);
-				if (free < 1200 * 1024 * 1024) {
+				if (free < 600 * 1024 * 1024) {
 					return false;
 				}
 			}
@@ -1158,11 +1360,19 @@ const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 		if (!canOpfs) {
 			return;
 		}
-		const activePart = DEADCAM_BUILD ? (DEADCAM_BUILD.pck + '.part') : '';
+		const keepParts = new Set();
+		if (DEADCAM_BUILD) {
+			keepParts.add(DEADCAM_BUILD.pck + '.part');
+			Object.keys(packManifest).forEach((k) => {
+				if (packManifest[k] && packManifest[k].file) {
+					keepParts.add(packManifest[k].file + '.part');
+				}
+			});
+		}
 		navigator.storage.getDirectory().then(async (dir) => {
 			for await (const [entryName] of dir.entries()) {
 				if (entryName.endsWith('.pck') || entryName.endsWith('.part')) {
-					if (archived.indexOf(entryName) < 0 && entryName !== activePart) {
+					if (archived.indexOf(entryName) < 0 && !keepParts.has(entryName)) {
 						dir.removeEntry(entryName).catch(() => {});
 					}
 				}
@@ -1180,34 +1390,50 @@ const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 		}, false);
 	}
 
-	// ---- download accounting --------------------------------------------------------------------------------------
+	// ---- single unified progress accounting (0..62% download, 62..65% WASM init, 65..100% Godot warmup -> live!) --
 	// Godot reports decoded bytes. The wire carries Brotli / gzip, so MB and rate are scaled by the served
 	// encoding's size ratio (exact at 0% and 100%); a HEAD request tells which encoding this browser gets.
 	const files = DEADCAM_BUILD ? DEADCAM_BUILD.sizes : null;
+	let servedEnc = 'br';
 	let rawTotal = 0;
 	let wireTotal = 0;
 	function useEncoding(enc) {
-		if (!files) {
+		servedEnc = enc;
+		if (!files || !DEADCAM_BUILD) {
 			return;
 		}
 		rawTotal = 0;
 		wireTotal = 0;
-		Object.keys(files).forEach((k) => {
+		[DEADCAM_BUILD.wasm, DEADCAM_BUILD.pck].forEach((k) => {
 			const s = files[k];
+			if (!s) {
+				return;
+			}
 			rawTotal += s.raw;
 			wireTotal += (enc === 'br' && s.br) ? s.br : (enc === 'gzip' || (enc === 'br' && !s.br)) ? s.gz : s.raw;
 		});
 	}
 	useEncoding('br');
 	if (DEADCAM_BUILD) {
-		fetch(DEADCAM_BUILD.pck, { method: 'HEAD', cache: 'no-store' }).then((r) => {
+		nativeFetch(DEADCAM_BUILD.pck, { method: 'HEAD', cache: 'no-store' }).then((r) => {
 			useEncoding((r.headers.get('Content-Encoding') || 'identity').toLowerCase());
 		}).catch(() => {});
 	}
 	const samples = [];
 	let lastRateUpdate = 0;
+	let lastOverall = 0;
+	const DL_WEIGHT = 0.62;
 	function fmtMB(bytes) {
 		return (bytes / 1e6).toFixed(1);
+	}
+	function setOverall(frac) {
+		const clamped = Math.max(lastOverall, Math.min(1, frac));
+		lastOverall = clamped;
+		ui.fill.style.transform = 'scaleX(' + clamped.toFixed(4) + ')';
+		const pctNum = Math.floor(clamped * 100);
+		ui.bar.setAttribute('aria-valuenow', String(pctNum));
+		ui.pct.textContent = pctNum + '%';
+		return pctNum;
 	}
 	function onProgress(current, total) {
 		if (failed || finished) {
@@ -1218,11 +1444,8 @@ const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 			return;
 		}
 		const frac = Math.min(1, current / total);
+		setOverall(frac * DL_WEIGHT);
 		if (fromCache) {
-			// Read from the local archive: nothing crosses the network, so show the decoded bytes being restored
-			ui.fill.style.transform = 'scaleX(' + frac.toFixed(4) + ')';
-			ui.bar.setAttribute('aria-valuenow', String(Math.floor(frac * 100)));
-			ui.pct.textContent = Math.floor(frac * 100) + '%';
 			ui.mb.textContent = fmtMB(current) + ' / ' + fmtMB(total) + ' MB LOCAL';
 			ui.rate.textContent = frac >= 1 ? 'DECODING' : 'LOCAL CACHE';
 			ui.sig.textContent = 'SIGNAL  LOCAL';
@@ -1237,9 +1460,6 @@ const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 		while (samples.length > 2 && now - samples[0][0] > 1500) {
 			samples.shift();
 		}
-		ui.fill.style.transform = 'scaleX(' + frac.toFixed(4) + ')';
-		ui.bar.setAttribute('aria-valuenow', String(Math.floor(frac * 100)));
-		ui.pct.textContent = Math.floor(frac * 100) + '%';
 		ui.mb.textContent = fmtMB(wireNow) + ' / ' + fmtMB(wireAll) + ' MB';
 		if (now - lastRateUpdate > 250 && samples.length > 1) {
 			const dt = (samples[samples.length - 1][0] - samples[0][0]) / 1000;
@@ -1255,46 +1475,376 @@ const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 			setPhase('BOOTING WEBGL2 ENGINE...');
 			ui.rate.textContent = 'DECODING';
 		} else {
-			setPhase('DOWNLOADING GAME DATA...');
+			setPhase('DOWNLOADING SECTOR CORE...');
 		}
 	}
 
-	// ---- start ----------------------------------------------------------------------------------------------------
-	const engine = new Engine(GODOT_CONFIG);
-	boot.classList.add('working');
-	engine.startGame({ onProgress: onProgress }).then(() => {
-		if (failed) {
+	// ---- unified Godot <-> HTML boot bridge (ZERO second loading screen!) -----------------------------------------
+	let godotBridged = false;
+	let fallbackTimer = null;
+	function armFallback(ms) {
+		if (fallbackTimer) {
+			clearTimeout(fallbackTimer);
+		}
+		fallbackTimer = setTimeout(() => {
+			if (!finished && !failed) {
+				dismissBoot();
+			}
+		}, ms);
+	}
+	function dismissBoot() {
+		if (finished || failed) {
 			return;
 		}
-		// The engine has drawn its boot splash (assets/textures/boot_splash.png, same look) into the canvas by now:
-		// hold one beat so the hand-off is seamless, then fade the page loader away.
-		setPhase('ENTERING ASYLUM...');
-		pruneArchive();
-		ui.pct.textContent = '100%';
-		ui.fill.style.transform = 'scaleX(1)';
+		finished = true;
+		if (fallbackTimer) {
+			clearTimeout(fallbackTimer);
+			fallbackTimer = null;
+		}
+		boot.dataset.stage = '5';
+		setPhase('LIVE FEED ONLINE');
+		setOverall(1.0);
 		ui.rate.textContent = 'LIVE';
-		requestAnimationFrame(() => requestAnimationFrame(() => {
+		ui.sig.textContent = 'SIGNAL  LOCKED';
+		pruneArchive();
+		requestAnimationFrame(() => {
+			boot.classList.remove('working');
+			boot.classList.add('out');
+			const canvas = $('canvas');
+			if (canvas) {
+				canvas.focus();
+			}
 			setTimeout(() => {
-				finished = true;
-				boot.classList.remove('working');
-				boot.classList.add('out');
-				const canvas = $('canvas');
-				if (canvas) {
-					canvas.focus();
+				if (boot.parentNode) {
+					boot.remove();
 				}
-				setTimeout(() => boot.remove(), 800);
-			}, 350);
-		}));
-	}, (err) => {
-		fail('FEED LOST', 'The game failed to start. Reload to try again; if it keeps failing, update the browser or graphics driver.', errorText(err));
-		console.error(err);
-	});
+			}, 420);
+		});
+	}
+	window.__deadcamBootActive = function () {
+		return !finished && !failed && Boolean(boot && boot.parentNode);
+	};
+	window.__deadcamProgress = function (pct01, phaseLabel, detailLabel, stageIdx) {
+		if (finished || failed) {
+			return;
+		}
+		godotBridged = true;
+		armFallback(60000);
+		const p = Math.max(0, Math.min(1, Number(pct01) || 0));
+		setOverall(0.64 + p * 0.35);
+		if (phaseLabel) {
+			setPhase(String(phaseLabel));
+		}
+		if (detailLabel) {
+			ui.mb.textContent = String(detailLabel);
+		}
+		const st = Number(stageIdx);
+		if (!isNaN(st)) {
+			boot.dataset.stage = String(st);
+			ui.rate.textContent = st >= 4 ? 'WARMING GPU' : 'ENGINE INIT';
+		}
+		ui.sig.textContent = 'SIGNAL  LOCKED';
+	};
+	window.__deadcamReady = function () {
+		dismissBoot();
+	};
+
+	// ---- mobile GPU preflight: the pack ships S3TC (BC) textures only ---------------------------------------------
+	function hasS3TC() {
+		try {
+			const c = document.createElement('canvas');
+			const gl = c.getContext('webgl2');
+			if (!gl) {
+				return true; // the WebGL2 check above already reported this
+			}
+			const ok = Boolean(gl.getExtension('WEBGL_compressed_texture_s3tc') || gl.getExtension('WEBGL_compressed_texture_s3tc_srgb')
+				|| gl.getExtension('WEBKIT_WEBGL_compressed_texture_s3tc'));
+			const lose = gl.getExtension('WEBGL_lose_context');
+			if (lose) {
+				lose.loseContext();
+			}
+			return ok;
+		} catch (e) {
+			return true;
+		}
+	}
+
+	// ---- start engine ---------------------------------------------------------------------------------------------
+	const engine = new Engine(GODOT_CONFIG);
+	const touchInfo = window.__dcTouch || {};
+	if (touchInfo.mobile && !hasS3TC()) {
+		// Not fatal: warn before spending mobile data, and let the player go ahead anyway
+		setPhase('MOBILE GPU CHECK...');
+		boot.classList.add('warned');
+		$('gpuwarn').hidden = false;
+		$('gpuwarn-go').onclick = () => {
+			$('gpuwarn').hidden = true;
+			boot.classList.remove('warned');
+			setPhase('CONNECTING TO SECTOR ARCHIVE...');
+			startEngine();
+		};
+		$('gpuwarn-go').focus();
+	} else {
+		startEngine();
+	}
+	function startEngine() {
+		boot.classList.add('working');
+		engine.startGame({ onProgress: onProgress }).then(() => {
+			if (failed || finished) {
+				return;
+			}
+			// Keep this SINGLE unified loader visible while Godot builds the scene & warms WebGL2 pipelines!
+			// Godot calls window.__deadcamProgress(...) and window.__deadcamReady() when the live Title Screen renders.
+			setOverall(0.64);
+			if (!godotBridged) {
+				setPhase('INITIALIZING SUB-LEVEL ZERO...');
+				ui.rate.textContent = 'ENGINE INIT';
+				boot.dataset.stage = '1';
+				armFallback(15000);
+			}
+		}, (err) => {
+			fail('FEED LOST', 'The game failed to start. Reload to try again; if it keeps failing, update the browser or graphics driver.', errorText(err));
+			console.error(err);
+		});
+	}
+
+	// ---- split-pack streamer + OPFS disk cache (Chapters 2-5 + Horde Mode) ----------------------------------------
+	const packStates = {};
+	function packWireBytes(info) {
+		if (!info) { return 0; }
+		if (servedEnc === 'br' && info.br) { return info.br; }
+		if ((servedEnc === 'gzip' || (servedEnc === 'br' && !info.br)) && info.gz) { return info.gz; }
+		return info.raw || 0;
+	}
+	function getPackState(key) {
+		if (!packStates[key]) {
+			const info = packManifest[key] || {};
+			packStates[key] = {
+				state: 'idle',
+				loaded: 0,
+				total: packWireBytes(info),
+				frac: 0,
+				rate_mbs: 0,
+				from_cache: false,
+				path: '/packs/' + key + '.pck',
+				error: '',
+				opfsReady: false,
+				dlPromise: null,
+				mountPromise: null,
+			};
+		}
+		return packStates[key];
+	}
+	async function tryReadOpfsPack(fileName, expectedRaw) {
+		if (!canOpfs) { return null; }
+		try {
+			const dir = await navigator.storage.getDirectory();
+			const fh = await dir.getFileHandle(fileName);
+			const f = await fh.getFile();
+			if (f.size > 0 && (expectedRaw === 0 || f.size === expectedRaw)) {
+				return f;
+			}
+			await dir.removeEntry(fileName).catch(() => {});
+		} catch (e) { /* miss */ }
+		return null;
+	}
+	async function downloadPack(key, keepBuffer) {
+		const info = packManifest[key];
+		const st = getPackState(key);
+		if (!info || !info.file) {
+			st.state = 'error';
+			st.error = 'Unknown pack: ' + key;
+			return null;
+		}
+		const expectedRaw = info.raw || 0;
+		const wireTotalPack = packWireBytes(info) || expectedRaw;
+		st.total = wireTotalPack;
+		st.error = '';
+
+		// 1. Check OPFS first
+		const cachedFile = await tryReadOpfsPack(info.file, expectedRaw);
+		if (cachedFile) {
+			st.from_cache = true;
+			st.opfsReady = true;
+			st.loaded = expectedRaw || cachedFile.size;
+			st.total = expectedRaw || cachedFile.size;
+			st.frac = 1;
+			if (!keepBuffer) {
+				return null;
+			}
+			return await cachedFile.arrayBuffer();
+		}
+
+		// 2. Network stream (concurrently saves to OPFS when quota allows!)
+		st.state = 'downloading';
+		st.from_cache = false;
+		const resp = await nativeFetch(info.file, keepBuffer ? {} : { priority: 'low' });
+		if (!resp.ok || !resp.body) {
+			throw new Error('HTTP ' + resp.status + ' fetching ' + info.file);
+		}
+		const useOpfsWrite = canOpfs && await hasOpfsQuota();
+		let writer = null;
+		const tmpName = info.file + '.part';
+		if (useOpfsWrite) {
+			try {
+				const dir = await navigator.storage.getDirectory();
+				await dir.removeEntry(tmpName).catch(() => {});
+				const fh = await dir.getFileHandle(tmpName, { create: true });
+				if (typeof fh.createWritable === 'function' && typeof fh.move === 'function') {
+					writer = await fh.createWritable();
+				} else {
+					dir.removeEntry(tmpName).catch(() => {});
+				}
+			} catch (e) {
+				writer = null;
+			}
+		}
+
+		const reader = resp.body.getReader();
+		const memChunks = keepBuffer ? [] : null;
+		let rawReceived = 0;
+		const ratio = (expectedRaw > 0 && wireTotalPack > 0) ? (wireTotalPack / expectedRaw) : 1;
+		const dlSamples = [];
+		let opfsBatch = [];
+		let opfsBatchBytes = 0;
+		let opfsOk = Boolean(writer);
+		const OPFS_BATCH = 2 * 1024 * 1024;
+		async function flushOpfs() {
+			if (!opfsOk || !writer || opfsBatchBytes === 0) { return; }
+			let chunk;
+			if (opfsBatch.length === 1) {
+				chunk = opfsBatch[0];
+			} else {
+				chunk = new Uint8Array(opfsBatchBytes);
+				let off = 0;
+				for (const c of opfsBatch) { chunk.set(c, off); off += c.byteLength; }
+			}
+			opfsBatch = [];
+			opfsBatchBytes = 0;
+			try {
+				await writer.write(chunk);
+			} catch (e) {
+				opfsOk = false;
+				try { await writer.abort(); } catch (e2) {}
+				writer = null;
+				try {
+					const dir = await navigator.storage.getDirectory();
+					await dir.removeEntry(tmpName).catch(() => {});
+				} catch (e3) {}
+			}
+		}
+
+		while (true) {
+			const res = await reader.read();
+			if (res.done) { break; }
+			const val = res.value;
+			rawReceived += val.byteLength;
+			if (memChunks) { memChunks.push(val); }
+			if (opfsOk) {
+				opfsBatch.push(keepBuffer ? val.slice() : val);
+				opfsBatchBytes += val.byteLength;
+				if (opfsBatchBytes >= OPFS_BATCH) { await flushOpfs(); }
+			}
+			const wireNow = rawReceived * ratio;
+			st.loaded = wireNow;
+			st.frac = expectedRaw > 0 ? Math.min(0.99, rawReceived / expectedRaw) : 0;
+			const now = performance.now();
+			dlSamples.push([now, wireNow]);
+			while (dlSamples.length > 2 && now - dlSamples[0][0] > 1500) { dlSamples.shift(); }
+			if (dlSamples.length > 1) {
+				const dt = (dlSamples[dlSamples.length - 1][0] - dlSamples[0][0]) / 1000;
+				const db = dlSamples[dlSamples.length - 1][1] - dlSamples[0][1];
+				if (dt > 0.05) { st.rate_mbs = Math.max(0, db / dt / 1e6); }
+			}
+		}
+		if (opfsOk && writer) {
+			await flushOpfs();
+			try {
+				await writer.close();
+				writer = null;
+				const dir = await navigator.storage.getDirectory();
+				const tmpFh = await dir.getFileHandle(tmpName);
+				const f = await tmpFh.getFile();
+				if (f.size > 0 && (expectedRaw === 0 || f.size === expectedRaw)) {
+					await tmpFh.move(info.file);
+					st.opfsReady = true;
+				} else {
+					await dir.removeEntry(tmpName).catch(() => {});
+				}
+			} catch (e) {
+				try {
+					const dir = await navigator.storage.getDirectory();
+					await dir.removeEntry(tmpName).catch(() => {});
+				} catch (e2) {}
+			}
+		}
+		st.frac = 1;
+		if (!memChunks) {
+			return null;
+		}
+		const merged = new Uint8Array(rawReceived);
+		let off = 0;
+		for (const c of memChunks) { merged.set(c, off); off += c.byteLength; }
+		return merged.buffer;
+	}
+
+	window.__deadcamHasPack = function (key) {
+		return Boolean(packManifest && packManifest[key] && packManifest[key].file);
+	};
+	window.__deadcamPrefetchPack = function (key) {
+		if (!window.__deadcamHasPack(key) || !canOpfs) { return; }
+		const st = getPackState(key);
+		if (st.state === 'ready' || st.opfsReady || st.dlPromise || st.mountPromise) { return; }
+		st.dlPromise = downloadPack(key, false).catch(() => null).finally(() => {
+			st.dlPromise = null;
+			if (st.state === 'downloading') { st.state = 'idle'; }
+		});
+	};
+	window.__deadcamRequestPack = function (key) {
+		if (!window.__deadcamHasPack(key)) { return; }
+		const st = getPackState(key);
+		if (st.state === 'ready' || st.mountPromise) { return; }
+		st.mountPromise = (async () => {
+			try {
+				// If a silent background prefetch is already downloading to OPFS, let it finish instead of fetching twice!
+				if (st.dlPromise) {
+					await st.dlPromise;
+				}
+				const buf = await downloadPack(key, true);
+				if (!buf) {
+					throw new Error('Empty pack buffer for ' + key);
+				}
+				st.state = 'copying';
+				engine.copyToFS(st.path, buf);
+				st.state = 'ready';
+				st.frac = 1;
+			} catch (err) {
+				st.state = 'error';
+				st.error = errorText(err);
+				console.error('[DEADCAM] Pack stream failed (' + key + '):', err);
+			} finally {
+				st.mountPromise = null;
+			}
+		})();
+	};
+	window.__deadcamPackStatus = function (key) {
+		const st = getPackState(key);
+		return JSON.stringify({
+			state: st.state,
+			loaded: st.loaded,
+			total: st.total,
+			frac: st.frac,
+			rate_mbs: st.rate_mbs,
+			from_cache: st.from_cache,
+			path: st.path,
+			error: st.error,
+		});
+	};
 }());
 </script>
 <script>
 // ---- Firmware self-test checklist (presentation only) -----------------------------------------------------------
 // Reads the loader's own #phase / #pct / #boot state through MutationObservers and mirrors it into the checklist rows.
-// It never calls into the engine, the shader shims or the pack cache, and it touches no element the boot script owns.
 (function () {
 	'use strict';
 	var boot = document.getElementById('boot');
@@ -1316,22 +1866,26 @@ const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 	function update() {
 		var p = phase.textContent || '';
 		var n = parseInt(pct.textContent, 10) || 0;
+		var st = parseInt(boot.dataset.stage || '-1', 10);
 		if (boot.classList.contains('failed')) {
 			Object.keys(rows).forEach(function (k) {
 				if (rows[k].getAttribute('data-s') !== 'ok') { set(k, 'fail', 'FAIL'); }
 			});
 			return;
 		}
-		// The boot script stops before any of this if WebGL2 is missing, so a live page means the sensor passed
 		set('optics', 'ok', 'OK');
-		if (/ENTERING/.test(p)) {
+		if (st >= 5 || /LIVE FEED/.test(p)) {
 			set('cache', 'ok', rows.cache.lastElementChild.textContent === 'LOCAL' ? 'LOCAL' : 'OK');
 			set('geo', 'ok', 'OK');
 			set('gpu', 'ok', 'OK');
-		} else if (/BOOTING/.test(p)) {
+		} else if (st >= 4 || /WARMING/.test(p)) {
 			if (rows.cache.getAttribute('data-s') !== 'ok') { set('cache', 'ok', 'OK'); }
 			set('geo', 'ok', 'OK');
-			set('gpu', 'run', '...');
+			set('gpu', 'run', n + '%');
+		} else if (st >= 1 || /BOOTING|INITIALIZING|BUILDING|LOADING|ALLOCATING/.test(p)) {
+			if (rows.cache.getAttribute('data-s') !== 'ok') { set('cache', 'ok', 'OK'); }
+			set('geo', 'run', n + '%');
+			set('gpu', 'wait', '--');
 		} else if (/LOCAL ARCHIVE/.test(p)) {
 			set('cache', 'ok', 'LOCAL');
 			set('geo', 'run', n + '%');
@@ -1347,7 +1901,7 @@ const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 	var mo = new MutationObserver(update);
 	mo.observe(phase, { childList: true, characterData: true, subtree: true });
 	mo.observe(pct, { childList: true, characterData: true, subtree: true });
-	mo.observe(boot, { attributes: true, attributeFilter: ['class'] });
+	mo.observe(boot, { attributes: true, attributeFilter: ['class', 'data-stage'] });
 	update();
 }());
 </script>
