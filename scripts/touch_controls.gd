@@ -68,6 +68,7 @@ var _stick_home := Vector2.ZERO
 var _stick_origin := Vector2.ZERO
 var _stick_vec := Vector2.ZERO # raw offset in logical px
 var _zero_finger_s := 0.0
+var _finger_poll_accum := 0.0
 var _sprinting := false
 var _ads_latched := false
 var _crouch_latched := false
@@ -609,19 +610,24 @@ func _process(delta: float) -> void:
 	# Keep layout synced if viewport resized asynchronously (e.g. mobile fullscreen / orientation transition)
 	if get_viewport().get_visible_rect().size != _vr:
 		_relayout()
-	# Web watchdog: if the browser dropped a touchend (edge-swipe / OS interruption) and reports 0 active fingers
-	# while we still hold a finger in _own, release cleanly so stick/look can never stay stuck.
+	# Web watchdog (throttled to 5 Hz): if the browser dropped a touchend (edge-swipe / OS interruption) and reports
+	# 0 active fingers while we still hold a finger in _own, release cleanly so stick/look can never stay stuck.
 	if not _own.is_empty() and OS.has_feature("web") and ClassDB.class_exists("JavaScriptBridge"):
-		var fc: Variant = JavaScriptBridge.eval("(function(){var t=window.__dcTouch;return (t&&typeof t.fingers==='number')?t.fingers:-1;})()", true)
-		if typeof(fc) == TYPE_INT or typeof(fc) == TYPE_FLOAT:
-			if int(fc) == 0:
-				_zero_finger_s += delta
-				if _zero_finger_s >= 0.15:
-					_release_all()
-			else:
-				_zero_finger_s = 0.0
+		_finger_poll_accum += delta
+		if _finger_poll_accum >= 0.20:
+			var step_s := _finger_poll_accum
+			_finger_poll_accum = 0.0
+			var fc: Variant = JavaScriptBridge.eval("(function(){var t=window.__dcTouch;return (t&&typeof t.fingers==='number')?t.fingers:-1;})()", true)
+			if typeof(fc) == TYPE_INT or typeof(fc) == TYPE_FLOAT:
+				if int(fc) == 0:
+					_zero_finger_s += step_s
+					if _zero_finger_s >= 0.15:
+						_release_all()
+				else:
+					_zero_finger_s = 0.0
 	else:
 		_zero_finger_s = 0.0
+		_finger_poll_accum = 0.0
 	_use_vis = hud != null and hud.prompt_label != null and hud.prompt_label.text != ""
 	var guard := _holding_melee()
 	if guard != _guard_mode:

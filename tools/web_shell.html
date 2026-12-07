@@ -1759,7 +1759,26 @@ const GODOT_THREADS_ENABLED = $GODOT_THREADS_ENABLED;
 		});
 	}
 
-	// ---- 4-pack streamer + OPFS disk cache (pack_ch1 + pack_ch2_5 + pack_horde) -----------------------------------
+	// ---- 5-pack streamer + OPFS disk cache (pack_ch1 + pack_ch1_deep + pack_ch2_5 + pack_horde) -------------------
+	// Background OPFS writes and non-critical prefetches (pack_ch2_5) automatically pause while active 3D gameplay
+	// is running so JS GC, network streams, and disk flushes NEVER cause frame skips or mini-freezes mid-play!
+	let gameplayActive = false;
+	const idleWaiters = [];
+	window.__deadcamSetGameplayActive = function (active) {
+		const next = Boolean(active);
+		if (gameplayActive === next) { return; }
+		gameplayActive = next;
+		if (!gameplayActive && idleWaiters.length > 0) {
+			const wake = idleWaiters.splice(0, idleWaiters.length);
+			for (let i = 0; i < wake.length; i++) {
+				try { wake[i](); } catch (e) {}
+			}
+		}
+	};
+	function waitUntilNotInGameplay() {
+		if (!gameplayActive) { return Promise.resolve(); }
+		return new Promise((resolve) => { idleWaiters.push(resolve); });
+	}
 	const packStates = {};
 	function packWireBytes(info) {
 		if (!info) { return 0; }
@@ -1804,6 +1823,8 @@ const GODOT_THREADS_ENABLED = $GODOT_THREADS_ENABLED;
 		if (!canOpfs || !bytesCopy || bytesCopy.byteLength === 0) { return; }
 		setTimeout(async () => {
 			if (st && st.opfsReady) { return; }
+			await waitUntilNotInGameplay();
+			if (st && st.opfsReady) { return; }
 			if (!(await hasOpfsQuota())) { return; }
 			const tmpName = fileName + '.part';
 			try {
@@ -1815,7 +1836,15 @@ const GODOT_THREADS_ENABLED = $GODOT_THREADS_ENABLED;
 					return;
 				}
 				const writer = await fh.createWritable();
-				await writer.write(bytesCopy);
+				// Write in 512 KB slices with frame yields, pausing immediately if gameplay resumes!
+				const CHUNK = 512 * 1024;
+				for (let off = 0; off < bytesCopy.byteLength; off += CHUNK) {
+					if (gameplayActive) { await waitUntilNotInGameplay(); }
+					const end = Math.min(bytesCopy.byteLength, off + CHUNK);
+					await writer.write(bytesCopy.subarray(off, end));
+					await new Promise((r) => setTimeout(r, 16));
+				}
+				if (gameplayActive) { await waitUntilNotInGameplay(); }
 				await writer.close();
 				const f = await fh.getFile();
 				if (f.size > 0 && (expectedRaw === 0 || f.size === expectedRaw)) {
@@ -1830,7 +1859,7 @@ const GODOT_THREADS_ENABLED = $GODOT_THREADS_ENABLED;
 					await dir.removeEntry(tmpName).catch(() => {});
 				} catch (e2) {}
 			}
-		}, 4500);
+		}, 1200);
 	}
 	async function downloadPack(key, keepBuffer) {
 		const info = packManifest[key];
@@ -1928,6 +1957,9 @@ const GODOT_THREADS_ENABLED = $GODOT_THREADS_ENABLED;
 		}
 
 		while (true) {
+			if (!keepBuffer && gameplayActive) {
+				await waitUntilNotInGameplay();
+			}
 			const res = await reader.read();
 			if (res.done) { break; }
 			const val = res.value;
@@ -1936,7 +1968,12 @@ const GODOT_THREADS_ENABLED = $GODOT_THREADS_ENABLED;
 			if (opfsOk) {
 				opfsBatch.push(val);
 				opfsBatchBytes += val.byteLength;
-				if (opfsBatchBytes >= OPFS_BATCH) { await flushOpfs(); }
+				if (opfsBatchBytes >= OPFS_BATCH) {
+					if (!keepBuffer && gameplayActive) {
+						await waitUntilNotInGameplay();
+					}
+					await flushOpfs();
+				}
 			}
 			const wireNow = rawReceived * ratio;
 			st.loaded = wireNow;
@@ -2019,6 +2056,10 @@ const GODOT_THREADS_ENABLED = $GODOT_THREADS_ENABLED;
 	};
 	window.__deadcamRequestPack = function (key) {
 		if (!window.__deadcamHasPack(key)) { return; }
+		if (key !== 'ch1' && key !== 'ch1_deep') {
+			// Explicit user/chapter-transition request: release any gameplay pause lock immediately
+			window.__deadcamSetGameplayActive(false);
+		}
 		const st = getPackState(key);
 		if (st.state === 'ready' || st.mountPromise) { return; }
 		st.mountPromise = (async () => {

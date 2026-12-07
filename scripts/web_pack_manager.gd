@@ -17,19 +17,40 @@ class_name WebPackManager
 
 static var _mounted: Dictionary = {}
 static var _prefetch_started: Dictionary = {}
+static var _manifest_cache: Dictionary = {}
+static var _last_poll_ms: Dictionary = {}
+static var _gameplay_active_sent: int = -1
 
 
 static func is_web() -> bool:
 	return OS.has_feature("web") and ClassDB.class_exists("JavaScriptBridge")
 
 
+## Tells the web shell whether active 3D gameplay is running so OPFS disk writes & background pack prefetches
+## pause completely during live combat/movement and resume cleanly on Title / Pause / Chapter transitions!
+static func set_gameplay_active(active: bool) -> void:
+	if not is_web():
+		return
+	var flag := 1 if active else 0
+	if _gameplay_active_sent == flag:
+		return
+	_gameplay_active_sent = flag
+	JavaScriptBridge.eval(
+		"window.__deadcamSetGameplayActive && window.__deadcamSetGameplayActive(%s)" % ("true" if active else "false"), true
+	)
+
+
 static func has_pack_manifest(pack_key: String) -> bool:
 	if not is_web():
 		return false
+	if _manifest_cache.has(pack_key):
+		return bool(_manifest_cache[pack_key])
 	var res: Variant = JavaScriptBridge.eval(
 		"Boolean(window.__deadcamHasPack && window.__deadcamHasPack(%s))" % JSON.stringify(pack_key), true
 	)
-	return bool(res)
+	var has_it := bool(res)
+	_manifest_cache[pack_key] = has_it
+	return has_it
 
 
 static func is_mounted(pack_key: String) -> bool:
@@ -53,11 +74,16 @@ static func request_background_mount(pack_key: String) -> void:
 	)
 
 
-## Non-blocking per-frame poll: if JS finished staging `pack_key` into Emscripten FS, mounts it into res:// right now.
+## Non-blocking poll (throttled to 10 Hz): if JS finished staging `pack_key` into Emscripten FS, mounts it into res://.
 ## Returns true once mounted.
 static func poll_auto_mount(pack_key: String) -> bool:
 	if is_mounted(pack_key):
 		return true
+	var now_ms := Time.get_ticks_msec()
+	var prev_ms := int(_last_poll_ms.get(pack_key, -1000))
+	if now_ms - prev_ms < 100:
+		return false
+	_last_poll_ms[pack_key] = now_ms
 	var raw_json: Variant = JavaScriptBridge.eval(
 		"(window.__deadcamPackStatus ? window.__deadcamPackStatus(%s) : '')" % JSON.stringify(pack_key), true
 	)

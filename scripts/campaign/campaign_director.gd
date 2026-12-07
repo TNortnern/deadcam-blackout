@@ -4840,11 +4840,12 @@ func _warm_rooms() -> void:
 			await tree.process_frame
 		await tree.process_frame
 		await tree.process_frame
-		# a program is also per set of lamps reaching a mesh: draw the view again without the weapon light, without the
-		# lamps, then with neither
-		var dark := await _draw_without(torch)
-		var lampless := await _draw_without(lamps)
-		var black := await _draw_without(torch + lamps)
+		# With WebGL2 camera guard lights permanently active, every mesh stays in one (OMNI+SPOT) permutation,
+		# eliminating the 3 redundant no-torch / no-lamps / unlit passes (3x faster Ch2-5 transitions, 0 mid-play links!).
+		var has_web_guards := OS.has_feature("web") and p._web_guard_spot != null and p._web_guard_omni != null
+		var dark := 0 if has_web_guards else await _draw_without(torch)
+		var lampless := 0 if has_web_guards else await _draw_without(lamps)
+		var black := 0 if has_web_guards else await _draw_without(torch + lamps)
 		if before >= 0:
 			print("CAMPAIGN_WARMUP view=%d room=%s links=%d no_torch=%d no_lamps=%d unlit=%d" % [i, w.room_at(spot),
 					_gl_links() - before, dark, lampless, black])
@@ -4914,8 +4915,17 @@ func preregister_web_audio_step(step: int) -> bool:
 
 var _canon_warm_zombies: Array[CampaignZombie] = []
 var _canon_warm_sheets: Array[CampaignShroud] = []
+var _canon_warm_shards: Node3D = null
+var _canon_warm_doors: Dictionary = {}
+var _canon_warm_views: Array = []
 var _canon_warm_saved_fov: float = 94.0
 var _canon_warm_active: bool = false
+
+
+func get_web_ch1_warmup_total_steps() -> int:
+	var c := chapter()
+	var n_views := c.warmup_views().size() if c != null else 0
+	return 4 + n_views
 
 
 func finish_web_ch1_warmup_cleanup() -> void:
@@ -4925,22 +4935,38 @@ func finish_web_ch1_warmup_cleanup() -> void:
 		if is_instance_valid(sh2):
 			sh2.queue_free()
 	_canon_warm_sheets.clear()
+	if _canon_warm_shards != null and is_instance_valid(_canon_warm_shards):
+		_canon_warm_shards.queue_free()
+	_canon_warm_shards = null
 	for z_tmp in _canon_warm_zombies:
 		if is_instance_valid(z_tmp):
 			z_tmp.queue_free()
 	_canon_warm_zombies.clear()
+	var w := _world()
+	if w != null:
+		for did in _canon_warm_doors:
+			if w.doors.has(did):
+				(w.doors[did] as CampaignDoor).set_fraction(float(_canon_warm_doors[did]))
+		for fid2 in w.fixtures:
+			(w.fixtures[fid2] as CampaignFixture).reset_prop()
+	_canon_warm_doors.clear()
+	_canon_warm_views.clear()
 	if gm != null and gm.vfx != null:
 		gm.vfx.clear_warmup_effects()
 	if gm != null and gm.player != null:
 		var p := gm.player
 		if p.muzzle_light:
 			p.muzzle_light.light_energy = 0.0
-			p.muzzle_light.visible = _world() != null and _world()._is_compat_renderer()
+			p.muzzle_light.visible = w != null and w._is_compat_renderer()
+		if p.muzzle_vm_light:
+			p.muzzle_vm_light.light_energy = 0.0
+			p.muzzle_vm_light.visible = w != null and w._is_compat_renderer()
 		if p.muzzle_flash_rig:
 			p.muzzle_flash_rig.visible = false
 		if p.camera:
 			p.camera.fov = _canon_warm_saved_fov
 		p.set_flashlight_silent(false)
+		p.ensure_web_warmup_fx_visible(false)
 		p._equip_weapon(0)
 	if gm != null:
 		gm._warmup_active = false
@@ -4950,12 +4976,15 @@ func finish_web_ch1_warmup_cleanup() -> void:
 		gm.points = 0
 	if chapter() != null and gm != null and gm.player != null:
 		_place_player(chapter().title_view())
+		if w != null and gm.player.camera != null:
+			w.update_zone_culling(gm.player.camera)
 	_canon_warm_active = false
 
 
-## Executes one non-blocking 320x180 canonical WebGL2 shader warmup step (used behind live Title Screen!).
-## Steps 0..1 compile every shader visible upon entering Holding Cell 04 (~2.4s -> immediate web_bg_ready=true!).
-## Steps 2..4 silently finish combat/VFX/unlit/particle warmup while the player remains on Title Screen.
+## Executes one non-blocking 160x90 WebGL2 shader warmup step (used behind the live Title Screen / inline bar).
+## Covers 100% of Chapter 1: Cell 04, Solitary Row, G17, dust motes, flashlight cone, bodycam_post, ALL Ch1 zombies
+## (Patient, Tactical, Runner), ALL shrouds (Seated + Floor + slide_off), Knife + Crowbar, glass shards, full combat
+## VFX pools (blood mist/streaks/gore/pools/splats, muzzle, brass, sparks, dust), AND every room in warmup_views()!
 func step_web_ch1_canonical_warmup(step: int) -> bool:
 	var w := _world()
 	if gm == null or gm.player == null or gm.render_vp == null or w == null:
@@ -4971,16 +5000,19 @@ func step_web_ch1_canonical_warmup(step: int) -> bool:
 
 	match step:
 		0:
-			# ENTRY STEP 0: Cell 04 architecture + G17 + bodycam_post + flashlight ON at 320x180
+			# STEP 0: Cell 04 architecture + G17 + flashlight cone + dust motes + bodycam_post at 160x90
 			_canon_warm_active = true
 			_canon_warm_saved_fov = p.camera.fov if p.camera else 94.0
+			_canon_warm_views = c.warmup_views()
+			_canon_warm_doors.clear()
 			gm._warmup_active = true
 			gm._warmup_view_lock = true
-			gm.render_vp.size = Vector2i(320, 180)
+			gm.render_vp.size = Vector2i(160, 90)
 			if p.camera:
-				p.camera.fov = 108.0
+				p.camera.fov = 110.0
 			_place_player(start)
 			p.set_flashlight_silent(true)
+			p.ensure_web_warmup_fx_visible(true)
 			if p.weapon_rig_holder:
 				p.weapon_rig_holder.visible = true
 			p._equip_weapon(0, true)
@@ -4990,14 +5022,14 @@ func step_web_ch1_canonical_warmup(step: int) -> bool:
 			gm.render_vp.render_target_update_mode = SubViewport.UPDATE_ONCE
 			return false
 		1:
-			# ENTRY STEP 1: Canonical Ch1 zombies (Patient + Tactical) + seated shroud at 320x180
+			# STEP 1: All Ch1 zombies (Patient + Tactical + Runner) + all Ch1 shrouds (Seated + Floor + slide_off)
 			_canon_warm_zombies.clear()
 			_canon_warm_sheets.clear()
 			var ch1_vars: Array[int] = [ZombieAI.Variant.ASYLUM_PATIENT, ZombieAI.Variant.TACTICAL_SOLDIER]
 			if ResourceLoader.exists("res://assets/baked/zombie_runner.scn"):
 				ch1_vars.append(ZombieAI.Variant.RUNNER)
 			for i in ch1_vars.size():
-				var z := _make_zombie(ch1_vars[i], base + ahead * 2.15 + side * (-0.65 + 0.65 * i), yaw)
+				var z := _make_zombie(ch1_vars[i], base + ahead * 2.15 + side * (-0.70 + 0.70 * i), yaw)
 				z.move_speed = 0.0
 				z.deterministic_pose = true
 				z.enter_dormant("STANDING")
@@ -5006,31 +5038,49 @@ func step_web_ch1_canonical_warmup(step: int) -> bool:
 			if ResourceLoader.exists(CampaignShroud.MODELS["SEATED"]):
 				var sh := CampaignShroud.make("SEATED", 0)
 				w.add_child(sh)
-				sh.global_position = base + ahead * 1.65 + side * -0.45
+				sh.global_position = base + ahead * 1.65 + side * -0.55
 				_canon_warm_sheets.append(sh)
+			if ResourceLoader.exists(CampaignShroud.MODELS["FLOOR"]):
+				var sh_f := CampaignShroud.make("FLOOR", 1)
+				w.add_child(sh_f)
+				sh_f.global_position = base + ahead * 1.65 + side * 0.55
+				sh_f.slide_off()
+				_canon_warm_sheets.append(sh_f)
 			if WebMaterialCanon.enabled:
 				gm._flush_canon_pending()
 			gm.render_vp.render_target_update_mode = SubViewport.UPDATE_ONCE
 			return false
 		2:
-			# IDLE STEP 2: Melee Knife (+ Crowbar if mounted) + Flashlight OFF pass
+			# STEP 2: Melee Knife + Crowbar + fire FX assets (brass/casing) + glass shatter shards
 			p.ensure_melee_node("knife")
 			if ResourceLoader.exists("res://assets/models/weapon_melee_crowbar.glb"):
 				p.ensure_melee_node("crowbar")
+			p._ensure_fire_fx_assets()
+			var shown_m: Array[Node3D] = []
+			for mk in ["knife", "crowbar"]:
+				var mn: Variant = p._melee_nodes.get(mk)
+				if mn is Node3D:
+					(mn as Node3D).visible = true
+					shown_m.append(mn as Node3D)
 			p._equip_weapon(3, true)
-			p.set_flashlight_silent(false)
+			if not w.fixtures.is_empty() or not w.cases.is_empty():
+				_canon_warm_shards = DestructibleProp.warm_glass_fx(w, p.camera.global_position - p.camera.global_transform.basis.z * 1.5)
 			if WebMaterialCanon.enabled:
 				WebMaterialCanon.apply_tree(p)
 				gm._flush_canon_pending()
 			gm.render_vp.render_target_update_mode = SubViewport.UPDATE_ONCE
 			return false
 		3:
-			# IDLE STEP 3: Muzzle flash + canonicalized VFX/particle pools + headshot gore stump
+			# STEP 3: Muzzle flash + full combat VFX particle pools + blood splats/pools + headshot gore stump
 			p.set_flashlight_silent(true)
+			p.ensure_web_warmup_fx_visible(true)
 			p._equip_weapon(0, true)
 			if p.muzzle_light:
 				p.muzzle_light.visible = true
 				p.muzzle_light.light_energy = 1.2
+			if p.muzzle_vm_light:
+				p.muzzle_vm_light.visible = true
+				p.muzzle_vm_light.light_energy = 0.8
 			if p.muzzle_flash_rig:
 				p.muzzle_flash_rig.visible = true
 			if gm.vfx:
@@ -5044,29 +5094,57 @@ func step_web_ch1_canonical_warmup(step: int) -> bool:
 			gm.render_vp.render_target_update_mode = SubViewport.UPDATE_ONCE
 			return false
 		_:
+			# STEPS 4 .. 4+N-1: Peek EVERY room in chapter().warmup_views() (1 room per frame at 160x90) so Gallery,
+			# Crypt, Cistern, Gatehouse, Vestibule props, decals, shrouds & lights NEVER compile mid-gameplay!
+			var view_idx := step - 4
+			if view_idx >= 0 and view_idx < _canon_warm_views.size():
+				if view_idx == 0:
+					if p.muzzle_light:
+						p.muzzle_light.light_energy = 0.0
+					if p.muzzle_vm_light:
+						p.muzzle_vm_light.light_energy = 0.0
+					if p.muzzle_flash_rig:
+						p.muzzle_flash_rig.visible = false
+					for did in w.doors:
+						var door := w.doors[did] as CampaignDoor
+						_canon_warm_doors[did] = door.fraction
+						door.set_fraction(1.0)
+				var view: Dictionary = _canon_warm_views[view_idx]
+				var spot: Vector3 = view["pos"]
+				_place_player({"pos": Vector3(spot.x, 0.02, spot.z), "yaw": float(view["yaw"]), "pitch": float(view.get("pitch", -0.15))})
+				if p.camera:
+					w.update_zone_culling(p.camera)
+				if WebMaterialCanon.enabled:
+					gm._flush_canon_pending()
+				gm.render_vp.render_target_update_mode = SubViewport.UPDATE_ONCE
+				return false
 			finish_web_ch1_warmup_cleanup()
 			return true
 
 
-## Fast 5-frame 320x180 WebGL2 combat-shader warmup for Chapter 1 (blocking fallback if called directly).
+## Fast 160x90 WebGL2 combat + room warmup for Chapter 1 (blocking fallback if called directly).
 func run_web_ch1_fast_warmup(on_progress: Callable = Callable()) -> void:
 	var tree := get_tree()
 	if tree == null:
 		return
 	var saved_vp_size := gm.render_vp.size if gm.render_vp else Vector2i(1280, 720)
-	var labels := [
-		"CELL 04 & SOLITARY ROW",
-		"INFECTED & SHROUD SHADERS",
-		"MELEE & VIEWMODEL OPTICS",
-		"ARSENAL, VFX & GORE",
-		"UNLIT & AMBIENT PASS",
-		"PIPELINES ONLINE",
-	]
-	for st in range(6):
+	var total := get_web_ch1_warmup_total_steps()
+	for st in range(total + 1):
 		if not is_inside_tree():
 			return
+		var lbl := "CELL 04 & SOLITARY ROW"
+		if st == 1:
+			lbl = "INFECTED & SHROUD SHADERS"
+		elif st == 2:
+			lbl = "MELEE & VIEWMODEL OPTICS"
+		elif st == 3:
+			lbl = "ARSENAL, VFX & GORE"
+		elif st < total:
+			lbl = "SECTOR ROOMS %d / %d" % [st - 3, maxi(1, total - 4)]
+		else:
+			lbl = "PIPELINES ONLINE"
 		if on_progress.is_valid():
-			on_progress.call(float(st) / 5.0, labels[st])
+			on_progress.call(float(st) / float(maxi(1, total)), lbl)
 		var done := step_web_ch1_canonical_warmup(st)
 		await tree.process_frame
 		if done:

@@ -573,6 +573,10 @@ var _fx_flash_peak: float = 0.0
 var _pool_fire_light: SpotLight3D
 var _pool_fire_e: float = 0.0
 var _pool_fire_src: Vector3 = Vector3.INF # hazard position the pooled firelight is riding
+# WebGL2 only: permanent zero-visual-impact frustum guard lights attached to camera so every visible surface stays in
+# ONE canonical (OMNI + SPOT) shader permutation across all rooms & flashlight states (eliminates mid-play shader stalls!)
+var _web_guard_spot: SpotLight3D = null
+var _web_guard_omni: OmniLight3D = null
 static var _shock_dome_mesh: SphereMesh = null
 var muzzle_flash_rig: Node3D
 var _flash_mats: Array[ShaderMaterial] = []
@@ -1989,6 +1993,42 @@ func _build_rig() -> void:
 		add_child(_pool_fire_light)
 		_pool_fire_light.global_transform = Transform3D(Basis(Vector3.RIGHT, -PI * 0.5), Vector3(0.0, -200.0, 0.0))
 
+	if OS.has_feature("web"):
+		# WebGL2 shader-permutation lock: keep every mesh in the camera frustum (world + viewmodel) touched by at
+		# least one SpotLight (and in Campaign, one OmniLight) at sub-8bit energy (0.0001, specular=0 -> 0 pixel delta).
+		# Eliminates Godot GLES3's 4x (OMNI/NO_OMNI x SPOT/NO_SPOT) shader recompiles on room entry & flashlight toggle!
+		_web_guard_spot = SpotLight3D.new()
+		_web_guard_spot.name = "WebGuardSpot"
+		_web_guard_spot.light_color = Color.WHITE
+		_web_guard_spot.light_energy = 0.0001
+		_web_guard_spot.light_specular = 0.0
+		_web_guard_spot.light_volumetric_fog_energy = 0.0
+		_web_guard_spot.spot_range = 80.0
+		_web_guard_spot.spot_attenuation = 0.01
+		_web_guard_spot.spot_angle = 89.0
+		_web_guard_spot.spot_angle_attenuation = 0.01
+		_web_guard_spot.shadow_enabled = false
+		_web_guard_spot.light_bake_mode = Light3D.BAKE_DISABLED
+		_web_guard_spot.light_cull_mask = 0xFFFFF
+		_web_guard_spot.position = Vector3(0.0, 0.0, 4.0)
+		_web_guard_spot.visible = true
+		camera.add_child(_web_guard_spot)
+		if game_manager == null or game_manager.campaign != null:
+			_web_guard_omni = OmniLight3D.new()
+			_web_guard_omni.name = "WebGuardOmni"
+			_web_guard_omni.light_color = Color.WHITE
+			_web_guard_omni.light_energy = 0.0001
+			_web_guard_omni.light_specular = 0.0
+			_web_guard_omni.light_volumetric_fog_energy = 0.0
+			_web_guard_omni.omni_range = 80.0
+			_web_guard_omni.omni_attenuation = 0.01
+			_web_guard_omni.shadow_enabled = false
+			_web_guard_omni.light_bake_mode = Light3D.BAKE_DISABLED
+			_web_guard_omni.light_cull_mask = 0xFFFFF
+			_web_guard_omni.position = Vector3.ZERO
+			_web_guard_omni.visible = true
+			camera.add_child(_web_guard_omni)
+
 	if not defer_combat_init:
 		_build_muzzle_flash_rig()
 		_build_muzzle_smoke()
@@ -2304,10 +2344,11 @@ func _build_dust_motes() -> void:
 	camera.add_child(dust_motes)
 
 
-## WebGL2 Title Frame-1 shader deduplication: positions the existing zero-energy _fx_flash_spot behind the Title camera
-## so every visible surface in Cell 04 / Solitary Row stays in the ADDITIVE_SPOT shader permutation (0.0 light added,
-## prevents compiling duplicate DISABLE_LIGHT_SPOT permutations on Frame 1!).
+## WebGL2 Title Frame-1 shader deduplication: _web_guard_spot / _web_guard_omni stay permanently active on camera,
+## so _fx_flash_spot stays safely parked until a frag detonation needs it.
 func align_web_title_spot_guard(active: bool) -> void:
+	if _web_guard_spot != null and is_instance_valid(_web_guard_spot):
+		return
 	if _fx_flash_spot == null or not is_instance_valid(_fx_flash_spot):
 		return
 	if active and camera != null and is_instance_valid(camera):
@@ -2320,6 +2361,20 @@ func align_web_title_spot_guard(active: bool) -> void:
 		_fx_flash_spot.light_energy = 0.0
 		_fx_flash_spot.spot_range = 18.0
 		_fx_flash_spot.spot_angle = 88.0
+
+
+## Ensures camera-attached WebGL2 warmup FX (dust motes + volumetric beam cone) are built and visible during
+## background staging when player.process_mode is disabled so they never compile their first shader mid-play.
+func ensure_web_warmup_fx_visible(on: bool) -> void:
+	if on and dust_motes == null:
+		_build_dust_motes()
+		if WebMaterialCanon.enabled and dust_motes != null:
+			WebMaterialCanon.apply_tree(dust_motes)
+	if dust_motes != null and is_instance_valid(dust_motes):
+		dust_motes.visible = true
+		dust_motes.emitting = on
+	if flashlight_cone != null and is_instance_valid(flashlight_cone):
+		flashlight_cone.visible = on if on else _should_show_flashlight_cone()
 
 
 func _build_muzzle_flash_rig() -> void:

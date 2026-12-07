@@ -43,6 +43,8 @@ var _warmup_done: bool = false
 ## True while the web shader warmup owns render_vp (160x90 size, FOV, camera): viewport sizing and DRS must wait
 var _warmup_active: bool = false
 var _viewport_perf_pending: bool = false
+var _last_applied_vp_win_size: Vector2i = Vector2i.ZERO
+var _last_applied_quality: int = -1
 var _perf_accum: float = 0.0
 var wave: int = 1
 var points: int = 600
@@ -440,16 +442,35 @@ func _tick_desktop_bg_boot() -> void:
 		11:
 			# Web only: register Ch1 audio samples 1 micro-step per frame so WebAudio never glitches on first play
 			if (not is_web) or campaign == null or campaign.preregister_web_audio_step(_bg_boot_sub):
+				if is_web and not WebPackManager.is_mounted("ch1_deep"):
+					WebPackManager.request_background_mount("ch1_deep")
 				_bg_boot_stage = 12
 				_bg_boot_sub = 0
 			else:
 				_bg_boot_sub += 1
 		12:
-			# Unified 2-phase 320x180 canonical shader warmup behind the live Title Screen!
-			# Phase 12A (steps 0..1: Cell 04 arch + bodycam_post + G17 + Patient/Tactical/Shroud, ~2.4s):
-			#   sets web_bg_ready=true IMMEDIATELY after step 1 completes so START RECORDING cuts in <= 0.3s!
-			# Phase 12B (steps 2..4: Knife, unlit pass, VFX/particles/gore):
-			#   keeps warming silently while the player remains on Title Screen; cleanly canceled on click!
+			# Finish pack_ch1_deep (Runner + Gallery..Vestibule rooms + remaining sleepers) cleanly BEFORE gameplay
+			# starts so ZERO copyToFS, room building, or zombie spawning ever hitches active gameplay!
+			if is_web and not WebPackManager.poll_auto_mount("ch1_deep"):
+				return
+			if not _web_deep_runner_loaded:
+				_web_deep_runner_loaded = true
+				if ResourceLoader.exists("res://assets/baked/zombie_runner.scn"):
+					ZombieAI.preload_baked_assets([ZombieAI.Variant.RUNNER])
+					return
+			if cw != null and not cw.staged_complete:
+				if not cw.advance_staged_build(2 if web_flow else 0):
+					return
+			if campaign != null and not campaign._all_bodies_spawned():
+				if not campaign.spawn_chapter_chunk(2 if web_flow else 4):
+					return
+			_bg_boot_stage = 13
+			_bg_boot_sub = 0
+		13:
+			# Complete 160x90 WebGL2 shader warmup behind the live Title Screen / sleek inline bar:
+			# warms Cell 04, G17, dust motes, flashlight cone, bodycam_post, ALL Ch1 zombies & shrouds, Knife + Crowbar,
+			# glass shards, muzzle flash, ALL combat VFX particle pools, gore, AND every Ch1 room in warmup_views().
+			# web_bg_ready only flips true once 100% of Ch1 shaders are compiled -> ZERO mid-gameplay shader freezes!
 			if campaign == null or _web_ch1_shaders_warmed:
 				_web_ch1_shaders_warmed = true
 				web_bg_ready = true
@@ -458,21 +479,16 @@ func _tick_desktop_bg_boot() -> void:
 			if _is_web_bg_staged and hud:
 				hud.visible = (_bg_boot_sub == 0)
 			var done_warm := campaign.step_web_ch1_canonical_warmup(_bg_boot_sub)
-			if _bg_boot_sub >= 1 and not web_bg_ready:
-				web_bg_ready = true
-				if is_web and ClassDB.class_exists("JavaScriptBridge"):
-					JavaScriptBridge.eval("if(window.__dcStage && !window.__dcStage.bgReadyAt){window.__dcStage.bgReadyAt=performance.now();}", true)
-				if is_web:
-					if WebPackManager.is_mounted("ch1_deep"):
-						WebPackManager.start_background_prefetch("ch2_5")
-					else:
-						WebPackManager.request_background_mount("ch1_deep")
 			if done_warm:
 				if _is_web_bg_staged and hud:
 					hud.visible = false
 				_web_ch1_shaders_warmed = true
 				web_bg_ready = true
 				_bg_boot_active = false
+				if is_web and ClassDB.class_exists("JavaScriptBridge"):
+					JavaScriptBridge.eval("if(window.__dcStage && !window.__dcStage.bgReadyAt){window.__dcStage.bgReadyAt=performance.now();}", true)
+				if is_web and not game_active:
+					WebPackManager.start_background_prefetch("ch2_5")
 			else:
 				_bg_boot_sub += 1
 		_:
@@ -487,8 +503,12 @@ func get_web_bg_progress() -> Array:
 	if _bg_boot_stage < 0:
 		return [0.02, "MOUNTING CHAPTER 1..."]
 	if _bg_boot_stage < 12:
-		return [clampf(float(_bg_boot_stage) / 12.0 * 0.55, 0.05, 0.55), "PREPARING HOLDING CELL 04..."]
-	var wf := clampf(float(_bg_boot_sub) / 2.0, 0.0, 1.0)
+		return [clampf(float(_bg_boot_stage) / 12.0 * 0.42, 0.05, 0.42), "PREPARING HOLDING CELL 04..."]
+	if _bg_boot_stage == 12:
+		var deep_ready := (not OS.has_feature("web")) or WebPackManager.is_mounted("ch1_deep")
+		return [0.52 if deep_ready else 0.46, "STAGING OUBLIETTE SECTORS..." if deep_ready else "STREAMING DEEP SECTOR..."]
+	var total_w := campaign.get_web_ch1_warmup_total_steps() if campaign != null else 15
+	var wf := clampf(float(_bg_boot_sub) / float(maxi(1, total_w)), 0.0, 1.0)
 	return [0.55 + wf * 0.44, "WARMING WEBGL2 OPTICS..."]
 
 
@@ -528,9 +548,9 @@ func activate_from_web_title_boot(action: String) -> void:
 			_open_overlay("feedback")
 
 
-## Silently finishes building deep Ch1 rooms (past closed d_gallery) + Runner zombie once pack_ch1_deep mounts!
+## Silently finishes building deep Ch1 rooms (past closed d_gallery) + Runner zombie ONLY when NOT in active gameplay!
 func _tick_web_deep_ch1_stream() -> void:
-	if campaign == null:
+	if game_active or campaign == null:
 		return
 	var cw := world as CampaignWorld
 	if cw == null:
@@ -562,13 +582,13 @@ func _finish_desktop_bg_boot_now() -> void:
 	if not _bg_boot_active:
 		return
 	var guard := 0
-	while _bg_boot_active and guard < 96:
+	while _bg_boot_active and guard < 240:
 		var prev_stage := _bg_boot_stage
 		var prev_sub := _bg_boot_sub
 		_tick_desktop_bg_boot()
 		guard += 1
-		if _bg_boot_stage == -1 and prev_stage == -1 and prev_sub == _bg_boot_sub:
-			# Split pack not mounted yet (e.g. isolated Title-Boot pack check): do not spin
+		if (_bg_boot_stage == -1 or _bg_boot_stage == 12) and prev_stage == _bg_boot_stage and prev_sub == _bg_boot_sub:
+			# Split pack not mounted yet (e.g. isolated pack check): do not spin
 			break
 
 
@@ -777,12 +797,16 @@ func _update_fps_governance() -> void:
 	var tree := get_tree()
 	if tree == null:
 		return
+	var in_menu := (not game_active) or tree.paused or _is_any_overlay_open() \
+		or (hud != null and hud.title_panel != null and hud.title_panel.visible) \
+		or (hud != null and hud.defeat_panel != null and hud.defeat_panel.visible) \
+		or (hud != null and hud.victory_panel != null and hud.victory_panel.visible) \
+		or (campaign != null and campaign.loading)
+	if OS.has_feature("web"):
+		# Pause background OPFS writes & pack_ch2_5 streaming whenever active 3D gameplay is running!
+		WebPackManager.set_gameplay_active(not in_menu)
 	# Smart FPS Governance: 60 FPS in menus/pause/title (cool, silent, responsive), 240 FPS ceiling in active gameplay!
 	if not OS.has_feature("web") and not deterministic_mode and not bench_mode:
-		var in_menu := (not game_active) or tree.paused or _is_any_overlay_open() \
-			or (hud != null and hud.title_panel != null and hud.title_panel.visible) \
-			or (hud != null and hud.defeat_panel != null and hud.defeat_panel.visible) \
-			or (hud != null and hud.victory_panel != null and hud.victory_panel.visible)
 		var want_fps := 60 if in_menu else 240
 		if want_fps != _last_fps_cap or Engine.max_fps != want_fps:
 			_last_fps_cap = want_fps
@@ -1289,7 +1313,10 @@ func _apply_viewport_perf() -> void:
 		return
 
 	var atlas := 768 if (OS.has_feature("web") and low_gpu) else (2048 if (is_web_or_compat or quality_preset < 2 or low_gpu) else 4096)
-	render_vp.positional_shadow_atlas_size = mini(atlas, AutoGraphics.atlas_cap)
+	var target_atlas := mini(atlas, AutoGraphics.atlas_cap)
+	if render_vp.positional_shadow_atlas_size != target_atlas:
+		render_vp.positional_shadow_atlas_size = target_atlas
+	_last_applied_vp_win_size = Vector2i(int(win_size.x), int(win_size.y))
 	if is_web_or_compat:
 		# Cap internal height cleanly so HiDPI/4K & budget laptops (Asus VivoBook / Intel UHD) stay smooth & low-VRAM;
 		# RCAS keeps the lens center razor-sharp!
@@ -1297,20 +1324,23 @@ func _apply_viewport_perf() -> void:
 		var manual_sc: float = _drs_web_scale if RES_SCALE_VALS[res_scale_idx] < 0.0 else float(RES_SCALE_VALS[res_scale_idx])
 		var tier_sc := AutoGraphics.render_scale if RES_SCALE_VALS[res_scale_idx] < 0.0 else 1.0
 		var web_ratio := clampf((base_cap * manual_sc * tier_sc) / maxf(win_size.y, 1.0), 0.1, 1.0)
-		render_vp.size = Vector2i(maxi(320, int(round(win_size.x * web_ratio))), maxi(180, int(round(win_size.y * web_ratio))))
+		var target_vp_sz := Vector2i(maxi(320, int(round(win_size.x * web_ratio))), maxi(180, int(round(win_size.y * web_ratio))))
+		if render_vp.size != target_vp_sz:
+			render_vp.size = target_vp_sz
 		render_vp.use_taa = false
 		render_vp.screen_space_aa = Viewport.SCREEN_SPACE_AA_DISABLED
 		render_vp.scaling_3d_mode = Viewport.SCALING_3D_MODE_BILINEAR
 		render_vp.scaling_3d_scale = 1.0 # Single-pass sampling via post_rect; avoids double-bilinear blur!
+		var target_msaa := Viewport.MSAA_DISABLED
 		if upscaler_mode_idx == 1 or (upscaler_mode_idx == 0 and quality_preset >= 2):
-			render_vp.msaa_3d = Viewport.MSAA_4X
+			target_msaa = Viewport.MSAA_4X
 		elif upscaler_mode_idx == 2 or (upscaler_mode_idx == 0 and quality_preset == 1 and not low_gpu):
-			render_vp.msaa_3d = Viewport.MSAA_2X
-		else:
-			# Integrated / low-end GPUs & Performance preset use zero-resolve FXAA + RCAS (40-80% faster, sharp edges!)
-			render_vp.msaa_3d = Viewport.MSAA_DISABLED
+			target_msaa = Viewport.MSAA_2X
+		if render_vp.msaa_3d != target_msaa:
+			render_vp.msaa_3d = target_msaa
 		_set_post_web_fxaa()
-		if world:
+		if world and _last_applied_quality != quality_preset:
+			_last_applied_quality = quality_preset
 			world.set_quality_preset(quality_preset)
 		_sync_hud_graphics_state()
 		return
@@ -1440,7 +1470,7 @@ func _set_post_web_fxaa() -> void:
 
 
 ## Browsers often size the canvas after the first frames (CSS layout, devicePixelRatio, fullscreen), sometimes
-## without a size_changed the engine sees in time. Re-run the viewport sizing a few times early on.
+## without a size_changed the engine sees in time. Re-run the viewport sizing ONLY if the window size actually changed!
 func _web_canvas_resize_rechecks() -> void:
 	if not OS.has_feature("web"):
 		return
@@ -1449,9 +1479,14 @@ func _web_canvas_resize_rechecks() -> void:
 	_apply_viewport_perf()
 	for wait_s in [0.5, 1.5, 4.0]:
 		await tree.create_timer(wait_s, true).timeout
-		if render_vp == null or not is_instance_valid(render_vp):
+		if render_vp == null or not is_instance_valid(render_vp) or get_viewport() == null:
 			return
-		_apply_viewport_perf()
+		var cur_sz := Vector2i(get_viewport().size)
+		var ds_sz := DisplayServer.window_get_size()
+		if ds_sz.x * ds_sz.y > cur_sz.x * cur_sz.y:
+			cur_sz = ds_sz
+		if cur_sz != _last_applied_vp_win_size:
+			_apply_viewport_perf()
 
 
 func request_attack_token(z: ZombieAI) -> bool:
@@ -1508,17 +1543,17 @@ func _web_prepare_and_start_ch1() -> void:
 					hud.loading_overlay.visible = false
 				hud.show_toast("FAILED TO STREAM CHAPTER 1 — CHECK CONNECTION", 4.5)
 			return
-	# Advance all remaining Ch1 build / asset / audio steps asynchronously with live bar updates
+	# Advance all remaining Ch1 build / asset / audio / deep-sector steps asynchronously with live bar updates
 	if _bg_boot_active:
 		if _bg_boot_stage < 0:
 			_bg_boot_stage = 0
 			_bg_boot_sub = 0
 		var guard := 0
-		while _bg_boot_active and _bg_boot_stage < 12 and guard < 96:
+		while _bg_boot_active and _bg_boot_stage < 13 and guard < 240:
 			_tick_desktop_bg_boot()
 			guard += 1
 			if hud:
-				var p_step := 0.54 + clampf(float(_bg_boot_stage) / 12.0, 0.0, 1.0) * 0.30
+				var p_step := 0.54 + clampf(float(_bg_boot_stage) / 13.0, 0.0, 1.0) * 0.30
 				hud.set_loading_status("PREPARING SUB-LEVEL ZERO...", p_step, 2, "SECTOR GEOMETRY, RIGS & AUDIO")
 			await tree.process_frame
 			if not is_inside_tree():
