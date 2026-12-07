@@ -46,6 +46,24 @@ var _boot_dismissed: bool = false
 var _bg_ch1_requested: bool = false
 var _launching: bool = false
 var _saved_chapter_num: int = 1
+var _bg_stage_state: int = 0 # 0=wait_boot, 1=wait_ch1_pack, 2=preload_scripts, 3=instantiate_gm, 4=staging_or_ready
+var _bg_script_idx: int = 0
+var _staged_gm: Node = null
+var _handoff_transferred: bool = false
+
+const _BG_PRELOAD_SCRIPTS: Array[String] = [
+	"res://scripts/texture_dedup.gd",
+	"res://scripts/fast_mesh_batch.gd",
+	"res://scripts/web_material_canon.gd",
+	"res://scripts/vfx_manager.gd",
+	"res://scripts/zombie_ai.gd",
+	"res://scripts/world_builder.gd",
+	"res://scripts/player_bodycam.gd",
+	"res://scripts/bodycam_hud.gd",
+	"res://scripts/campaign/campaign_world.gd",
+	"res://scripts/campaign/campaign_director.gd",
+	"res://scripts/game_manager.gd",
+]
 
 
 class _TitleStampLayer extends Control:
@@ -515,7 +533,9 @@ func _play_ui(kind: String) -> void:
 
 func _setup_title_ui() -> void:
 	_hud_layer = CanvasLayer.new()
-	_hud_layer.layer = 10
+	# Layer 25 sits strictly above BodycamHUD (layer 10), masking the background-staged GameManager
+	# cleanly until the instant of zero-loading-screen handoff!
+	_hud_layer.layer = 25
 	add_child(_hud_layer)
 
 	_font = ThemeDB.fallback_font
@@ -852,6 +872,30 @@ func _reveal_title() -> void:
 		_flashlight_cone.visible = true
 
 
+func _exit_tree() -> void:
+	if not _handoff_transferred and _staged_gm != null and is_instance_valid(_staged_gm):
+		_staged_gm.queue_free()
+		_staged_gm = null
+
+
+func _instantiate_staged_gm() -> void:
+	if _staged_gm != null and is_instance_valid(_staged_gm):
+		return
+	var tree := get_tree()
+	if tree == null or tree.root == null or not ResourceLoader.exists("res://scenes/main.tscn"):
+		return
+	var gm_scr := load("res://scripts/game_manager.gd") as GDScript
+	if gm_scr != null:
+		gm_scr.set("boot_mode", "campaign")
+		gm_scr.set("web_boot_action", "")
+		gm_scr.set("web_bg_staging", true)
+	var main_scn := load("res://scenes/main.tscn") as PackedScene
+	if main_scn == null:
+		return
+	_staged_gm = main_scn.instantiate()
+	tree.root.add_child(_staged_gm)
+
+
 func _process(delta: float) -> void:
 	_sway_t += delta
 	if _cam:
@@ -866,13 +910,37 @@ func _process(delta: float) -> void:
 	if _stamp_accum >= 0.45 and _stamp_ctrl:
 		_stamp_accum = 0.0
 		_stamp_ctrl.queue_redraw()
-	# Once #boot has cleanly faded (~0.25s after reveal), silently mount pack_ch1 in background at 60 FPS!
+	# Once #boot has cleanly faded (~0.2s after reveal), silently mount pack_ch1 AND background-stage
+	# main.tscn + Ch1 canonical shaders BEHIND this live 60 FPS Title Screen!
 	if _boot_dismissed and not _launching:
-		if not _bg_ch1_requested and (Time.get_ticks_msec() - _t0_ms) > 250:
-			_bg_ch1_requested = true
-			WebPackManager.request_background_mount("ch1")
-		elif _bg_ch1_requested and not WebPackManager.is_mounted("ch1"):
-			WebPackManager.poll_auto_mount("ch1")
+		match _bg_stage_state:
+			0:
+				if (Time.get_ticks_msec() - _t0_ms) > 200:
+					_bg_ch1_requested = true
+					WebPackManager.request_background_mount("ch1")
+					_bg_stage_state = 1
+			1:
+				if WebPackManager.poll_auto_mount("ch1"):
+					if _saved_chapter_num > 1:
+						WebPackManager.start_background_prefetch("ch2_5")
+						_bg_stage_state = 4
+					else:
+						_bg_script_idx = 0
+						_bg_stage_state = 2
+			2:
+				# Spread gameplay GDScript compilation smoothly across frames so the live Title stays silky!
+				if _bg_script_idx < _BG_PRELOAD_SCRIPTS.size():
+					var sp := _BG_PRELOAD_SCRIPTS[_bg_script_idx]
+					_bg_script_idx += 1
+					if ResourceLoader.exists(sp):
+						load(sp)
+				else:
+					_bg_stage_state = 3
+			3:
+				_instantiate_staged_gm()
+				_bg_stage_state = 4
+			_:
+				pass
 
 
 func _unhandled_input(event: InputEvent) -> void:
@@ -885,6 +953,13 @@ func _unhandled_input(event: InputEvent) -> void:
 			get_viewport().set_input_as_handled()
 
 
+func _set_inline_progress(frac: float, label: String) -> void:
+	_status_wrap.visible = true
+	var pct := clampi(int(round(frac * 100.0)), 0, 100)
+	_status_lbl.text = "%s  %d%%" % [label, pct]
+	_status_bar_fill.size.x = maxf(12.0, 400.0 * clampf(frac, 0.0, 1.0))
+
+
 func _handoff(action: String) -> void:
 	if _launching:
 		return
@@ -894,29 +969,83 @@ func _handoff(action: String) -> void:
 	var tree := get_tree()
 	if tree == null or not is_inside_tree():
 		return
-	var target_pack := "ch1"
-	if action == "play" and _mode == "horde":
-		target_pack = "horde"
-	elif action == "play" and _mode == "campaign" and _saved_chapter_num > 1:
-		target_pack = "ch2_5"
+
+	var use_ch1_staged := (action != "play") or (_mode == "campaign" and _saved_chapter_num == 1)
+	if use_ch1_staged:
+		# CASE A (FAST PATH): Background Ch1 staging & canonical WebGL2 shader warmup already finished behind Title!
+		# INSTANT ZERO-LOADING-SCREEN CUT straight into Holding Cell 04 (<= 0.3s)!
+		if _staged_gm != null and is_instance_valid(_staged_gm) and bool(_staged_gm.get("web_bg_ready")):
+			_handoff_transferred = true
+			_staged_gm.call("activate_from_web_title_boot", action)
+			tree.current_scene = _staged_gm
+			queue_free()
+			return
+
+		# CASE B (EARLY CLICK): Player clicked START RECORDING before background prep finished.
+		# NEVER show a second full-screen loading screen — animate ONLY the clean inline bar on the live 3D Title!
+		if not WebPackManager.is_mounted("ch1"):
+			var ok_c1 := await WebPackManager.ensure_pack(tree, "ch1", func(f: float, det: String) -> void:
+				_set_inline_progress(f * 0.52, det))
+			if not ok_c1 or not is_inside_tree():
+				_launching = false
+				if _start_btn:
+					_start_btn.disabled = false
+				_status_lbl.text = "STREAM FAILED — CHECK CONNECTION AND RETRY"
+				return
+		while _bg_script_idx < _BG_PRELOAD_SCRIPTS.size():
+			if not is_inside_tree():
+				return
+			var sp := _BG_PRELOAD_SCRIPTS[_bg_script_idx]
+			_bg_script_idx += 1
+			if ResourceLoader.exists(sp):
+				load(sp)
+			var sf := 0.52 + (float(_bg_script_idx) / float(_BG_PRELOAD_SCRIPTS.size())) * 0.12
+			_set_inline_progress(sf, "PREPARING HOLDING CELL 04...")
+			await tree.process_frame
+		if not is_inside_tree():
+			return
+		if _staged_gm == null or not is_instance_valid(_staged_gm):
+			_set_inline_progress(0.65, "STAGING HOLDING CELL 04...")
+			await tree.process_frame
+			if not is_inside_tree():
+				return
+			_instantiate_staged_gm()
+		while _staged_gm != null and is_instance_valid(_staged_gm) and not bool(_staged_gm.get("web_bg_ready")):
+			if not is_inside_tree():
+				return
+			var prog: Array = _staged_gm.call("get_web_bg_progress")
+			var pf := 0.65 + clampf(float(prog[0]), 0.0, 1.0) * 0.34
+			_set_inline_progress(pf, str(prog[1]))
+			await tree.process_frame
+		if not is_inside_tree() or _staged_gm == null or not is_instance_valid(_staged_gm):
+			return
+		_handoff_transferred = true
+		_staged_gm.call("activate_from_web_title_boot", action)
+		tree.current_scene = _staged_gm
+		queue_free()
+		return
+
+	# Horde Mode or Returning Ch2-5 Save: release Ch1 staged instance cleanly, stream required pack inline on Title!
+	if _staged_gm != null and is_instance_valid(_staged_gm):
+		_staged_gm.queue_free()
+		_staged_gm = null
+		await tree.process_frame
+		if not is_inside_tree():
+			return
+	var target_pack := "horde" if _mode == "horde" else "ch2_5"
 	if not WebPackManager.is_mounted(target_pack):
-		_status_wrap.visible = true
 		var ok := await WebPackManager.ensure_pack(tree, target_pack, func(f: float, det: String) -> void:
-			_status_lbl.text = "%s  %d%%" % [det, int(round(f * 100.0))]
-			_status_bar_fill.size.x = maxf(12.0, 400.0 * clampf(f, 0.0, 1.0)))
+			_set_inline_progress(f, det))
 		if not ok or not is_inside_tree():
 			_launching = false
 			if _start_btn:
 				_start_btn.disabled = false
 			_status_lbl.text = "STREAM FAILED — CHECK CONNECTION AND RETRY"
 			return
-	_status_wrap.visible = true
-	_status_lbl.text = "INITIALIZING SECTOR FEED..."
-	_status_bar_fill.size.x = 400.0
+	_set_inline_progress(1.0, "INITIALIZING SECTOR FEED...")
 	await tree.process_frame
 	if not is_inside_tree():
 		return
-	# Dynamically load GameManager ONLY now that pack_ch1 is mounted!
 	var gm_scr := load("res://scripts/game_manager.gd") as GDScript
 	if gm_scr != null:
 		gm_scr.set("boot_mode", _mode)

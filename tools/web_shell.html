@@ -158,13 +158,14 @@ const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 	var hasCacheHint = false;
 	try { hasCacheHint = window.localStorage.getItem('dc_c') === DEADCAM_BUILD.hash; } catch (e) { hasCacheHint = false; }
 
-	// 1. WASM: on cold first visit launch high-priority streaming fetch synchronously at t=0.1ms (zero IDB/Cache open stall!);
-	// on repeat visit read Cache Storage immediately with 0 network traffic!
+	// 1. WASM + Title-Boot PCK: on cold first visit launch high-priority streaming fetch synchronously at t=0.1ms
+	// matching <link rel="preload" as="fetch" crossorigin="anonymous"> directly (no resp.clone() tee buffering!).
+	var fetchOpts = { mode: 'cors', credentials: 'same-origin', priority: 'high' };
 	if (!hasCacheHint) {
-		early[DEADCAM_BUILD.wasm] = rawFetch(DEADCAM_BUILD.wasm, { priority: 'high' }).then(function (resp) {
+		early[DEADCAM_BUILD.wasm] = rawFetch(DEADCAM_BUILD.wasm, fetchOpts).then(function (resp) {
 			return { resp: resp, fromCache: false };
 		});
-		early[DEADCAM_BUILD.pck] = rawFetch(DEADCAM_BUILD.pck, { priority: 'high' }).then(function (resp) {
+		early[DEADCAM_BUILD.pck] = rawFetch(DEADCAM_BUILD.pck, fetchOpts).then(function (resp) {
 			return { resp: resp, fromCache: false };
 		});
 	} else {
@@ -178,7 +179,7 @@ const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 					}
 				} catch (e) {}
 			}
-			var resp = await rawFetch(DEADCAM_BUILD.wasm, { priority: 'high' });
+			var resp = await rawFetch(DEADCAM_BUILD.wasm, fetchOpts);
 			return { resp: resp, fromCache: false };
 		}());
 
@@ -201,7 +202,7 @@ const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 					await dir.removeEntry(DEADCAM_BUILD.pck).catch(function () {});
 				} catch (e) {}
 			}
-			var resp = await rawFetch(DEADCAM_BUILD.pck, { priority: 'high' });
+			var resp = await rawFetch(DEADCAM_BUILD.pck, fetchOpts);
 			return { resp: resp, fromCache: false };
 		}());
 	}
@@ -279,7 +280,8 @@ const DEADCAM_BUILD = /*DEADCAM_BUILD*/null;
 		'drawRangeElements'].forEach(function (n) { o[n] = P[n]; });
 
 	var isEagerDefault = function (s) {
-		return s.indexOf('MAX_FORWARD_LIGHTS') >= 0 && s.indexOf('#define DISABLE_LIGHTMAP') < 0;
+		return (s.indexOf('MAX_FORWARD_LIGHTS') >= 0 && s.indexOf('#define DISABLE_LIGHTMAP') < 0)
+			|| (s.indexOf('#define START_CODE_USED') >= 0 && s.indexOf('#define PROCESS_CODE_USED') >= 0 && s.indexOf('#define MODE_3D') < 0);
 	};
 	// Non-block uniforms declared in a GLSL source: [{name, size}] (array uniforms report "name[0]").
 	var parseUniforms = function (src) {
@@ -1102,6 +1104,8 @@ const GODOT_THREADS_ENABLED = $GODOT_THREADS_ENABLED;
 		phase: $('phase'), pct: $('pct'), fill: $('fill'), bar: $('bar'), mb: $('mb'), rate: $('rate'), tc: $('tc'), sig: $('sig'),
 	};
 	const t0 = performance.now();
+	window.__dcSecondLoaderCount = 0;
+	window.__dcStage = { t0: t0, titleAt: 0, packCh1At: 0, packCh1DeepAt: 0, bgReadyAt: 0, ch1PlayableAt: 0 };
 	let finished = false;
 	let failed = false;
 
@@ -1216,6 +1220,20 @@ const GODOT_THREADS_ENABLED = $GODOT_THREADS_ENABLED;
 		}
 	}
 	let earlyCh1Triggered = false;
+	const earlyPackFetches = {};
+	function startEarlyPackNetwork(key) {
+		if (earlyPackFetches[key] || !packManifest || !packManifest[key] || !packManifest[key].file) {
+			return;
+		}
+		const info = packManifest[key];
+		earlyPackFetches[key] = (async () => {
+			const cached = await tryReadOpfsPack(info.file, info.raw || 0);
+			if (cached) {
+				return null; // OPFS hit — downloadPack will read straight from OPFS with 0 network
+			}
+			return await nativeFetch(info.file, { priority: 'low' });
+		})().catch(() => null);
+	}
 	function triggerEarlyCh1Prefetch() {
 		if (earlyCh1Triggered) { return; }
 		earlyCh1Triggered = true;
@@ -1553,6 +1571,9 @@ const GODOT_THREADS_ENABLED = $GODOT_THREADS_ENABLED;
 			ui.rate.textContent = frac >= 1 ? 'DECODING' : 'LOCAL CACHE';
 			ui.sig.textContent = 'SIGNAL  LOCAL';
 			setPhase(frac >= 1 ? 'BOOTING WEBGL2 ENGINE...' : 'RESTORING FROM LOCAL ARCHIVE...');
+			if (frac >= 1) {
+				triggerEarlyCh1Prefetch();
+			}
 			return;
 		}
 		const ratio = rawTotal > 0 ? wireTotal / rawTotal : 1;
@@ -1577,6 +1598,9 @@ const GODOT_THREADS_ENABLED = $GODOT_THREADS_ENABLED;
 		if (frac >= 1) {
 			setPhase('BOOTING WEBGL2 ENGINE...');
 			ui.rate.textContent = 'DECODING';
+			// Both index.wasm and index.pck finished downloading: actively stream pack_ch1 into RAM now
+			// at full wire speed (0 contention with boot, 2+ second head start on 30 Mbps!).
+			triggerEarlyCh1Prefetch();
 		} else {
 			setPhase('DOWNLOADING SECTOR CORE...');
 		}
@@ -1600,6 +1624,9 @@ const GODOT_THREADS_ENABLED = $GODOT_THREADS_ENABLED;
 			return;
 		}
 		finished = true;
+		if (window.__dcStage && !window.__dcStage.titleAt) {
+			window.__dcStage.titleAt = performance.now();
+		}
 		if (fallbackTimer) {
 			clearTimeout(fallbackTimer);
 			fallbackTimer = null;
@@ -1705,6 +1732,12 @@ const GODOT_THREADS_ENABLED = $GODOT_THREADS_ENABLED;
 						st.pendingBuf = null;
 						st.state = 'ready';
 						st.frac = 1;
+						if (k === 'ch1') {
+							if (window.__dcStage && !window.__dcStage.packCh1At) { window.__dcStage.packCh1At = performance.now(); }
+							if (window.__deadcamHasPack('ch1_deep')) { window.__deadcamPrefetchPack('ch1_deep'); }
+						} else if (k === 'ch1_deep') {
+							if (window.__dcStage && !window.__dcStage.packCh1DeepAt) { window.__dcStage.packCh1DeepAt = performance.now(); }
+						}
 					} catch (e) { /* will retry via requestPack */ }
 				}
 			});
@@ -1767,6 +1800,38 @@ const GODOT_THREADS_ENABLED = $GODOT_THREADS_ENABLED;
 		} catch (e) { /* miss */ }
 		return null;
 	}
+	function scheduleOpfsPackWrite(fileName, expectedRaw, bytesCopy, st) {
+		if (!canOpfs || !bytesCopy || bytesCopy.byteLength === 0) { return; }
+		setTimeout(async () => {
+			if (st && st.opfsReady) { return; }
+			if (!(await hasOpfsQuota())) { return; }
+			const tmpName = fileName + '.part';
+			try {
+				const dir = await navigator.storage.getDirectory();
+				await dir.removeEntry(tmpName).catch(() => {});
+				const fh = await dir.getFileHandle(tmpName, { create: true });
+				if (typeof fh.createWritable !== 'function' || typeof fh.move !== 'function') {
+					await dir.removeEntry(tmpName).catch(() => {});
+					return;
+				}
+				const writer = await fh.createWritable();
+				await writer.write(bytesCopy);
+				await writer.close();
+				const f = await fh.getFile();
+				if (f.size > 0 && (expectedRaw === 0 || f.size === expectedRaw)) {
+					await fh.move(fileName);
+					if (st) { st.opfsReady = true; }
+				} else {
+					await dir.removeEntry(tmpName).catch(() => {});
+				}
+			} catch (e) {
+				try {
+					const dir = await navigator.storage.getDirectory();
+					await dir.removeEntry(tmpName).catch(() => {});
+				} catch (e2) {}
+			}
+		}, 4500);
+	}
 	async function downloadPack(key, keepBuffer) {
 		const info = packManifest[key];
 		const st = getPackState(key);
@@ -1794,17 +1859,26 @@ const GODOT_THREADS_ENABLED = $GODOT_THREADS_ENABLED;
 			return await cachedFile.arrayBuffer();
 		}
 
-		// 2. Network stream (concurrently saves to OPFS when quota allows!)
+		// 2. Network stream: for keepBuffer packs (ch1 / ch1_deep), stream straight into RAM at full wire
+		// speed with ZERO blocking OPFS disk writes in the hot loop, then persist to OPFS asynchronously!
 		st.state = 'downloading';
 		st.from_cache = false;
-		const resp = await nativeFetch(info.file, keepBuffer ? {} : { priority: 'low' });
+		let resp = null;
+		if (earlyPackFetches[key]) {
+			const ep = earlyPackFetches[key];
+			delete earlyPackFetches[key];
+			try { resp = await ep; } catch (e) { resp = null; }
+		}
+		if (!resp) {
+			resp = await nativeFetch(info.file, { priority: key === 'ch1' ? 'high' : (keepBuffer ? 'auto' : 'low') });
+		}
 		if (!resp.ok || !resp.body) {
 			throw new Error('HTTP ' + resp.status + ' fetching ' + info.file);
 		}
-		const useOpfsWrite = canOpfs && await hasOpfsQuota();
+		const useInlineOpfs = !keepBuffer && canOpfs && await hasOpfsQuota();
 		let writer = null;
 		const tmpName = info.file + '.part';
-		if (useOpfsWrite) {
+		if (useInlineOpfs) {
 			try {
 				const dir = await navigator.storage.getDirectory();
 				await dir.removeEntry(tmpName).catch(() => {});
@@ -1860,7 +1934,7 @@ const GODOT_THREADS_ENABLED = $GODOT_THREADS_ENABLED;
 			rawReceived += val.byteLength;
 			if (memChunks) { memChunks.push(val); }
 			if (opfsOk) {
-				opfsBatch.push(keepBuffer ? val.slice() : val);
+				opfsBatch.push(val);
 				opfsBatchBytes += val.byteLength;
 				if (opfsBatchBytes >= OPFS_BATCH) { await flushOpfs(); }
 			}
@@ -1904,6 +1978,10 @@ const GODOT_THREADS_ENABLED = $GODOT_THREADS_ENABLED;
 		const merged = new Uint8Array(rawReceived);
 		let off = 0;
 		for (const c of memChunks) { merged.set(c, off); off += c.byteLength; }
+		// Persist to OPFS asynchronously AFTER returning to MEMFS so repeat visits are instant with 0 cold stall!
+		if (canOpfs) {
+			scheduleOpfsPackWrite(info.file, expectedRaw, merged, st);
+		}
 		return merged.buffer;
 	}
 
@@ -1912,7 +1990,7 @@ const GODOT_THREADS_ENABLED = $GODOT_THREADS_ENABLED;
 	};
 	window.__deadcamPrefetchPack = function (key) {
 		if (!window.__deadcamHasPack(key)) { return; }
-		const keepInMem = (key === 'ch1');
+		const keepInMem = (key === 'ch1' || key === 'ch1_deep');
 		if (!keepInMem && !canOpfs) { return; }
 		const st = getPackState(key);
 		if (st.state === 'ready' || st.pendingBuf || st.opfsReady || st.dlPromise || st.mountPromise) { return; }
@@ -1923,6 +2001,12 @@ const GODOT_THREADS_ENABLED = $GODOT_THREADS_ENABLED;
 					engine.copyToFS(st.path, buf);
 					st.state = 'ready';
 					st.frac = 1;
+					if (key === 'ch1') {
+						if (window.__dcStage && !window.__dcStage.packCh1At) { window.__dcStage.packCh1At = performance.now(); }
+						if (window.__deadcamHasPack('ch1_deep')) { window.__deadcamPrefetchPack('ch1_deep'); }
+					} else if (key === 'ch1_deep') {
+						if (window.__dcStage && !window.__dcStage.packCh1DeepAt) { window.__dcStage.packCh1DeepAt = performance.now(); }
+					}
 				} else {
 					st.pendingBuf = buf;
 				}
@@ -1958,6 +2042,12 @@ const GODOT_THREADS_ENABLED = $GODOT_THREADS_ENABLED;
 				engine.copyToFS(st.path, buf);
 				st.state = 'ready';
 				st.frac = 1;
+				if (key === 'ch1') {
+					if (window.__dcStage && !window.__dcStage.packCh1At) { window.__dcStage.packCh1At = performance.now(); }
+					if (window.__deadcamHasPack('ch1_deep')) { window.__deadcamPrefetchPack('ch1_deep'); }
+				} else if (key === 'ch1_deep') {
+					if (window.__dcStage && !window.__dcStage.packCh1DeepAt) { window.__dcStage.packCh1DeepAt = performance.now(); }
+				}
 			} catch (err) {
 				st.state = 'error';
 				st.error = errorText(err);

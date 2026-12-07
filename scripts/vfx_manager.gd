@@ -339,9 +339,10 @@ func _allocate_pools() -> void:
 	streak_mat.emission_energy_multiplier = 0.05 if is_compat else 0.08
 	streak_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	streak_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	streak_mat.vertex_color_use_as_albedo = is_web
 	streak_mat.roughness = 0.12
 	streak_mat.metallic_specular = 0.72
-	streak_mat.rim_enabled = true
+	streak_mat.rim_enabled = not is_web
 	streak_mat.rim = 0.35
 	streak_mat.rim_tint = 0.2
 	streak_mat.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
@@ -386,12 +387,13 @@ func _allocate_pools() -> void:
 	chunk_mat.emission = Color(0.20, 0.006, 0.008)
 	chunk_mat.emission_energy_multiplier = 0.06
 	chunk_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	chunk_mat.cull_mode = BaseMaterial3D.CULL_DISABLED if is_web else BaseMaterial3D.CULL_BACK
 	chunk_mat.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
 	chunk_mat.billboard_mode = BaseMaterial3D.BILLBOARD_PARTICLES
 	chunk_mat.vertex_color_use_as_albedo = true
 	chunk_mat.roughness = 0.10
 	chunk_mat.metallic_specular = 0.75
-	chunk_mat.rim_enabled = true
+	chunk_mat.rim_enabled = not is_web
 	chunk_mat.rim = 0.4
 	chunk_mat.rim_tint = 0.25
 	chunk_box.material = chunk_mat

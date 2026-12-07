@@ -15,6 +15,9 @@ const BOOT_MODES := ["horde", "campaign"]
 static var boot_mode: String = "campaign"
 ## Set by scripts/web_title_boot.gd when handing off from the ultra-slim Web Title-Boot scene ("play", "settings", "controls", "feedback").
 static var web_boot_action: String = ""
+## Set by scripts/web_title_boot.gd to silently instantiate & pre-warm main.tscn BEHIND the live 3D Title Screen
+## so clicking START RECORDING cuts instantaneously into playable Holding Cell 04 with ZERO second loading screen!
+static var web_bg_staging: bool = false
 
 ## Non-null only in campaign mode. Everywhere Horde mode would run waves, GameManager hands over to it. The whole
 ## core -> campaign interface: setup, player_start, title_yaw, show_title, begin_chapter, reset_chapter, run_warmup,
@@ -92,11 +95,18 @@ var _bg_boot_stage: int = 0
 var _bg_boot_sub: int = 0
 var _web_ch1_shaders_warmed: bool = false
 var _web_starting_ch1: bool = false
+var _is_web_bg_staged: bool = false
+var web_bg_ready: bool = false
+var _web_deep_runner_loaded: bool = false
+var _web_bg_pace_toggle: bool = false
 static var _spawn_cue_streams: Array[AudioStream] = []
 
 
 func _ready() -> void:
 	process_mode = Node.PROCESS_MODE_ALWAYS
+	_is_web_bg_staged = web_bg_staging
+	web_bg_staging = false
+	web_bg_ready = false
 	if not BOOT_MODES.has(boot_mode):
 		push_warning("Unknown boot mode '%s', using campaign" % boot_mode)
 		boot_mode = "campaign"
@@ -199,18 +209,34 @@ func _ready() -> void:
 		hud.set_world_texture(render_vp.get_texture())
 		_connect_hud()
 
-		if want_web_title_fast:
+		if want_web_title_fast and not _is_web_bg_staged:
 			hud.reset_loading_progress("INITIALIZING SUB-LEVEL ZERO...", 0.78, 3, "PREPARING LIVE TITLE FEED")
+		elif _is_web_bg_staged:
+			# Silently staged behind web_title_boot's live 3D Title Screen (layer 25): ZERO second loading screen!
+			hud.visible = false
+			if hud.loading_overlay:
+				hud.loading_overlay.visible = false
+			if hud.title_panel:
+				hud.title_panel.visible = false
+			render_vp.size = Vector2i(320, 180)
+			render_vp.render_target_update_mode = SubViewport.UPDATE_DISABLED
+			player.process_mode = Node.PROCESS_MODE_DISABLED
 		_post_player_setup(true)
 		if want_web_title_fast and _is_integrated_or_low_gpu() and quality_preset > 0:
 			quality_preset = 0
 		_start_auto_graphics()
-		_apply_viewport_perf()
+		if not _is_web_bg_staged:
+			_apply_viewport_perf()
 		get_viewport().size_changed.connect(_apply_viewport_perf)
 		campaign.show_title_staged()
 		world.update_zone_culling(player.camera)
 		_warmup_done = true
-		if want_web_title_fast:
+		if _is_web_bg_staged:
+			player.align_web_title_spot_guard(true)
+			_bg_boot_active = true
+			_bg_boot_stage = 0
+			_bg_boot_sub = 0
+		elif want_web_title_fast:
 			player.align_web_title_spot_guard(true)
 			_web_canvas_resize_rechecks()
 			_bg_boot_active = false
@@ -325,6 +351,7 @@ func _tick_desktop_bg_boot() -> void:
 		return
 	var cw := world as CampaignWorld
 	var is_web := OS.has_feature("web")
+	var web_flow := is_web or _is_web_bg_staged
 	match _bg_boot_stage:
 		-1:
 			# Split-pack gate: on Web wait non-blockingly for pack_ch1 to finish downloading & mount into res://.
@@ -337,16 +364,20 @@ func _tick_desktop_bg_boot() -> void:
 			_bg_boot_stage = 0
 			_bg_boot_sub = 0
 		0:
-			# Frame 1 after Title reveal / pack_ch1 mount: load Ch1 base zombies, spawn visible Title-room bodies & ambient audio
-			var ch1_vars := [ZombieAI.Variant.ASYLUM_PATIENT, ZombieAI.Variant.RUNNER, ZombieAI.Variant.TACTICAL_SOLDIER]
-			if is_web:
+			# Frame 1 after Title reveal / pack_ch1 mount: load available Ch1 base zombies & visible Title-room bodies
+			var ch1_vars: Array[int] = [ZombieAI.Variant.ASYLUM_PATIENT, ZombieAI.Variant.TACTICAL_SOLDIER]
+			if ResourceLoader.exists("res://assets/baked/zombie_runner.scn"):
+				ch1_vars.append(ZombieAI.Variant.RUNNER)
+				_web_deep_runner_loaded = true
+			if web_flow:
 				if _bg_boot_sub < ch1_vars.size():
 					ZombieAI.preload_baked_assets([ch1_vars[_bg_boot_sub]])
 					_bg_boot_sub += 1
 					return
 				if campaign:
 					campaign.spawn_title_room_bodies(["cell04", "row"])
-				_start_ambient_audio()
+				if not _is_web_bg_staged:
+					_start_ambient_audio()
 				_bg_boot_stage = 1
 				_bg_boot_sub = 0
 			else:
@@ -361,8 +392,10 @@ func _tick_desktop_bg_boot() -> void:
 				_apply_options()
 			_bg_boot_stage = 2
 		2:
-			# Stream hidden rooms (plus deferred Title props & mud/steel/wood materials on Web) 1 step/frame until nav_ch1.res is ready
-			if cw == null or cw.advance_staged_build(2 if is_web else 0):
+			# Stream hidden rooms (plus deferred Title props & mud/steel/wood materials on Web) 1 step/frame.
+			# On Web 5-pack split, once early Cell 04 + Solitary Row + nav_ch1.res are ready, advance straight
+			# to VFX/weapons/canonical shaders without waiting on pack_ch1_deep!
+			if cw == null or cw.advance_staged_build(2 if web_flow else 0) or (web_flow and cw.early_staged_complete):
 				_bg_boot_stage = 3
 		3:
 			if vfx:
@@ -392,32 +425,135 @@ func _tick_desktop_bg_boot() -> void:
 			_bg_boot_stage = 8
 		8:
 			# Spawn remaining hidden sleepers/corpses in small batches (2/frame on Web, 4/frame on Desktop)
-			if campaign == null or campaign.spawn_chapter_chunk(2 if is_web else 4):
+			if campaign == null or campaign.spawn_chapter_chunk(2 if web_flow else 4):
 				_bg_boot_stage = 9
 		9:
 			CampaignAudio.get_layer("dread")
 			_bg_boot_stage = 10
 		10:
 			CampaignAudio.get_layer("mains")
-			if is_web:
+			if web_flow:
 				_bg_boot_stage = 11
 				_bg_boot_sub = 0
 			else:
 				_bg_boot_stage = 99
 		11:
 			# Web only: register Ch1 audio samples 1 micro-step per frame so WebAudio never glitches on first play
-			if campaign == null or campaign.preregister_web_audio_step(_bg_boot_sub):
+			if (not is_web) or campaign == null or campaign.preregister_web_audio_step(_bg_boot_sub):
 				_bg_boot_stage = 12
 				_bg_boot_sub = 0
 			else:
 				_bg_boot_sub += 1
 		12:
-			# Web only: Ch1 scene/assets are 100% built — start silent offscreen shader warmup + Ch2-5 OPFS prefetch
-			_bg_boot_active = false
-			_run_web_ch1_title_bg_warmup()
+			# Unified 2-phase 320x180 canonical shader warmup behind the live Title Screen!
+			# Phase 12A (steps 0..1: Cell 04 arch + bodycam_post + G17 + Patient/Tactical/Shroud, ~2.4s):
+			#   sets web_bg_ready=true IMMEDIATELY after step 1 completes so START RECORDING cuts in <= 0.3s!
+			# Phase 12B (steps 2..4: Knife, unlit pass, VFX/particles/gore):
+			#   keeps warming silently while the player remains on Title Screen; cleanly canceled on click!
+			if campaign == null or _web_ch1_shaders_warmed:
+				_web_ch1_shaders_warmed = true
+				web_bg_ready = true
+				_bg_boot_active = false
+				return
+			if _is_web_bg_staged and hud:
+				hud.visible = (_bg_boot_sub == 0)
+			var done_warm := campaign.step_web_ch1_canonical_warmup(_bg_boot_sub)
+			if _bg_boot_sub >= 1 and not web_bg_ready:
+				web_bg_ready = true
+				if is_web and ClassDB.class_exists("JavaScriptBridge"):
+					JavaScriptBridge.eval("if(window.__dcStage && !window.__dcStage.bgReadyAt){window.__dcStage.bgReadyAt=performance.now();}", true)
+				if is_web:
+					if WebPackManager.is_mounted("ch1_deep"):
+						WebPackManager.start_background_prefetch("ch2_5")
+					else:
+						WebPackManager.request_background_mount("ch1_deep")
+			if done_warm:
+				if _is_web_bg_staged and hud:
+					hud.visible = false
+				_web_ch1_shaders_warmed = true
+				web_bg_ready = true
+				_bg_boot_active = false
+			else:
+				_bg_boot_sub += 1
 		_:
 			TextureDedup.drain_prefetches()
 			_bg_boot_active = false
+
+
+## Returns [frac_0_to_1, phase_label] for web_title_boot's sleek inline START RECORDING progress bar (ZERO 2nd screen!).
+func get_web_bg_progress() -> Array:
+	if web_bg_ready:
+		return [1.0, "HOLDING CELL 04 READY"]
+	if _bg_boot_stage < 0:
+		return [0.02, "MOUNTING CHAPTER 1..."]
+	if _bg_boot_stage < 12:
+		return [clampf(float(_bg_boot_stage) / 12.0 * 0.55, 0.05, 0.55), "PREPARING HOLDING CELL 04..."]
+	var wf := clampf(float(_bg_boot_sub) / 2.0, 0.0, 1.0)
+	return [0.55 + wf * 0.44, "WARMING WEBGL2 OPTICS..."]
+
+
+## Seamless zero-loading-screen handoff from web_title_boot.gd once background Ch1 staging & shader warmup finished!
+func activate_from_web_title_boot(action: String) -> void:
+	if not is_inside_tree():
+		return
+	_is_web_bg_staged = false
+	_bg_boot_active = false
+	if campaign != null:
+		campaign.finish_web_ch1_warmup_cleanup()
+	if player:
+		player.process_mode = Node.PROCESS_MODE_INHERIT
+	if render_vp:
+		render_vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	_apply_viewport_perf()
+	_web_canvas_resize_rechecks()
+	if hud:
+		if hud.loading_overlay:
+			hud.loading_overlay.visible = false
+		hud.visible = true
+	_start_ambient_audio()
+	if action == "play":
+		if hud and hud.title_panel:
+			hud.title_panel.visible = false
+		_start_game_immediate()
+	else:
+		if hud and hud.title_panel:
+			hud.title_panel.visible = true
+		if action == "settings":
+			_open_overlay("settings")
+		elif action == "controls":
+			_open_overlay("settings")
+			if hud and hud.has_method("_show_settings_tab"):
+				hud._show_settings_tab("CONTROLS")
+		elif action == "feedback":
+			_open_overlay("feedback")
+
+
+## Silently finishes building deep Ch1 rooms (past closed d_gallery) + Runner zombie once pack_ch1_deep mounts!
+func _tick_web_deep_ch1_stream() -> void:
+	if campaign == null:
+		return
+	var cw := world as CampaignWorld
+	if cw == null:
+		return
+	if cw.staged_complete and campaign._all_bodies_spawned():
+		return
+	if OS.has_feature("web"):
+		if not WebPackManager.poll_auto_mount("ch1_deep"):
+			return
+	elif not cw.early_staged_complete or not ResourceLoader.exists("res://assets/models/prop_campaign_winch.glb"):
+		return
+	if not _web_deep_runner_loaded:
+		_web_deep_runner_loaded = true
+		if ResourceLoader.exists("res://assets/baked/zombie_runner.scn"):
+			ZombieAI.preload_baked_assets([ZombieAI.Variant.RUNNER])
+		return
+	if not cw.staged_complete:
+		cw.advance_staged_build(2)
+		if cw.staged_complete:
+			WebPackManager.start_background_prefetch("ch2_5")
+		return
+	if not campaign._all_bodies_spawned():
+		campaign.spawn_chapter_chunk(2)
 
 
 ## Synchronous completion barrier: if the player clicks PLAY (or test harness calls start_game()) immediately
@@ -1122,8 +1258,8 @@ func _apply_viewport_perf() -> void:
 	var win_vp := get_viewport()
 	if win_vp == null or render_vp == null:
 		return
-	if _warmup_active:
-		# The warmup renders at 160x90 on purpose; canvas resizes during it are applied once it hands back
+	if _warmup_active or _is_web_bg_staged:
+		# The warmup renders at 320x180 on purpose; canvas resizes during it are applied once it hands back
 		_viewport_perf_pending = true
 		return
 	_viewport_perf_pending = false
@@ -1500,7 +1636,7 @@ func capture_pointer() -> void:
 
 
 func _unhandled_input(event: InputEvent) -> void:
-	if deterministic_mode:
+	if deterministic_mode or _is_web_bg_staged:
 		return
 	# Touch-to-mouse emulation (device -1) only exists to drive the GUI; gameplay reads touch through TouchControls.
 	# Menus take their input in the GUI pass before this point, so they are never blocked.
@@ -1958,8 +2094,16 @@ func _on_player_died() -> void:
 func _process(delta: float) -> void:
 	if world == null or player == null or hud == null:
 		return
+	if _is_web_bg_staged:
+		if _bg_boot_active:
+			_tick_desktop_bg_boot()
+		elif web_bg_ready:
+			_tick_web_deep_ch1_stream()
+		return
 	if _bg_boot_active:
 		_tick_desktop_bg_boot()
+	elif OS.has_feature("web"):
+		_tick_web_deep_ch1_stream()
 	_update_fps_governance()
 	if not get_tree().paused and world and player and player.camera:
 		world.update_zone_culling(player.camera)

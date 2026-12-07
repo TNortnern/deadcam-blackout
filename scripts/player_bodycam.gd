@@ -803,6 +803,8 @@ var _melee_hitstop_timer: float = 0.0
 var _melee_nodes: Dictionary = {} # melee_id -> Node3D
 var _melee_arm_left: Node3D = null # gloved left forearm for two-handed melee (see MELEE_LEFT_GRIP)
 var _melee_arm_left_id: String = ""
+var _rifle_arm_donor_rig: Node3D = null # Web Ch1 lightweight gloved-arms donor (fp_rifle_arms.glb) when M16A2 is still in pack_ch2_5
+var _rifle_arm_donor_parts: Dictionary = {}
 var _melee_move: String = "slash_rl"
 var _melee_win0: float = 0.10 # seconds into the swing when the edge becomes live
 var _melee_win1: float = 0.24 # seconds into the swing when the edge stops being live
@@ -3303,6 +3305,28 @@ func _add_vm_mesh(parent: Node3D, m: Mesh, pos: Vector3, rot := Vector3.ZERO, n_
 	return mi
 
 
+func _ensure_rifle_arm_donor() -> void:
+	if not _rifle_arm_donor_parts.is_empty():
+		return
+	const DONOR_PATH := "res://assets/models/fp_rifle_arms.glb"
+	if not ResourceLoader.exists(DONOR_PATH):
+		return
+	var packed := TextureDedup.claim(DONOR_PATH) as PackedScene
+	if packed == null:
+		return
+	var holder := Node3D.new()
+	holder.name = "RifleArmsDonor"
+	holder.visible = false
+	weapon_rig_holder.add_child(holder)
+	var inst := packed.instantiate()
+	TextureDedup.dedup_subtree(inst)
+	_prep_viewmodel_node(inst)
+	_split_weapon_rig_meshes(inst, 1)
+	holder.add_child(inst)
+	_collect_weapon_parts(inst, _rifle_arm_donor_parts)
+	_rifle_arm_donor_rig = holder
+
+
 func _clone_tactical_arms(src_idx: int, holder: Node3D, parts: Dictionary,
 		left_off := Vector3.ZERO, left_rot := Vector3.ZERO,
 		right_off := Vector3.ZERO, right_rot := Vector3.ZERO,
@@ -3310,6 +3334,9 @@ func _clone_tactical_arms(src_idx: int, holder: Node3D, parts: Dictionary,
 	if src_idx < 0 or src_idx >= _w_parts_by_idx.size():
 		return
 	var src_parts: Dictionary = _w_parts_by_idx[src_idx]
+	if src_idx == 1 and src_parts.is_empty():
+		_ensure_rifle_arm_donor()
+		src_parts = _rifle_arm_donor_parts
 	for spec in [
 		["arm_left", include_left, left_off, left_rot, "ArmLeftPivot"],
 		["arm_right", include_right, right_off, right_rot, "ArmRightPivot"],
@@ -3840,7 +3867,10 @@ func ensure_weapon_rig(i: int) -> void:
 	if i != 0 and not is_instance_valid(_weapon_rigs[0]):
 		_build_single_weapon_rig(0)
 	if i != 1 and not is_instance_valid(_weapon_rigs[1]):
-		_build_single_weapon_rig(1)
+		if ResourceLoader.exists(str(WEAPONS[1].get("glb", ""))):
+			_build_single_weapon_rig(1)
+		else:
+			_ensure_rifle_arm_donor()
 	_build_single_weapon_rig(i)
 
 
@@ -4073,8 +4103,8 @@ func release_unowned_weapon_rigs() -> void:
 func prebuild_weapon_rigs_web_async(hud: BodycamHUD = null) -> void:
 	_init_weapon_rig_slots()
 	var tree := get_tree()
-	# Campaign Ch1 only needs G17 (0), M16A2 arm donor (1), and Knife/Melee (3) — M870 & grenades stream in pack_ch2_5!
-	var core_rigs := [0, 1, 3] if GameManager.boot_mode == "campaign" else [0, 1, 2, 3]
+	# Campaign Ch1 only needs G17 (0) and Knife/Melee (3) (cloning arms from lightweight fp_rifle_arms.glb) — M16A2/M870/grenades stream in pack_ch2_5!
+	var core_rigs: Array[int] = [0, 3] if (GameManager.boot_mode == "campaign" and not ResourceLoader.exists(str(WEAPONS[1].get("glb", "")))) else ([0, 1, 3] if GameManager.boot_mode == "campaign" else [0, 1, 2, 3])
 	var total := core_rigs.size()
 	for ci in range(total):
 		var i: int = core_rigs[ci]

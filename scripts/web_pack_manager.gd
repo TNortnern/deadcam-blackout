@@ -92,10 +92,12 @@ static func start_background_prefetch(pack_key: String = "ch2_5") -> void:
 ## Returns the prerequisite packs that must be mounted before `pack_key` (zero-duplication hierarchy).
 static func _prerequisites_for(pack_key: String) -> Array[String]:
 	match pack_key:
-		"ch2_5":
+		"ch1_deep":
 			return ["ch1"]
+		"ch2_5":
+			return ["ch1", "ch1_deep"]
 		"horde":
-			return ["ch1", "ch2_5"]
+			return ["ch1", "ch1_deep", "ch2_5"]
 		_:
 			return []
 
@@ -134,6 +136,8 @@ static func _pack_label(pack_key: String) -> String:
 	match pack_key:
 		"ch1":
 			return "CHAPTER 1"
+		"ch1_deep":
+			return "DEEP SECTOR"
 		"ch2_5":
 			return "CHAPTERS 2-5"
 		"horde":
@@ -175,8 +179,14 @@ static func _ensure_single_pack(tree: SceneTree, pack_key: String, on_progress: 
 	var last_detail := ""
 	var last_frac := -1.0
 	var start_ms := Time.get_ticks_msec()
+	var last_poll_ms := -1000
 
 	while tree != null:
+		var now_ms := Time.get_ticks_msec()
+		if now_ms - last_poll_ms < 60:
+			await tree.process_frame
+			continue
+		last_poll_ms = now_ms
 		var raw_json: Variant = JavaScriptBridge.eval(
 			"(window.__deadcamPackStatus ? window.__deadcamPackStatus(%s) : '')" % JSON.stringify(pack_key), true
 		)

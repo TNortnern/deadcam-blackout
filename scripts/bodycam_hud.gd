@@ -1327,6 +1327,8 @@ func reset_loading_progress(initial_msg := "INITIALIZING OPTICS...", initial_pct
 	if loading_overlay:
 		loading_overlay.modulate.a = 1.0
 		loading_overlay.visible = true
+		if OS.has_feature("web") and ClassDB.class_exists("JavaScriptBridge"):
+			JavaScriptBridge.eval("window.__dcSecondLoaderCount = (window.__dcSecondLoaderCount || 0) + 1;", true)
 	if _loading_canvas:
 		_loading_canvas.queue_redraw()
 

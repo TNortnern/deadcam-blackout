@@ -90,6 +90,8 @@ var _eye := Vector3.INF # the camera the culling last ran for, and the doorway p
 var _eye_paths: Dictionary = {}
 var nav_loaded_from_disk: bool = false
 var staged_complete: bool = true
+var early_staged_complete: bool = false
+var _deep_glbs_scanned: bool = false
 var _staged_steps: Array = []
 var _staged_step_idx: int = 0
 var _staged_pending_glbs: Array[Array] = []
@@ -152,6 +154,8 @@ func build_world_title_stage() -> bool:
 		staged_complete = true
 		return false
 	staged_complete = false
+	early_staged_complete = false
+	_deep_glbs_scanned = false
 	_staged_batched_rooms.clear()
 	_staged_pending_glbs.clear()
 	_staged_materials_partial = false
@@ -177,6 +181,37 @@ func build_world_title_stage() -> bool:
 	_staged_steps = chapter.call("remaining_build_steps", self)
 	_staged_step_idx = 0
 	return true
+
+
+## Prepares Holding Cell 04 + Solitary Row + nav_ch1.res immediately from pack_ch1 alone so Web Chapter 1
+## can start with zero delay while rooms past the closed Gallery door stream silently from pack_ch1_deep.
+func ensure_early_ch1_ready() -> void:
+	if early_staged_complete or staged_complete:
+		return
+	if _staged_materials_partial:
+		_ensure_remaining_campaign_materials()
+	if not _deferred_title_props.is_empty():
+		var dprops := _deferred_title_props
+		_deferred_title_props = []
+		for dp: Dictionary in dprops:
+			var rm := dp["room"] as Node3D
+			if rm != null and is_instance_valid(rm):
+				var placed := prop(rm, str(dp["key"]), dp["pos"] as Vector3, float(dp["yaw"]), dp["scl"] as Vector3, dp["col"] as Vector3, dp["tilt"] as Vector3)
+				if placed != null:
+					_limit_small_props(placed)
+	if not _deferred_title_decals.is_empty():
+		var ddecs := _deferred_title_decals
+		_deferred_title_decals = []
+		for dd: Dictionary in ddecs:
+			var rm := dd["room"] as Node3D
+			if rm != null and is_instance_valid(rm):
+				decal(rm, dd["pos"] as Vector3, dd["normal"] as Vector3, dd["size"] as Vector2, str(dd["tex_path"]), dd["tint"] as Color, float(dd["roll"]), float(dd["rough"]))
+	if chapter and chapter.has_method("build_early_fittings"):
+		chapter.call("build_early_fittings", self)
+	if nav_region == null:
+		build_navigation()
+	_collect_portal_items()
+	early_staged_complete = true
 
 
 ## Advances the staged world build by one micro-step (one hidden room or finish pass). Returns true when complete.
@@ -226,6 +261,24 @@ func advance_staged_build(max_glbs_per_step: int = 0) -> bool:
 			if rm != null and is_instance_valid(rm):
 				decal(rm, dd["pos"] as Vector3, dd["normal"] as Vector3, dd["size"] as Vector2, str(dd["tex_path"]), dd["tint"] as Color, float(dd["roll"]), float(dd["rough"]))
 		return false
+	# Web 5-pack split: rooms past closed d_gallery (Gallery..Vestibule) require pack_ch1_deep!
+	# While ch1_deep is still streaming in the background (~1.5s), finalize early Cell 04 + Solitary Row + nav_ch1.res.
+	var missing_deep := (OS.has_feature("web") and not WebPackManager.is_mounted("ch1_deep")) \
+		or (chapter_id == "ch1_oubliette" and not ResourceLoader.exists("res://assets/models/prop_campaign_winch.glb"))
+	if missing_deep:
+		ensure_early_ch1_ready()
+		return false
+	# Once pack_ch1_deep mounts, queue any deep GLBs that were unavailable during the initial scan!
+	if not _deep_glbs_scanned and (OS.has_feature("web") or early_staged_complete):
+		_deep_glbs_scanned = true
+		for gname2: String in chapter.glb_list():
+			if glbs.has(gname2):
+				continue
+			var gp2 := "res://assets/models/%s.glb" % gname2
+			if ResourceLoader.exists(gp2):
+				_staged_pending_glbs.append([gname2, gp2])
+		if not _staged_pending_glbs.is_empty():
+			return false
 	if _staged_step_idx < _staged_steps.size():
 		var step: Array = _staged_steps[_staged_step_idx]
 		_staged_step_idx += 1
@@ -237,6 +290,11 @@ func advance_staged_build(max_glbs_per_step: int = 0) -> bool:
 
 ## Finishes all remaining staged world steps synchronously (called if the player clicks Play before idle preload finishes).
 func finish_staged_build_now() -> void:
+	var missing_deep := (OS.has_feature("web") and not WebPackManager.is_mounted("ch1_deep")) \
+		or (chapter_id == "ch1_oubliette" and not ResourceLoader.exists("res://assets/models/prop_campaign_winch.glb"))
+	if missing_deep:
+		ensure_early_ch1_ready()
+		return
 	while not staged_complete:
 		advance_staged_build()
 
@@ -310,10 +368,12 @@ func _finish_staged_build() -> void:
 	_glb_compact_cache.clear()
 	_compacted_props.clear()
 	_decal_mats.clear()
-	build_navigation()
 	_staged_steps.clear()
 	_staged_batched_rooms.clear()
+	early_staged_complete = true
 	staged_complete = true
+	if nav_region == null or not nav_loaded_from_disk:
+		build_navigation()
 
 
 func build_world_web_async(hud: BodycamHUD = null) -> void:
@@ -1474,7 +1534,10 @@ func load_chapter_nav() -> NavigationMesh:
 	if path == "" or not ResourceLoader.exists(path):
 		return null
 	var nm := load(path) as NavigationMesh
-	if nm != null and int(nm.get_meta("geo_sig", 0)) != _nav_signature():
+	# During partial Web early-Ch1 staging (Cell 04 + Solitary Row before pack_ch1_deep mounts),
+	# accept the full-chapter nav_ch1.res directly without tripping the full-geometry fingerprint check.
+	# Once all rooms finish in _finish_staged_build(), build_navigation() re-validates the full fingerprint.
+	if nm != null and staged_complete and int(nm.get_meta("geo_sig", 0)) != _nav_signature():
 		push_warning("Baked campaign navigation is stale for %s; run tools/bake_campaign_nav.gd" % chapter_id)
 		return null
 	return nm

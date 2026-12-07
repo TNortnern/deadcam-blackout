@@ -1291,6 +1291,16 @@ func _timber_leaf(w: Node3D, width: float, height: float) -> Node3D:
 	return leaf
 
 
+## Creates only the interactables inside Holding Cell 04 & Solitary Row (before closed d_gallery)
+## so Web Ch1 is playable immediately from pack_ch1 while deep rooms stream silently in pack_ch1_deep.
+func build_early_fittings(w: Node3D) -> void:
+	for spec2: Dictionary in items():
+		var iid := str(spec2["id"])
+		if str(spec2.get("room", "")) in ["cell04", "row"] and not w.items.has(iid):
+			var it: CampaignInteractable = w.make_item(str(spec2["room"]), spec2)
+			_item_visual(w, it)
+
+
 func _build_fittings(w: Node3D) -> void:
 	var staged := bool(w.get_meta(&"title_staged_fittings", false))
 	# Sills under the doorways that pierce a wall: without them the navigation mesh stops at every one
@@ -1320,6 +1330,8 @@ func _build_fittings(w: Node3D) -> void:
 				_door_niche(w, d)
 		d.set_fraction(float(spec.get("initial", 0.0)))
 	for spec2: Dictionary in items():
+		if w.items.has(str(spec2["id"])):
+			continue
 		var it: CampaignInteractable = w.make_item(str(spec2["room"]), spec2)
 		_item_visual(w, it)
 	if not staged:

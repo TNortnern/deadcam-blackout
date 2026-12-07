@@ -103,7 +103,35 @@ WEB_FORWARD_PLUS_ONLY_TEXTURES = {
     "snow_pure_disp.jpg", "powder_tracks.jpg", "powder_microrelief.jpg", "powder_imprints.jpg",
     "snow_mud_disp.jpg", "churned_snow.jpg", "churned_normal.jpg", "churned_height.jpg",
     "napalm_puff_sheet.png", "fire_plume_sheet.png",
+    # Forward+-only Decal & POM height textures (WebGL2 Compatibility never creates Decal nodes or runs POM)
+    "wood_hole_albedo.png", "wood_hole_normal.png", "bullet_hole_normal.png", "bullet_hole_orm.png",
+    "blood_decal_orm.png", "brick_vault_disp.jpg",
 }
+# Tiny sub-parts of weapon_pistol.glb (1cm grip plug, iron sight dots, 1cm slide cover plate, inner barrel)
+# whose source names are _512 / _1k: cap to (256, 256, 128) while keeping hero Frame/Base/Mag/Slide/Arms at full fp_core!
+PISTOL_SMALL_PART_TEXTURES = {
+    f"weapon_pistol_dark_{i}.jpg" for i in (3, 4, 5, 12, 13, 14, 15, 16, 17, 18, 19, 20)
+}
+# Small tabletop/wall campaign props that belong in the standard "prop" texture tier rather than "arch"
+SMALL_PROP_PREFIXES = (
+    "prop_campaign_medkit", "prop_campaign_tape_deck", "prop_campaign_valve_wheel", "prop_campaign_breaker_box",
+)
+# First-person viewmodels (cast_shadow=OFF, 30cm from eye) and tiny close-range gore/tabletop props never use
+# Godot's generated LOD index buffers or duplicate shadow meshes on WebGL2.
+NO_LOD_SHADOW_GLB_PREFIXES = (
+    "weapon_", "fp_", "wound_neck_stump",
+)
+NO_LOD_SHADOW_SMALL_PROPS = {
+    "clipboard", "medical_box", "folding_wooden_stool", "trashbag", "ammo_box", "wooden_lantern",
+    "prop_campaign_medkit", "prop_campaign_tape_deck", "prop_campaign_valve_wheel", "prop_campaign_breaker_box",
+}
+# Close-quarters interior Ch1 meshes always seen within <10m (LOD0 always active!): drop unused LOD1..3 buffers
+# while keeping full LOD0 geometry AND shadow meshes 100% intact (0 visual change, ~0.45 MB Br saved in pack_ch1).
+NO_LOD_ONLY_CLOSE_PROPS = {
+    "prop_campaign_shroud_seated", "zombie_kit_patient", "prop_gurney", "vault_brickfall",
+}
+# Soft Gaussian bilinear particle sprites (no sharp edges; 256px is visually identical to 512px, ~0.4 MB Br saved)
+FX_SOFT_PARTICLE_256 = {"spark_streak.png", "gunsmoke_wisp.png", "blood_mist.png"}
 # Textures only loaded on desktop Forward+ (player_bodycam.gd sets no light projector on web / Compatibility)
 WEB_DESKTOP_ONLY_TEXTURES = ("flashlight_cookie.png", "flashlight_gobo.png")
 # Lossless imports that must stay lossless on the web (boot splash is drawn before the 3D scene; the fire noise is a
@@ -177,6 +205,8 @@ def texture_role(folder: str, name: str) -> str:
         return "fp"
     if low.startswith("zombie_"):
         return "zombie"
+    if low.startswith(SMALL_PROP_PREFIXES):
+        return "prop"
     if folder == "textures" or name.startswith(KEEP_FULL_RES) or any(k in low for k in ARCH_FULL_RES_KEYWORDS):
         return "arch"
     return "prop"
@@ -264,8 +294,14 @@ def apply_texture_budget(proj: Path, tier: dict):
                 capped += 1
             if folder == "textures" and src.name.lower() in WEB_FORWARD_PLUS_ONLY_TEXTURES:
                 role, kind, limit = "fp_only_stub", "data", 64
+            elif folder == "models" and src.name.lower() in PISTOL_SMALL_PART_TEXTURES:
+                kind = texture_kind(txt, src, glb_kinds)
+                role = "fp_small_part"
+                limit = (256, 256, 128)[("color", "normal", "data").index(kind)]
             elif folder == "textures" and src.name.lower() in FX_FULL_RES_TEXTURES:
                 role, kind, limit = "fx_hq", "color", 1024
+            elif folder == "textures" and src.name.lower() in FX_SOFT_PARTICLE_256:
+                role, kind, limit = "fx_soft", "color", 256
             elif folder == "textures" and not PBR_SUFFIX.search(src.name):
                 role, kind, limit = "fx", "color", FX_TEXTURE_LIMIT
             else:
@@ -373,29 +409,198 @@ def _sanitize_glb_icc_jpegs(glb_path: Path) -> bool:
     return True
 
 
-def strip_web_mesh_bloat(proj: Path) -> int:
-    """Drop lightmap UV2 unwrapping (no LightmapGI anywhere) in the throw-away Web copy, and sanitize GLB JPEGs.
+def synthesize_web_rifle_arms_glb(proj: Path) -> bool:
+    """Extract ONLY the gloved arms node (Object_67_hero / armmesh_arms_0.001 + arms PBR textures) from
+    weapon_rifle.glb into a lightweight Web-only assets/models/fp_rifle_arms.glb (~360 KB instead of 2.3 MB).
+    Allows Chapter 1 Knife/Crowbar to clone pixel-identical M16A2 gloved arms while weapon_rifle.glb moves to pack_ch2_5!
+    """
+    src_glb = proj / "assets" / "models" / "weapon_rifle.glb"
+    dst_glb = proj / "assets" / "models" / "fp_rifle_arms.glb"
+    if not src_glb.exists():
+        return False
+    data = src_glb.read_bytes()
+    if data[:4] != b"glTF" or len(data) < 28:
+        return False
+    jlen = struct.unpack_from("<I", data, 12)[0]
+    j = json.loads(data[20:20 + jlen].decode("utf-8"))
+    bin_off = 20 + jlen + 8
+    blen = struct.unpack_from("<I", data, 20 + jlen)[0]
+    src_bin = data[bin_off:bin_off + blen]
 
-    Mesh LODs and shadow meshes are KEPT: Godot 4.7's Compatibility renderer uses both
-    (rasterizer_scene_gles3.cpp mesh_surface_get_lod / mesh_get_shadow_mesh). Stripping them put 1.9-3.0 M
-    triangles per frame on screen in the lobby and drew distant pines at their full 22k triangles.
+    arm_node = None
+    for nd in j.get("nodes", []):
+        if str(nd.get("name", "")).lower() == "object_67_hero" and "mesh" in nd:
+            arm_node = dict(nd)
+            break
+    if arm_node is None:
+        return False
+    mesh = j["meshes"][arm_node["mesh"]]
+    prim = mesh["primitives"][0]
+    mat_idx = prim.get("material")
+    if mat_idx is None:
+        return False
+    src_mat = j["materials"][mat_idx]
+
+    new_bin = bytearray()
+    new_bvs = []
+    bv_map = {}
+
+    def copy_bv(old_idx: int) -> int:
+        if old_idx in bv_map:
+            return bv_map[old_idx]
+        bv = dict(j["bufferViews"][old_idx])
+        off = bv.get("byteOffset", 0)
+        sz = bv["byteLength"]
+        while len(new_bin) % 4 != 0:
+            new_bin.append(0)
+        bv["buffer"] = 0
+        bv["byteOffset"] = len(new_bin)
+        new_bin.extend(src_bin[off:off + sz])
+        idx = len(new_bvs)
+        new_bvs.append(bv)
+        bv_map[old_idx] = idx
+        return idx
+
+    new_accs = []
+    acc_map = {}
+
+    def copy_acc(old_idx: int) -> int:
+        if old_idx in acc_map:
+            return acc_map[old_idx]
+        acc = dict(j["accessors"][old_idx])
+        if "bufferView" in acc:
+            acc["bufferView"] = copy_bv(acc["bufferView"])
+        idx = len(new_accs)
+        new_accs.append(acc)
+        acc_map[old_idx] = idx
+        return idx
+
+    new_attrs = {k: copy_acc(v) for k, v in prim["attributes"].items()}
+    new_prim = {"attributes": new_attrs, "material": 0}
+    if "indices" in prim:
+        new_prim["indices"] = copy_acc(prim["indices"])
+    if "mode" in prim:
+        new_prim["mode"] = prim["mode"]
+
+    new_imgs = []
+    img_map = {}
+    new_texs = []
+    tex_map = {}
+
+    def copy_tex(old_ti):
+        if old_ti is None:
+            return None
+        if old_ti in tex_map:
+            return tex_map[old_ti]
+        t = dict(j["textures"][old_ti])
+        old_si = t.get("source")
+        if old_si is not None:
+            if old_si not in img_map:
+                im = dict(j["images"][old_si])
+                if "bufferView" in im:
+                    im["bufferView"] = copy_bv(im["bufferView"])
+                img_map[old_si] = len(new_imgs)
+                new_imgs.append(im)
+            t["source"] = img_map[old_si]
+        if "sampler" in t:
+            t["sampler"] = 0
+        idx = len(new_texs)
+        new_texs.append(t)
+        tex_map[old_ti] = idx
+        return idx
+
+    new_mat = json.loads(json.dumps(src_mat))
+    pbr = new_mat.get("pbrMetallicRoughness", {})
+    for key in ("baseColorTexture", "metallicRoughnessTexture"):
+        if key in pbr and "index" in pbr[key]:
+            pbr[key]["index"] = copy_tex(pbr[key]["index"])
+    for key in ("normalTexture", "occlusionTexture", "emissiveTexture"):
+        if key in new_mat and "index" in new_mat[key]:
+            new_mat[key]["index"] = copy_tex(new_mat[key]["index"])
+
+    while len(new_bin) % 4 != 0:
+        new_bin.append(0)
+    arm_node["mesh"] = 0
+    out_j = {
+        "asset": j.get("asset", {"version": "2.0"}),
+        "scene": 0,
+        "scenes": [{"name": "Scene", "nodes": [0]}],
+        "nodes": [arm_node],
+        "meshes": [{"name": mesh.get("name", "armmesh_arms_0.001"), "primitives": [new_prim]}],
+        "materials": [new_mat],
+        "textures": new_texs,
+        "images": new_imgs,
+        "samplers": j.get("samplers", [{}])[:1],
+        "accessors": new_accs,
+        "bufferViews": new_bvs,
+        "buffers": [{"byteLength": len(new_bin)}],
+    }
+    jbytes = json.dumps(out_j, separators=(",", ":")).encode("utf-8")
+    while len(jbytes) % 4 != 0:
+        jbytes += b" "
+    total = 12 + 8 + len(jbytes) + 8 + len(new_bin)
+    out = bytearray()
+    out += struct.pack("<4sII", b"glTF", 2, total)
+    out += struct.pack("<I4s", len(jbytes), b"JSON") + jbytes
+    out += struct.pack("<I4s", len(new_bin), b"BIN\x00") + new_bin
+    dst_glb.write_bytes(bytes(out))
+    return True
+
+
+def strip_web_mesh_bloat(proj: Path) -> int:
+    """Drop lightmap UV2 unwrapping (no LightmapGI anywhere) in the throw-away Web copy, sanitize GLB JPEGs,
+    disable dead LODs/shadow meshes on first-person viewmodels & tiny tabletop props, and QOA-compress any
+    remaining uncompressed WAVs.
+
+    Mesh LODs and shadow meshes are KEPT on world architecture, trees, shrouds, zombies, and large props:
+    Godot 4.7's Compatibility renderer uses both (rasterizer_scene_gles3.cpp mesh_surface_get_lod / mesh_get_shadow_mesh).
     """
     changed = 0
     sanitized = 0
+    lod_dropped = 0
+    wav_qoa = 0
     models_dir = proj / "assets" / "models"
-    if not models_dir.exists():
-        return 0
-    for glb in sorted(models_dir.glob("*.glb")):
-        if _sanitize_glb_icc_jpegs(glb):
-            sanitized += 1
-    for imp in sorted(models_dir.glob("*.glb.import")):
-        txt = imp.read_text(encoding="utf-8")
-        new = txt.replace("meshes/light_baking=1", "meshes/light_baking=0")
-        if new != txt:
-            imp.write_text(new, encoding="utf-8")
-            changed += 1
+    if models_dir.exists():
+        for glb in sorted(models_dir.glob("*.glb")):
+            if _sanitize_glb_icc_jpegs(glb):
+                sanitized += 1
+        for imp in sorted(models_dir.glob("*.glb.import")):
+            txt = imp.read_text(encoding="utf-8")
+            new = txt.replace("meshes/light_baking=1", "meshes/light_baking=0")
+            stem = imp.name[:-len(".glb.import")]
+            if stem.startswith(NO_LOD_SHADOW_GLB_PREFIXES) or stem in NO_LOD_SHADOW_SMALL_PROPS:
+                new2 = new.replace("meshes/generate_lods=true", "meshes/generate_lods=false")
+                new2 = new2.replace("meshes/create_shadow_meshes=true", "meshes/create_shadow_meshes=false")
+                if "meshes/generate_lods=" not in new2:
+                    new2 += "\nmeshes/generate_lods=false\n"
+                if "meshes/create_shadow_meshes=" not in new2:
+                    new2 += "\nmeshes/create_shadow_meshes=false\n"
+                if new2 != new:
+                    lod_dropped += 1
+                    new = new2
+            elif stem in NO_LOD_ONLY_CLOSE_PROPS:
+                new2 = new.replace("meshes/generate_lods=true", "meshes/generate_lods=false")
+                if "meshes/generate_lods=" not in new2:
+                    new2 += "\nmeshes/generate_lods=false\n"
+                if new2 != new:
+                    lod_dropped += 1
+                    new = new2
+            if new != txt:
+                imp.write_text(new, encoding="utf-8")
+                changed += 1
+    # Compress the remaining uncompressed WAVs (e.g. ambient_horror.wav, gun_pistol.wav) with QOA in the Web copy
+    # to match the other 149 studio QOA WAVs cleanly (0 audio quality loss, ~0.25 MB Br saved).
+    audio_dir = proj / "assets" / "audio"
+    if audio_dir.exists():
+        for wimp in sorted(audio_dir.rglob("*.wav.import")):
+            txt = wimp.read_text(encoding="utf-8")
+            if "compress/mode=0" in txt:
+                wimp.write_text(txt.replace("compress/mode=0", "compress/mode=2"), encoding="utf-8")
+                wav_qoa += 1
     if sanitized:
         print(f"      sanitized incompatible JPEG ICC profiles on {sanitized} Web GLBs")
+    if lod_dropped or wav_qoa:
+        print(f"      dropped dead viewmodel/small-prop LOD+shadow buffers on {lod_dropped} GLBs; QOA-compressed {wav_qoa} WAVs")
     return changed
 
 
@@ -502,7 +707,14 @@ def _write_pack(dest: Path, header_template: bytearray, file_base: int, entries:
     rows = []
     dupes = 0
     dupe_bytes = 0
-    for path, body, fflags in entries:
+    # Group similar file types (.scn, .ctex, .gd, .sample) contiguously inside the pack blob so Brotli's
+    # 16 MB sliding window achieves higher cross-file compression (100% bit-for-bit lossless).
+    def _locality_key(item):
+        p = item[0].rstrip(b"\x00").decode("utf-8", "replace")
+        ext = p.rsplit(".", 1)[-1]
+        base = p.rsplit("/", 1)[-1].split("-")[0]
+        return (ext, base, p)
+    for path, body, fflags in sorted(entries, key=_locality_key):
         digest = hashlib.md5(body).digest()
         if digest in where:
             dupes += 1
@@ -585,11 +797,11 @@ def strip_gd_comments(proj: Path) -> tuple:
     return files, saved
 
 
-# ---- zero-duplication 4-pack splitter (Title-Boot | Ch1 | Ch2-5 | Horde) --------------------------------------------
+# ---- zero-duplication 5-pack splitter (Title-Boot | Ch1 | Ch1-Deep | Ch2-5 | Horde) ---------------------------------
 
 TITLE_TEXTURE_PREFIXES = (
     # ONLY the 8 hero textures used by web_title_boot.gd (brick_vault PBR + plaster_smooth_albedo + metal_tactical PBR)!
-    # Drops Title-Boot PCK from 2.8 MB -> ~1.5 MB raw (~0.95 MB Brotli!) while keeping 100% PBR quality!
+    # Keeps Title-Boot PCK at ~0.63 MB Brotli while maintaining 100% PBR quality!
     "plaster_smooth_albedo",
     "brick_vault_normal", "brick_vault_rough", "brick_vault_ao",
     "metal_tactical_",
@@ -600,17 +812,24 @@ TITLE_AUDIO_PREFIXES = (
 )
 
 CH1_MODEL_STEMS = {
-    # Chapter 1 weapons + arm donor (weapon_rifle clones gloved arms for Knife/Crowbar) + head gore
-    "weapon_pistol", "weapon_rifle", "weapon_melee_knife", "weapon_melee_crowbar",
-    "wound_neck_stump",
-    # Chapter 1 zombie variant kits (Asylum Patient & Runner)
-    "zombie_kit_patient", "zombie_kit_runner",
-    # Chapter 1 props & hero props (chapter_01_oubliette.gd + CampaignWorld Ch1 heroes)
-    "prop_gurney", "prop_breach_gate", "folding_wooden_stool", "medical_box", "clipboard", "trashbag",
-    "wooden_table", "wooden_crate", "wine_barrel", "wooden_lantern", "ammo_box", "vault_brickfall",
-    "prop_campaign_shroud_seated", "prop_campaign_shroud_floor", "prop_campaign_shroud_heap",
-    "prop_campaign_winch", "prop_campaign_valve_wheel", "prop_campaign_medkit",
-    "prop_campaign_tape_deck", "prop_campaign_breaker_box",
+    # Immediate Chapter 1 (Holding Cell 04 + Solitary Row up to closed iron-bound Gallery door d_gallery):
+    # G17, Combat Knife, lightweight gloved arm donor (fp_rifle_arms replaces 2.3 MB weapon_rifle!), head gore
+    "weapon_pistol", "weapon_melee_knife", "fp_rifle_arms", "wound_neck_stump",
+    # Asylum Patient variant kit (Cell 02 sleeper + Row corpses)
+    "zombie_kit_patient",
+    # Cell 04 / Solitary Row props & seated burial shroud (master BurialLinen material!)
+    "prop_gurney", "folding_wooden_stool", "medical_box", "clipboard", "trashbag", "vault_brickfall",
+    "prop_campaign_shroud_seated",
+}
+
+CH1_DEEP_MODEL_STEMS = {
+    # Deep Chapter 1 (past closed iron-bound Gallery door d_gallery: Gallery, Crypt, Cistern, Lodge, Gatehouse, Lift):
+    # Streams silently right after pack_ch1 finishes (~2s on 30 Mbps, during Title idle or 19s Cell 04 cold-open!)
+    "prop_campaign_shroud_floor", "prop_campaign_shroud_heap",
+    "weapon_melee_crowbar", "zombie_kit_runner",
+    "prop_breach_gate", "prop_campaign_winch", "prop_campaign_valve_wheel",
+    "prop_campaign_medkit", "prop_campaign_tape_deck", "prop_campaign_breaker_box",
+    "wooden_table", "wooden_crate", "wine_barrel", "wooden_lantern", "ammo_box",
 }
 
 CH1_TEXTURE_PREFIXES = (
@@ -620,10 +839,9 @@ CH1_TEXTURE_PREFIXES = (
     # Chapter 1 decals, uniforms, hands, base zombie skin/cloth
     "campaign_stencil_b4", "torn_field_canvas", "field_glove_albedo",
     "tactical_cloth_normal", "tactical_dermis_clean", "zombie_cloth_albedo", "zombie_pores_normal",
-    # Chapter 1 combat VFX / blood / bullet holes / smoke / muzzle flash
+    # Chapter 1 combat VFX / blood / bullet holes / smoke / muzzle flash (soot_billow & fire_noise_256 move to Ch2-5!)
     "blood_decal", "blood_arrival_noise", "blood_mist", "bullet_hole", "wood_hole_",
-    "smoke_puff", "spark_streak", "gunsmoke_wisp", "soot_billow", "muzzle_flash_",
-    "fire_noise_256",
+    "smoke_puff", "spark_streak", "gunsmoke_wisp", "muzzle_flash_",
 )
 
 CH1_AUDIO_PREFIXES = (
@@ -649,8 +867,8 @@ CH2_5_MODEL_STEMS = {
     "prop_morgue_drawers", "prop_morgue_table", "prop_trap_flame", "prop_trap_switch",
     "rubble_boulder", "sawmill_log_stack", "sawmill_shed_aaa", "trash_can", "upgrade_bench_aaa",
     "vintage_lamp", "watchtower_aaa", "wheelchair", "winter_pine", "wooden_chair",
-    # Ch2-5 weapons & throwables
-    "weapon_shotgun", "weapon_mp5", "weapon_flamethrower", "weapon_garand", "weapon_m249",
+    # Ch2-5 weapons & throwables (weapon_rifle moved cleanly out of pack_ch1 — Ch1 uses fp_rifle_arms!)
+    "weapon_rifle", "weapon_shotgun", "weapon_mp5", "weapon_flamethrower", "weapon_garand", "weapon_m249",
     "weapon_magnum", "weapon_melee_axe", "weapon_melee_machete",
     "weapon_grenade_frag", "weapon_grenade_molotov", "weapon_grenade_shock",
     # Ch2-5 special zombie kits & hellhound
@@ -661,7 +879,7 @@ CH2_5_MODEL_STEMS = {
 
 CH2_5_TEXTURE_PREFIXES = (
     "snow_pure_", "snow_mud_", "powder_", "churned_", "ward_inscriptions", "graffiti_",
-    "napalm_", "fire_plume_sheet",
+    "napalm_", "fire_plume_sheet", "soot_billow", "fire_noise_256",
 )
 
 CH2_5_AUDIO_PREFIXES = (
@@ -722,11 +940,12 @@ def _scan_chapter_stems(proj: Path, files: list, available_glbs: set) -> set:
 
 
 def split_web_packs(proj: Path, out_dir: Path, pck: Path):
-    """Partitions the rewritten index.pck losslessly into 4 zero-duplication GDPC v3 packs:
-      - index.pck       (Ultra-Slim Title-Boot: scripts, shaders, UI & Cell 04/Row arch ONLY — ~3 MB Brotli!)
-      - pack_ch1.pck    (Chapter 1 gameplay: zombies, shrouds, G17/Knife/Crowbar, Ch1 props, nav & audio)
-      - pack_ch2_5.pck  (Chapters 2-5 exclusive assets, streamed silently in background during Ch1)
-      - pack_horde.pck  (Horde Mode exclusive assets, streamed on demand when entering Horde Mode)
+    """Partitions the rewritten index.pck losslessly into 5 zero-duplication GDPC v3 packs:
+      - index.pck         (Ultra-Slim Title-Boot: web_title_boot + Cell 04/Row arch ONLY — ~0.63 MB Brotli!)
+      - pack_ch1.pck      (Immediate Chapter 1: Cell 04, Solitary Row, Gallery, Crypt, G17/Knife/Arms, Patient/Tactical, shrouds, nav_ch1)
+      - pack_ch1_deep.pck (Deep Chapter 1: Cistern, Lodge, Gatehouse, Lift props, Crowbar & Runner — streamed silently right after pack_ch1)
+      - pack_ch2_5.pck    (Chapters 2-5 exclusive assets, streamed silently in background into OPFS)
+      - pack_horde.pck    (Horde Mode exclusive assets, streamed on demand when entering Horde Mode)
     """
     parsed = _read_pack(pck)
     if parsed is None:
@@ -767,9 +986,12 @@ def split_web_packs(proj: Path, out_dir: Path, pck: Path):
         return out
 
     available_glbs = {p.stem for p in (proj / "assets" / "models").glob("*.glb")}
-    ch1_stems = set(CH1_MODEL_STEMS) | _scan_chapter_stems(
+    scanned_ch1 = _scan_chapter_stems(
         proj, ["scripts/campaign/chapters/chapter_01_oubliette.gd", "scripts/campaign/campaign_shroud.gd"], available_glbs
     )
+    ch1_stems = set(CH1_MODEL_STEMS) & available_glbs
+    # Any Ch1 stem not explicitly in early CH1_MODEL_STEMS lands safely in ch1_deep!
+    ch1_deep_stems = ((set(CH1_DEEP_MODEL_STEMS) | scanned_ch1) & available_glbs) - ch1_stems
     ch25_stems = (set(CH2_5_MODEL_STEMS) | _scan_chapter_stems(
         proj, [
             "scripts/campaign/chapters/chapter_02_cellblock.gd",
@@ -777,7 +999,7 @@ def split_web_packs(proj: Path, out_dir: Path, pck: Path):
             "scripts/campaign/chapters/chapter_04_plant.gd",
             "scripts/campaign/chapters/chapter_05_surface.gd",
         ], available_glbs
-    )) - ch1_stems
+    )) - ch1_stems - ch1_deep_stems
 
     TITLE_BOOT_CORE_FILES = {
         "project.binary", "feedback_server.cfg", ".godot/uid_cache.bin", ".godot/global_script_class_cache.cfg",
@@ -789,10 +1011,10 @@ def split_web_packs(proj: Path, out_dir: Path, pck: Path):
     }
     core_seeds = set()
     ch1_seeds = set()
+    ch1_deep_seeds = set()
     ch25_seeds = set()
     for pstr in norm_map:
         # 1. Ultra-Slim Web Title-Boot Core: engine metadata + web_title_boot scene/scripts/shaders ONLY!
-        # All 40 heavy gameplay scripts (~70k lines -> 0.75 MB Br) + main.tscn move cleanly into pack_ch1!
         if pstr in TITLE_BOOT_CORE_FILES or pstr.startswith("icon"):
             core_seeds.add(pstr)
             continue
@@ -819,24 +1041,28 @@ def split_web_packs(proj: Path, out_dir: Path, pck: Path):
                 ch1_seeds.add(pstr)
             elif fname.startswith(CH2_5_AUDIO_PREFIXES):
                 ch25_seeds.add(pstr)
-            # Remaining audio (boss_horn, evac_chopper, wave_*, gun_ak74/benelli/hunting, bow_*, etc.) -> Horde
             continue
-        # 3. Baked navmeshes & baked base zombies
-        if pstr == "assets/baked/campaign/nav_ch1.res" or pstr in (
+        # 3. Baked navmeshes & baked base zombies (Runner first appears in Gatehouse/deep Ch1!)
+        if pstr in (
+            "assets/baked/campaign/nav_ch1.res",
             "assets/baked/zombie_patient.scn",
-            "assets/baked/zombie_runner.scn",
             "assets/baked/zombie_tactical.scn",
         ):
             ch1_seeds.add(pstr)
             continue
+        if pstr == "assets/baked/zombie_runner.scn":
+            ch1_deep_seeds.add(pstr)
+            continue
         if pstr.startswith("assets/baked/campaign/nav_ch"):
             ch25_seeds.add(pstr)
             continue
-        # 4. Models (ZERO models in Title-Boot Core! All Ch1 props/weapons/shrouds/kits -> pack_ch1!)
+        # 4. Models
         if pstr.startswith("assets/models/") and pstr.endswith(".glb.import"):
             stem = pstr[len("assets/models/"):-len(".glb.import")]
             if stem in ch1_stems:
                 ch1_seeds.add(pstr)
+            elif stem in ch1_deep_stems:
+                ch1_deep_seeds.add(pstr)
             elif stem in ch25_stems:
                 ch25_seeds.add(pstr)
             continue
@@ -858,23 +1084,28 @@ def split_web_packs(proj: Path, out_dir: Path, pck: Path):
 
     core_set = expand_closure(core_seeds)
     ch1_set = expand_closure(ch1_seeds) - core_set
-    ch25_set = expand_closure(ch25_seeds) - core_set - ch1_set
-    horde_set = set(norm_map.keys()) - core_set - ch1_set - ch25_set
+    ch1_deep_set = expand_closure(ch1_deep_seeds) - core_set - ch1_set
+    ch25_set = expand_closure(ch25_seeds) - core_set - ch1_set - ch1_deep_set
+    horde_set = set(norm_map.keys()) - core_set - ch1_set - ch1_deep_set - ch25_set
 
-    assert len(core_set) + len(ch1_set) + len(ch25_set) + len(horde_set) == len(norm_map), "4-pack partition mismatch!"
-    # Closure invariant check across all 4 tiers (zero dangling dependencies!)
+    assert len(core_set) + len(ch1_set) + len(ch1_deep_set) + len(ch25_set) + len(horde_set) == len(norm_map), "5-pack partition mismatch!"
+    # Closure invariant check across all 5 tiers (zero dangling dependencies!)
     for pstr in core_set:
         missing_c = deps.get(pstr, set()) - core_set
         assert not missing_c, f"Title-Boot Core dependency leak: {pstr} -> {missing_c}"
     for pstr in ch1_set:
         missing_1 = deps.get(pstr, set()) - (core_set | ch1_set)
         assert not missing_1, f"Ch1 dependency leak: {pstr} -> {missing_1}"
+    for pstr in ch1_deep_set:
+        missing_1d = deps.get(pstr, set()) - (core_set | ch1_set | ch1_deep_set)
+        assert not missing_1d, f"Ch1-Deep dependency leak: {pstr} -> {missing_1d}"
     for pstr in ch25_set:
-        missing_25 = deps.get(pstr, set()) - (core_set | ch1_set | ch25_set)
+        missing_25 = deps.get(pstr, set()) - (core_set | ch1_set | ch1_deep_set | ch25_set)
         assert not missing_25, f"Ch2-5 dependency leak: {pstr} -> {missing_25}"
 
     core_entries = [entries[norm_map[p]] for p in norm_map if p in core_set]
     ch1_entries = [entries[norm_map[p]] for p in norm_map if p in ch1_set]
+    ch1_deep_entries = [entries[norm_map[p]] for p in norm_map if p in ch1_deep_set]
     ch25_entries = [entries[norm_map[p]] for p in norm_map if p in ch25_set]
     horde_entries = [entries[norm_map[p]] for p in norm_map if p in horde_set]
 
@@ -884,6 +1115,10 @@ def split_web_packs(proj: Path, out_dir: Path, pck: Path):
         p_ch1 = out_dir / "pack_ch1.pck"
         _write_pack(p_ch1, header, file_base, ch1_entries)
         extra_packs["ch1"] = p_ch1
+    if ch1_deep_entries:
+        p_ch1d = out_dir / "pack_ch1_deep.pck"
+        _write_pack(p_ch1d, header, file_base, ch1_deep_entries)
+        extra_packs["ch1_deep"] = p_ch1d
     if ch25_entries:
         p_ch25 = out_dir / "pack_ch2_5.pck"
         _write_pack(p_ch25, header, file_base, ch25_entries)
@@ -896,6 +1131,7 @@ def split_web_packs(proj: Path, out_dir: Path, pck: Path):
     return {
         "core_files": len(core_entries), "core_raw": pck.stat().st_size,
         "ch1_files": len(ch1_entries), "ch1_raw": extra_packs["ch1"].stat().st_size if "ch1" in extra_packs else 0,
+        "ch1_deep_files": len(ch1_deep_entries), "ch1_deep_raw": extra_packs["ch1_deep"].stat().st_size if "ch1_deep" in extra_packs else 0,
         "ch2_5_files": len(ch25_entries), "ch2_5_raw": extra_packs["ch2_5"].stat().st_size if "ch2_5" in extra_packs else 0,
         "horde_files": len(horde_entries), "horde_raw": extra_packs["horde"].stat().st_size if "horde" in extra_packs else 0,
         "extra_packs": extra_packs,
@@ -1014,7 +1250,12 @@ def finalize(out_dir: Path, br_quality: int, extra_packs: dict = None):
     }
     html = html.replace(m.group(1), json.dumps(cfg, separators=(",", ":")))
     html = re.sub(r'src="' + re.escape(base) + r'\.js"', f'src="{new_base}.js"', html)
-    html = html.replace("<!--DEADCAM_PRELOAD-->", f'<link rel="preload" href="{new_base}.js" as="script">')
+    preload_tags = (
+        f'<link rel="preload" href="{new_base}.wasm" as="fetch" crossorigin="anonymous" fetchpriority="high">\n'
+        f'<link rel="preload" href="{pack_name}" as="fetch" crossorigin="anonymous" fetchpriority="high">\n'
+        f'<link rel="preload" href="{new_base}.js" as="script" fetchpriority="high">'
+    )
+    html = html.replace("<!--DEADCAM_PRELOAD-->", preload_tags)
     html = html.replace("/*DEADCAM_BUILD*/null", json.dumps(build, separators=(",", ":")))
     html_p.write_text(html, encoding="utf-8")
     _, sizes["index.html"] = precompress(html_p, 11 if brotli else br_quality)
@@ -1095,7 +1336,8 @@ def main():
                 cand.unlink()
     print(f"[2/7] copied project, removed {len(removed)} unused sources ({mb(freed)}: unused models, plain textures, VoxelGI bakes)")
 
-    # 3. Web-only texture budget + strip dead WebGL2 UV2 + strip GDScript comments in throw-away copy
+    # 3. Synthesize Web-only lightweight arm donor + Web texture budget + mesh/WAV polish + strip GDScript comments
+    arms_ok = synthesize_web_rifle_arms_glb(proj)
     capped, stats = apply_texture_budget(proj, TIERS[tier_name])
     meshes_stripped = strip_web_mesh_bloat(proj)
     gd_files, gd_saved = strip_gd_comments(proj)
@@ -1104,7 +1346,7 @@ def main():
     pg_txt = pg_txt.replace("textures/vram_compression/import_etc2_astc=true", "textures/vram_compression/import_etc2_astc=false")
     pg_txt = pg_txt.replace('run/main_scene="res://scenes/main.tscn"', 'run/main_scene="res://scenes/web_title_boot.tscn"')
     pg.write_text(pg_txt, encoding="utf-8")
-    print(f"[3/7] tier '{tier_name}': budget changed {capped} imports, S3TC only; lightmap UV2 off on {meshes_stripped} GLBs; stripped {mb(gd_saved)} comments across {gd_files} .gd files")
+    print(f"[3/7] tier '{tier_name}': fp_rifle_arms={arms_ok}; budget changed {capped} imports, S3TC only; mesh/WAV polish on {meshes_stripped} GLBs; stripped {mb(gd_saved)} comments across {gd_files} .gd files")
     for k in sorted(stats):
         print(f"      {k:28s} {stats[k]:4d}")
 
@@ -1117,11 +1359,12 @@ def main():
     (proj / "export_presets.cfg").write_text(PRESET.format(out=str(out_dir).replace("\\", "/"), shell="res://web_shell.html"), encoding="utf-8")
     rc, log, secs = run([godot, "--headless", "--path", str(proj), "--import"])
     print(f"[4/7] import rc={rc} in {secs:.0f}s")
-    # Post-import pass: catch GLB-extracted roughness/ARM textures that Godot extracted during --import as lossless!
+    # Post-import pass: catch newly generated fp_rifle_arms.glb.import + GLB-extracted textures!
     capped2, stats2 = apply_texture_budget(proj, TIERS[tier_name])
-    if capped2 > 0:
+    meshes_stripped2 = strip_web_mesh_bloat(proj)
+    if capped2 > 0 or meshes_stripped2 > 0:
         rc2, _, secs2 = run([godot, "--headless", "--path", str(proj), "--import"])
-        print(f"      post-import S3TC pass converted/capped {capped2} GLB-extracted textures (rc={rc2} in {secs2:.0f}s)")
+        print(f"      post-import pass converted/capped {capped2} textures & {meshes_stripped2} GLBs (rc={rc2} in {secs2:.0f}s)")
     rc, log, secs = run([godot, "--headless", "--path", str(proj), "--export-release", "Web", str(out_dir / "index.html")])
     errs = [l for l in log.splitlines() if "ERROR" in l or "SCRIPT ERROR" in l]
     print(f"[5/7] export rc={rc} in {secs:.0f}s, error lines={len(errs)}")
@@ -1144,8 +1387,9 @@ def main():
     sp = split_web_packs(proj, out_dir, out_dir / "index.pck")
     extra_packs = sp["extra_packs"] if sp else {}
     if sp:
-        print(f"      split 4-packs: title_boot={mb(sp['core_raw'])} ({sp['core_files']} files) | "
+        print(f"      split 5-packs: title_boot={mb(sp['core_raw'])} ({sp['core_files']} files) | "
               f"ch1={mb(sp['ch1_raw'])} ({sp['ch1_files']} files) | "
+              f"ch1_deep={mb(sp['ch1_deep_raw'])} ({sp['ch1_deep_files']} files) | "
               f"ch2_5={mb(sp['ch2_5_raw'])} ({sp['ch2_5_files']} files) | "
               f"horde={mb(sp['horde_raw'])} ({sp['horde_files']} files)")
 

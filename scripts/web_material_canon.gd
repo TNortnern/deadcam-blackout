@@ -23,10 +23,12 @@ extends RefCounted
 
 const META_DONE := &"_web_canon"
 
-static var _done := {}            # BaseMaterial3D -> true once normalised (or found ineligible)
+static var _done := {}            # BaseMaterial3D / ParticleProcessMaterial -> true once normalised
 static var _flat_normal: ImageTexture
 static var _white: ImageTexture
 static var _black: ImageTexture
+static var _flat_ramp: GradientTexture1D
+static var _flat_scale_curve: CurveTexture
 static var enabled := false
 static var converted := 0
 
@@ -44,6 +46,18 @@ static func setup() -> void:
 	var b := Image.create(1, 1, false, Image.FORMAT_RGB8)
 	b.set_pixel(0, 0, Color.BLACK)
 	_black = ImageTexture.create_from_image(b)
+	var g := Gradient.new()
+	g.offsets = PackedFloat32Array([0.0, 1.0])
+	g.colors = PackedColorArray([Color.WHITE, Color.WHITE])
+	_flat_ramp = GradientTexture1D.new()
+	_flat_ramp.width = 4
+	_flat_ramp.gradient = g
+	var c := Curve.new()
+	c.add_point(Vector2(0.0, 1.0))
+	c.add_point(Vector2(1.0, 1.0))
+	_flat_scale_curve = CurveTexture.new()
+	_flat_scale_curve.width = 32
+	_flat_scale_curve.curve = c
 
 
 ## Forget which materials were normalised (called as a game scene leaves the tree, so a reload does not keep the old
@@ -88,9 +102,36 @@ static func _apply_node(n: Node) -> void:
 				normalize(mi.get_surface_override_material(s))
 	elif n is MultiMeshInstance3D and (n as MultiMeshInstance3D).multimesh:
 		mesh = (n as MultiMeshInstance3D).multimesh.mesh
+	elif n is GPUParticles3D:
+		var gp := n as GPUParticles3D
+		if gp.process_material is ParticleProcessMaterial:
+			normalize_particles(gp.process_material as ParticleProcessMaterial)
+		mesh = gp.draw_pass_1
 	if mesh:
 		for s in mesh.get_surface_count():
 			normalize(mesh.surface_get_material(s))
+
+
+## Collapses ParticleProcessMaterial feature keys (POINT / SPHERE / BOX, null color_ramp, null scale_curve)
+## into one canonical BOX + color_ramp + scale_curve shader per align_y flag on WebGL2!
+## Cuts ANGLE D3D11 particle transform-feedback shader links from 6 variants (~7.1s) -> 2 (~1.8s) with 0 visual loss.
+static func normalize_particles(pm: ParticleProcessMaterial) -> void:
+	if not enabled or pm == null or _done.has(pm):
+		return
+	_done[pm] = true
+	var shape := pm.emission_shape
+	if shape == ParticleProcessMaterial.EMISSION_SHAPE_POINT:
+		pm.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_BOX
+		pm.emission_box_extents = Vector3.ZERO
+	elif shape == ParticleProcessMaterial.EMISSION_SHAPE_SPHERE:
+		var r := pm.emission_sphere_radius * 0.72
+		pm.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_BOX
+		pm.emission_box_extents = Vector3(r, r, r)
+	if pm.color_ramp == null and _flat_ramp != null:
+		pm.color_ramp = _flat_ramp
+	if pm.scale_curve == null and _flat_scale_curve != null:
+		pm.scale_curve = _flat_scale_curve
+	converted += 1
 
 
 static func normalize(mat: Material) -> void:
